@@ -108,6 +108,9 @@ async fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+mod testutil;
+
+#[cfg(test)]
 mod tests {
     use super::shown;
 
