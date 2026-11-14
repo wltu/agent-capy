@@ -1,4 +1,3 @@
-use crate::message::ToolCall;
 use anyhow::Context;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -43,6 +42,11 @@ impl Registry {
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.iter().map(|t| t.spec()).collect()
     }
+
+    /// Tool names, for the "unknown tool" error.
+    pub fn names(&self) -> Vec<String> {
+        self.tools.iter().map(|t| t.name().into()).collect()
+    }
 }
 
 // What the model sees when its arguments don't fit: the tool, its schema, what it sent.
@@ -60,18 +64,14 @@ fn parse_args<T: DeserializeOwned>(spec: &ToolSpec, input: &Value) -> anyhow::Re
     T::deserialize(input).with_context(|| bad_args(spec, input))
 }
 
-// Supported Tools for Capy
-#[derive(Debug, Copy, Clone)]
-pub enum OldTool {
-    ReadFile,
-    Bash,
-}
-
 pub trait Tool: Send + Sync {
     /// The name the model calls it by. `spec().name` uses it, so it's written once.
     fn name(&self) -> &str;
     fn spec(&self) -> ToolSpec;
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a>;
+    /// What the user is asked to approve, or None to run without asking.
+    /// An Err here means the input is unusable (nothing to ask about).
+    fn preview(&self, input: &Value) -> anyhow::Result<Option<String>>;
 }
 
 type ToolFuture<'a> = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send + 'a>>;
@@ -105,54 +105,66 @@ impl Tool for ReadFileTool {
             read_file(&args.path).await
         })
     }
-}
 
-const ALL_OLD_TOOLS: [OldTool; 2] = [OldTool::ReadFile, OldTool::Bash];
-
-impl fmt::Display for OldTool {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            OldTool::ReadFile => "read_file",
-            OldTool::Bash => "bash",
-        };
-        write!(f, "{}", name)
+    fn preview(&self, _: &Value) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
 }
 
-impl From<OldTool> for ToolSpec {
-    fn from(t: OldTool) -> Self {
-        match t {
-            OldTool::ReadFile => ReadFileTool.spec(), // one source until 2.1c removes OldTool
-            OldTool::Bash => ToolSpec {
-                name: t.to_string(),
-                description: format!(
-                    "Run a command with `bash -c` in the project root. The user approves each \
-                     command first; a declined command is a normal result. There is no terminal \
-                     and no stdin, so interactive programs fail: use non-interactive flags such as \
-                     `git commit -m`, `git --no-pager` and `-y`. Commands are killed after {} \
-                     seconds. Returns the exit status, then stdout, then stderr; each stream is cut \
-                     after its first {} KB.",
-                    DEFAULT_TIMEOUT.as_secs(),
-                    READ_LIMIT / 1000,
-                ),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Command to run in the project root" },
-                    },
-                    "required": ["command"]
-                }),
-            },
+pub struct BashTool {
+    timeout: Duration,
+}
+
+impl BashTool {
+    pub fn new(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
+
+impl Tool for BashTool {
+    fn name(&self) -> &str {
+        "bash"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name().into(),
+            description: format!(
+                "Run a command with `bash -c` in the project root. The user approves each \
+             command first; a declined command is a normal result. There is no terminal \
+             and no stdin, so interactive programs fail: use non-interactive flags such as \
+             `git commit -m`, `git --no-pager` and `-y`. Commands are killed after {} \
+             seconds. Returns the exit status, then stdout, then stderr; each stream is cut \
+             after its first {} KB.",
+                self.timeout.as_secs(),
+                READ_LIMIT / 1000,
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Command to run in the project root" },
+                },
+                "required": ["command"]
+            }),
         }
     }
-}
 
-// Temporary for 2.1b: the registry's tools, then bash from the old list, in today's order.
-// 2.1c replaces this with `registry.specs()`.
-pub fn specs(registry: &Registry) -> Vec<ToolSpec> {
-    let mut specs = registry.specs();
-    specs.push(OldTool::Bash.into());
-    specs
+    fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let args: BashArgs = parse_args(&self.spec(), &input)?;
+            run_command(&args.command, self.timeout).await
+        })
+    }
+
+    // The command itself is what the user approves.
+    fn preview(&self, input: &Value) -> anyhow::Result<Option<String>> {
+        let args: BashArgs = parse_args(&self.spec(), input)?;
+        // never ask the user to approve a blank command
+        if args.command.trim().is_empty() {
+            anyhow::bail!("bash needs a non-empty command");
+        }
+        Ok(Some(args.command))
+    }
 }
 
 #[derive(Deserialize)]
@@ -163,58 +175,6 @@ struct ReadFileArgs {
 #[derive(Deserialize)]
 struct BashArgs {
     command: String,
-}
-
-pub async fn run(
-    call: &ToolCall,
-    approve: impl Fn(&str) -> bool,
-    timeout: Duration,
-) -> anyhow::Result<String> {
-    let name = call.name.as_str();
-    match ALL_OLD_TOOLS.iter().find(|t| t.to_string() == name) {
-        Some(OldTool::ReadFile) => {
-            let args: ReadFileArgs = serde_json::from_str(&call.arguments).with_context(|| {
-                format!(
-                    "{} expected {}: got {}",
-                    call.name,
-                    ToolSpec::from(OldTool::ReadFile).parameters,
-                    call.arguments
-                )
-            })?;
-            read_file(&args.path).await
-        }
-        Some(OldTool::Bash) => {
-            let args: BashArgs = serde_json::from_str(&call.arguments).with_context(|| {
-                format!(
-                    "{} expected {}: got {}",
-                    call.name,
-                    ToolSpec::from(OldTool::Bash).parameters,
-                    call.arguments
-                )
-            })?;
-            // never ask the user to approve a blank command
-            if args.command.trim().is_empty() {
-                anyhow::bail!("bash needs a non-empty command");
-            }
-            if !approve(&args.command) {
-                return Ok(format!(
-                    "The user declined to run this command: {}\n\
-                     Do not run it again. Continue without it, \
-                     or ask the user what to do instead.",
-                    args.command
-                ));
-            }
-            run_command(&args.command, timeout).await
-        }
-        None => anyhow::bail!(
-            "unknown tool {name}: available tools {}",
-            ALL_OLD_TOOLS
-                .iter()
-                .map(|t| t.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
 }
 
 async fn run_command(cmd: &str, timeout: Duration) -> anyhow::Result<String> {
@@ -333,9 +293,21 @@ fn truncate(mut contents: String, total: u64) -> String {
 mod tests {
     use super::*;
 
+    fn bash() -> BashTool {
+        BashTool::new(DEFAULT_TIMEOUT)
+    }
+
+    // What the model would see from running `tool`: Ok text as-is, Err as its message chain.
+    async fn model_sees(tool: &dyn Tool, input: Value) -> String {
+        match tool.run(input).await {
+            Ok(text) => text,
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
     #[test]
     fn specs_are_valid_object_schemas() {
-        for spec in ALL_OLD_TOOLS.map(ToolSpec::from) {
+        for spec in [ReadFileTool.spec(), bash().spec()] {
             let p = &spec.parameters;
             assert_eq!(p["type"], "object", "{}", spec.name);
             for key in p["required"].as_array().expect("required list") {
@@ -349,69 +321,62 @@ mod tests {
         }
     }
 
-    fn call(name: &str, arguments: Value) -> ToolCall {
-        ToolCall {
-            id: "123".into(),
-            name: name.into(),
-            arguments: arguments.to_string(),
-        }
+    #[test]
+    fn bash_description_reports_its_timeout() {
+        let spec = BashTool::new(Duration::from_secs(7)).spec();
+        assert!(
+            spec.description.contains("after 7 seconds"),
+            "{}",
+            spec.description
+        );
     }
 
-    // What the model would see: Ok text as-is, Err as its message chain.
-    async fn model_sees(call: &ToolCall) -> String {
-        match run(call, |_| true, DEFAULT_TIMEOUT).await {
-            Ok(text) => text,
-            Err(e) => format!("{e:#}"),
-        }
+    #[test]
+    fn only_bash_asks_and_it_shows_the_command() {
+        let read = ReadFileTool.preview(&json!({ "path": "Cargo.toml" }));
+        assert_eq!(read.unwrap(), None);
+        let cmd = bash().preview(&json!({ "command": "ls -la" }));
+        assert_eq!(cmd.unwrap().as_deref(), Some("ls -la"));
     }
 
     #[tokio::test]
     async fn read_file_returns_contents() {
-        let out = run(
-            &call("read_file", json!({ "path": "Cargo.toml" })),
-            |_| true,
-            DEFAULT_TIMEOUT,
-        )
-        .await
-        .unwrap();
+        let out = ReadFileTool
+            .run(json!({ "path": "Cargo.toml" }))
+            .await
+            .unwrap();
         assert!(out.contains("[package]"), "{out}");
     }
 
     #[tokio::test]
     async fn missing_file_is_err_naming_the_path() {
-        let err = run(
-            &call("read_file", json!({ "path": "nope.txt" })),
-            |_| true,
-            DEFAULT_TIMEOUT,
-        )
-        .await
-        .unwrap_err();
+        let err = ReadFileTool
+            .run(json!({ "path": "nope.txt" }))
+            .await
+            .unwrap_err();
         // The model needs to know which path failed, not just "os error 2".
         assert!(format!("{err:#}").contains("nope.txt"), "{err:#}");
     }
 
     #[tokio::test]
     async fn bad_arguments_are_err() {
-        let not_json = ToolCall {
-            arguments: "{oops".into(),
-            ..call("read_file", json!({}))
-        };
-        let err = model_sees(&not_json).await;
+        let err = format!("{:#}", parse_input(&ReadFileTool, "{oops").unwrap_err());
         assert!(err.contains("read_file") && err.contains("path"), "{err}");
-        let err = model_sees(&call("read_file", json!({}))).await;
-        assert!(err.contains("read_file") && err.contains("path"), "{err}");
-        let err = model_sees(&call("read_file", json!({ "path": 7 }))).await;
-        assert!(err.contains("read_file") && err.contains("path"), "{err}");
-        let err = model_sees(&call("bash", json!({}))).await;
-        assert!(err.contains("bash") && err.contains("command"), "{err}");
-        let err = model_sees(&call("bash", json!({ "command": 7 }))).await;
-        assert!(err.contains("bash") && err.contains("command"), "{err}");
+        for input in [json!({}), json!({ "path": 7 })] {
+            let err = model_sees(&ReadFileTool, input).await;
+            assert!(err.contains("read_file") && err.contains("path"), "{err}");
+        }
+        // bash's args are checked in preview, before the user is asked
+        for input in [json!({}), json!({ "command": 7 })] {
+            let err = format!("{:#}", bash().preview(&input).unwrap_err());
+            assert!(err.contains("bash") && err.contains("command"), "{err}");
+        }
     }
 
     #[tokio::test]
     async fn paths_outside_the_project_are_refused() {
         for path in ["/etc/hosts", "../", "src/../../"] {
-            let out = model_sees(&call("read_file", json!({ "path": path }))).await;
+            let out = model_sees(&ReadFileTool, json!({ "path": path })).await;
             assert!(out.contains("outside the project"), "{path}: {out}");
         }
     }
@@ -422,7 +387,7 @@ mod tests {
     async fn symlink_out_of_the_project_is_refused() {
         let link = format!("target/capy_link_{}", std::process::id());
         std::os::unix::fs::symlink("/etc/hosts", &link).unwrap();
-        let out = model_sees(&call("read_file", json!({ "path": link }))).await;
+        let out = model_sees(&ReadFileTool, json!({ "path": link })).await;
         std::fs::remove_file(&link).ok();
         assert!(out.contains("outside the project"), "{out}");
     }
@@ -431,17 +396,9 @@ mod tests {
     async fn non_utf8_file_is_err() {
         let path = format!("target/capy_bin_{}.bin", std::process::id());
         std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
-        let out = model_sees(&call("read_file", json!({ "path": path }))).await;
+        let out = model_sees(&ReadFileTool, json!({ "path": path })).await;
         std::fs::remove_file(&path).ok();
         assert!(out.contains("not UTF-8"), "{out}");
-    }
-
-    #[tokio::test]
-    async fn unknown_tool_names_the_tool() {
-        let out = model_sees(&call("web_search", json!({}))).await;
-        assert!(out.contains("unknown tool web_search"), "{out}");
-        assert!(out.contains("read_file"), "{out}");
-        assert!(out.contains("bash"), "{out}");
     }
 
     // Two files whose char boundaries fall on even vs odd bytes, so whatever
@@ -454,13 +411,7 @@ mod tests {
             let body = format!("{prefix}{}", "é".repeat(500_000)); // ~1 MB
             std::fs::write(&path, &body).unwrap();
 
-            let out = run(
-                &call("read_file", json!({ "path": path })),
-                |_| true,
-                DEFAULT_TIMEOUT,
-            )
-            .await
-            .unwrap();
+            let out = ReadFileTool.run(json!({ "path": path })).await.unwrap();
 
             assert!(
                 out.len() < body.len(),
@@ -478,14 +429,14 @@ mod tests {
 
     #[tokio::test]
     async fn run_command_echo_hi() {
-        let out = model_sees(&call("bash", json!({ "command": "echo hi" }))).await;
+        let out = model_sees(&bash(), json!({ "command": "echo hi" })).await;
         assert!(out.contains("exit status: 0"), "{out}");
         assert!(out.contains("hi"), "stdout missing hi: {out}");
     }
 
     #[tokio::test]
     async fn run_command_exit_3() {
-        let out = model_sees(&call("bash", json!({ "command": "exit 3" }))).await;
+        let out = model_sees(&bash(), json!({ "command": "exit 3" })).await;
         assert!(out.contains("exit status: 3"), "{out}");
     }
 
@@ -552,15 +503,10 @@ mod tests {
         assert!(out.contains("exit status: 0"), "{out}");
     }
 
-    #[tokio::test]
-    async fn empty_command_is_err_without_asking() {
+    #[test]
+    fn blank_command_is_err_in_preview() {
         for cmd in ["", "   ", "\n\t"] {
-            let res = run(
-                &call("bash", json!({ "command": cmd })),
-                |_| panic!("asked to approve {cmd:?}"),
-                DEFAULT_TIMEOUT,
-            )
-            .await;
+            let res = bash().preview(&json!({ "command": cmd }));
             assert!(res.is_err(), "{cmd:?}: {res:?}");
         }
     }

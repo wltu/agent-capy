@@ -3,14 +3,12 @@ use crate::ollama;
 use crate::tools;
 use crate::{DIM, RESET};
 use anyhow::Context;
-use std::time::Duration;
 
 // Settings for one run, fixed before it starts.
 pub struct Config {
     pub url: String, // full chat completions URL
     pub model: String,
     pub max_turns: u32,
-    pub timeout: Duration, // per bash command
 }
 
 pub async fn run(
@@ -24,9 +22,8 @@ pub async fn run(
         url,
         model,
         max_turns,
-        timeout,
     } = config;
-    let specs = tools::specs(registry);
+    let specs = registry.specs();
     let mut tools_run = 0;
     for turn in 1..=*max_turns {
         // say what already happened: earlier commands' effects remain
@@ -71,14 +68,26 @@ pub async fn run(
             eprintln!("{DIM}→ {} {}{RESET}", tool_call.name, tool_call.arguments);
             // Every failure here is a result the model sees, never an end to the run.
             let result = match registry.get(&tool_call.name) {
-                Some(tool) => match tools::parse_input(tool, &tool_call.arguments) {
-                    Ok(input) => tool.run(input).await,
-                    Err(e) => Err(e),
-                },
-                // tools not yet in the registry (bash) take the old path
-                None => tools::run(tool_call, &approve, *timeout).await,
+                None => Err(anyhow::anyhow!(
+                    "unknown tool {}: available tools {}",
+                    tool_call.name,
+                    registry.names().join(", "),
+                )),
+                Some(tool) => {
+                    tools_run += 1;
+                    // `?` in here leaves this block, not `run`
+                    async {
+                        let input = tools::parse_input(tool, &tool_call.arguments)?;
+                        match tool.preview(&input)? {
+                            None => tool.run(input).await,
+                            Some(text) if approve(&text) => tool.run(input).await,
+                            Some(text) => Ok(declined(tool.name(), &text)),
+                        }
+                    }
+                    .await
+                }
             };
-            tools_run += 1;
+
             history.push(Message::ToolResult {
                 call_id: tool_call.id.clone(),
                 content: result.unwrap_or_else(|e| format!("error: {e:#}")),
@@ -91,11 +100,19 @@ pub async fn run(
     )
 }
 
+fn declined(tool: &str, text: &str) -> String {
+    format!(
+        "The user declined this {tool} call: {text}\n\
+         Do not run it again. Continue without it, or ask the user what to do instead."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::{fake_ollama, text_reply, tool_reply};
     use serde_json::{Value, json};
+    use std::time::Duration;
 
     async fn run_with(
         replies: Vec<Value>,
@@ -135,10 +152,10 @@ mod tests {
             url: url.into(),
             model: "fake".into(),
             max_turns,
-            timeout,
         };
         let mut registry = tools::Registry::new();
         registry.register(Box::new(tools::ReadFileTool));
+        registry.register(Box::new(tools::BashTool::new(timeout)));
         let history = vec![Message::User("task".into())];
         run(
             &reqwest::Client::new(),
@@ -334,7 +351,7 @@ mod tests {
         assert!(content[1].contains("nope.txt"), "{}", content[1]);
         assert!(!content[2].starts_with("error:"), "{}", content[2]);
         assert!(
-            content[2].contains("The user declined to run this command"),
+            content[2].starts_with("The user declined this bash call: ls"),
             "{}",
             content[2]
         );
@@ -425,8 +442,12 @@ mod tests {
         .await;
         assert!(!exists, "declined command ran anyway");
         assert!(
-            tool_msg.contains("The user declined to run this command"),
+            tool_msg.starts_with("The user declined this bash call: touch "),
             "{tool_msg}"
+        );
+        assert!(
+            !tool_msg.contains("variant"),
+            "Gate 1: no 'or a variant of it'"
         );
         // the user must be shown the command itself, not the JSON arguments
         let asked = asked.into_inner();
@@ -435,6 +456,31 @@ mod tests {
             asked[0].starts_with("touch target/capy_declined_"),
             "{asked:?}"
         );
+    }
+
+    // The checks the agent makes before running anything: each is a result, and none asks.
+    #[tokio::test]
+    async fn unknown_tool_and_blank_command_are_results_without_asking() {
+        let (out, requests) = run_with(
+            vec![
+                tool_reply(&[
+                    ("c1", "web_search", json!({})),
+                    ("c2", "bash", json!({ "command": "  " })),
+                ]),
+                text_reply("ok"),
+            ],
+            |cmd| panic!("asked to approve {cmd:?}"),
+        )
+        .await;
+        assert_eq!(out.unwrap(), "ok");
+        let m = messages(&requests, 1);
+        let unknown = m[2]["content"].as_str().unwrap();
+        assert!(
+            unknown.starts_with("error: unknown tool web_search: available tools read_file, bash"),
+            "{unknown}"
+        );
+        let blank = m[3]["content"].as_str().unwrap();
+        assert!(blank.contains("non-empty command"), "{blank}");
     }
 
     #[tokio::test]

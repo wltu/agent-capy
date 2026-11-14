@@ -77,6 +77,7 @@ fn shown(cmd: &str) -> String {
 async fn main() -> anyhow::Result<()> {
     let mut registry = tools::Registry::new();
     registry.register(Box::new(tools::ReadFileTool));
+    registry.register(Box::new(tools::BashTool::new(tools::DEFAULT_TIMEOUT)));
 
     let args = Args::parse();
 
@@ -84,7 +85,6 @@ async fn main() -> anyhow::Result<()> {
         url: format!("{}/chat/completions", args.endpoint.trim_end_matches('/')),
         model: args.model,
         max_turns: args.max_turns,
-        timeout: tools::DEFAULT_TIMEOUT,
     };
 
     // Diagnostics go to stderr, so stdout holds only the answer.
@@ -97,7 +97,7 @@ async fn main() -> anyhow::Result<()> {
         message::Message::User(args.task),
     ];
     if args.dry_run {
-        let payload = ollama::build_request(&config.model, &messages, &tools::specs(&registry));
+        let payload = ollama::build_request(&config.model, &messages, &registry.specs());
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
