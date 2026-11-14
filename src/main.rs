@@ -75,6 +75,9 @@ fn shown(cmd: &str) -> String {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut registry = tools::Registry::new();
+    registry.register(Box::new(tools::ReadFileTool));
+
     let args = Args::parse();
 
     let config = agent::Config {
@@ -94,7 +97,7 @@ async fn main() -> anyhow::Result<()> {
         message::Message::User(args.task),
     ];
     if args.dry_run {
-        let payload = ollama::build_request(&config.model, &messages, &tools::specs());
+        let payload = ollama::build_request(&config.model, &messages, &tools::specs(&registry));
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
@@ -102,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
     let client = reqwest::Client::new();
     println!(
         "{}",
-        agent::run(&client, &config, messages, prompt_approval).await?
+        agent::run(&client, &config, &registry, messages, prompt_approval).await?
     );
     Ok(())
 }

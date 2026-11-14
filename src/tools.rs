@@ -1,5 +1,6 @@
 use crate::message::ToolCall;
 use anyhow::Context;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fmt, time::Duration};
@@ -16,42 +17,113 @@ pub struct ToolSpec {
     pub parameters: Value,
 }
 
+pub struct Registry {
+    tools: Vec<Box<dyn Tool>>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Registry { tools: vec![] }
+    }
+
+    /// Adds a tool. Order of registration = order in the request's `tools` array.
+    pub fn register(&mut self, tool: Box<dyn Tool>) {
+        self.tools.push(tool);
+    }
+
+    /// The tool whose spec has this name, or None.
+    pub fn get(&self, name: &str) -> Option<&dyn Tool> {
+        self.tools
+            .iter()
+            .find(|t| t.name() == name)
+            .map(|v| v.as_ref())
+    }
+
+    /// Every tool's spec, in registration order (what ollama::build_request takes).
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.tools.iter().map(|t| t.spec()).collect()
+    }
+}
+
+// What the model sees when its arguments don't fit: the tool, its schema, what it sent.
+fn bad_args(spec: &ToolSpec, got: impl fmt::Display) -> String {
+    format!("{} expected {}: got {got}", spec.name, spec.parameters)
+}
+
+/// The model's raw arguments string as JSON, for `tool`.
+pub fn parse_input(tool: &dyn Tool, raw: &str) -> anyhow::Result<Value> {
+    serde_json::from_str(raw).with_context(|| bad_args(&tool.spec(), raw))
+}
+
+// The input as a tool's args struct.
+fn parse_args<T: DeserializeOwned>(spec: &ToolSpec, input: &Value) -> anyhow::Result<T> {
+    T::deserialize(input).with_context(|| bad_args(spec, input))
+}
+
 // Supported Tools for Capy
 #[derive(Debug, Copy, Clone)]
-pub enum Tool {
+pub enum OldTool {
     ReadFile,
     Bash,
 }
 
-const ALL_TOOLS: [Tool; 2] = [Tool::ReadFile, Tool::Bash];
+pub trait Tool: Send + Sync {
+    /// The name the model calls it by. `spec().name` uses it, so it's written once.
+    fn name(&self) -> &str;
+    fn spec(&self) -> ToolSpec;
+    fn run<'a>(&'a self, input: Value) -> ToolFuture<'a>;
+}
 
-impl fmt::Display for Tool {
+type ToolFuture<'a> = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send + 'a>>;
+
+pub struct ReadFileTool;
+
+impl Tool for ReadFileTool {
+    fn name(&self) -> &str {
+        "read_file"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name().into(),
+            description: "Read a UTF-8 text file from the project and return its contents. \
+                          Paths are relative to the project root; large files are truncated."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path relative to the project root" }
+                },
+                "required": ["path"]
+            }),
+        }
+    }
+
+    fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let args: ReadFileArgs = parse_args(&self.spec(), &input)?;
+            read_file(&args.path).await
+        })
+    }
+}
+
+const ALL_OLD_TOOLS: [OldTool; 2] = [OldTool::ReadFile, OldTool::Bash];
+
+impl fmt::Display for OldTool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
-            Tool::ReadFile => "read_file",
-            Tool::Bash => "bash",
+            OldTool::ReadFile => "read_file",
+            OldTool::Bash => "bash",
         };
         write!(f, "{}", name)
     }
 }
 
-impl From<Tool> for ToolSpec {
-    fn from(t: Tool) -> Self {
+impl From<OldTool> for ToolSpec {
+    fn from(t: OldTool) -> Self {
         match t {
-            Tool::ReadFile => ToolSpec {
-                name: t.to_string(),
-                description: "Read a UTF-8 text file from the project and return its contents. \
-                              Paths are relative to the project root; large files are truncated."
-                    .into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Path relative to the project root" }
-                    },
-                    "required": ["path"]
-                }),
-            },
-            Tool::Bash => ToolSpec {
+            OldTool::ReadFile => ReadFileTool.spec(), // one source until 2.1c removes OldTool
+            OldTool::Bash => ToolSpec {
                 name: t.to_string(),
                 description: format!(
                     "Run a command with `bash -c` in the project root. The user approves each \
@@ -75,8 +147,12 @@ impl From<Tool> for ToolSpec {
     }
 }
 
-pub fn specs() -> Vec<ToolSpec> {
-    ALL_TOOLS.iter().copied().map(ToolSpec::from).collect()
+// Temporary for 2.1b: the registry's tools, then bash from the old list, in today's order.
+// 2.1c replaces this with `registry.specs()`.
+pub fn specs(registry: &Registry) -> Vec<ToolSpec> {
+    let mut specs = registry.specs();
+    specs.push(OldTool::Bash.into());
+    specs
 }
 
 #[derive(Deserialize)]
@@ -95,24 +171,24 @@ pub async fn run(
     timeout: Duration,
 ) -> anyhow::Result<String> {
     let name = call.name.as_str();
-    match ALL_TOOLS.iter().find(|t| t.to_string() == name) {
-        Some(Tool::ReadFile) => {
+    match ALL_OLD_TOOLS.iter().find(|t| t.to_string() == name) {
+        Some(OldTool::ReadFile) => {
             let args: ReadFileArgs = serde_json::from_str(&call.arguments).with_context(|| {
                 format!(
                     "{} expected {}: got {}",
                     call.name,
-                    ToolSpec::from(Tool::ReadFile).parameters,
+                    ToolSpec::from(OldTool::ReadFile).parameters,
                     call.arguments
                 )
             })?;
             read_file(&args.path).await
         }
-        Some(Tool::Bash) => {
+        Some(OldTool::Bash) => {
             let args: BashArgs = serde_json::from_str(&call.arguments).with_context(|| {
                 format!(
                     "{} expected {}: got {}",
                     call.name,
-                    ToolSpec::from(Tool::Bash).parameters,
+                    ToolSpec::from(OldTool::Bash).parameters,
                     call.arguments
                 )
             })?;
@@ -132,7 +208,7 @@ pub async fn run(
         }
         None => anyhow::bail!(
             "unknown tool {name}: available tools {}",
-            ALL_TOOLS
+            ALL_OLD_TOOLS
                 .iter()
                 .map(|t| t.to_string())
                 .collect::<Vec<_>>()
@@ -259,7 +335,7 @@ mod tests {
 
     #[test]
     fn specs_are_valid_object_schemas() {
-        for spec in specs() {
+        for spec in ALL_OLD_TOOLS.map(ToolSpec::from) {
             let p = &spec.parameters;
             assert_eq!(p["type"], "object", "{}", spec.name);
             for key in p["required"].as_array().expect("required list") {

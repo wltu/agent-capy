@@ -16,6 +16,7 @@ pub struct Config {
 pub async fn run(
     client: &reqwest::Client,
     config: &Config,
+    registry: &tools::Registry,
     mut history: Vec<Message>,
     approve: impl Fn(&str) -> bool,
 ) -> anyhow::Result<String> {
@@ -25,7 +26,7 @@ pub async fn run(
         max_turns,
         timeout,
     } = config;
-    let specs = tools::specs();
+    let specs = tools::specs(registry);
     let mut tools_run = 0;
     for turn in 1..=*max_turns {
         // say what already happened: earlier commands' effects remain
@@ -66,16 +67,22 @@ pub async fn run(
             };
         }
 
-        for tool in &reply.tool_calls {
-            tools_run += 1;
-            eprintln!("{DIM}→ {} {}{RESET}", tool.name, tool.arguments);
-            let tool_result = Message::ToolResult {
-                call_id: tool.id.clone(),
-                content: tools::run(tool, &approve, *timeout)
-                    .await
-                    .unwrap_or_else(|e| format!("error: {e:#}")),
+        for tool_call in &reply.tool_calls {
+            eprintln!("{DIM}→ {} {}{RESET}", tool_call.name, tool_call.arguments);
+            // Every failure here is a result the model sees, never an end to the run.
+            let result = match registry.get(&tool_call.name) {
+                Some(tool) => match tools::parse_input(tool, &tool_call.arguments) {
+                    Ok(input) => tool.run(input).await,
+                    Err(e) => Err(e),
+                },
+                // tools not yet in the registry (bash) take the old path
+                None => tools::run(tool_call, &approve, *timeout).await,
             };
-            history.push(tool_result);
+            tools_run += 1;
+            history.push(Message::ToolResult {
+                call_id: tool_call.id.clone(),
+                content: result.unwrap_or_else(|e| format!("error: {e:#}")),
+            });
         }
     }
     anyhow::bail!(
@@ -130,8 +137,17 @@ mod tests {
             max_turns,
             timeout,
         };
+        let mut registry = tools::Registry::new();
+        registry.register(Box::new(tools::ReadFileTool));
         let history = vec![Message::User("task".into())];
-        run(&reqwest::Client::new(), &config, history, approve).await
+        run(
+            &reqwest::Client::new(),
+            &config,
+            &registry,
+            history,
+            approve,
+        )
+        .await
     }
 
     // The full error chain, as main would print it.
@@ -340,6 +356,36 @@ mod tests {
         let msg = format!("{:#}", out.expect_err("expected an error after 3 turns"));
         assert!(msg.contains('3') && msg.contains("--max-turns"), "{msg}");
         assert_eq!(requests.len(), 3);
+    }
+
+    // Bad arguments to a registry tool are results the model can correct, not the end of the run.
+    #[tokio::test]
+    async fn bad_arguments_are_results_and_the_run_continues() {
+        let not_json = json!({ "choices": [{ "message": { "role": "assistant", "content": "",
+            "tool_calls": [{ "id": "c1", "type": "function",
+                             "function": { "name": "read_file", "arguments": "{oops" } }] } }] });
+        let (out, requests) = run_with(
+            vec![
+                not_json,
+                tool_reply(&[("c2", "read_file", json!({ "path": 7 }))]),
+                text_reply("done"),
+            ],
+            |_| true,
+        )
+        .await;
+        assert_eq!(out.unwrap(), "done");
+        let m = messages(&requests, 2);
+        for (i, got) in [(2, "{oops"), (4, "7")] {
+            let content = m[i]["content"].as_str().unwrap();
+            assert!(
+                content.starts_with("error: read_file expected"),
+                "{content}"
+            );
+            assert!(
+                content.contains("\"path\"") && content.contains(got),
+                "{content}"
+            );
+        }
     }
 
     // Runs one `touch {path}` call through the agent with the given approver.
