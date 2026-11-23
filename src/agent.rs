@@ -91,9 +91,11 @@ pub async fn run(
                 }
             };
 
+            let content = result.unwrap_or_else(|e| format!("error: {e:#}"));
+            eprintln!("{DIM}{}{RESET}", result_preview(&content));
             history.push(Message::ToolResult {
                 call_id: tool_call.id.clone(),
-                content: result.unwrap_or_else(|e| format!("error: {e:#}")),
+                content,
             });
         }
     }
@@ -101,6 +103,35 @@ pub async fn run(
         "stopped after {max_turns} turns without a final answer. \
          Rerun with a higher --max-turns, or give capy a smaller task."
     )
+}
+
+// The first few lines of what the model got back, for stderr, so a run shows
+// what the model saw and not only what it asked for.
+fn result_preview(content: &str) -> String {
+    const LINES: usize = 3;
+    const WIDTH: usize = 120; // one minified line shouldn't fill the terminal
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return "← (empty)".into();
+    }
+    let mut out: Vec<String> = lines
+        .iter()
+        .take(LINES)
+        .enumerate()
+        .map(|(i, l)| {
+            let cut = &l[..l.floor_char_boundary(WIDTH)];
+            let more = if cut.len() < l.len() { "…" } else { "" };
+            format!("{} {cut}{more}", if i == 0 { "←" } else { " " })
+        })
+        .collect();
+    if lines.len() > LINES {
+        out.push(format!(
+            "  … {} more lines, {} bytes in all",
+            lines.len() - LINES,
+            content.len()
+        ));
+    }
+    out.join("\n")
 }
 
 fn declined(tool: &str, text: &str) -> String {
@@ -491,5 +522,18 @@ mod tests {
         let (tool_msg, exists) = touch_through_agent("approved", |_| true).await;
         assert!(exists, "approved command didn't run");
         assert!(tool_msg.contains("exit status: 0"), "{tool_msg}");
+    }
+
+    // The preview shows the head of a result and says how much it left out.
+    #[test]
+    fn result_preview_shows_the_head_and_counts_the_rest() {
+        let long = format!("{}\n", "é".repeat(200)); // 400 bytes, cut mid-é without the boundary check
+        let content = format!("20\tpub fn a()\n21\tb\n{long}23\tc\n24\td\n");
+        let p = result_preview(&content);
+
+        assert!(p.starts_with("← 20\tpub fn a()\n  21\tb\n  éé"), "{p}");
+        assert!(p.contains("…\n  … 2 more lines"), "{p}");
+        assert!(!p.contains("23\tc"), "{p}");
+        assert_eq!(result_preview(""), "← (empty)");
     }
 }
