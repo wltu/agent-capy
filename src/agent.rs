@@ -65,7 +65,10 @@ pub async fn run(
         }
 
         for tool_call in &reply.tool_calls {
-            eprintln!("{DIM}→ {} {}{RESET}", tool_call.name, tool_call.arguments);
+            eprintln!(
+                "{DIM}→ [{}] {} {}{RESET}",
+                tool_call.id, tool_call.name, tool_call.arguments
+            );
             // Every failure here is a result the model sees, never an end to the run.
             let result = match registry.get(&tool_call.name) {
                 None => Err(anyhow::anyhow!(
