@@ -30,7 +30,8 @@ pub trait Tool: Send + Sync {
     fn preview(&self, input: &Value) -> anyhow::Result<Option<String>>;
 }
 
-type ToolFuture<'a> = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send + 'a>>;
+pub type ToolFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send + 'a>>;
 
 pub struct Registry {
     tools: Vec<Box<dyn Tool>>,
@@ -42,7 +43,16 @@ impl Registry {
     }
 
     /// Adds a tool. Order of registration = order in the request's `tools` array.
+    ///
+    /// Panics if a tool with this name is already registered. That's a bug in
+    /// main's setup, not something a run can recover from: `get` would only ever
+    /// find the first, while the model is still offered both.
     pub fn register(&mut self, tool: Box<dyn Tool>) {
+        assert!(
+            self.get(tool.name()).is_none(),
+            "tool {} registered twice",
+            tool.name()
+        );
         self.tools.push(tool);
     }
 
@@ -76,7 +86,7 @@ pub fn parse_input(tool: &dyn Tool, raw: &str) -> anyhow::Result<Value> {
 }
 
 // The input as a tool's args struct.
-fn parse_args<T: DeserializeOwned>(spec: &ToolSpec, input: &Value) -> anyhow::Result<T> {
+pub fn parse_args<T: DeserializeOwned>(spec: &ToolSpec, input: &Value) -> anyhow::Result<T> {
     T::deserialize(input).with_context(|| bad_args(spec, input))
 }
 
@@ -153,5 +163,38 @@ mod tests {
             let err = format!("{:#}", bash().preview(&input).unwrap_err());
             assert!(err.contains("bash") && err.contains("command"), "{err}");
         }
+    }
+
+    fn both() -> Registry {
+        let mut registry = Registry::new();
+        registry.register(Box::new(ReadFileTool));
+        registry.register(Box::new(bash()));
+        registry
+    }
+
+    // Registration order is the order of the request's tools array, which
+    // request-JSON tests and provider prompt caching rely on.
+    #[test]
+    fn registry_keeps_registration_order() {
+        let registry = both();
+        assert_eq!(registry.names(), ["read_file", "bash"]);
+        let specs: Vec<String> = registry.specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(specs, ["read_file", "bash"]);
+    }
+
+    #[test]
+    fn registry_finds_tools_by_name_and_not_others() {
+        let registry = both();
+        assert_eq!(registry.get("bash").map(|t| t.name()), Some("bash"));
+        assert!(registry.get("web_search").is_none());
+        assert!(registry.get("Bash").is_none(), "names are case-sensitive");
+        assert!(Registry::new().get("bash").is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "tool bash registered twice")]
+    fn registering_a_name_twice_panics() {
+        let mut registry = both();
+        registry.register(Box::new(bash()));
     }
 }

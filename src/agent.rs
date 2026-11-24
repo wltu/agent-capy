@@ -144,61 +144,103 @@ fn declined(tool: &str, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{fake_ollama, text_reply, tool_reply};
+    use crate::{
+        testutil::{fake_ollama, text_reply, tool_reply},
+        tools::DEFAULT_TIMEOUT,
+    };
+    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::time::Duration;
+
+    // A tool agent.rs has never seen, for the extensibility test.
+    struct EchoTool;
+
+    #[derive(Deserialize)]
+    struct EchoArgs {
+        input: String,
+    }
+
+    impl tools::Tool for EchoTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn spec(&self) -> tools::ToolSpec {
+            tools::ToolSpec {
+                name: self.name().into(),
+                description: "Echo any string.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "input": { "type": "string", "description": "String to echo back." },
+                    },
+                    "required": ["input"],
+                }),
+            }
+        }
+
+        fn run<'a>(&'a self, input: Value) -> tools::ToolFuture<'a> {
+            Box::pin(async move {
+                let args: EchoArgs = tools::parse_args(&self.spec(), &input)?;
+                Ok(args.input)
+            })
+        }
+
+        fn preview(&self, _: &Value) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+    }
 
     async fn run_with(
         replies: Vec<Value>,
         approve: impl Fn(&str) -> bool,
     ) -> (anyhow::Result<String>, Vec<Value>) {
-        run_with_turns(replies, approve, 10).await
+        run_with_turns(replies, &default_registry(DEFAULT_TIMEOUT), approve, 10).await
     }
 
     async fn run_with_turns(
         replies: Vec<Value>,
+        registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
     ) -> (anyhow::Result<String>, Vec<Value>) {
         let replies = replies.iter().map(|v| (200, v.to_string())).collect();
-        run_raw(replies, approve, max_turns).await
+        run_raw(replies, registry, approve, max_turns).await
     }
 
     // Like run_with, but each reply is a raw (status, body), for failure cases.
     async fn run_raw(
         replies: Vec<(u16, String)>,
+        registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
     ) -> (anyhow::Result<String>, Vec<Value>) {
         let (url, seen) = fake_ollama(replies).await;
-        let out = run_at(&url, approve, max_turns, tools::DEFAULT_TIMEOUT).await;
+        let out = run_at(&url, registry, approve, max_turns).await;
         let requests = seen.lock().unwrap().clone();
         (out, requests)
     }
 
+    fn default_registry(timeout: Duration) -> tools::Registry {
+        let mut registry = tools::Registry::new();
+        registry.register(Box::new(tools::ReadFileTool));
+        registry.register(Box::new(tools::BashTool::new(timeout)));
+        registry
+    }
+
     async fn run_at(
         url: &str,
+        registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
-        timeout: Duration,
     ) -> anyhow::Result<String> {
         let config = Config {
             url: url.into(),
             model: "fake".into(),
             max_turns,
         };
-        let mut registry = tools::Registry::new();
-        registry.register(Box::new(tools::ReadFileTool));
-        registry.register(Box::new(tools::BashTool::new(timeout)));
         let history = vec![Message::User("task".into())];
-        run(
-            &reqwest::Client::new(),
-            &config,
-            &registry,
-            history,
-            approve,
-        )
-        .await
+        run(&reqwest::Client::new(), &config, registry, history, approve).await
     }
 
     // The full error chain, as main would print it.
@@ -245,7 +287,13 @@ mod tests {
             ),
             (500, r#"{"error":"out of memory"}"#, "server log"),
         ] {
-            let (out, requests) = run_raw(vec![(status, body.into())], |_| true, 10).await;
+            let (out, requests) = run_raw(
+                vec![(status, body.into())],
+                &default_registry(DEFAULT_TIMEOUT),
+                |_| true,
+                10,
+            )
+            .await;
             let msg = err_text(out);
             assert!(msg.contains(&status.to_string()), "{status}: {msg}");
             assert!(msg.contains("error"), "{status}: body missing: {msg}");
@@ -257,7 +305,13 @@ mod tests {
     #[tokio::test]
     async fn unparseable_body_is_capped_and_sized() {
         let garbage = "x".repeat(10_000);
-        let (out, _) = run_raw(vec![(200, garbage)], |_| true, 10).await;
+        let (out, _) = run_raw(
+            vec![(200, garbage)],
+            &default_registry(DEFAULT_TIMEOUT),
+            |_| true,
+            10,
+        )
+        .await;
         let msg = err_text(out);
         assert!(msg.contains("can't parse"), "{msg}");
         assert!(msg.contains("10000 bytes"), "{msg}");
@@ -274,7 +328,16 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
         drop(listener);
-        let msg = err_text(run_at(&url, |_| true, 10, tools::DEFAULT_TIMEOUT).await);
+
+        let msg = err_text(
+            run_at(
+                &url,
+                &default_registry(tools::DEFAULT_TIMEOUT),
+                |_| true,
+                10,
+            )
+            .await,
+        );
         assert!(msg.contains(&url), "{msg}");
     }
 
@@ -289,7 +352,13 @@ mod tests {
         ])
         .await;
         let start = std::time::Instant::now();
-        let out = run_at(&url, |_| true, 10, Duration::from_millis(200)).await;
+        let out = run_at(
+            &url,
+            &default_registry(Duration::from_millis(200)),
+            |_| true,
+            10,
+        )
+        .await;
         assert!(start.elapsed() < Duration::from_secs(2), "waited for sleep");
         assert_eq!(out.unwrap(), "gave up on sleep");
 
@@ -309,11 +378,39 @@ mod tests {
         );
     }
 
+    // The Gate 2 check as a test: a tool agent.rs has never seen works with one
+    // `impl Tool` and one `register`, and no change to `agent::run`.
+    #[tokio::test]
+    async fn a_new_tool_needs_only_registering() {
+        let mut registry = tools::Registry::new();
+        registry.register(Box::new(EchoTool));
+        let (out, requests) = run_with_turns(
+            vec![
+                tool_reply(&[("c1", "echo", json!({ "input": "Hello World" }))]),
+                text_reply("done"),
+            ],
+            &registry,
+            |_| true,
+            10,
+        )
+        .await;
+
+        assert_eq!(out.unwrap(), "done");
+        // the model was offered the tool...
+        assert_eq!(requests[0]["tools"][0]["function"]["name"], "echo");
+        // ...and its output came back on the next turn, paired with its call
+        let tool_msg = messages(&requests, 1).last().unwrap();
+        assert_eq!(tool_msg["role"], "tool");
+        assert_eq!(tool_msg["tool_call_id"], "c1");
+        assert_eq!(tool_msg["content"], "Hello World");
+    }
+
     #[tokio::test]
     async fn mid_run_failure_says_what_already_ran() {
         let call = tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]);
         let (out, requests) = run_raw(
             vec![(200, call.to_string()), (500, "boom".into())],
+            &default_registry(DEFAULT_TIMEOUT),
             |_| true,
             10,
         )
@@ -400,6 +497,7 @@ mod tests {
                 "read_file",
                 json!({ "path": "Cargo.toml" }),
             )])],
+            &default_registry(DEFAULT_TIMEOUT),
             |_| true,
             3,
         )
