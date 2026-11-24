@@ -19,8 +19,8 @@ impl Tool for ReadFileTool {
             description: "Read a UTF-8 text file from the project and return its contents. \
                           Paths are relative to the project root. Each line starts with its \
                           line number and a tab, which are not part of the file. Output stops \
-                          at 10 KB or `limit` lines; when it's cut, it ends with the offset to \
-                          continue from."
+                          at 10 KB or `limit` lines; when it's cut, it ends with the file's line \
+                          count and the offset to continue from."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -62,7 +62,8 @@ struct ReadFileArgs {
 // - Each line is prefixed `N\t` (unpadded, the fewest tokens), so the model can
 //   cite lines and pick the next offset. The prefixes count toward the byte cap.
 //   An edit tool's old_string must leave them out; its description has to say so.
-// - A cut ends with the offset of the first line not shown whole.
+// - A cut ends with the lines shown, the file's line count, and the offset of the
+//   first line not shown whole.
 // - Past the end is an error that gives the exact line count, which is free
 //   because the whole file is in memory.
 async fn read_file(path: &str, offset: Option<u64>, limit: Option<u64>) -> anyhow::Result<String> {
@@ -124,7 +125,16 @@ async fn read_file(path: &str, offset: Option<u64>, limit: Option<u64>) -> anyho
         }
         out.push_str(&line);
     }
-    Ok(truncate(out, total, next))
+    let mut out = truncate(out, total);
+    // The line count lets the model jump straight to the part it wants (the end,
+    // say) instead of paging through everything before it.
+    if let Some(next) = next {
+        out.push_str(&format!(
+            "\n[showing lines {start}-{} of {n}; call again with offset={next}]",
+            next - 1
+        ));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -519,6 +529,27 @@ mod offset_limit {
         assert_eq!(next_offset(&out), Some(2), "{}", tail(&out));
         let again = read_file(&f.0, Some(2), None).await.unwrap();
         assert_eq!(again, "2\tshort\n");
+    }
+
+    // The notice gives the line count, so the model can jump to any part
+    // (the end, say) without reading every page before it.
+    #[tokio::test]
+    async fn a_cut_says_which_lines_were_shown_of_how_many() {
+        let f = Lines::new("count", 2000);
+
+        let out = read_file(&f.0, Some(10), Some(2)).await.unwrap();
+        assert!(
+            out.ends_with("[showing lines 10-11 of 2000; call again with offset=12]"),
+            "{}",
+            tail(&out)
+        );
+        let out = read_file(&f.0, None, None).await.unwrap();
+        let next = next_offset(&out).unwrap();
+        assert!(
+            out.contains(&format!("lines 1-{} of 2000;", next - 1)),
+            "{}",
+            tail(&out)
+        );
     }
 
     // One past the last line is past the end, like any larger offset. An empty Ok

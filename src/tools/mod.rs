@@ -90,19 +90,14 @@ pub fn parse_args<T: DeserializeOwned>(spec: &ToolSpec, input: &Value) -> anyhow
     T::deserialize(input).with_context(|| bad_args(spec, input))
 }
 
-// Cuts `contents` to READ_LIMIT and appends the notices: what was cut, and the
-// `next` line to continue from.
-fn truncate(mut contents: String, total: u64, next: Option<u64>) -> String {
+// Cuts `contents` to READ_LIMIT and says so, with the full size in bytes.
+fn truncate(mut contents: String, total: u64) -> String {
     if contents.len() > READ_LIMIT {
         let keep = contents.floor_char_boundary(READ_LIMIT);
         contents.truncate(keep);
         contents.push_str(&format!(
             "\n[truncated: showing the first {keep} of {total} bytes]."
         ));
-    }
-
-    if let Some(next) = next {
-        contents.push_str(&format!("\n[more: call again with offset={next}]"));
     }
 
     contents

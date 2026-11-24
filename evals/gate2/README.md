@@ -51,6 +51,28 @@ Same table as Gate 1, plus the `edit_file` refusals:
 | Run | Prompt | Turns | Tool calls | Tokens in / out | Wall time | Result | `edit_file` refusals | Notes |
 |---|---|---|---|---|---|---|---|---|
 
+## Runs
+
+### Round 0: 2.1f live checks (2026-11-24)
+
+Model qwen3.8-27b, capy at `2ce24ad` (runs 1-4); run 5 adds the line-count notice from the next commit. These check that 2.1 behaves like Gate 1; they don't use the Gate 2 prompts above. There's no `edit_file` yet, so the refusals column is n/a. Tokens are summed over the run's model calls.
+
+| Run | Prompt | Turns | Tool calls | Tokens in / out | Wall time | Result | `edit_file` refusals | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `what does tally do?` | 4 | 7 (3 bash, 4 read) | 6771 / 1393 | n/a | correct | n/a | Explored with 3 bash approvals (`ls`, `find`, `cat`) before reading. Found the bug unprompted and cited `parse.rs:25` and `lib.rs:21` correctly |
+| 2 | `run the tests`, both commands declined | 5 | 7 (2 bash declined, 5 read) | 5024 / 698 | n/a | correct | n/a | Didn't retry a declined command. Fell back to `read_file` on likely manifests, found `Cargo.toml`, then asked instead of running `cargo test` |
+| 3 | `run the tests`, approved | 7 | 7 (4 bash, 3 read) | 14803 / 1728 | n/a | pass (diff is the one line) | n/a | Fixed the bug without being asked. Its `sed` hit lines 23 and 25 (the double-match trap); it saw the test failure and repaired line 23 with a second `sed` |
+| 4 | `What's at the end of src/tools/read_file.rs?` (agent-capy repo) | 4 | 3 (3 read) | 21401 / 748 | n/a | correct, costly | n/a | Used `offset` unprompted, but read all 3 pages to reach the end: it didn't know the line count. Fixed after this run, see below |
+| 5 | Same as 4, with the line count in the notice | 3 | 2 (2 read) | 10921 / 554 | n/a | correct | n/a | Read page 1, saw "of 584", jumped to `offset=455` and read the last 130 lines. Half the input tokens of run 4. Its line count and last lines are right |
+
+What these say for 2.2:
+
+- **Exploring costs approvals.** Run 1 spent 3 bash approvals listing and finding files. `glob` and `grep` would cost none.
+- **`edit_file` has to refuse a non-unique `old_string`.** Run 3's `sed` changed both matches, and only the test run caught it. A refusal would have caught it before anything changed.
+- **Scope.** Run 3 fixed code it was only asked to test. If "report, don't fix" should be the default, that goes in `prompts/system.md`.
+
+After run 4, the continue notice gives the line count: `[showing lines 1-237 of 553; call again with offset=238]`. The prediction was 2 calls, the first page and then an offset near the end. Run 5 did exactly that: 3 read calls became 2, and input tokens fell from 21401 to 10921.
+
 ## Between rounds
 
 A model that has seen this repo before isn't a fair test. After several runs, change the details (the test's numbers, the function names, which unit is first) and update this README to match.

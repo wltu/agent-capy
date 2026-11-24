@@ -98,7 +98,7 @@ async fn run_command(cmd: &str, timeout: Duration) -> anyhow::Result<String> {
     // compiler warnings on stderr can't push the results out
     let mut text = format!("{status}\n");
     for (label, bytes, total) in [("stdout", out, out_total), ("stderr", err, err_total)] {
-        let s = truncate(String::from_utf8_lossy(&bytes).into_owned(), total, None);
+        let s = truncate(String::from_utf8_lossy(&bytes).into_owned(), total);
         let s = s.trim_end(); // trim_end, not trim: leading indentation matters
         if !s.is_empty() {
             text.push_str(&format!("{label}:\n{s}\n"));
