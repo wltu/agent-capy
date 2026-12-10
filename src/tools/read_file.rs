@@ -1,55 +1,49 @@
-use super::{READ_LIMIT, Tool, ToolFuture, ToolSpec, parse_args, truncate};
+use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, truncate};
 use anyhow::Context;
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 // read_file loads the whole file, so it refuses anything bigger than this.
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 pub struct ReadFileTool;
 
-impl Tool for ReadFileTool {
-    fn name(&self) -> &str {
-        "read_file"
-    }
-
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.name().into(),
-            description: "Read a UTF-8 text file from the project and return its contents. \
+impl ReadFileTool {
+    pub fn boxed() -> Box<dyn Tool> {
+        Box::new(Typed::new(
+            "read_file",
+            "Read a UTF-8 text file from the project and return its contents. \
                           Paths are relative to the project root. Each line starts with its \
                           line number and a tab, which are not part of the file. Output stops \
                           at 10 KB or `limit` lines; when it's cut, it ends with the file's line \
-                          count and the offset to continue from."
-                .into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "Path relative to the project root" },
-                    "offset": { "type": "integer", "minimum": 1, "description": "First line to read, 1-based. Default 1." },
-                    "limit": { "type": "integer", "minimum": 1, "description": "Most lines to return. Default: up to the 10 KB cap." }
-                },
-                "required": ["path"],
-            }),
-        }
+                          count and the offset to continue from.",
+            ReadFileTool,
+        ))
+    }
+}
+
+impl TypedTool for ReadFileTool {
+    type Input = ReadFileArgs;
+
+    fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
+        Box::pin(async move { read_file(&input.path, input.offset, input.limit).await })
     }
 
-    fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
-        Box::pin(async move {
-            let args: ReadFileArgs = parse_args(&self.spec(), &input)?;
-            read_file(&args.path, args.offset, args.limit).await
-        })
-    }
-
-    fn preview(&self, _: &Value) -> anyhow::Result<Option<String>> {
+    // Reading never asks for approval.
+    fn preview(&self, _: &Self::Input) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
 }
 
-#[derive(Deserialize)]
-struct ReadFileArgs {
+#[derive(Deserialize, JsonSchema)]
+pub struct ReadFileArgs {
+    /// Path relative to the project root
     path: String,
+    /// First line to read, 1-based. Default 1.
+    #[schemars(range(min = 1))]
     offset: Option<u64>,
+    /// Most lines to return. Default: up to the 10 KB cap.
+    #[schemars(range(min = 1))]
     limit: Option<u64>,
 }
 
@@ -102,11 +96,14 @@ async fn read_file(path: &str, offset: Option<u64>, limit: Option<u64>) -> anyho
         start >= 1,
         "offset must be 1 or more: lines are numbered from 1"
     );
+    if let Some(l) = limit {
+        anyhow::ensure!(l >= 1, "limit must be 1 or more");
+    }
     // an empty file read from line 1 is fine; any other start past the last line isn't
     if start > n && !(start == 1 && n == 0) {
         anyhow::bail!("offset {start} is past the end of {path}, which has {n} lines");
     }
-    let end = limit.map_or(n, |l| (start - 1 + l).min(n));
+    let end = limit.map_or(n, |l| (start - 1).saturating_add(l).min(n));
 
     let mut out = String::new();
     let mut next = (end < n).then_some(end + 1);
@@ -139,24 +136,36 @@ async fn read_file(path: &str, offset: Option<u64>, limit: Option<u64>) -> anyho
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::tools::tests::model_sees;
+    use crate::tools::tests::{model_sees, read};
+    use serde_json::json;
+
+    // Pins what the model sees: the schema derived from ReadFileArgs, flattened.
+    // A field or doc-comment change shows up here as a diff to accept or fix.
+    #[test]
+    fn the_model_sees_a_flat_schema_from_the_args_struct() {
+        assert_eq!(
+            read().spec().parameters,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path relative to the project root" },
+                    "offset": { "type": "integer", "minimum": 1, "description": "First line to read, 1-based. Default 1." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Most lines to return. Default: up to the 10 KB cap." }
+                },
+                "required": ["path"]
+            })
+        );
+    }
 
     #[tokio::test]
     async fn read_file_returns_contents() {
-        let out = ReadFileTool
-            .run(json!({ "path": "Cargo.toml" }))
-            .await
-            .unwrap();
+        let out = read().run(json!({ "path": "Cargo.toml" })).await.unwrap();
         assert!(out.contains("[package]"), "{out}");
     }
 
     #[tokio::test]
     async fn missing_file_is_err_naming_the_path() {
-        let err = ReadFileTool
-            .run(json!({ "path": "nope.txt" }))
-            .await
-            .unwrap_err();
+        let err = read().run(json!({ "path": "nope.txt" })).await.unwrap_err();
         // The model needs to know which path failed, not just "os error 2".
         assert!(format!("{err:#}").contains("nope.txt"), "{err:#}");
     }
@@ -164,7 +173,7 @@ mod tests {
     #[tokio::test]
     async fn paths_outside_the_project_are_refused() {
         for path in ["/etc/hosts", "../", "src/../../"] {
-            let out = model_sees(&ReadFileTool, json!({ "path": path })).await;
+            let out = model_sees(&*read(), json!({ "path": path })).await;
             assert!(out.contains("outside the project"), "{path}: {out}");
         }
     }
@@ -175,7 +184,7 @@ mod tests {
     async fn symlink_out_of_the_project_is_refused() {
         let link = format!("target/capy_link_{}", std::process::id());
         std::os::unix::fs::symlink("/etc/hosts", &link).unwrap();
-        let out = model_sees(&ReadFileTool, json!({ "path": link })).await;
+        let out = model_sees(&*read(), json!({ "path": link })).await;
         std::fs::remove_file(&link).ok();
         assert!(out.contains("outside the project"), "{out}");
     }
@@ -184,7 +193,7 @@ mod tests {
     async fn non_utf8_file_is_err() {
         let path = format!("target/capy_bin_{}.bin", std::process::id());
         std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
-        let out = model_sees(&ReadFileTool, json!({ "path": path })).await;
+        let out = model_sees(&*read(), json!({ "path": path })).await;
         std::fs::remove_file(&path).ok();
         assert!(out.contains("not UTF-8"), "{out}");
     }
@@ -199,7 +208,7 @@ mod tests {
             let body = format!("{prefix}{}", "é".repeat(500_000)); // ~1 MB
             std::fs::write(&path, &body).unwrap();
 
-            let out = ReadFileTool.run(json!({ "path": path })).await.unwrap();
+            let out = read().run(json!({ "path": path })).await.unwrap();
 
             assert!(
                 out.len() < body.len(),
@@ -219,7 +228,8 @@ mod tests {
 // read_file's offset (1-based line number) and limit (lines).
 #[cfg(test)]
 mod offset_limit {
-    use super::{ReadFileTool, Tool, read_file};
+    use super::read_file;
+    use crate::tools::tests::read;
     use serde_json::json;
 
     // The `offset=N` a notice tells the model to call with next, if any.
@@ -423,13 +433,13 @@ mod offset_limit {
     // The model can only use offset and limit if the schema has them and run passes them.
     #[tokio::test]
     async fn the_model_can_pass_offset_and_limit() {
-        let props = &ReadFileTool.spec().parameters["properties"];
+        let props = &read().spec().parameters["properties"];
         assert!(
             props.get("offset").is_some() && props.get("limit").is_some(),
             "{props}"
         );
         let f = Lines::new("wired", 2000);
-        let out = ReadFileTool
+        let out = read()
             .run(json!({ "path": f.0, "offset": 10, "limit": 2 }))
             .await
             .unwrap();
@@ -580,5 +590,15 @@ mod offset_limit {
             Err(e) => format!("{e:#}"),
         };
         assert!(err.contains("MB limit") && err.contains("bash"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn limit_zero_is_err_and_huge_limit_does_not_overflow() {
+        let f = Lines::new("limit_edge", 10);
+        let err = read_file(&f.0, Some(1), Some(0)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("limit"), "{err:#}");
+
+        let out = read_file(&f.0, Some(9), Some(u64::MAX)).await.unwrap();
+        assert_eq!(out, shown(9) + &shown(10));
     }
 }

@@ -1,7 +1,7 @@
-use super::{READ_LIMIT, Tool, ToolFuture, ToolSpec, parse_args, truncate};
+use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, truncate};
 use anyhow::Context;
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -12,59 +12,44 @@ pub struct BashTool {
 }
 
 impl BashTool {
-    pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
-    }
-}
-
-impl Tool for BashTool {
-    fn name(&self) -> &str {
-        "bash"
-    }
-
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.name().into(),
-            description: format!(
+    pub fn boxed(timeout: Duration) -> Box<dyn Tool> {
+        Box::new(Typed::new(
+            "bash",
+            format!(
                 "Run a command with `bash -c` in the project root. The user approves each \
              command first; a declined command is a normal result. There is no terminal \
              and no stdin, so interactive programs fail: use non-interactive flags such as \
              `git commit -m`, `git --no-pager` and `-y`. Commands are killed after {} \
              seconds. Returns the exit status, then stdout, then stderr; each stream is cut \
              after its first {} KB.",
-                self.timeout.as_secs(),
+                timeout.as_secs(),
                 READ_LIMIT / 1000,
             ),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "Command to run in the project root" },
-                },
-                "required": ["command"]
-            }),
-        }
-    }
-
-    fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
-        Box::pin(async move {
-            let args: BashArgs = parse_args(&self.spec(), &input)?;
-            run_command(&args.command, self.timeout).await
-        })
-    }
-
-    // The command itself is what the user approves.
-    fn preview(&self, input: &Value) -> anyhow::Result<Option<String>> {
-        let args: BashArgs = parse_args(&self.spec(), input)?;
-        // never ask the user to approve a blank command
-        if args.command.trim().is_empty() {
-            anyhow::bail!("bash needs a non-empty command");
-        }
-        Ok(Some(args.command))
+            BashTool { timeout },
+        ))
     }
 }
 
-#[derive(Deserialize)]
-struct BashArgs {
+impl TypedTool for BashTool {
+    type Input = BashArgs;
+
+    fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
+        Box::pin(async move { run_command(&input.command, self.timeout).await })
+    }
+
+    // The command itself is what the user approves.
+    fn preview(&self, input: &Self::Input) -> anyhow::Result<Option<String>> {
+        // never ask the user to approve a blank command
+        if input.command.trim().is_empty() {
+            anyhow::bail!("bash needs a non-empty command");
+        }
+        Ok(Some(input.command.clone()))
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BashArgs {
+    /// Command to run in the project root
     command: String,
 }
 
@@ -129,10 +114,11 @@ async fn read_capped(mut r: impl AsyncRead + Unpin) -> std::io::Result<(Vec<u8>,
 mod tests {
     use super::*;
     use crate::tools::tests::{bash, model_sees};
+    use serde_json::json;
 
     #[test]
     fn bash_description_reports_its_timeout() {
-        let spec = BashTool::new(Duration::from_secs(7)).spec();
+        let spec = BashTool::boxed(Duration::from_secs(7)).spec();
         assert!(
             spec.description.contains("after 7 seconds"),
             "{}",
@@ -142,14 +128,14 @@ mod tests {
 
     #[tokio::test]
     async fn run_command_echo_hi() {
-        let out = model_sees(&bash(), json!({ "command": "echo hi" })).await;
+        let out = model_sees(&*bash(), json!({ "command": "echo hi" })).await;
         assert!(out.contains("exit status: 0"), "{out}");
         assert!(out.contains("hi"), "stdout missing hi: {out}");
     }
 
     #[tokio::test]
     async fn run_command_exit_3() {
-        let out = model_sees(&bash(), json!({ "command": "exit 3" })).await;
+        let out = model_sees(&*bash(), json!({ "command": "exit 3" })).await;
         assert!(out.contains("exit status: 3"), "{out}");
     }
 

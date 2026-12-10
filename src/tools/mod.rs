@@ -1,10 +1,10 @@
 mod bash;
 mod read_file;
 
+use anyhow::Context;
 pub use bash::{BashTool, DEFAULT_TIMEOUT};
 pub use read_file::ReadFileTool;
-
-use anyhow::Context;
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -20,6 +20,34 @@ pub struct ToolSpec {
     pub parameters: Value,
 }
 
+/// Wraps a TypedTool as a `dyn Tool`: derives its schema from `T::Input` and
+/// parses the model's input into it, so the tool itself only sees typed input.
+pub struct Typed<T> {
+    inner: T,
+    spec: ToolSpec,
+}
+
+impl<T: TypedTool> Typed<T> {
+    pub fn new(name: impl Into<String>, description: impl Into<String>, inner: T) -> Self {
+        Self {
+            inner,
+            spec: ToolSpec {
+                name: name.into(),
+                description: description.into(),
+                parameters: flat_schema::<T::Input>(),
+            },
+        }
+    }
+}
+
+/// What a tool author writes: the input struct (its doc comments become the
+/// schema's descriptions) and what to do with it. Wrap it in Typed to register it.
+pub trait TypedTool {
+    type Input: DeserializeOwned + JsonSchema;
+    fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a>;
+    fn preview(&self, input: &Self::Input) -> anyhow::Result<Option<String>>;
+}
+
 pub trait Tool: Send + Sync {
     /// The name the model calls it by. `spec().name` uses it, so it's written once.
     fn name(&self) -> &str;
@@ -28,6 +56,56 @@ pub trait Tool: Send + Sync {
     /// What the user is asked to approve, or None to run without asking.
     /// An Err here means the input is unusable (nothing to ask about).
     fn preview(&self, input: &Value) -> anyhow::Result<Option<String>>;
+}
+
+impl<T> Tool for Typed<T>
+where
+    T: TypedTool + Send + Sync,
+{
+    fn name(&self) -> &str {
+        &self.spec.name
+    }
+
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+
+    // ponytail: the agent calls preview, then run, so input is parsed twice per
+    // call. Parsing once needs preview to hand run the parsed input, a Tool change.
+    fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let input: T::Input = parse_args(&self.spec, &input)?;
+            self.inner.run(input).await
+        })
+    }
+
+    fn preview(&self, input: &Value) -> anyhow::Result<Option<String>> {
+        let input: T::Input = parse_args(&self.spec, input)?;
+        self.inner.preview(&input)
+    }
+}
+
+// T's schema, flattened for a weak model: no `$schema` or `title`, an optional
+// field's `["integer", "null"]` reduced to `"integer"`, and no `format` (uint64
+// and the like) on properties.
+fn flat_schema<T: JsonSchema>() -> Value {
+    let mut schema = serde_json::to_value(schemars::schema_for!(T)).expect("a schema is JSON");
+    let obj = schema
+        .as_object_mut()
+        .expect("a struct's schema is an object");
+    obj.remove("$schema");
+    obj.remove("title");
+    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        for prop in props.values_mut().filter_map(Value::as_object_mut) {
+            prop.remove("format");
+            if let Some(Value::Array(types)) = prop.get("type")
+                && let Some(t) = types.iter().find(|t| *t != "null").cloned()
+            {
+                prop.insert("type".into(), t);
+            }
+        }
+    }
+    schema
 }
 
 pub type ToolFuture<'a> =
@@ -85,8 +163,9 @@ pub fn parse_input(tool: &dyn Tool, raw: &str) -> anyhow::Result<Value> {
     serde_json::from_str(raw).with_context(|| bad_args(&tool.spec(), raw))
 }
 
-// The input as a tool's args struct.
-pub fn parse_args<T: DeserializeOwned>(spec: &ToolSpec, input: &Value) -> anyhow::Result<T> {
+// The input as a tool's args struct. On a mismatch the model gets the tool, its
+// schema and what it sent, so it can correct itself on the next turn.
+fn parse_args<T: DeserializeOwned>(spec: &ToolSpec, input: &Value) -> anyhow::Result<T> {
     T::deserialize(input).with_context(|| bad_args(spec, input))
 }
 
@@ -117,13 +196,17 @@ mod tests {
         }
     }
 
-    pub(super) fn bash() -> BashTool {
-        BashTool::new(DEFAULT_TIMEOUT)
+    pub(super) fn bash() -> Box<dyn Tool> {
+        BashTool::boxed(DEFAULT_TIMEOUT)
+    }
+
+    pub(super) fn read() -> Box<dyn Tool> {
+        ReadFileTool::boxed()
     }
 
     #[test]
     fn specs_are_valid_object_schemas() {
-        for spec in [ReadFileTool.spec(), bash().spec()] {
+        for spec in [read().spec(), bash().spec()] {
             let p = &spec.parameters;
             assert_eq!(p["type"], "object", "{}", spec.name);
             for key in p["required"].as_array().expect("required list") {
@@ -139,7 +222,7 @@ mod tests {
 
     #[test]
     fn only_bash_asks_and_it_shows_the_command() {
-        let read = ReadFileTool.preview(&json!({ "path": "Cargo.toml" }));
+        let read = read().preview(&json!({ "path": "Cargo.toml" }));
         assert_eq!(read.unwrap(), None);
         let cmd = bash().preview(&json!({ "command": "ls -la" }));
         assert_eq!(cmd.unwrap().as_deref(), Some("ls -la"));
@@ -147,10 +230,10 @@ mod tests {
 
     #[tokio::test]
     async fn bad_arguments_are_err() {
-        let err = format!("{:#}", parse_input(&ReadFileTool, "{oops").unwrap_err());
+        let err = format!("{:#}", parse_input(&*read(), "{oops").unwrap_err());
         assert!(err.contains("read_file") && err.contains("path"), "{err}");
         for input in [json!({}), json!({ "path": 7 })] {
-            let err = model_sees(&ReadFileTool, input).await;
+            let err = model_sees(&*read(), input).await;
             assert!(err.contains("read_file") && err.contains("path"), "{err}");
         }
         // bash's args are checked in preview, before the user is asked
@@ -162,8 +245,8 @@ mod tests {
 
     fn both() -> Registry {
         let mut registry = Registry::new();
-        registry.register(Box::new(ReadFileTool));
-        registry.register(Box::new(bash()));
+        registry.register(read());
+        registry.register(bash());
         registry
     }
 
@@ -190,6 +273,6 @@ mod tests {
     #[should_panic(expected = "tool bash registered twice")]
     fn registering_a_name_twice_panics() {
         let mut registry = both();
-        registry.register(Box::new(bash()));
+        registry.register(bash());
     }
 }

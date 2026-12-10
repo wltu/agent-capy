@@ -76,8 +76,8 @@ fn shown(cmd: &str) -> String {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut registry = tools::Registry::new();
-    registry.register(Box::new(tools::ReadFileTool));
-    registry.register(Box::new(tools::BashTool::new(tools::DEFAULT_TIMEOUT)));
+    registry.register(tools::ReadFileTool::boxed());
+    registry.register(tools::BashTool::boxed(tools::DEFAULT_TIMEOUT));
 
     let args = Args::parse();
 

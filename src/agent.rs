@@ -148,6 +148,7 @@ mod tests {
         testutil::{fake_ollama, text_reply, tool_reply},
         tools::DEFAULT_TIMEOUT,
     };
+    use schemars::JsonSchema;
     use serde::Deserialize;
     use serde_json::{Value, json};
     use std::time::Duration;
@@ -155,39 +156,26 @@ mod tests {
     // A tool agent.rs has never seen, for the extensibility test.
     struct EchoTool;
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, JsonSchema)]
     struct EchoArgs {
         input: String,
     }
 
-    impl tools::Tool for EchoTool {
-        fn name(&self) -> &str {
-            "echo"
+    impl tools::TypedTool for EchoTool {
+        type Input = EchoArgs;
+
+        fn run<'a>(&'a self, input: Self::Input) -> tools::ToolFuture<'a> {
+            Box::pin(async move { Ok(input.input) })
         }
 
-        fn spec(&self) -> tools::ToolSpec {
-            tools::ToolSpec {
-                name: self.name().into(),
-                description: "Echo any string.".into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "input": { "type": "string", "description": "String to echo back." },
-                    },
-                    "required": ["input"],
-                }),
-            }
-        }
-
-        fn run<'a>(&'a self, input: Value) -> tools::ToolFuture<'a> {
-            Box::pin(async move {
-                let args: EchoArgs = tools::parse_args(&self.spec(), &input)?;
-                Ok(args.input)
-            })
-        }
-
-        fn preview(&self, _: &Value) -> anyhow::Result<Option<String>> {
+        fn preview(&self, _: &Self::Input) -> anyhow::Result<Option<String>> {
             Ok(None)
+        }
+    }
+
+    impl EchoTool {
+        pub fn boxed() -> Box<dyn tools::Tool> {
+            Box::new(tools::Typed::new("echo", "Echo any string.", EchoTool))
         }
     }
 
@@ -223,8 +211,8 @@ mod tests {
 
     fn default_registry(timeout: Duration) -> tools::Registry {
         let mut registry = tools::Registry::new();
-        registry.register(Box::new(tools::ReadFileTool));
-        registry.register(Box::new(tools::BashTool::new(timeout)));
+        registry.register(tools::ReadFileTool::boxed());
+        registry.register(tools::BashTool::boxed(timeout));
         registry
     }
 
@@ -383,7 +371,7 @@ mod tests {
     #[tokio::test]
     async fn a_new_tool_needs_only_registering() {
         let mut registry = tools::Registry::new();
-        registry.register(Box::new(EchoTool));
+        registry.register(EchoTool::boxed());
         let (out, requests) = run_with_turns(
             vec![
                 tool_reply(&[("c1", "echo", json!({ "input": "Hello World" }))]),
