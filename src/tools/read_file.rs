@@ -1,4 +1,4 @@
-use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, truncate};
+use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project, truncate};
 use anyhow::Context;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -61,17 +61,7 @@ pub struct ReadFileArgs {
 // - Past the end is an error that gives the exact line count, which is free
 //   because the whole file is in memory.
 async fn read_file(path: &str, offset: Option<u64>, limit: Option<u64>) -> anyhow::Result<String> {
-    // canonicalize resolves `..` and symlinks, so the prefix check can't be dodged
-    let full = tokio::fs::canonicalize(path)
-        .await
-        .with_context(|| format!("can't open {path}"))?;
-    let root = std::env::current_dir()?.canonicalize()?;
-    if !full.starts_with(&root) {
-        anyhow::bail!(
-            "{path} is outside the project; only files under {} can be read",
-            root.display()
-        );
-    }
+    let (full, _) = resolve_in_project(path).await?;
 
     // read_file slices lines in memory, so check the size before loading anything
     let size = tokio::fs::metadata(&full)

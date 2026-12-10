@@ -182,6 +182,23 @@ fn truncate(mut contents: String, total: u64) -> String {
     contents
 }
 
+async fn resolve_in_project(
+    path: &str,
+) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    // canonicalize resolves `..` and symlinks, so the prefix check can't be dodged
+    let full = tokio::fs::canonicalize(path)
+        .await
+        .with_context(|| format!("can't open {path}"))?;
+    let root = std::env::current_dir()?.canonicalize()?;
+    if !full.starts_with(&root) {
+        anyhow::bail!(
+            "{path} is outside the project; only paths under {} can be accessed",
+            root.display()
+        );
+    }
+    Ok((full, root))
+}
+
 // Tests of the Tool contract across tools, and helpers the tool files' tests share.
 #[cfg(test)]
 mod tests {
@@ -274,5 +291,44 @@ mod tests {
     fn registering_a_name_twice_panics() {
         let mut registry = both();
         registry.register(bash());
+    }
+
+    #[tokio::test]
+    async fn resolve_in_project_accepts_dot_subdirs_and_normalized_paths() {
+        let (dot, root) = resolve_in_project(".").await.unwrap();
+        assert_eq!(dot, root);
+
+        let (tools_dir, root) = resolve_in_project("src/tools").await.unwrap();
+        assert_eq!(
+            tools_dir.strip_prefix(&root).unwrap(),
+            std::path::Path::new("src/tools")
+        );
+
+        let (cargo, root) = resolve_in_project("src/../Cargo.toml").await.unwrap();
+        assert_eq!(cargo, root.join("Cargo.toml"));
+    }
+
+    #[tokio::test]
+    async fn resolve_in_project_refuses_outside_and_missing_paths() {
+        for outside in ["..", "/etc", "src/../../"] {
+            let err = format!("{:#}", resolve_in_project(outside).await.unwrap_err());
+            assert!(err.contains("outside the project"), "{outside}: {err}");
+        }
+
+        let err = format!(
+            "{:#}",
+            resolve_in_project("no_such_path_xyz").await.unwrap_err()
+        );
+        assert!(err.contains("no_such_path_xyz"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let link = format!("target/capy_resolve_link_{}", std::process::id());
+            std::os::unix::fs::symlink("/etc", &link).unwrap();
+            let res = resolve_in_project(&link).await;
+            std::fs::remove_file(&link).ok();
+            let err = format!("{:#}", res.unwrap_err());
+            assert!(err.contains("outside the project"), "{err}");
+        }
     }
 }
