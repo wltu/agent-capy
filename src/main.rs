@@ -78,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
     let mut registry = tools::Registry::new();
     registry.register(tools::ReadFileTool::boxed());
     registry.register(tools::BashTool::boxed(tools::DEFAULT_TIMEOUT));
+    registry.register(tools::GlobTool::boxed());
 
     let args = Args::parse();
 

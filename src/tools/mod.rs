@@ -1,8 +1,10 @@
 mod bash;
+mod glob;
 mod read_file;
 
 use anyhow::Context;
 pub use bash::{BashTool, DEFAULT_TIMEOUT};
+pub use glob::GlobTool;
 pub use read_file::ReadFileTool;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -221,9 +223,13 @@ mod tests {
         ReadFileTool::boxed()
     }
 
+    pub(super) fn glob() -> Box<dyn Tool> {
+        GlobTool::boxed()
+    }
+
     #[test]
     fn specs_are_valid_object_schemas() {
-        for spec in [read().spec(), bash().spec()] {
+        for spec in [read().spec(), bash().spec(), glob().spec()] {
             let p = &spec.parameters;
             assert_eq!(p["type"], "object", "{}", spec.name);
             for key in p["required"].as_array().expect("required list") {
@@ -241,6 +247,8 @@ mod tests {
     fn only_bash_asks_and_it_shows_the_command() {
         let read = read().preview(&json!({ "path": "Cargo.toml" }));
         assert_eq!(read.unwrap(), None);
+        let glob = glob().preview(&json!({ "pattern": "*.rs" }));
+        assert_eq!(glob.unwrap(), None);
         let cmd = bash().preview(&json!({ "command": "ls -la" }));
         assert_eq!(cmd.unwrap().as_deref(), Some("ls -la"));
     }
@@ -260,10 +268,11 @@ mod tests {
         }
     }
 
-    fn both() -> Registry {
+    fn registry_with_tools() -> Registry {
         let mut registry = Registry::new();
         registry.register(read());
         registry.register(bash());
+        registry.register(glob());
         registry
     }
 
@@ -271,15 +280,15 @@ mod tests {
     // request-JSON tests and provider prompt caching rely on.
     #[test]
     fn registry_keeps_registration_order() {
-        let registry = both();
-        assert_eq!(registry.names(), ["read_file", "bash"]);
+        let registry = registry_with_tools();
+        assert_eq!(registry.names(), ["read_file", "bash", "glob"]);
         let specs: Vec<String> = registry.specs().into_iter().map(|s| s.name).collect();
-        assert_eq!(specs, ["read_file", "bash"]);
+        assert_eq!(specs, ["read_file", "bash", "glob"]);
     }
 
     #[test]
     fn registry_finds_tools_by_name_and_not_others() {
-        let registry = both();
+        let registry = registry_with_tools();
         assert_eq!(registry.get("bash").map(|t| t.name()), Some("bash"));
         assert!(registry.get("web_search").is_none());
         assert!(registry.get("Bash").is_none(), "names are case-sensitive");
@@ -289,7 +298,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "tool bash registered twice")]
     fn registering_a_name_twice_panics() {
-        let mut registry = both();
+        let mut registry = registry_with_tools();
         registry.register(bash());
     }
 
