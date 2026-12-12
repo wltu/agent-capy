@@ -15,6 +15,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 schemars = "1.2.3"
 ignore = "0.4.35"
 globset = "0.4.22"
+regex = "1.13.2"
 
 [[bin]]
 name = "capy"

@@ -1,7 +1,6 @@
-use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project};
+use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project, walk_files};
 use anyhow::Context;
-use globset::GlobBuilder;
-use ignore::WalkBuilder;
+use globset::{GlobBuilder, GlobMatcher};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
@@ -48,35 +47,29 @@ impl TypedTool for GlobTool {
     }
 }
 
-fn glob_in(root: &Path, start: &Path, pattern: &str) -> anyhow::Result<String> {
-    let matcher = GlobBuilder::new(pattern)
+pub(super) fn compile_glob(pattern: &str) -> anyhow::Result<GlobMatcher> {
+    anyhow::ensure!(!pattern.trim().is_empty(), "glob needs a non-empty pattern");
+    Ok(GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
         .with_context(|| format!("invalid glob pattern `{pattern}`"))?
-        .compile_matcher();
+        .compile_matcher())
+}
+
+fn glob_in(root: &Path, start: &Path, pattern: &str) -> anyhow::Result<String> {
+    let matcher = compile_glob(pattern)?;
 
     let mut matches = String::new();
     let mut count = 0;
     let mut truncated = false;
 
-    let walker = WalkBuilder::new(start)
-        .hidden(false)
-        .follow_links(false)
-        .sort_by_file_path(Ord::cmp)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
-    for entry in walker.filter_map(Result::ok) {
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-
-        let path = entry.path();
-        let match_path = path.strip_prefix(start).unwrap_or(path);
+    for path in walk_files(start) {
+        let match_path = path.strip_prefix(start).unwrap_or(&path);
         if !matcher.is_match(match_path) {
             continue;
         }
 
-        let rel_path = path.strip_prefix(root).unwrap_or(path);
+        let rel_path = path.strip_prefix(root).unwrap_or(&path);
         let Some(rel_str) = rel_path.to_str() else {
             continue;
         };
@@ -114,42 +107,8 @@ pub struct GlobArgs {
 #[cfg(test)]
 mod tests {
     use super::{MAX_RESULTS, glob_in};
-    use crate::tools::tests::{glob, model_sees};
+    use crate::tools::tests::{TempTree, glob, model_sees};
     use serde_json::json;
-    use std::path::PathBuf;
-
-    struct TempTree {
-        root: PathBuf,
-    }
-
-    impl TempTree {
-        fn new(name: &str) -> Self {
-            let raw = std::env::temp_dir().join(format!("capy_glob_{name}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&raw);
-            std::fs::create_dir_all(&raw).unwrap();
-            // Canonicalize so /var -> /private/var on macOS matches WalkBuilder paths.
-            let root = raw.canonicalize().unwrap();
-            Self { root }
-        }
-
-        fn write(&self, rel: &str, contents: &str) {
-            let p = self.root.join(rel);
-            if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(p, contents).unwrap();
-        }
-
-        fn mkdir(&self, rel: &str) {
-            std::fs::create_dir_all(self.root.join(rel)).unwrap();
-        }
-    }
-
-    impl Drop for TempTree {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
 
     #[test]
     fn the_model_sees_a_flat_schema_from_the_args_struct() {
@@ -268,6 +227,9 @@ mod tests {
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("[unclosed"), "{msg}");
+
+        let blank = glob().run(json!({ "pattern": "   " })).await.unwrap_err();
+        assert!(format!("{blank:#}").contains("non-empty"), "{blank:#}");
 
         let empty = model_sees(&*glob(), json!({ "pattern": "**/*.nonexistent_ext" })).await;
         assert!(!empty.starts_with("error:"), "{empty}");

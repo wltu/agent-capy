@@ -1,16 +1,20 @@
 mod bash;
 mod glob;
+mod grep;
 mod read_file;
 
 use anyhow::Context;
 pub use bash::{BashTool, DEFAULT_TIMEOUT};
 pub use glob::GlobTool;
+pub use grep::GrepTool;
+use ignore::WalkBuilder;
 pub use read_file::ReadFileTool;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 // Fixed cap (~5k tokens worst case); size from the model's context in Phase 4.
 const READ_LIMIT: usize = 10_000;
@@ -184,9 +188,7 @@ fn truncate(mut contents: String, total: u64) -> String {
     contents
 }
 
-async fn resolve_in_project(
-    path: &str,
-) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
+async fn resolve_in_project(path: &str) -> anyhow::Result<(PathBuf, PathBuf)> {
     // canonicalize resolves `..` and symlinks, so the prefix check can't be dodged
     let full = tokio::fs::canonicalize(path)
         .await
@@ -201,11 +203,60 @@ async fn resolve_in_project(
     Ok((full, root))
 }
 
+// Regular files under `start`, respecting `.gitignore`, skipping `.git/` and symlinks.
+fn walk_files(start: &Path) -> impl Iterator<Item = PathBuf> {
+    WalkBuilder::new(start)
+        .hidden(false)
+        .follow_links(false)
+        .sort_by_file_path(Ord::cmp)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+        .map(ignore::DirEntry::into_path)
+}
+
 // Tests of the Tool contract across tools, and helpers the tool files' tests share.
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(super) struct TempTree {
+        pub(super) root: PathBuf,
+    }
+
+    impl TempTree {
+        pub(super) fn new(name: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let raw = std::env::temp_dir().join(format!("capy_{name}_{}_{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&raw);
+            std::fs::create_dir_all(&raw).unwrap();
+            // Canonicalize so /var -> /private/var on macOS matches WalkBuilder paths.
+            let root = raw.canonicalize().unwrap();
+            Self { root }
+        }
+
+        pub(super) fn write(&self, rel: &str, contents: impl AsRef<[u8]>) {
+            let p = self.root.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, contents).unwrap();
+        }
+
+        pub(super) fn mkdir(&self, rel: &str) {
+            std::fs::create_dir_all(self.root.join(rel)).unwrap();
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
 
     // What the model would see from running `tool`: Ok text as-is, Err as its message chain.
     pub(super) async fn model_sees(tool: &dyn Tool, input: Value) -> String {
@@ -227,9 +278,13 @@ mod tests {
         GlobTool::boxed()
     }
 
+    pub(super) fn grep() -> Box<dyn Tool> {
+        GrepTool::boxed()
+    }
+
     #[test]
     fn specs_are_valid_object_schemas() {
-        for spec in [read().spec(), bash().spec(), glob().spec()] {
+        for spec in [read().spec(), bash().spec(), glob().spec(), grep().spec()] {
             let p = &spec.parameters;
             assert_eq!(p["type"], "object", "{}", spec.name);
             for key in p["required"].as_array().expect("required list") {
@@ -249,6 +304,8 @@ mod tests {
         assert_eq!(read.unwrap(), None);
         let glob = glob().preview(&json!({ "pattern": "*.rs" }));
         assert_eq!(glob.unwrap(), None);
+        let grep = grep().preview(&json!({ "pattern": "fn main" }));
+        assert_eq!(grep.unwrap(), None);
         let cmd = bash().preview(&json!({ "command": "ls -la" }));
         assert_eq!(cmd.unwrap().as_deref(), Some("ls -la"));
     }
@@ -273,6 +330,7 @@ mod tests {
         registry.register(read());
         registry.register(bash());
         registry.register(glob());
+        registry.register(grep());
         registry
     }
 
@@ -281,9 +339,9 @@ mod tests {
     #[test]
     fn registry_keeps_registration_order() {
         let registry = registry_with_tools();
-        assert_eq!(registry.names(), ["read_file", "bash", "glob"]);
+        assert_eq!(registry.names(), ["read_file", "bash", "glob", "grep"]);
         let specs: Vec<String> = registry.specs().into_iter().map(|s| s.name).collect();
-        assert_eq!(specs, ["read_file", "bash", "glob"]);
+        assert_eq!(specs, ["read_file", "bash", "glob", "grep"]);
     }
 
     #[test]
