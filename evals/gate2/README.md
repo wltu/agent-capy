@@ -73,6 +73,16 @@ What these say for 2.2:
 
 After run 4, the continue notice gives the line count: `[showing lines 1-237 of 553; call again with offset=238]`. The prediction was 2 calls, the first page and then an offset near the end. Run 5 did exactly that: 3 read calls became 2, and input tokens fell from 21401 to 10921.
 
+### Round 1: 2.2e live checks (2026-12-12)
+
+Model `qwen3.8-27b`, capy at `82ce84c` + `2.2e` prompt polish (`glob` and `grep` registered, no `edit_file` yet).
+
+| Run | Prompt | Turns | Tool calls | Tokens in / out | Wall time | Result | `edit_file` refusals | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `what does tally do?` | 5 | 8 (1 grep, 1 glob, 5 read, 1 bash) | 11021 / 1245 | n/a | correct | n/a | Zero `bash` calls for exploration (down from 3 in Round 0): found the crate via `grep`/`glob` and read all 4 source files without asking. Found the `parse.rs:25` bug unprompted and asked to run `cargo test` at the end to verify its diagnosis. |
+
+Also checked on `agent-capy`: `where is the approval prompt implemented?` (4 turns, 2 `grep` + 3 `read_file`, 0 `bash`) found `prompt_approval` in `src/main.rs:37-56`, and `find all fn definitions` (4 turns, 1 `glob` + 6 `grep`, 0 `bash`) recovered cleanly from the 100-match cap by narrowing per file.
+
 ## Between rounds
 
 A model that has seen this repo before isn't a fair test. After several runs, change the details (the test's numbers, the function names, which unit is first) and update this README to match.

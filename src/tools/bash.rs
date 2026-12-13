@@ -16,8 +16,9 @@ impl BashTool {
         Box::new(Typed::new(
             "bash",
             format!(
-                "Run a command with `bash -c` in the project root. The user approves each \
-             command first; a declined command is a normal result. There is no terminal \
+                "Run a command with `bash -c` in the project root (for builds, tests, git, etc.; \
+                 use `glob`, `grep`, and `read_file` instead for finding or reading files). The user \
+                 approves each command first; a declined command is a normal result. There is no terminal \
              and no stdin, so interactive programs fail: use non-interactive flags such as \
              `git commit -m`, `git --no-pager` and `-y`. Commands are killed after {} \
              seconds. Returns the exit status, then stdout, then stderr; each stream is cut \
