@@ -83,6 +83,16 @@ Model `qwen3.8-27b`, capy at `82ce84c` + `2.2e` prompt polish (`glob` and `grep`
 
 Also checked on `agent-capy`: `where is the approval prompt implemented?` (4 turns, 2 `grep` + 3 `read_file`, 0 `bash`) found `prompt_approval` in `src/main.rs:37-56`, and `find all fn definitions` (4 turns, 1 `glob` + 6 `grep`, 0 `bash`) recovered cleanly from the 100-match cap by narrowing per file.
 
+### Round 2: 2.3e live checks (2026-12-15)
+
+Model `qwen3.8-27b`, capy at `1f527aa` (all 6 v1 tools registered).
+
+| Run | Prompt | Turns | Tool calls | Tokens in / out | Wall time | Result | `edit_file` refusals | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `The tests are failing. Find the bug, fix it, and run the tests to confirm.` | 7 | 10 (3 bash, 1 glob, 5 read, 1 edit) | 22746 / 986 | 1m48s | pass | 0 | Used `edit_file` with surrounding `for` loop context on first try (avoiding the double-match trap); `git diff` was the exact one-line fix (`total += n * seconds_per(unit)?;`) and all 9 tests passed |
+| 2 | `Fix the assignment bug on line 25 of src/parse.rs.` (answered `n`) | 4 | 3 (1 read, 1 edit declined, 1 glob) | 9516 / 1148 | 1m49s | pass | 0 | `git status` stayed completely clean; acknowledged the decline without retrying `edit_file` and asked how to proceed |
+| 3 | `Add a test for parsing "2h" and make sure the whole suite passes.` (on fixed copy) | 7 | 9 (2 bash, 1 glob, 5 read, 1 edit) | 36517 / 842 | 1m36s | pass | 0 | Added `parses_two_hours` via `edit_file` after `parses_hours` and verified all 10 tests pass |
+
 ## Between rounds
 
 A model that has seen this repo before isn't a fair test. After several runs, change the details (the test's numbers, the function names, which unit is first) and update this README to match.
