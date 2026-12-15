@@ -28,6 +28,9 @@ struct Args {
 
 // ANSI escape codes: dim text, then reset. No crate needed for two styles.
 const DIM: &str = "\x1b[2m";
+const RED: &str = "\x1b[31m";
+const GREEN: &str = "\x1b[32m";
+const CYAN: &str = "\x1b[36m";
 const RESET: &str = "\x1b[0m";
 
 // Loaded at compile time; edit prompts/system.md and rebuild.
@@ -37,7 +40,7 @@ const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
 fn prompt_approval(cmd: &str) -> bool {
     use std::io::IsTerminal;
 
-    eprint!("{}\nRun? [y/N] ", shown(cmd));
+    eprint!("{}\nApprove? [y/N] ", format_preview(cmd));
     let mut input = String::new();
     if let Err(e) = std::io::stdin().read_line(&mut input) {
         eprintln!("\n{DIM}Failed to get approval input: {e:#}{RESET}");
@@ -61,7 +64,7 @@ fn prompt_approval(cmd: &str) -> bool {
 fn shown(cmd: &str) -> String {
     cmd.chars()
         .map(|c| {
-            let hidden = (c.is_control() && c != '\n')
+            let hidden = (c.is_control() && c != '\n' && c != '\t')
                 || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
                     | '\u{2060}'..='\u{2069}' | '\u{feff}');
             if hidden {
@@ -71,6 +74,32 @@ fn shown(cmd: &str) -> String {
             }
         })
         .collect()
+}
+
+fn format_preview(preview: &str) -> String {
+    let safe = shown(preview);
+    if !safe.starts_with("--- ") {
+        return safe;
+    }
+    safe.lines()
+        .enumerate()
+        .map(|(i, line)| {
+            if (i < 2 && (line.starts_with("--- ") || line.starts_with("+++ ")))
+                || line.starts_with("[... ")
+            {
+                format!("{DIM}{line}{RESET}")
+            } else if line.starts_with("@@ ") {
+                format!("{CYAN}{line}{RESET}")
+            } else if line.starts_with('+') {
+                format!("{GREEN}{line}{RESET}")
+            } else if line.starts_with('-') {
+                format!("{RED}{line}{RESET}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[tokio::main]
@@ -119,17 +148,48 @@ mod testutil;
 
 #[cfg(test)]
 mod tests {
-    use super::shown;
+    use super::{CYAN, GREEN, RED, RESET, format_preview, shown};
 
     #[test]
     fn approval_prompt_cannot_be_disguised() {
         let sneaky = "rm -rf ~ #\r\x1b[2Kls\u{202e}txt";
         let out = shown(sneaky);
         assert!(
-            !out.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            !out.chars()
+                .any(|c| (c.is_control() && c != '\t') || c == '\u{202e}'),
             "{out:?}"
         );
         assert!(out.starts_with("rm -rf ~ #"), "{out:?}");
-        assert_eq!(shown("ls\ncat x"), "ls\ncat x", "newlines stay readable");
+        assert_eq!(
+            shown("ls\ncat\tx"),
+            "ls\ncat\tx",
+            "newlines and tabs stay readable"
+        );
+    }
+
+    #[test]
+    fn diff_preview_colors_after_escaping() {
+        let diff = "--- a/f.rs\n+++ b/f.rs\n@@ -1 +1 @@\n-old\x1b[31m\n+new\tline\n--- sql comment\n+++ plus note";
+        let out = format_preview(diff);
+        assert!(
+            out.contains(&format!("{CYAN}@@ -1 +1 @@{RESET}")),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("{RED}-old\\u{{1b}}[31m{RESET}")),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("{GREEN}+new\tline{RESET}")),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("{RED}--- sql comment{RESET}")),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("{GREEN}+++ plus note{RESET}")),
+            "{out:?}"
+        );
     }
 }

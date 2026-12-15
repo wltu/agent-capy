@@ -300,9 +300,24 @@ mod tests {
         GrepTool::boxed()
     }
 
+    pub(super) fn write_file() -> Box<dyn Tool> {
+        WriteFileTool::boxed()
+    }
+
+    pub(super) fn edit_file() -> Box<dyn Tool> {
+        EditFileTool::boxed()
+    }
+
     #[test]
     fn specs_are_valid_object_schemas() {
-        for spec in [read().spec(), bash().spec(), glob().spec(), grep().spec()] {
+        for spec in [
+            read().spec(),
+            bash().spec(),
+            glob().spec(),
+            grep().spec(),
+            write_file().spec(),
+            edit_file().spec(),
+        ] {
             let p = &spec.parameters;
             assert_eq!(p["type"], "object", "{}", spec.name);
             for key in p["required"].as_array().expect("required list") {
@@ -317,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn only_bash_asks_and_it_shows_the_command() {
+    fn approval_preview_contract() {
         let read = read().preview(&json!({ "path": "Cargo.toml" }));
         assert_eq!(read.unwrap(), None);
         let glob = glob().preview(&json!({ "pattern": "*.rs" }));
@@ -326,6 +341,17 @@ mod tests {
         assert_eq!(grep.unwrap(), None);
         let cmd = bash().preview(&json!({ "command": "ls -la" }));
         assert_eq!(cmd.unwrap().as_deref(), Some("ls -la"));
+        let write = write_file().preview(&json!({
+            "path": "target/capy_preview_contract_test.txt",
+            "content": "hello\n"
+        }));
+        assert!(write.unwrap().is_some());
+        let edit = edit_file().preview(&json!({
+            "path": "Cargo.toml",
+            "old_string": "name = \"agent-capy\"",
+            "new_string": "name = \"capy\""
+        }));
+        assert!(edit.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -349,6 +375,8 @@ mod tests {
         registry.register(bash());
         registry.register(glob());
         registry.register(grep());
+        registry.register(write_file());
+        registry.register(edit_file());
         registry
     }
 
@@ -357,9 +385,17 @@ mod tests {
     #[test]
     fn registry_keeps_registration_order() {
         let registry = registry_with_tools();
-        assert_eq!(registry.names(), ["read_file", "bash", "glob", "grep"]);
+        let expected = [
+            "read_file",
+            "bash",
+            "glob",
+            "grep",
+            "write_file",
+            "edit_file",
+        ];
+        assert_eq!(registry.names(), expected);
         let specs: Vec<String> = registry.specs().into_iter().map(|s| s.name).collect();
-        assert_eq!(specs, ["read_file", "bash", "glob", "grep"]);
+        assert_eq!(specs, expected);
     }
 
     #[test]

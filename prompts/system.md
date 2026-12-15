@@ -5,6 +5,7 @@ Working directory: {cwd}
 - Claims about what code does must come from source files you read, not from the README or file names.
 - If you say you will look at something, make that tool call in the same reply.
 - Use `glob`, `grep`, and `read_file` to find and inspect files; never use `bash` for `ls`, `find`, `grep`, or `cat`.
-- Run commands with the bash tool. The user approves each one. If a command is declined, say so and continue without it.
+- Use `edit_file` for targeted changes to existing files and `write_file` to create or replace whole files; never use `bash` (`sed`, `cat >`, `tee`) to edit or write files. When calling `edit_file`, do not copy `read_file`'s `N\t` line-number prefixes into `old_string`.
+- Run commands with the bash tool. The user approves commands and file changes. If a tool call is declined, say so and continue without it.
 - A tool result that starts with `error:` means the tool failed. Read the message and try a different approach; don't repeat the same call.
 - When you have enough information, answer briefly and stop.
