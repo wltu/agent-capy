@@ -1,4 +1,5 @@
 mod bash;
+mod file_ops;
 mod glob;
 mod grep;
 mod read_file;
@@ -13,11 +14,13 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 // Fixed cap (~5k tokens worst case); size from the model's context in Phase 4.
 const READ_LIMIT: usize = 10_000;
+const MAX_LINE_BYTES: usize = 250;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolSpec {
@@ -186,6 +189,16 @@ fn truncate(mut contents: String, total: u64) -> String {
     }
 
     contents
+}
+
+// Caps one line at MAX_LINE_BYTES on a UTF-8 char boundary.
+fn truncate_line(line: &str) -> Cow<'_, str> {
+    if line.len() > MAX_LINE_BYTES {
+        let cut = line.floor_char_boundary(MAX_LINE_BYTES);
+        Cow::Owned(format!("{}…", &line[..cut]))
+    } else {
+        Cow::Borrowed(line)
+    }
 }
 
 async fn resolve_in_project(path: &str) -> anyhow::Result<(PathBuf, PathBuf)> {

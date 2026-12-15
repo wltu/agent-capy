@@ -1,4 +1,7 @@
-use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project, walk_files};
+use super::{
+    MAX_LINE_BYTES, READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project,
+    truncate_line, walk_files,
+};
 use anyhow::Context;
 use globset::GlobMatcher;
 use regex::Regex;
@@ -8,7 +11,6 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 const MAX_MATCHES: usize = 100;
-const MAX_LINE_BYTES: usize = 250;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct GrepTool;
@@ -155,12 +157,7 @@ fn search_text(
             continue;
         }
 
-        let snippet = if line.len() > MAX_LINE_BYTES {
-            let cut = line.floor_char_boundary(MAX_LINE_BYTES);
-            format!("{}…", &line[..cut])
-        } else {
-            line.to_string()
-        };
+        let snippet = truncate_line(line);
 
         let entry = format!("{rel_str}:{}:{snippet}\n", i + 1);
         if *count == MAX_MATCHES || (!out.is_empty() && out.len() + entry.len() > READ_LIMIT) {
