@@ -80,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
     registry.register(tools::BashTool::boxed(tools::DEFAULT_TIMEOUT));
     registry.register(tools::GlobTool::boxed());
     registry.register(tools::GrepTool::boxed());
+    registry.register(tools::WriteFileTool::boxed());
 
     let args = Args::parse();
 

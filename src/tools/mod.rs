@@ -3,6 +3,7 @@ mod file_ops;
 mod glob;
 mod grep;
 mod read_file;
+mod write_file;
 
 use anyhow::Context;
 pub use bash::{BashTool, DEFAULT_TIMEOUT};
@@ -17,10 +18,12 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
+pub use write_file::WriteFileTool;
 
 // Fixed cap (~5k tokens worst case); size from the model's context in Phase 4.
 const READ_LIMIT: usize = 10_000;
 const MAX_LINE_BYTES: usize = 250;
+const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolSpec {

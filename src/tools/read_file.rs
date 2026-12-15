@@ -1,10 +1,9 @@
-use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project, truncate};
+use super::{
+    MAX_FILE_BYTES, READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project, truncate,
+};
 use anyhow::Context;
 use schemars::JsonSchema;
 use serde::Deserialize;
-
-// read_file loads the whole file, so it refuses anything bigger than this.
-const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 pub struct ReadFileTool;
 

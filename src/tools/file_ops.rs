@@ -1,4 +1,4 @@
-use super::truncate_line;
+use super::{MAX_FILE_BYTES, truncate_line};
 use anyhow::Context;
 use similar::TextDiff;
 use std::fs::{self, OpenOptions};
@@ -9,12 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const MAX_DIFF_LINES: usize = 100;
 const MAX_SYMLINK_DEPTH: usize = 40;
 
-#[allow(dead_code)]
 pub(super) fn project_root() -> anyhow::Result<PathBuf> {
     Ok(std::env::current_dir()?.canonicalize()?)
 }
 
-#[allow(dead_code)]
 pub(super) fn resolve_write_path_in(root: &Path, path: &str) -> anyhow::Result<PathBuf> {
     if path.trim().is_empty() {
         anyhow::bail!("path must not be empty");
@@ -157,7 +155,29 @@ fn is_missing_or_not_dir(e: &io::Error) -> bool {
     )
 }
 
-#[allow(dead_code)]
+pub(super) fn read_existing_utf8(
+    target: &Path,
+    display_path: &str,
+) -> anyhow::Result<Option<String>> {
+    let meta = match fs::metadata(target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("failed to read {display_path}")),
+    };
+    let size = meta.len();
+    anyhow::ensure!(
+        size <= MAX_FILE_BYTES,
+        "{display_path} is {size} bytes, over the {} MB limit",
+        MAX_FILE_BYTES / (1024 * 1024)
+    );
+    Ok(Some(
+        String::from_utf8(
+            fs::read(target).with_context(|| format!("failed to read {display_path}"))?,
+        )
+        .map_err(|_| anyhow::anyhow!("{display_path} is not UTF-8 text"))?,
+    ))
+}
+
 pub(super) fn write_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let parent = target
         .parent()
@@ -201,7 +221,6 @@ pub(super) fn write_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     res
 }
 
-#[allow(dead_code)]
 pub(super) fn unified_diff(rel_path: &str, old: &str, new: &str, is_new: bool) -> String {
     let a = if is_new {
         "/dev/null".to_string()
