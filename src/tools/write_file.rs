@@ -1,5 +1,6 @@
 use super::file_ops::{
-    project_root, read_existing_utf8, resolve_write_path_in, unified_diff, write_atomic,
+    project_root, read_existing_utf8, rel_display, resolve_write_path_in, unified_diff,
+    write_atomic,
 };
 use super::{Tool, ToolFuture, Typed, TypedTool};
 use schemars::JsonSchema;
@@ -44,15 +45,6 @@ pub struct WriteFileArgs {
     path: String,
     /// Full UTF-8 content to write to the file
     content: String,
-}
-
-fn rel_display(root: &Path, target: &Path, fallback: &str) -> String {
-    target
-        .strip_prefix(root)
-        .ok()
-        .map(|p| p.display().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback.to_string())
 }
 
 fn preview_write_in(root: &Path, path: &str, content: &str) -> anyhow::Result<String> {

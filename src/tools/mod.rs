@@ -1,4 +1,5 @@
 mod bash;
+mod edit_file;
 mod file_ops;
 mod glob;
 mod grep;
@@ -7,6 +8,7 @@ mod write_file;
 
 use anyhow::Context;
 pub use bash::{BashTool, DEFAULT_TIMEOUT};
+pub use edit_file::EditFileTool;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
 use ignore::WalkBuilder;

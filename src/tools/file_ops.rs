@@ -13,6 +13,15 @@ pub(super) fn project_root() -> anyhow::Result<PathBuf> {
     Ok(std::env::current_dir()?.canonicalize()?)
 }
 
+pub(super) fn rel_display(root: &Path, target: &Path, fallback: &str) -> String {
+    target
+        .strip_prefix(root)
+        .ok()
+        .map(|p| p.display().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 pub(super) fn resolve_write_path_in(root: &Path, path: &str) -> anyhow::Result<PathBuf> {
     if path.trim().is_empty() {
         anyhow::bail!("path must not be empty");

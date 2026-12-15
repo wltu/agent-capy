@@ -81,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
     registry.register(tools::GlobTool::boxed());
     registry.register(tools::GrepTool::boxed());
     registry.register(tools::WriteFileTool::boxed());
+    registry.register(tools::EditFileTool::boxed());
 
     let args = Args::parse();
 
