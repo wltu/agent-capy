@@ -709,4 +709,379 @@ mod tests {
         assert!(exists, "approved command didn't run");
         assert!(tool_msg.contains("exit status: 0"), "{tool_msg}");
     }
+
+    #[derive(Debug, PartialEq)]
+    enum RecordedEvent {
+        TextDelta(String),
+        ReasoningDelta(String),
+        Usage {
+            prompt_tokens: u32,
+            completion_tokens: u32,
+        },
+        ToolCallStarted {
+            id: String,
+            name: String,
+            arguments: String,
+        },
+        ApprovalNeeded {
+            tool: String,
+            preview: String,
+        },
+        ToolResult {
+            id: String,
+            name: String,
+            content: String,
+            is_error: bool,
+        },
+        TurnDone,
+    }
+
+    async fn run_collecting(
+        replies: Vec<(u16, String)>,
+        max_turns: u32,
+        approve: impl Fn(&str) -> bool,
+    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+        let (url, seen) = fake_ollama(replies).await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let history = vec![Message::User("task".into())];
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(64);
+
+        let (res, events) =
+            tokio::join!(run(&client, &config, &registry, history, tx), async move {
+                let mut log = Vec::new();
+                while let Some(event) = rx.recv().await {
+                    let recorded = match event {
+                        AgentEvent::TextDelta(s) => RecordedEvent::TextDelta(s),
+                        AgentEvent::ReasoningDelta(s) => RecordedEvent::ReasoningDelta(s),
+                        AgentEvent::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                        } => RecordedEvent::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                        },
+                        AgentEvent::ToolCallStarted {
+                            id,
+                            name,
+                            arguments,
+                        } => RecordedEvent::ToolCallStarted {
+                            id,
+                            name,
+                            arguments,
+                        },
+                        AgentEvent::ApprovalNeeded {
+                            tool,
+                            preview,
+                            respond,
+                        } => {
+                            let _ = respond.send(approve(&preview));
+                            RecordedEvent::ApprovalNeeded { tool, preview }
+                        }
+                        AgentEvent::ToolResult {
+                            id,
+                            name,
+                            content,
+                            is_error,
+                        } => RecordedEvent::ToolResult {
+                            id,
+                            name,
+                            content,
+                            is_error,
+                        },
+                        AgentEvent::TurnDone => RecordedEvent::TurnDone,
+                    };
+                    log.push(recorded);
+                }
+                log
+            });
+        let requests = seen.lock().unwrap().clone();
+        (res, events, requests)
+    }
+
+    #[tokio::test]
+    async fn plain_answer_emits_reasoning_usage_text_then_turn_done() {
+        let reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "hello",
+                    "reasoning": "  let me think  "
+                }
+            }],
+            "usage": { "prompt_tokens": 11, "completion_tokens": 7 }
+        });
+        let (res, events, _) = run_collecting(vec![(200, reply.to_string())], 10, |_| true).await;
+        res.unwrap();
+        assert_eq!(
+            events,
+            vec![
+                RecordedEvent::ReasoningDelta("let me think".into()),
+                RecordedEvent::Usage {
+                    prompt_tokens: 11,
+                    completion_tokens: 7,
+                },
+                RecordedEvent::TextDelta("hello".into()),
+                RecordedEvent::TurnDone,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_turn_emits_started_approval_result_text_and_turn_done() {
+        let args = json!({ "command": "echo hi" });
+        let (res, events, _) = run_collecting(
+            vec![
+                (200, tool_reply(&[("c1", "bash", args.clone())]).to_string()),
+                (200, text_reply("done").to_string()),
+            ],
+            10,
+            |_| true,
+        )
+        .await;
+        res.unwrap();
+        assert_eq!(events.len(), 5, "{events:#?}");
+        assert_eq!(
+            events[0],
+            RecordedEvent::ToolCallStarted {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: args.to_string(),
+            }
+        );
+        assert_eq!(
+            events[1],
+            RecordedEvent::ApprovalNeeded {
+                tool: "bash".into(),
+                preview: "echo hi".into(),
+            }
+        );
+        match &events[2] {
+            RecordedEvent::ToolResult {
+                id,
+                name,
+                content,
+                is_error,
+            } => {
+                assert_eq!(id, "c1");
+                assert_eq!(name, "bash");
+                assert!(!is_error);
+                assert!(content.contains("hi"), "{content}");
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        assert_eq!(events[3], RecordedEvent::TextDelta("done".into()));
+        assert_eq!(events[4], RecordedEvent::TurnDone);
+    }
+
+    #[tokio::test]
+    async fn tool_turn_emits_text_before_tool_call_started() {
+        let reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Checking Cargo.toml...",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": r#"{"path":"Cargo.toml"}"#
+                        }
+                    }]
+                }
+            }]
+        });
+        let (res, events, _) = run_collecting(
+            vec![
+                (200, reply.to_string()),
+                (200, text_reply("done").to_string()),
+            ],
+            10,
+            |_| true,
+        )
+        .await;
+        res.unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                RecordedEvent::TextDelta(pre),
+                RecordedEvent::ToolCallStarted { id, name, .. },
+                RecordedEvent::ToolResult { is_error: false, .. },
+                RecordedEvent::TextDelta(final_text),
+                RecordedEvent::TurnDone,
+            ] if pre == "Checking Cargo.toml..." && id == "c1" && name == "read_file" && final_text == "done"
+        ));
+    }
+
+    #[tokio::test]
+    async fn tool_error_sets_is_error_and_run_still_completes() {
+        let (res, events, _) = run_collecting(
+            vec![
+                (
+                    200,
+                    tool_reply(&[("c1", "read_file", json!({ "path": "missing_file.txt" }))])
+                        .to_string(),
+                ),
+                (200, text_reply("handled").to_string()),
+            ],
+            10,
+            |_| true,
+        )
+        .await;
+        res.unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                RecordedEvent::ToolCallStarted { .. },
+                RecordedEvent::ToolResult {
+                    id,
+                    name,
+                    is_error: true,
+                    ..
+                },
+                RecordedEvent::TextDelta(t),
+                RecordedEvent::TurnDone,
+            ] if id == "c1" && name == "read_file" && t == "handled"
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropped_approval_responder_defaults_to_deny() {
+        let path = format!("target/capy_drop_sender_{}", std::process::id());
+        std::fs::remove_file(&path).ok();
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "bash", json!({ "command": format!("touch {path}") }))])
+                    .to_string(),
+            ),
+            (200, text_reply("ok").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 10,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(64);
+
+        let (res, text) = tokio::join!(
+            run(
+                &client,
+                &config,
+                &registry,
+                vec![Message::User("task".into())],
+                tx
+            ),
+            async move {
+                let mut answer = String::new();
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        AgentEvent::ApprovalNeeded { respond, .. } => {
+                            drop(respond); // never reply -> must default deny
+                        }
+                        AgentEvent::TextDelta(s) => answer.push_str(&s),
+                        _ => {}
+                    }
+                }
+                answer
+            }
+        );
+        res.unwrap();
+        assert_eq!(text, "ok");
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "command ran despite dropped approval sender"
+        );
+        std::fs::remove_file(&path).ok();
+
+        let requests = seen.lock().unwrap().clone();
+        let tool_msg = messages(&requests, 1)[2]["content"].as_str().unwrap();
+        assert!(
+            tool_msg.starts_with("The user declined this bash call:"),
+            "{tool_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_event_receiver_stops_agent_cleanly_without_running_tools() {
+        let path = format!("target/capy_closed_rx_{}", std::process::id());
+        std::fs::remove_file(&path).ok();
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "bash", json!({ "command": format!("touch {path}") }))])
+                    .to_string(),
+            ),
+            (200, text_reply("should not reach").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 10,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(64);
+
+        let (res, ()) = tokio::join!(
+            run(
+                &client,
+                &config,
+                &registry,
+                vec![Message::User("task".into())],
+                tx
+            ),
+            async move {
+                // Close receiver right after the first event (ToolCallStarted), before ApprovalNeeded.
+                let first = rx.recv().await;
+                assert!(matches!(first, Some(AgentEvent::ToolCallStarted { .. })));
+                drop(rx);
+            }
+        );
+        res.unwrap();
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "tool ran after receiver closed"
+        );
+        std::fs::remove_file(&path).ok();
+        assert_eq!(seen.lock().unwrap().len(), 1, "started a second turn");
+    }
+
+    #[tokio::test]
+    async fn fatal_error_drops_sender_so_consumer_never_hangs() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_collecting(vec![(500, r#"{"error":"boom"}"#.into())], 10, |_| true),
+        )
+        .await
+        .expect("timed out waiting for channel to close on 500 error");
+        let msg = format!("{:#}", result.0.unwrap_err());
+        assert!(msg.contains("500"), "{msg}");
+
+        let max_turns_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_collecting(
+                vec![(
+                    200,
+                    tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]).to_string(),
+                )],
+                2,
+                |_| true,
+            ),
+        )
+        .await
+        .expect("timed out waiting for channel to close on max_turns");
+        let msg = format!("{:#}", max_turns_result.0.unwrap_err());
+        assert!(msg.contains("--max-turns"), "{msg}");
+    }
 }
