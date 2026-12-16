@@ -247,7 +247,7 @@ fn edit_file_in(
     Ok(format!(
         "edited {rel} (replaced line{})",
         if plan.start_line == plan.end_line {
-            format!("{}", plan.start_line)
+            format!(" {}", plan.start_line)
         } else {
             format!("s {}-{}", plan.start_line, plan.end_line)
         }
