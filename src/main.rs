@@ -5,7 +5,7 @@ mod ollama;
 mod tools;
 
 use clap::Parser;
-use cli::{DIM, RESET, prompt_approval};
+use cli::{DIM, RESET};
 
 /// capy: a small coding agent that drives a local model
 #[derive(Parser, Debug)]
@@ -65,10 +65,13 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let client = reqwest::Client::new();
-    println!(
-        "{}",
-        agent::run(&client, &config, &registry, messages, prompt_approval).await?
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let (run_res, render_res) = tokio::join!(
+        agent::run(&client, &config, &registry, messages, tx),
+        cli::render_events(rx),
     );
+    run_res?;
+    render_res?;
     Ok(())
 }
 

@@ -9,7 +9,6 @@ const GREEN: &str = "\x1b[32m";
 const CYAN: &str = "\x1b[36m";
 pub const RESET: &str = "\x1b[0m";
 
-#[allow(dead_code)]
 pub async fn render_events(rx: mpsc::Receiver<AgentEvent>) -> io::Result<()> {
     match render_events_to(rx, io::stdout(), io::stderr(), prompt_approval).await {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -184,7 +183,7 @@ fn format_preview(preview: &str) -> String {
 
 // The first few lines of what the model got back, for stderr, so a run shows
 // what the model saw and not only what it asked for.
-pub(crate) fn result_preview(content: &str) -> String {
+fn result_preview(content: &str) -> String {
     const LINES: usize = 3;
     const WIDTH: usize = 120; // one minified line shouldn't fill the terminal
     let lines: Vec<&str> = content.lines().collect();

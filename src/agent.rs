@@ -1,12 +1,9 @@
-use crate::cli::result_preview;
 use crate::message::Message;
 use crate::ollama;
 use crate::tools;
-use crate::{DIM, RESET};
 use anyhow::Context;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub enum AgentEvent {
     TextDelta(String),
@@ -21,14 +18,18 @@ pub enum AgentEvent {
         arguments: String,
     },
     ApprovalNeeded {
+        #[allow(dead_code)]
         tool: String,
         preview: String,
         respond: oneshot::Sender<bool>,
     },
     ToolResult {
+        #[allow(dead_code)]
         id: String,
+        #[allow(dead_code)]
         name: String,
         content: String,
+        #[allow(dead_code)]
         is_error: bool,
     },
     TurnDone,
@@ -46,8 +47,8 @@ pub async fn run(
     config: &Config,
     registry: &tools::Registry,
     mut history: Vec<Message>,
-    approve: impl Fn(&str) -> bool,
-) -> anyhow::Result<String> {
+    events: mpsc::Sender<AgentEvent>,
+) -> anyhow::Result<()> {
     let Config {
         url,
         model,
@@ -67,14 +68,25 @@ pub async fn run(
                 ),
             })?;
         if let Some(reasoning) = reply.reasoning {
-            eprintln!("{DIM}{}{RESET}\n", reasoning.trim());
+            let trimmed = reasoning.trim();
+            if !trimmed.is_empty()
+                && !emit(&events, AgentEvent::ReasoningDelta(trimmed.to_string())).await
+            {
+                return Ok(());
+            }
         }
 
-        if let Some((prompt_tokens, completion_tokens)) = &reply.usage {
-            eprintln!(
-                "{DIM}tokens: {} in, {} out{RESET}",
-                prompt_tokens, completion_tokens
-            );
+        if let Some((prompt_tokens, completion_tokens)) = reply.usage
+            && !emit(
+                &events,
+                AgentEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                },
+            )
+            .await
+        {
+            return Ok(());
         }
 
         // Cloned because the loop below still reads `reply`. Pushing after the
@@ -86,7 +98,12 @@ pub async fn run(
 
         if reply.tool_calls.is_empty() {
             return match reply.text {
-                Some(t) if !t.trim().is_empty() => Ok(t),
+                Some(t) if !t.trim().is_empty() => {
+                    if emit(&events, AgentEvent::TextDelta(t)).await {
+                        let _ = emit(&events, AgentEvent::TurnDone).await;
+                    }
+                    Ok(())
+                }
                 _ => anyhow::bail!(
                     "the model ended without an answer (any reasoning it gave is shown above). \
                      Try rephrasing the task, or another --model."
@@ -94,11 +111,26 @@ pub async fn run(
             };
         }
 
+        if let Some(text) = &reply.text
+            && !text.trim().is_empty()
+            && !emit(&events, AgentEvent::TextDelta(text.clone())).await
+        {
+            return Ok(());
+        }
+
         for tool_call in &reply.tool_calls {
-            eprintln!(
-                "{DIM}→ [{}] {} {}{RESET}",
-                tool_call.id, tool_call.name, tool_call.arguments
-            );
+            if !emit(
+                &events,
+                AgentEvent::ToolCallStarted {
+                    id: tool_call.id.clone(),
+                    name: tool_call.name.clone(),
+                    arguments: tool_call.arguments.clone(),
+                },
+            )
+            .await
+            {
+                return Ok(());
+            }
             // Every failure here is a result the model sees, never an end to the run.
             let result = match registry.get(&tool_call.name) {
                 None => Err(anyhow::anyhow!(
@@ -109,20 +141,42 @@ pub async fn run(
                 Some(tool) => {
                     tools_run += 1;
                     // `?` in here leaves this block, not `run`
-                    async {
+                    let outcome: anyhow::Result<Option<String>> = async {
                         let input = tools::parse_input(tool, &tool_call.arguments)?;
                         match tool.preview(&input)? {
-                            None => tool.run(input).await,
-                            Some(text) if approve(&text) => tool.run(input).await,
-                            Some(text) => Ok(declined(tool.name(), &text)),
+                            None => tool.run(input).await.map(Some),
+                            Some(text) => match request_approval(&events, tool.name(), &text).await
+                            {
+                                None => Ok(None),
+                                Some(true) => tool.run(input).await.map(Some),
+                                Some(false) => Ok(Some(declined(tool.name(), &text))),
+                            },
                         }
                     }
-                    .await
+                    .await;
+                    match outcome {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(output)) => Ok(output),
+                        Err(e) => Err(e),
+                    }
                 }
             };
 
+            let is_error = result.is_err();
             let content = result.unwrap_or_else(|e| format!("error: {e:#}"));
-            eprintln!("{DIM}{}{RESET}", result_preview(&content));
+            if !emit(
+                &events,
+                AgentEvent::ToolResult {
+                    id: tool_call.id.clone(),
+                    name: tool_call.name.clone(),
+                    content: content.clone(),
+                    is_error,
+                },
+            )
+            .await
+            {
+                return Ok(());
+            }
             history.push(Message::ToolResult {
                 call_id: tool_call.id.clone(),
                 content,
@@ -133,6 +187,33 @@ pub async fn run(
         "stopped after {max_turns} turns without a final answer. \
          Rerun with a higher --max-turns, or give capy a smaller task."
     )
+}
+
+async fn emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> bool {
+    tx.send(event).await.is_ok()
+}
+
+// Returns None if the event receiver closed before approval could be asked.
+// A dropped oneshot responder defaults to deny (false).
+async fn request_approval(
+    tx: &mpsc::Sender<AgentEvent>,
+    tool: &str,
+    preview: &str,
+) -> Option<bool> {
+    let (respond, rx) = oneshot::channel();
+    if !emit(
+        tx,
+        AgentEvent::ApprovalNeeded {
+            tool: tool.to_string(),
+            preview: preview.to_string(),
+            respond,
+        },
+    )
+    .await
+    {
+        return None;
+    }
+    Some(rx.await.unwrap_or(false))
 }
 
 fn declined(tool: &str, text: &str) -> String {
@@ -229,7 +310,25 @@ mod tests {
             max_turns,
         };
         let history = vec![Message::User("task".into())];
-        run(&reqwest::Client::new(), &config, registry, history, approve).await
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(64);
+        let (res, answer) =
+            tokio::join!(run(&client, &config, registry, history, tx), async move {
+                let mut text = String::new();
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        AgentEvent::TextDelta(chunk) => text.push_str(&chunk),
+                        AgentEvent::ApprovalNeeded {
+                            preview, respond, ..
+                        } => {
+                            let _ = respond.send(approve(&preview));
+                        }
+                        _ => {}
+                    }
+                }
+                text
+            });
+        res.map(|()| answer)
     }
 
     // The full error chain, as main would print it.
