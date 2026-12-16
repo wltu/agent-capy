@@ -213,17 +213,17 @@ mod tests {
     #[tokio::test]
     async fn finds_matches_with_one_based_line_numbers_matching_read_file() {
         let out = grep()
-            .run(json!({ "pattern": r"fn\s+prompt_approval\b", "path": "src/main.rs" }))
+            .run(json!({ "pattern": r"fn\s+prompt_approval\b", "path": "src/cli.rs" }))
             .await
             .unwrap();
-        let line = out.lines().next().expect("expected match in src/main.rs");
+        let line = out.lines().next().expect("expected match in src/cli.rs");
         let (path, rest) = line.split_once(':').unwrap();
         let (num, text) = rest.split_once(':').unwrap();
-        assert_eq!(path, "src/main.rs");
+        assert_eq!(path, "src/cli.rs");
         let line_num: u64 = num.parse().unwrap();
 
         let from_read = read()
-            .run(json!({ "path": "src/main.rs", "offset": line_num, "limit": 1 }))
+            .run(json!({ "path": "src/cli.rs", "offset": line_num, "limit": 1 }))
             .await
             .unwrap();
         assert_eq!(
@@ -235,7 +235,7 @@ mod tests {
     #[tokio::test]
     async fn regex_features_work_and_invalid_or_blank_pattern_is_err() {
         let out = grep()
-            .run(json!({ "pattern": r"(?i)PROMPT_APPROVAL", "path": "src/main.rs" }))
+            .run(json!({ "pattern": r"(?i)PROMPT_APPROVAL", "path": "src/cli.rs" }))
             .await
             .unwrap();
         assert!(out.contains("fn prompt_approval"), "{out}");
