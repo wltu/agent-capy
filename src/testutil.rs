@@ -8,22 +8,43 @@ pub(crate) type Seen = Arc<Mutex<Vec<Value>>>;
 // A fake Ollama: answers each request with the next canned (status, body)
 // (the last one repeats forever) and records every request body it received.
 pub(crate) async fn fake_ollama(replies: Vec<(u16, String)>) -> (String, Seen) {
+    let stream_replies = replies
+        .into_iter()
+        .map(|(status, body)| (status, "application/json", vec![body.into_bytes()]))
+        .collect();
+    fake_ollama_stream(stream_replies).await
+}
+
+// A streaming fake Ollama: answers each request with `(status, content_type, chunks)`,
+// writing and flushing each chunk separately so tests can split lines/UTF-8 across
+// TCP writes or close the socket early to simulate a dropped connection.
+pub(crate) async fn fake_ollama_stream(
+    replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
+) -> (String, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
     let seen: Seen = Arc::default();
     let log = seen.clone();
     tokio::spawn(async move {
         for i in 0..usize::MAX {
-            let (mut sock, _) = listener.accept().await.unwrap();
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
             let request = read_json(&mut sock).await; // lock after the await, not across it
             log.lock().unwrap().push(request);
-            let (status, body) = &replies[i.min(replies.len() - 1)];
-            let resp = format!(
-                "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+            let (status, content_type, chunks) = &replies[i.min(replies.len() - 1)];
+            let head = format!(
+                "HTTP/1.1 {status} Fake\r\nContent-Type: {content_type}\r\n\
+                 Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
             );
-            sock.write_all(resp.as_bytes()).await.unwrap();
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                continue;
+            }
+            for chunk in chunks {
+                if sock.write_all(chunk).await.is_err() || sock.flush().await.is_err() {
+                    break;
+                }
+            }
         }
     });
     (url, seen)

@@ -1,6 +1,7 @@
 use crate::message::{Message, ToolCall};
 use crate::tools::ToolSpec;
 use anyhow::Context;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 pub struct Reply {
@@ -10,26 +11,39 @@ pub struct Reply {
     pub usage: Option<(u32, u32)>, // (prompt, completion); a small struct is nicer later
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    Text(String),
+    Reasoning(String),
+}
+
 pub fn build_request(model: &str, messages: &[Message], tools: &[ToolSpec]) -> PostData {
     PostData {
         model: model.into(),
         messages: messages.iter().map(to_wire).collect(),
         tools: tools.iter().map(WireTool::from).collect(),
+        stream: None,
+        stream_options: None,
     }
 }
 
-pub async fn chat(
+pub fn build_stream_request(model: &str, messages: &[Message], tools: &[ToolSpec]) -> PostData {
+    let mut req = build_request(model, messages, tools);
+    req.stream = Some(true);
+    req.stream_options = Some(StreamOptions {
+        include_usage: true,
+    });
+    req
+}
+
+async fn send_request(
     client: &reqwest::Client,
     url: &str,
-    model: &str,
-    messages: &[Message],
-    tools: &[ToolSpec],
-) -> anyhow::Result<Reply> {
-    let payload = build_request(model, messages, tools);
-
+    payload: &PostData,
+) -> anyhow::Result<reqwest::Response> {
     let response = client
         .post(url)
-        .json(&payload)
+        .json(payload)
         .send()
         .await
         .with_context(|| format!("couldn't reach Ollama at {url}. Is `ollama serve` running?"))?;
@@ -42,6 +56,18 @@ pub async fn chat(
             status_hint(status)
         );
     }
+    Ok(response)
+}
+
+pub async fn chat(
+    client: &reqwest::Client,
+    url: &str,
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+) -> anyhow::Result<Reply> {
+    let payload = build_request(model, messages, tools);
+    let response = send_request(client, url, &payload).await?;
 
     // text first, then parse: `.json()` would consume the body, leaving
     // nothing to show when parsing fails
@@ -78,6 +104,143 @@ pub async fn chat(
             })
             .collect(),
         reasoning,
+        usage: usage.map(|u| (u.prompt_tokens, u.completion_tokens)),
+    })
+}
+
+// Buffers raw bytes until `\n` so TCP splits mid-line or mid-UTF-8 char never corrupt decoding.
+fn next_sse_event(
+    buf: &mut Vec<u8>,
+    event_data: &mut String,
+    received: (usize, usize),
+) -> anyhow::Result<Option<String>> {
+    while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+        let mut raw: Vec<u8> = buf.drain(..=nl).collect();
+        while raw.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+            raw.pop();
+        }
+        let line = std::str::from_utf8(&raw).with_context(|| {
+            format!(
+                "invalid UTF-8 in SSE stream after {} text bytes, {} reasoning bytes",
+                received.0, received.1
+            )
+        })?;
+        if line.is_empty() {
+            if !event_data.is_empty() {
+                return Ok(Some(std::mem::take(event_data)));
+            }
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            if !event_data.is_empty() {
+                event_data.push('\n');
+            }
+            event_data.push_str(payload);
+        }
+    }
+    Ok(None)
+}
+
+pub async fn chat_stream(
+    client: &reqwest::Client,
+    url: &str,
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    mut on_event: impl AsyncFnMut(StreamEvent) -> bool,
+) -> anyhow::Result<Reply> {
+    let payload = build_stream_request(model, messages, tools);
+    let response = send_request(client, url, &payload).await?;
+
+    let mut stream = std::pin::pin!(response.bytes_stream());
+    let mut buf = Vec::new();
+    let mut event_data = String::new();
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut usage = None;
+    let mut saw_done = false;
+    let mut saw_finish_reason = false;
+    let mut stopped_early = false;
+
+    'outer: while let Some(chunk) = stream.next().await {
+        let bytes = chunk.with_context(|| {
+            format!(
+                "stream error reading Ollama's response after {} bytes of text, {} bytes of reasoning",
+                text.len(),
+                reasoning.len()
+            )
+        })?;
+        buf.extend_from_slice(&bytes);
+
+        while let Some(data) =
+            next_sse_event(&mut buf, &mut event_data, (text.len(), reasoning.len()))?
+        {
+            if data.trim() == "[DONE]" {
+                saw_done = true;
+                break 'outer;
+            }
+            let parsed: StreamChunk = serde_json::from_str(&data).with_context(|| {
+                format!(
+                    "Ollama sent an SSE chunk capy can't parse (after {} bytes of text, {} bytes of reasoning): {}",
+                    text.len(),
+                    reasoning.len(),
+                    snippet(&data)
+                )
+            })?;
+            if let Some(u) = parsed.usage {
+                usage = Some(u);
+            }
+            if let Some(choice) = parsed.choices.into_iter().next() {
+                if let Some(reason) = choice.finish_reason {
+                    if reason == "tool_calls" {
+                        anyhow::bail!(
+                            "streamed tool calls are not supported yet (model returned finish_reason=\"tool_calls\")"
+                        );
+                    }
+                    saw_finish_reason = true;
+                }
+                if let Some(reason) = choice.delta.reasoning
+                    && !reason.is_empty()
+                {
+                    reasoning.push_str(&reason);
+                    if !on_event(StreamEvent::Reasoning(reason)).await {
+                        stopped_early = true;
+                        break 'outer;
+                    }
+                }
+                if let Some(content) = choice.delta.content
+                    && !content.is_empty()
+                {
+                    text.push_str(&content);
+                    if !on_event(StreamEvent::Text(content)).await {
+                        stopped_early = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+
+    // Ollama terminates `data: [DONE]` with a single newline and no blank line after it.
+    if !saw_done
+        && !stopped_early
+        && ((buf.is_empty() && event_data.trim() == "[DONE]")
+            || std::str::from_utf8(&buf).ok().map(str::trim) == Some("data: [DONE]"))
+    {
+        saw_done = true;
+    }
+
+    if !stopped_early && !(saw_done || saw_finish_reason) {
+        anyhow::bail!(
+            "stream ended unexpectedly before completion (received {} bytes of text, {} bytes of reasoning)",
+            text.len(),
+            reasoning.len()
+        );
+    }
+
+    Ok(Reply {
+        text: (!text.is_empty()).then_some(text),
+        tool_calls: vec![],
+        reasoning: (!reasoning.is_empty()).then_some(reasoning),
         usage: usage.map(|u| (u.prompt_tokens, u.completion_tokens)),
     })
 }
@@ -128,11 +291,40 @@ pub struct WireRequestMessage {
 }
 
 #[derive(Debug, Serialize)]
+pub struct StreamOptions {
+    pub include_usage: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct PostData {
     pub model: String,
     pub messages: Vec<WireRequestMessage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<WireTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+    usage: Option<Usage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: StreamDelta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StreamDelta {
+    content: Option<String>,
+    reasoning: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -401,5 +593,281 @@ mod tests {
     fn empty_tools_are_omitted() {
         let v = serde_json::to_value(build_request("test", &[], &[])).unwrap();
         assert!(v.get("tools").is_none());
+        assert!(v.get("stream").is_none());
+        assert!(v.get("stream_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_stream_replays_plain_fixture() {
+        let raw = include_str!("../fixtures/stream_plain.txt");
+        let (url, seen) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![raw.as_bytes().to_vec()],
+        )])
+        .await;
+
+        let mut events = Vec::new();
+        let reply = chat_stream(
+            &reqwest::Client::new(),
+            &url,
+            "qwen3.8-27b",
+            &[Message::User("say hi in three words".into())],
+            &[],
+            async |ev| {
+                events.push(ev);
+                true
+            },
+        )
+        .await
+        .unwrap();
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(requests[0]["stream_options"]["include_usage"], true);
+
+        assert_eq!(reply.text.as_deref(), Some("Hi my friend"));
+        let reasoning = reply.reasoning.as_deref().unwrap();
+        assert!(reasoning.starts_with("We need to respond"), "{reasoning}");
+        assert!(reasoning.ends_with("three words."), "{reasoning}");
+        assert_eq!(reply.usage, Some((57, 170)));
+        assert!(reply.tool_calls.is_empty());
+
+        let text_deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_deltas, vec!["Hi", " my", " friend"]);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Reasoning(_)))
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_handles_arbitrary_chunks_and_multibyte_utf8() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"Café 🤔\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Héllo \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"🌍!\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+        // 5-byte chunks intentionally split across lines and multi-byte UTF-8 sequences.
+        let chunks: Vec<Vec<u8>> = sse.as_bytes().chunks(5).map(|c| c.to_vec()).collect();
+        let (url, _) =
+            crate::testutil::fake_ollama_stream(vec![(200, "text/event-stream", chunks)]).await;
+
+        let mut events = Vec::new();
+        let reply = chat_stream(
+            &reqwest::Client::new(),
+            &url,
+            "fake",
+            &[Message::User("hi".into())],
+            &[],
+            async |ev| {
+                events.push(ev);
+                true
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply.text.as_deref(), Some("Héllo 🌍!"));
+        assert_eq!(reply.reasoning.as_deref(), Some("Café 🤔"));
+        assert_eq!(reply.usage, None);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Reasoning("Café 🤔".into()),
+                StreamEvent::Text("Héllo ".into()),
+                StreamEvent::Text("🌍!".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_handles_no_usage_and_both_done_endings() {
+        for done in ["data: [DONE]\n\n", "data: [DONE]\n", "data: [DONE]"] {
+            let sse = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                 {done}"
+            );
+            let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+                200,
+                "text/event-stream",
+                vec![sse.into_bytes()],
+            )])
+            .await;
+
+            let reply = chat_stream(
+                &reqwest::Client::new(),
+                &url,
+                "fake",
+                &[Message::User("hi".into())],
+                &[],
+                async |_| true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.text.as_deref(), Some("ok"));
+            assert_eq!(reply.usage, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_stream_http_errors_match_chat() {
+        for (status, body, hint) in [
+            (
+                404,
+                r#"{"error":"model \"fake\" not found"}"#,
+                "ollama list",
+            ),
+            (500, r#"{"error":"out of memory"}"#, "server log"),
+        ] {
+            let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+                status,
+                "application/json",
+                vec![body.as_bytes().to_vec()],
+            )])
+            .await;
+
+            let err = chat_stream(
+                &reqwest::Client::new(),
+                &url,
+                "fake",
+                &[Message::User("hi".into())],
+                &[],
+                async |_| true,
+            )
+            .await
+            .err()
+            .unwrap();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(&status.to_string()), "{msg}");
+            assert!(msg.contains("error"), "{msg}");
+            assert!(msg.contains(hint), "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_stream_errors_on_malformed_json_with_snippet() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+                   data: {not-valid-json\n\n";
+        let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![sse.as_bytes().to_vec()],
+        )])
+        .await;
+
+        let err = chat_stream(
+            &reqwest::Client::new(),
+            &url,
+            "fake",
+            &[Message::User("hi".into())],
+            &[],
+            async |_| true,
+        )
+        .await
+        .err()
+        .unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("not-valid-json"), "{msg}");
+        assert!(msg.contains("2 bytes of text"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_errors_on_mid_stream_drop_naming_received_bytes() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"hmm\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+        );
+        let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![sse.as_bytes().to_vec()],
+        )])
+        .await;
+
+        let err = chat_stream(
+            &reqwest::Client::new(),
+            &url,
+            "fake",
+            &[Message::User("hi".into())],
+            &[],
+            async |_| true,
+        )
+        .await
+        .err()
+        .unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ended unexpectedly"), "{msg}");
+        assert!(msg.contains("5 bytes of text"), "{msg}");
+        assert!(msg.contains("3 bytes of reasoning"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_stops_cleanly_when_sink_returns_false() {
+        let raw = include_str!("../fixtures/stream_plain.txt");
+        let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![raw.as_bytes().to_vec()],
+        )])
+        .await;
+
+        let mut seen = Vec::new();
+        let reply = chat_stream(
+            &reqwest::Client::new(),
+            &url,
+            "fake",
+            &[Message::User("hi".into())],
+            &[],
+            async |ev| {
+                seen.push(ev);
+                false
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(seen.len(), 1);
+        assert_eq!(reply.reasoning.as_deref(), Some("We"));
+        assert_eq!(reply.text, None);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_bails_on_tool_calls_finish_reason() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+        let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![sse.as_bytes().to_vec()],
+        )])
+        .await;
+
+        let err = chat_stream(
+            &reqwest::Client::new(),
+            &url,
+            "fake",
+            &[Message::User("hi".into())],
+            &[],
+            async |_| true,
+        )
+        .await
+        .err()
+        .unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("not supported yet"), "{msg}");
     }
 }
