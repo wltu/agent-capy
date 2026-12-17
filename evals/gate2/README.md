@@ -105,6 +105,18 @@ Model `qwen3.8-27b`, capy at `181d4d0` (event-driven `agent::run` + `src/cli.rs`
 
 Also checked on `181d4d0`: `capy "what does this repo do?"` in `agent-capy` (4 turns, 1 `glob` + 5 `read_file`, 19338 / 928 tokens, 2m39s) kept stdout strictly to the answer ending in a single newline while routing reasoning, tool calls, and token counts to stderr; and `capy "run cargo test" < /dev/null` on `tally` (2 turns, 1 `bash` declined at EOF, 3557 / 130 tokens, 1m51s) defaulted to deny without executing `cargo test`.
 
+### Round 4: 2.5d live checks (2026-12-16)
+
+Model `qwen3.8-27b`, capy at `a29af37` (streaming text and reasoning over SSE; tool-calling prompts skipped until streamed tool calls land).
+
+| Run | Prompt | Turns | Tool calls | Tokens in / out | Wall time | Result | `edit_file` refusals | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `say hi in three words` | 1 | 0 | 1711 / 141 | 24s | pass | n/a | Streamed reasoning on stderr followed by a blank line, `hi, hello there` on stdout, and `tokens: 1711 in, 141 out` on stderr |
+| 2 | `say hi in three words` (`--show-reasoning=false`) | 1 | 0 | 1711 / 32 | n/a | pass | n/a | Suppressed reasoning on stderr; streamed `Hi there friend` on stdout and `tokens: 1711 in, 32 out` on stderr |
+| 3 | `say hi in three words` (`> /tmp/capy_stream.txt`) | 1 | 0 | 1711 / 47 | n/a | pass | n/a | Captured file held only `Hi there, buddy.` with a single trailing newline (`1` line); reasoning and `tokens: 1711 in, 47 out` stayed on stderr |
+
+Also checked on `a29af37`: `capy --dry-run "say hi"` emitted `"stream": true` and `"stream_options": {"include_usage": true}` in the request JSON.
+
 ## Between rounds
 
 A model that has seen this repo before isn't a fair test. After several runs, change the details (the test's numbers, the function names, which unit is first) and update this README to match.
