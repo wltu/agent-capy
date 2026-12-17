@@ -93,6 +93,18 @@ Model `qwen3.8-27b`, capy at `1f527aa` (all 6 v1 tools registered).
 | 2 | `Fix the assignment bug on line 25 of src/parse.rs.` (answered `n`) | 4 | 3 (1 read, 1 edit declined, 1 glob) | 9516 / 1148 | 1m49s | pass | 0 | `git status` stayed completely clean; acknowledged the decline without retrying `edit_file` and asked how to proceed |
 | 3 | `Add a test for parsing "2h" and make sure the whole suite passes.` (on fixed copy) | 7 | 9 (2 bash, 1 glob, 5 read, 1 edit) | 36517 / 842 | 1m36s | pass | 0 | Added `parses_two_hours` via `edit_file` after `parses_hours` and verified all 10 tests pass |
 
+### Round 3: 2.4e live checks (2026-12-16)
+
+Model `qwen3.8-27b`, capy at `181d4d0` (event-driven `agent::run` + `src/cli.rs` renderer, all 6 v1 tools registered).
+
+| Run | Prompt | Turns | Tool calls | Tokens in / out | Wall time | Result | `edit_file` refusals | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `The tests are failing. Find the bug, fix it, and run the tests to confirm.` (piped `y`) | 6 | 10 (3 bash, 1 glob, 5 read, 1 edit) | 20975 / 2809 | 4m28s | pass | 0 | `git diff` was the exact one-line fix (`total += n * seconds_per(unit)?;`) and all 9 tests passed; `TextDelta` preamble on the tool turn rendered on stdout cleanly before stderr tool output |
+| 2 | `Fix the assignment bug on line 25 of src/parse.rs.` (piped `n`) | 3 | 2 (1 read, 1 edit declined) | 6795 / 323 | 2m25s | pass | 0 | Colored diff preview rendered on stderr (`no (stdin is not a terminal)`), `git status` stayed clean, and model acknowledged the decline without retrying `edit_file` (wall time overlaps concurrent checks) |
+| 3 | `Add a test for parsing "2h" and make sure the whole suite passes.` (on fixed copy, piped `y`) | 6 | 8 (2 bash, 1 glob, 4 read, 1 edit) | 17806 / 693 | 1m10s | pass | 0 | Added `parses_two_hours` via `edit_file` after `parses_hours` and verified all 10 tests pass |
+
+Also checked on `181d4d0`: `capy "what does this repo do?"` in `agent-capy` (4 turns, 1 `glob` + 5 `read_file`, 19338 / 928 tokens, 2m39s) kept stdout strictly to the answer ending in a single newline while routing reasoning, tool calls, and token counts to stderr; and `capy "run cargo test" < /dev/null` on `tally` (2 turns, 1 `bash` declined at EOF, 3557 / 130 tokens, 1m51s) defaulted to deny without executing `cargo test`.
+
 ## Between rounds
 
 A model that has seen this repo before isn't a fair test. After several runs, change the details (the test's numbers, the function names, which unit is first) and update this README to match.
