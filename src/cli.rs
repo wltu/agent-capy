@@ -9,8 +9,16 @@ const GREEN: &str = "\x1b[32m";
 const CYAN: &str = "\x1b[36m";
 pub const RESET: &str = "\x1b[0m";
 
-pub async fn render_events(rx: mpsc::Receiver<AgentEvent>) -> io::Result<()> {
-    match render_events_to(rx, io::stdout(), io::stderr(), prompt_approval).await {
+pub async fn render_events(rx: mpsc::Receiver<AgentEvent>, show_reasoning: bool) -> io::Result<()> {
+    match render_events_to(
+        rx,
+        io::stdout(),
+        io::stderr(),
+        show_reasoning,
+        prompt_approval,
+    )
+    .await
+    {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         res => res,
     }
@@ -20,6 +28,7 @@ pub async fn render_events_to(
     mut rx: mpsc::Receiver<AgentEvent>,
     mut out: impl Write,
     mut err: impl Write,
+    show_reasoning: bool,
     mut approve: impl FnMut(&str) -> bool,
 ) -> io::Result<()> {
     let mut text_needs_nl = false;
@@ -46,7 +55,7 @@ pub async fn render_events_to(
     while let Some(event) = rx.recv().await {
         match event {
             AgentEvent::ReasoningDelta(chunk) => {
-                if chunk.is_empty() {
+                if !show_reasoning || chunk.is_empty() {
                     continue;
                 }
                 close_text(&mut out, &mut text_needs_nl)?;
@@ -66,12 +75,13 @@ pub async fn render_events_to(
                 )?;
             }
             AgentEvent::TextDelta(chunk) => {
-                close_reasoning(&mut err, &mut reasoning_open)?;
-                if !chunk.is_empty() {
-                    write!(out, "{chunk}")?;
-                    out.flush()?;
-                    text_needs_nl = !chunk.ends_with('\n');
+                if chunk.is_empty() {
+                    continue;
                 }
+                close_reasoning(&mut err, &mut reasoning_open)?;
+                write!(out, "{chunk}")?;
+                out.flush()?;
+                text_needs_nl = !chunk.ends_with('\n');
             }
             AgentEvent::ToolCallStarted {
                 id,
@@ -294,7 +304,9 @@ mod tests {
                     .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, |_| panic!("unexpected approval"))
+            render_events_to(rx, &mut out, &mut err, true, |_| {
+                panic!("unexpected approval")
+            })
         );
         res.unwrap();
 
@@ -319,7 +331,7 @@ mod tests {
                 }
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, |_| true)
+            render_events_to(rx, &mut out, &mut err, true, |_| true)
         );
         res.unwrap();
 
@@ -358,7 +370,7 @@ mod tests {
                     .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, |_| true)
+            render_events_to(rx, &mut out, &mut err, true, |_| true)
         );
         res.unwrap();
 
@@ -403,7 +415,7 @@ mod tests {
                 let second = resp_rx2.await.unwrap();
                 (first, second)
             },
-            render_events_to(rx, &mut out, &mut err, |preview| {
+            render_events_to(rx, &mut out, &mut err, true, |preview| {
                 seen_previews.push(preview.to_string());
                 preview == "ls -la"
             })
@@ -434,8 +446,76 @@ mod tests {
             async move {
                 let _ = tx.send(AgentEvent::TextDelta("answer".into())).await;
             },
-            render_events_to(rx, FailWriter, &mut err, |_| true)
+            render_events_to(rx, FailWriter, &mut err, true, |_| true)
         );
         assert_eq!(res.unwrap_err().kind(), io::ErrorKind::StorageFull);
+    }
+
+    #[tokio::test]
+    async fn hide_reasoning_suppresses_reasoning_deltas_only() {
+        let (tx, rx) = mpsc::channel(16);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let ((), res) = tokio::join!(
+            async move {
+                tx.send(AgentEvent::ReasoningDelta("secret thought".into()))
+                    .await
+                    .unwrap();
+                tx.send(AgentEvent::TextDelta("Hi".into())).await.unwrap();
+                tx.send(AgentEvent::Usage {
+                    prompt_tokens: 5,
+                    completion_tokens: 2,
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::TurnDone).await.unwrap();
+            },
+            render_events_to(rx, &mut out, &mut err, false, |_| true)
+        );
+        res.unwrap();
+
+        assert_eq!(String::from_utf8(out).unwrap(), "Hi\n");
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(!stderr.contains("secret thought"), "{stderr}");
+        assert!(stderr.contains("tokens: 5 in, 2 out"), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn streaming_event_order_renders_clean_newlines() {
+        let (tx, rx) = mpsc::channel(16);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let ((), res) = tokio::join!(
+            async move {
+                tx.send(AgentEvent::ReasoningDelta("We ".into()))
+                    .await
+                    .unwrap();
+                tx.send(AgentEvent::TextDelta("".into())).await.unwrap();
+                tx.send(AgentEvent::ReasoningDelta("think.".into()))
+                    .await
+                    .unwrap();
+                tx.send(AgentEvent::TextDelta("Hi".into())).await.unwrap();
+                tx.send(AgentEvent::TextDelta(" my friend".into()))
+                    .await
+                    .unwrap();
+                tx.send(AgentEvent::Usage {
+                    prompt_tokens: 57,
+                    completion_tokens: 170,
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::TurnDone).await.unwrap();
+            },
+            render_events_to(rx, &mut out, &mut err, true, |_| true)
+        );
+        res.unwrap();
+
+        assert_eq!(String::from_utf8(out).unwrap(), "Hi my friend\n");
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            format!("{DIM}We {RESET}{DIM}think.{RESET}\n\n{DIM}tokens: 57 in, 170 out{RESET}\n")
+        );
     }
 }

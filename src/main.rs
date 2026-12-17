@@ -21,6 +21,10 @@ struct Args {
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
     max_turns: u32,
 
+    /// Show dimmed model reasoning on stderr (pass --show-reasoning=false to hide)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    show_reasoning: bool,
+
     #[arg(long)]
     dry_run: bool,
 
@@ -47,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
         url: format!("{}/chat/completions", args.endpoint.trim_end_matches('/')),
         model: args.model,
         max_turns: args.max_turns,
+        stream: true,
     };
 
     // Diagnostics go to stderr, so stdout holds only the answer.
@@ -59,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
         message::Message::User(args.task),
     ];
     if args.dry_run {
-        let payload = ollama::build_request(&config.model, &messages, &registry.specs());
+        let payload = ollama::build_stream_request(&config.model, &messages, &registry.specs());
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
@@ -68,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let (run_res, render_res) = tokio::join!(
         agent::run(&client, &config, &registry, messages, tx),
-        cli::render_events(rx),
+        cli::render_events(rx, args.show_reasoning),
     );
     run_res?;
     render_res?;
@@ -77,3 +82,17 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod testutil;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_reasoning_flag_defaults_true_and_accepts_false() {
+        let default_args = Args::try_parse_from(["capy", "say hi"]).unwrap();
+        assert!(default_args.show_reasoning);
+
+        let hidden = Args::try_parse_from(["capy", "--show-reasoning=false", "say hi"]).unwrap();
+        assert!(!hidden.show_reasoning);
+    }
+}

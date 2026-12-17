@@ -40,6 +40,7 @@ pub struct Config {
     pub url: String, // full chat completions URL
     pub model: String,
     pub max_turns: u32,
+    pub stream: bool,
 }
 
 pub async fn run(
@@ -53,21 +54,41 @@ pub async fn run(
         url,
         model,
         max_turns,
+        stream,
     } = config;
     let specs = registry.specs();
     let mut tools_run = 0;
     for turn in 1..=*max_turns {
+        let mut receiver_closed = false;
         // say what already happened: earlier commands' effects remain
-        let reply = ollama::chat(client, url, model, &history, &specs)
+        let reply = if *stream {
+            ollama::chat_stream(client, url, model, &history, &specs, async |event| {
+                let agent_event = match event {
+                    ollama::StreamEvent::Text(s) => AgentEvent::TextDelta(s),
+                    ollama::StreamEvent::Reasoning(s) => AgentEvent::ReasoningDelta(s),
+                };
+                let ok = emit(&events, agent_event).await;
+                if !ok {
+                    receiver_closed = true;
+                }
+                ok
+            })
             .await
-            .with_context(|| match tools_run {
-                0 => format!("model call failed on turn {turn}"),
-                n => format!(
-                    "model call failed on turn {turn}; {n} tool call(s) already ran \
-                     and their effects remain"
-                ),
-            })?;
-        if let Some(reasoning) = reply.reasoning {
+        } else {
+            ollama::chat(client, url, model, &history, &specs).await
+        }
+        .with_context(|| match tools_run {
+            0 => format!("model call failed on turn {turn}"),
+            n => format!(
+                "model call failed on turn {turn}; {n} tool call(s) already ran \
+                 and their effects remain"
+            ),
+        })?;
+        if receiver_closed {
+            return Ok(());
+        }
+
+        if !*stream && let Some(reasoning) = reply.reasoning {
             let trimmed = reasoning.trim();
             if !trimmed.is_empty()
                 && !emit(&events, AgentEvent::ReasoningDelta(trimmed.to_string())).await
@@ -99,7 +120,7 @@ pub async fn run(
         if reply.tool_calls.is_empty() {
             return match reply.text {
                 Some(t) if !t.trim().is_empty() => {
-                    if emit(&events, AgentEvent::TextDelta(t)).await {
+                    if *stream || emit(&events, AgentEvent::TextDelta(t)).await {
                         let _ = emit(&events, AgentEvent::TurnDone).await;
                     }
                     Ok(())
@@ -111,7 +132,8 @@ pub async fn run(
             };
         }
 
-        if let Some(text) = &reply.text
+        if !*stream
+            && let Some(text) = &reply.text
             && !text.trim().is_empty()
             && !emit(&events, AgentEvent::TextDelta(text.clone())).await
         {
@@ -308,6 +330,7 @@ mod tests {
             url: url.into(),
             model: "fake".into(),
             max_turns,
+            stream: false,
         };
         let history = vec![Message::User("task".into())];
         let client = reqwest::Client::new();
@@ -746,6 +769,7 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns,
+            stream: false,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let history = vec![Message::User("task".into())];
@@ -968,6 +992,7 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 10,
+            stream: false,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -1028,6 +1053,7 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 10,
+            stream: false,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -1083,5 +1109,140 @@ mod tests {
         .expect("timed out waiting for channel to close on max_turns");
         let msg = format!("{:#}", max_turns_result.0.unwrap_err());
         assert!(msg.contains("--max-turns"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn streaming_plain_fixture_emits_deltas_usage_and_turn_done() {
+        let raw = include_str!("../fixtures/stream_plain.txt");
+        let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![raw.as_bytes().to_vec()],
+        )])
+        .await;
+        let config = Config {
+            url,
+            model: "qwen3.8-27b".into(),
+            max_turns: 5,
+            stream: true,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(256);
+
+        let (res, events) = tokio::join!(
+            run(
+                &client,
+                &config,
+                &registry,
+                vec![Message::User("say hi in three words".into())],
+                tx
+            ),
+            async move {
+                let mut log = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    log.push(ev);
+                }
+                log
+            }
+        );
+        res.unwrap();
+
+        let reasoning_count = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ReasoningDelta(_)))
+            .count();
+        assert!(
+            reasoning_count > 10,
+            "expected many reasoning deltas, got {reasoning_count}"
+        );
+
+        let text_deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_deltas, vec!["Hi", " my", " friend"]);
+
+        assert!(matches!(
+            events.get(events.len() - 2),
+            Some(AgentEvent::Usage {
+                prompt_tokens: 57,
+                completion_tokens: 170
+            })
+        ));
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));
+    }
+
+    #[tokio::test]
+    async fn streaming_receiver_drop_stops_cleanly() {
+        let raw = include_str!("../fixtures/stream_plain.txt");
+        let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![raw.as_bytes().to_vec()],
+        )])
+        .await;
+        let config = Config {
+            url,
+            model: "qwen3.8-27b".into(),
+            max_turns: 5,
+            stream: true,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let (res, ()) = tokio::join!(
+            run(
+                &client,
+                &config,
+                &registry,
+                vec![Message::User("say hi".into())],
+                tx
+            ),
+            async move {
+                let first = rx.recv().await;
+                assert!(matches!(first, Some(AgentEvent::ReasoningDelta(_))));
+                drop(rx);
+            }
+        );
+        res.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_mid_stream_drop_reports_turn_and_partial_progress() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n";
+        let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![sse.as_bytes().to_vec()],
+        )])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+            stream: true,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let (res, ()) = tokio::join!(
+            run(
+                &client,
+                &config,
+                &registry,
+                vec![Message::User("say hi".into())],
+                tx
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(msg.contains("turn 1"), "{msg}");
+        assert!(msg.contains("2 bytes of text"), "{msg}");
     }
 }
