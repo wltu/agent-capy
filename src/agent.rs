@@ -66,6 +66,7 @@ pub async fn run(
                 let agent_event = match event {
                     ollama::StreamEvent::Text(s) => AgentEvent::TextDelta(s),
                     ollama::StreamEvent::Reasoning(s) => AgentEvent::ReasoningDelta(s),
+                    ollama::StreamEvent::ToolCallStarted { .. } => return true,
                 };
                 let ok = emit(&events, agent_event).await;
                 if !ok {
