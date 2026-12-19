@@ -33,21 +33,31 @@ pub(crate) async fn fake_ollama_stream(
             let request = read_json(&mut sock).await; // lock after the await, not across it
             log.lock().unwrap().push(request);
             let (status, content_type, chunks) = &replies[i.min(replies.len() - 1)];
-            let head = format!(
-                "HTTP/1.1 {status} Fake\r\nContent-Type: {content_type}\r\n\
-                 Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
-            );
-            if sock.write_all(head.as_bytes()).await.is_err() {
-                continue;
-            }
-            for chunk in chunks {
-                if sock.write_all(chunk).await.is_err() || sock.flush().await.is_err() {
-                    break;
-                }
-            }
+            let _ = write_response(&mut sock, *status, content_type, chunks).await;
         }
     });
     (url, seen)
+}
+
+async fn write_response(
+    sock: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    chunks: &[Vec<u8>],
+) -> bool {
+    let head = format!(
+        "HTTP/1.1 {status} Fake\r\nContent-Type: {content_type}\r\n\
+         Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    );
+    if sock.write_all(head.as_bytes()).await.is_err() {
+        return false;
+    }
+    for chunk in chunks {
+        if sock.write_all(chunk).await.is_err() || sock.flush().await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 // Reads one HTTP request and returns its JSON body.
@@ -71,6 +81,38 @@ async fn read_json(sock: &mut TcpStream) -> Value {
             return serde_json::from_slice(&buf[body..body + len]).unwrap();
         }
     }
+}
+
+// A streaming fake Ollama that sends the first reply's chunks, holds the socket open
+// until the client disconnects (or `hold` elapses), and serves subsequent replies normally.
+pub(crate) async fn fake_ollama_stream_hold(
+    first_chunks: Vec<Vec<u8>>,
+    hold: std::time::Duration,
+    follow_up: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
+) -> (String, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let seen: Seen = Arc::default();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        for i in 0..usize::MAX {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_json(&mut sock).await;
+            log.lock().unwrap().push(request);
+            if i == 0 {
+                if write_response(&mut sock, 200, "text/event-stream", &first_chunks).await {
+                    let mut sink = [0u8; 1];
+                    let _ = tokio::time::timeout(hold, sock.read(&mut sink)).await;
+                }
+            } else {
+                let (status, content_type, chunks) = &follow_up[(i - 1).min(follow_up.len() - 1)];
+                let _ = write_response(&mut sock, *status, content_type, chunks).await;
+            }
+        }
+    });
+    (url, seen)
 }
 
 pub(crate) fn text_reply(text: &str) -> Value {

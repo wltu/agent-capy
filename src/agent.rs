@@ -38,6 +38,29 @@ pub enum AgentEvent {
     TurnDone,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolPhase {
+    AwaitingApproval, // guaranteed not started
+    Running,          // may have partially run
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnEndReason {
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Default)]
+struct TurnProgress {
+    active: Option<(String, ToolPhase)>, // (call_id, phase)
+}
+
+#[derive(Debug)]
+pub enum TurnOutcome {
+    Completed(anyhow::Result<()>),
+    Cancelled,
+}
+
 // Settings for one run, fixed before it starts.
 pub struct Config {
     pub url: String, // full chat completions URL
@@ -46,11 +69,152 @@ pub struct Config {
     pub stream: bool,
 }
 
+pub async fn run_cancellable<F>(
+    client: &reqwest::Client,
+    config: &Config,
+    registry: &tools::Registry,
+    history: &mut Vec<Message>,
+    events: mpsc::Sender<AgentEvent>,
+    cancel: F,
+) -> TurnOutcome
+where
+    F: std::future::Future,
+{
+    let mut progress = TurnProgress::default();
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel => TurnOutcome::Cancelled,
+        res = run_inner(client, config, registry, history, &mut progress, events) => {
+            TurnOutcome::Completed(res)
+        }
+    };
+    let reason = match &outcome {
+        TurnOutcome::Cancelled => TurnEndReason::Cancelled,
+        // Also run on Completed(Ok(())) so an early stop (closed event receiver)
+        // still repairs dangling messages; a cleanly finished turn is untouched.
+        TurnOutcome::Completed(_) => TurnEndReason::Failed,
+    };
+    repair_history(history, &mut progress, reason);
+    outcome
+}
+
+// Keep conversation history valid after a cancelled, failed, or cut-short turn.
+// Idempotent: calling it again on a repaired or already-valid history changes nothing.
+fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reason: TurnEndReason) {
+    // Drop an empty assistant reply (e.g. from "ended without an answer").
+    if matches!(
+        history.last(),
+        Some(Message::Assistant { text, tool_calls })
+            if tool_calls.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty())
+    ) {
+        history.pop();
+    }
+
+    // Collect call_ids from trailing ToolResult messages and find the message before them.
+    let mut seen_results: Vec<&str> = Vec::new();
+    let mut idx = history.len();
+    while idx > 0 {
+        match &history[idx - 1] {
+            Message::ToolResult { call_id, .. } => {
+                seen_results.push(call_id.as_str());
+                idx -= 1;
+            }
+            _ => break,
+        }
+    }
+    let missing = if let Some(Message::Assistant { tool_calls, .. }) =
+        idx.checked_sub(1).and_then(|i| history.get(i))
+        && !tool_calls.is_empty()
+    {
+        tool_calls
+            .iter()
+            .filter(|tc| !seen_results.contains(&tc.id.as_str()))
+            .map(|tc| {
+                let phase = progress
+                    .active
+                    .as_ref()
+                    .filter(|(id, _)| id == &tc.id)
+                    .map(|(_, p)| *p);
+                let content = match (reason, phase) {
+                    (TurnEndReason::Cancelled, Some(ToolPhase::AwaitingApproval)) => {
+                        "Cancelled by user before running (awaiting approval)."
+                    }
+                    (TurnEndReason::Failed, Some(ToolPhase::AwaitingApproval)) => {
+                        "Failed before running (awaiting approval)."
+                    }
+                    (TurnEndReason::Cancelled, Some(ToolPhase::Running)) => {
+                        "Cancelled by user while running; side effects may remain."
+                    }
+                    (TurnEndReason::Failed, Some(ToolPhase::Running)) => {
+                        "Failed while running; side effects may remain."
+                    }
+                    (TurnEndReason::Cancelled, None) => "Not run because the turn was cancelled.",
+                    (TurnEndReason::Failed, None) => "Not run because the turn failed.",
+                };
+                (tc.id.clone(), content)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for (call_id, content) in missing {
+        history.push(Message::ToolResult {
+            call_id,
+            content: content.into(),
+        });
+    }
+
+    match (history.last(), reason) {
+        (Some(Message::User(_)) | Some(Message::ToolResult { .. }), TurnEndReason::Cancelled) => {
+            history.push(Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: Vec::new(),
+            });
+        }
+        (Some(Message::ToolResult { .. }), TurnEndReason::Failed) => {
+            history.push(Message::Assistant {
+                text: Some("[failed]".into()),
+                tool_calls: Vec::new(),
+            });
+        }
+        (Some(Message::User(_)), TurnEndReason::Failed) => {
+            history.pop();
+        }
+        _ => {}
+    }
+
+    progress.active = None;
+}
+
 pub async fn run(
     client: &reqwest::Client,
     config: &Config,
     registry: &tools::Registry,
-    mut history: Vec<Message>,
+    history: &mut Vec<Message>,
+    events: mpsc::Sender<AgentEvent>,
+) -> anyhow::Result<()> {
+    match run_cancellable(
+        client,
+        config,
+        registry,
+        history,
+        events,
+        std::future::pending::<()>(),
+    )
+    .await
+    {
+        TurnOutcome::Completed(res) => res,
+        TurnOutcome::Cancelled => Ok(()),
+    }
+}
+
+async fn run_inner(
+    client: &reqwest::Client,
+    config: &Config,
+    registry: &tools::Registry,
+    history: &mut Vec<Message>,
+    progress: &mut TurnProgress,
     events: mpsc::Sender<AgentEvent>,
 ) -> anyhow::Result<()> {
     let Config {
@@ -65,7 +229,7 @@ pub async fn run(
         let mut receiver_closed = false;
         // say what already happened: earlier commands' effects remain
         let reply = if *stream {
-            ollama::chat_stream(client, url, model, &history, &specs, async |event| {
+            ollama::chat_stream(client, url, model, history, &specs, async |event| {
                 let agent_event = match event {
                     ollama::StreamEvent::Text(s) => AgentEvent::TextDelta(s),
                     ollama::StreamEvent::Reasoning(s) => AgentEvent::ReasoningDelta(s),
@@ -81,7 +245,7 @@ pub async fn run(
             })
             .await
         } else {
-            ollama::chat(client, url, model, &history, &specs).await
+            ollama::chat(client, url, model, history, &specs).await
         }
         .with_context(|| match tools_run {
             0 => format!("model call failed on turn {turn}"),
@@ -184,14 +348,21 @@ pub async fn run(
                     // `?` in here leaves this block, not `run`
                     let outcome: anyhow::Result<Option<String>> = async {
                         let input = tools::parse_input(tool, &tool_call.arguments)?;
-                        match tool.preview(&input)? {
-                            None => tool.run(input).await.map(Some),
-                            Some(text) => match request_approval(&events, tool.name(), &text).await
-                            {
+                        if let Some(text) = tool.preview(&input)? {
+                            progress.active =
+                                Some((tool_call.id.clone(), ToolPhase::AwaitingApproval));
+                            match request_approval(&events, tool.name(), &text).await {
                                 None => Ok(None),
-                                Some(true) => tool.run(input).await.map(Some),
+                                Some(true) => {
+                                    progress.active =
+                                        Some((tool_call.id.clone(), ToolPhase::Running));
+                                    tool.run(input).await.map(Some)
+                                }
                                 Some(false) => Ok(Some(declined(tool.name(), &text))),
-                            },
+                            }
+                        } else {
+                            progress.active = Some((tool_call.id.clone(), ToolPhase::Running));
+                            tool.run(input).await.map(Some)
                         }
                     }
                     .await;
@@ -205,12 +376,19 @@ pub async fn run(
 
             let is_error = result.is_err();
             let content = result.unwrap_or_else(|e| format!("error: {e:#}"));
+            // Record in history before emitting so a cancellation right after the tool finishes
+            // cannot drop a completed result.
+            history.push(Message::ToolResult {
+                call_id: tool_call.id.clone(),
+                content: content.clone(),
+            });
+            progress.active = None;
             if !emit(
                 &events,
                 AgentEvent::ToolResult {
                     id: tool_call.id.clone(),
                     name: tool_call.name.clone(),
-                    content: content.clone(),
+                    content,
                     is_error,
                 },
             )
@@ -218,10 +396,6 @@ pub async fn run(
             {
                 return Ok(());
             }
-            history.push(Message::ToolResult {
-                call_id: tool_call.id.clone(),
-                content,
-            });
         }
     }
     anyhow::bail!(
@@ -234,8 +408,8 @@ async fn emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> bool {
     tx.send(event).await.is_ok()
 }
 
-// Returns None if the event receiver closed before approval could be asked.
-// A dropped oneshot responder defaults to deny (false).
+// Returns None if the event receiver closed before approval completed.
+// A dropped oneshot responder while the receiver is still open defaults to deny (false).
 async fn request_approval(
     tx: &mpsc::Sender<AgentEvent>,
     tool: &str,
@@ -254,7 +428,11 @@ async fn request_approval(
     {
         return None;
     }
-    Some(rx.await.unwrap_or(false))
+    match rx.await {
+        Ok(approved) => Some(approved),
+        Err(_) if tx.is_closed() => None,
+        Err(_) => Some(false),
+    }
 }
 
 fn declined(tool: &str, text: &str) -> String {
@@ -351,11 +529,12 @@ mod tests {
             max_turns,
             stream: false,
         };
-        let history = vec![Message::User("task".into())];
+        let mut history = vec![Message::User("task".into())];
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(64);
-        let (res, answer) =
-            tokio::join!(run(&client, &config, registry, history, tx), async move {
+        let (res, answer) = tokio::join!(
+            run(&client, &config, registry, &mut history, tx),
+            async move {
                 let mut text = String::new();
                 while let Some(event) = rx.recv().await {
                     match event {
@@ -369,7 +548,8 @@ mod tests {
                     }
                 }
                 text
-            });
+            }
+        );
         res.map(|()| answer)
     }
 
@@ -795,12 +975,13 @@ mod tests {
             stream,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let history = vec![Message::User("task".into())];
+        let mut history = vec![Message::User("task".into())];
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(256);
 
-        let (res, events) =
-            tokio::join!(run(&client, &config, &registry, history, tx), async move {
+        let (res, events) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move {
                 let mut log = Vec::new();
                 while let Some(event) = rx.recv().await {
                     let recorded = match event {
@@ -843,7 +1024,8 @@ mod tests {
                     log.push(recorded);
                 }
                 log
-            });
+            }
+        );
         let requests = seen.lock().unwrap().clone();
         (res, events, requests)
     }
@@ -1040,14 +1222,9 @@ mod tests {
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(64);
 
+        let mut history = vec![Message::User("task".into())];
         let (res, text) = tokio::join!(
-            run(
-                &client,
-                &config,
-                &registry,
-                vec![Message::User("task".into())],
-                tx
-            ),
+            run(&client, &config, &registry, &mut history, tx),
             async move {
                 let mut answer = String::new();
                 while let Some(event) = rx.recv().await {
@@ -1101,14 +1278,9 @@ mod tests {
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(64);
 
+        let mut history = vec![Message::User("task".into())];
         let (res, ()) = tokio::join!(
-            run(
-                &client,
-                &config,
-                &registry,
-                vec![Message::User("task".into())],
-                tx
-            ),
+            run(&client, &config, &registry, &mut history, tx),
             async move {
                 // Close receiver right after the first event (ToolCallStarted), before ApprovalNeeded.
                 let first = rx.recv().await;
@@ -1123,6 +1295,19 @@ mod tests {
         );
         std::fs::remove_file(&path).ok();
         assert_eq!(seen.lock().unwrap().len(), 1, "started a second turn");
+        assert_eq!(
+            &history[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Failed before running (awaiting approval).".into(),
+                },
+                Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1172,14 +1357,9 @@ mod tests {
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(256);
 
+        let mut history = vec![Message::User("say hi in three words".into())];
         let (res, events) = tokio::join!(
-            run(
-                &client,
-                &config,
-                &registry,
-                vec![Message::User("say hi in three words".into())],
-                tx
-            ),
+            run(&client, &config, &registry, &mut history, tx),
             async move {
                 let mut log = Vec::new();
                 while let Some(ev) = rx.recv().await {
@@ -1237,14 +1417,9 @@ mod tests {
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(16);
 
+        let mut history = vec![Message::User("say hi".into())];
         let (res, ()) = tokio::join!(
-            run(
-                &client,
-                &config,
-                &registry,
-                vec![Message::User("say hi".into())],
-                tx
-            ),
+            run(&client, &config, &registry, &mut history, tx),
             async move {
                 let first = rx.recv().await;
                 assert!(matches!(first, Some(AgentEvent::ReasoningDelta(_))));
@@ -1252,6 +1427,7 @@ mod tests {
             }
         );
         res.unwrap();
+        assert!(history.is_empty(), "dangling user popped after closed rx");
     }
 
     #[tokio::test]
@@ -1273,14 +1449,9 @@ mod tests {
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(16);
 
+        let mut history = vec![Message::User("say hi".into())];
         let (res, ()) = tokio::join!(
-            run(
-                &client,
-                &config,
-                &registry,
-                vec![Message::User("say hi".into())],
-                tx
-            ),
+            run(&client, &config, &registry, &mut history, tx),
             async move { while rx.recv().await.is_some() {} }
         );
         let msg = format!("{:#}", res.unwrap_err());
@@ -1556,14 +1727,9 @@ mod tests {
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(16);
 
+        let mut history = vec![Message::User("touch".into())];
         let (res, ()) = tokio::join!(
-            run(
-                &client,
-                &config,
-                &registry,
-                vec![Message::User("touch".into())],
-                tx
-            ),
+            run(&client, &config, &registry, &mut history, tx),
             async move {
                 let first = rx.recv().await;
                 assert!(matches!(
@@ -1580,5 +1746,686 @@ mod tests {
         );
         std::fs::remove_file(&path).ok();
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    fn tc(id: &str) -> crate::message::ToolCall {
+        crate::message::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"echo ok"}"#.into(),
+        }
+    }
+
+    #[test]
+    fn repair_history_leaves_completed_conversation_untouched() {
+        let base = vec![
+            Message::System("sys".into()),
+            Message::User("hi".into()),
+            Message::Assistant {
+                text: Some("hello".into()),
+                tool_calls: vec![],
+            },
+        ];
+        for reason in [TurnEndReason::Cancelled, TurnEndReason::Failed] {
+            let mut h = base.clone();
+            let mut p = TurnProgress::default();
+            repair_history(&mut h, &mut p, reason);
+            assert_eq!(h, base);
+            assert_eq!(p.active, None);
+        }
+    }
+
+    #[test]
+    fn repair_history_handles_dangling_user_and_empty_assistant() {
+        let completed = vec![
+            Message::System("sys".into()),
+            Message::User("q1".into()),
+            Message::Assistant {
+                text: Some("a1".into()),
+                tool_calls: vec![],
+            },
+        ];
+
+        // Cancelled with dangling User -> stub Assistant("[cancelled]")
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        let mut p = TurnProgress::default();
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h.len(), 5);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+        let once = h.clone();
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h, once, "idempotent");
+
+        // Failed with dangling User -> popped
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h, completed);
+
+        // Empty Assistant after User on Failed -> pops both
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        h.push(Message::Assistant {
+            text: Some("   ".into()),
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h, completed);
+
+        // Empty Assistant after User on Cancelled -> pops empty, pushes stub
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        h.push(Message::Assistant {
+            text: None,
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h.len(), 5);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+
+        // Empty Assistant after completed ToolResult -> closes turn with stub on both Failed and Cancelled
+        let with_tool = vec![
+            Message::User("q".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1")],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "ok".into(),
+            },
+        ];
+        let mut h = with_tool.clone();
+        h.push(Message::Assistant {
+            text: Some("".into()),
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h.len(), 4);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[failed]".into()),
+                tool_calls: vec![],
+            })
+        );
+        let once = h.clone();
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h, once, "idempotent");
+
+        let mut h = with_tool.clone();
+        h.push(Message::Assistant {
+            text: None,
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h.len(), 4);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn repair_history_tracks_per_tool_state_and_is_idempotent() {
+        // Zero results, c1 running, c2/c3 not reached (Cancelled)
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some(("c1".into(), ToolPhase::Running)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(p.active, None);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Cancelled by user while running; side effects may remain.".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c2".into(),
+                    content: "Not run because the turn was cancelled.".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c3".into(),
+                    content: "Not run because the turn was cancelled.".into(),
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+        let once = h.clone();
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h, once, "idempotent");
+
+        // c1 completed, c2 awaiting approval, c3 not reached (Cancelled)
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "real output".into(),
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some(("c2".into(), ToolPhase::AwaitingApproval)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "real output".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c2".into(),
+                    content: "Cancelled by user before running (awaiting approval).".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c3".into(),
+                    content: "Not run because the turn was cancelled.".into(),
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        // Failed wording differs from Cancelled
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some(("c1".into(), ToolPhase::Running)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Failed while running; side effects may remain.".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c2".into(),
+                    content: "Not run because the turn failed.".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c3".into(),
+                    content: "Not run because the turn failed.".into(),
+                },
+                Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1")],
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some(("c1".into(), ToolPhase::AwaitingApproval)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Failed before running (awaiting approval).".into(),
+                },
+                Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_turn_shares_history_across_runs() {
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]).to_string(),
+            ),
+            (200, text_reply("read it").to_string()),
+            (200, text_reply("edition 2024").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+            stream: false,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("read Cargo.toml".into())];
+
+        // Turn 1
+        let (tx, mut rx) = mpsc::channel(32);
+        let (res, ()) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        res.unwrap();
+
+        // Turn 2
+        history.push(Message::User("what edition does it use?".into()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let (res, ()) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        res.unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        let roles: Vec<&str> = messages(&requests, 2)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "tool", "assistant", "user"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_stream_stubs_assistant_and_next_turn_succeeds() {
+        let first_chunks = vec![
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n".to_vec(),
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"lo \"}}]}\n\n".to_vec(),
+        ];
+        let follow_up = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi again\"}}]}\n\n\
+                          data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                          data: [DONE]\n"
+            .to_vec();
+        let (url, seen) = crate::testutil::fake_ollama_stream_hold(
+            first_chunks,
+            Duration::from_secs(5),
+            vec![(200, "text/event-stream", vec![follow_up])],
+        )
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+            stream: true,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("explain everything".into())];
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = mpsc::channel(32);
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                run_cancellable(&client, &config, &registry, &mut history, tx, async move {
+                    let _ = cancel_rx.await;
+                }),
+                async move {
+                    let mut cancel_tx = Some(cancel_tx);
+                    while let Some(ev) = rx.recv().await {
+                        if matches!(ev, AgentEvent::TextDelta(_))
+                            && let Some(tx) = cancel_tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+            )
+        })
+        .await
+        .expect("mid-stream cancel timed out");
+        assert!(matches!(outcome, TurnOutcome::Cancelled));
+        assert_eq!(
+            history.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+
+        // Follow-up turn succeeds with valid history.
+        history.push(Message::User("say hi".into()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        let roles: Vec<&str> = messages(&requests, 1)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_slow_bash_kills_child_and_repairs_history() {
+        let marker = format!("target/capy_cancel_bash_{}", std::process::id());
+        std::fs::remove_file(&marker).ok();
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[(
+                    "b1",
+                    "bash",
+                    json!({ "command": format!("sleep 0.5; touch {marker}") }),
+                )])
+                .to_string(),
+            ),
+            (200, text_reply("ok after cancel").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+            stream: false,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("run slow command".into())];
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = mpsc::channel(32);
+        let started = std::time::Instant::now();
+        let (outcome, ()) = tokio::join!(
+            run_cancellable(&client, &config, &registry, &mut history, tx, async move {
+                let _ = cancel_rx.await;
+            }),
+            async move {
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ApprovalNeeded { respond, .. } = ev {
+                        let _ = respond.send(true);
+                        let tx = cancel_tx;
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            let _ = tx.send(());
+                        });
+                        break;
+                    }
+                }
+                while rx.recv().await.is_some() {}
+            }
+        );
+        let elapsed = started.elapsed();
+        assert!(matches!(outcome, TurnOutcome::Cancelled));
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "expected prompt cancel, took {elapsed:?}"
+        );
+        assert_eq!(
+            &history[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "b1".into(),
+                    content: "Cancelled by user while running; side effects may remain.".into(),
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        // Wait past the sleep duration to verify kill_on_drop terminated bash.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "slow bash command was not killed on drop"
+        );
+        std::fs::remove_file(&marker).ok();
+
+        // Follow-up turn succeeds with valid history.
+        history.push(Message::User("hi".into()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        let roles: Vec<&str> = messages(&requests, 1)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "tool", "assistant", "user"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_while_awaiting_approval_skips_tool_and_records_phase() {
+        let marker = format!("target/capy_cancel_approval_{}", std::process::id());
+        std::fs::remove_file(&marker).ok();
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[
+                    ("b1", "bash", json!({ "command": "echo first" })),
+                    (
+                        "b2",
+                        "bash",
+                        json!({ "command": format!("touch {marker}") }),
+                    ),
+                    ("b3", "bash", json!({ "command": "echo third" })),
+                ])
+                .to_string(),
+            ),
+            (200, text_reply("recovered").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+            stream: false,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("run three".into())];
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = mpsc::channel(32);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable(&client, &config, &registry, &mut history, tx, async move {
+                let _ = cancel_rx.await;
+            }),
+            async move {
+                let mut approvals = 0;
+                let mut _held_respond = None;
+                let mut cancel_tx = Some(cancel_tx);
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ApprovalNeeded { respond, .. } = ev {
+                        approvals += 1;
+                        if approvals == 1 {
+                            let _ = respond.send(true);
+                        } else {
+                            // Hold responder without replying and trigger cancel.
+                            _held_respond = Some(respond);
+                            if let Some(tx) = cancel_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                }
+            }
+        );
+        assert!(matches!(outcome, TurnOutcome::Cancelled));
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "tool ran despite cancel during approval"
+        );
+        std::fs::remove_file(&marker).ok();
+
+        match &history[2..] {
+            [
+                Message::ToolResult {
+                    call_id: id1,
+                    content: c1,
+                },
+                Message::ToolResult {
+                    call_id: id2,
+                    content: c2,
+                },
+                Message::ToolResult {
+                    call_id: id3,
+                    content: c3,
+                },
+                Message::Assistant {
+                    text: Some(stub),
+                    tool_calls,
+                },
+            ] => {
+                assert_eq!(id1, "b1");
+                assert!(c1.contains("first"), "{c1}");
+                assert_eq!(id2, "b2");
+                assert_eq!(c2, "Cancelled by user before running (awaiting approval).");
+                assert_eq!(id3, "b3");
+                assert_eq!(c3, "Not run because the turn was cancelled.");
+                assert_eq!(stub, "[cancelled]");
+                assert!(tool_calls.is_empty());
+            }
+            other => panic!("unexpected repaired tool results: {other:#?}"),
+        }
+
+        // Follow-up turn succeeds.
+        history.push(Message::User("next".into()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn error_in_run_cancellable_pops_dangling_user() {
+        let (url, seen) = fake_ollama(vec![
+            (500, r#"{"error":"boom"}"#.into()),
+            (200, text_reply("recovered").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+            stream: false,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("fail this".into()),
+        ];
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Completed(Err(_))));
+        assert_eq!(history, vec![Message::System("sys".into())]);
+
+        history.push(Message::User("retry".into()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        let requests = seen.lock().unwrap().clone();
+        let roles: Vec<&str> = messages(&requests, 1)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["system", "user"]);
     }
 }

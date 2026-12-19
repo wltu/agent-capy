@@ -59,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "unknown".into());
-    let messages = vec![
+    let mut messages = vec![
         message::Message::System(SYSTEM_PROMPT.replace("{cwd}", &cwd)),
         message::Message::User(args.task),
     ];
@@ -72,7 +72,7 @@ async fn main() -> anyhow::Result<()> {
     let client = reqwest::Client::new();
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let (run_res, render_res) = tokio::join!(
-        agent::run(&client, &config, &registry, messages, tx),
+        agent::run(&client, &config, &registry, &mut messages, tx),
         cli::render_events(rx, args.show_reasoning),
     );
     run_res?;
