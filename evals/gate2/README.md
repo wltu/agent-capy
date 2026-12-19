@@ -117,6 +117,16 @@ Model `qwen3.8-27b`, capy at `a29af37` (streaming text and reasoning over SSE; t
 
 Also checked on `a29af37`: `capy --dry-run "say hi"` emitted `"stream": true` and `"stream_options": {"include_usage": true}` in the request JSON.
 
+### Round 5: 2.6d live checks (2026-12-18)
+
+Model `qwen3.8-27b`, capy at `0fdbf3f` (streamed tool-call accumulation and live `ToolCallStarted` / `ToolCallArguments` events over SSE).
+
+| Run | Prompt | Turns | Tool calls | Tokens in / out | Wall time | Result | `edit_file` refusals | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `The tests are failing. Find the bug, fix it, and run the tests to confirm.` (interactive `y`) | 7 | 10 (3 bash, 1 glob, 5 read, 1 edit) | 22761 / 1338 | 6m47s | pass | 0 | `git diff` was the exact one-line fix (`total += n * seconds_per(unit)?;`) and all 9 tests passed; reasoning, tool headers, indented args, and diff approval rendered cleanly with no duplicates (wall time includes waiting on approval prompts) |
+
+Also checked on `0fdbf3f` in `agent-capy`: `capy "what does this repo do?"` (7 turns, 2 `glob` + 1 approved `bash` + 8 `read_file`, 41173 / 1404 tokens, 5m59s including approval wait) streamed reasoning, parallel live tool headers, indented arguments, and the final summary cleanly; and `capy "where is the approval prompt implemented?"` (3 turns, 1 `grep` + 1 `glob` + 2 `read_file`, 0 `bash` approvals, 12765 / 1135 tokens, 1m59s) found `prompt_approval` in `src/cli.rs` and traced the full `ApprovalNeeded` flow accurately.
+
 ## Between rounds
 
 A model that has seen this repo before isn't a fair test. After several runs, change the details (the test's numbers, the function names, which unit is first) and update this README to match.
