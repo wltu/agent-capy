@@ -83,14 +83,17 @@ pub async fn render_events_to(
                 out.flush()?;
                 text_needs_nl = !chunk.ends_with('\n');
             }
-            AgentEvent::ToolCallStarted {
-                id,
-                name,
-                arguments,
-            } => {
+            AgentEvent::ToolCallStarted { id, name } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
-                writeln!(err, "{DIM}→ [{id}] {name} {arguments}{RESET}")?;
+                writeln!(err, "{DIM}→ [{id}] {name}{RESET}")?;
+            }
+            AgentEvent::ToolCallArguments { id, arguments } => {
+                close_text(&mut out, &mut text_needs_nl)?;
+                close_reasoning(&mut err, &mut reasoning_open)?;
+                if !arguments.is_empty() {
+                    writeln!(err, "{DIM}  [{id}] {arguments}{RESET}")?;
+                }
             }
             AgentEvent::ApprovalNeeded {
                 tool: _,
@@ -353,6 +356,11 @@ mod tests {
                 tx.send(AgentEvent::ToolCallStarted {
                     id: "c1".into(),
                     name: "read_file".into(),
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::ToolCallArguments {
+                    id: "c1".into(),
                     arguments: r#"{"path":"Cargo.toml"}"#.into(),
                 })
                 .await
@@ -377,8 +385,9 @@ mod tests {
         let stdout = String::from_utf8(out).unwrap();
         let stderr = String::from_utf8(err).unwrap();
         assert_eq!(stdout, "Checking...\ndone\n");
+        assert!(stderr.contains("→ [c1] read_file"), "{stderr}");
         assert!(
-            stderr.contains(r#"[c1] read_file {"path":"Cargo.toml"}"#),
+            stderr.contains(r#"  [c1] {"path":"Cargo.toml"}"#),
             "{stderr}"
         );
         assert!(stderr.contains("← line1"), "{stderr}");
@@ -516,6 +525,71 @@ mod tests {
         assert_eq!(
             String::from_utf8(err).unwrap(),
             format!("{DIM}We {RESET}{DIM}think.{RESET}\n\n{DIM}tokens: 57 in, 170 out{RESET}\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_tool_call_sequence_renders_cleanly_without_duplicate_headers() {
+        let (tx, rx) = mpsc::channel(16);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let ((), res) = tokio::join!(
+            async move {
+                tx.send(AgentEvent::ReasoningDelta("Need ".into()))
+                    .await
+                    .unwrap();
+                tx.send(AgentEvent::ReasoningDelta("Cargo.toml.".into()))
+                    .await
+                    .unwrap();
+                tx.send(AgentEvent::ToolCallStarted {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::Usage {
+                    prompt_tokens: 336,
+                    completion_tokens: 44,
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::ToolCallArguments {
+                    id: "c1".into(),
+                    arguments: r#"{"path":"Cargo.toml"}"#.into(),
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::ToolResult {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    content: "[package]\nname = \"capy\"".into(),
+                    is_error: false,
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::TextDelta("All ".into())).await.unwrap();
+                tx.send(AgentEvent::TextDelta("good.".into()))
+                    .await
+                    .unwrap();
+                tx.send(AgentEvent::TurnDone).await.unwrap();
+            },
+            render_events_to(rx, &mut out, &mut err, true, |_| true)
+        );
+        res.unwrap();
+
+        assert_eq!(String::from_utf8(out).unwrap(), "All good.\n");
+        let stderr = String::from_utf8(err).unwrap();
+        assert_eq!(stderr.matches("→ [c1] read_file").count(), 1, "{stderr}");
+        assert_eq!(
+            stderr,
+            format!(
+                "{DIM}Need {RESET}{DIM}Cargo.toml.{RESET}\n\n\
+                 {DIM}→ [c1] read_file{RESET}\n\
+                 {DIM}tokens: 336 in, 44 out{RESET}\n\
+                 {DIM}  [c1] {{\"path\":\"Cargo.toml\"}}{RESET}\n\
+                 {DIM}← [package]\n  name = \"capy\"{RESET}\n"
+            )
         );
     }
 }

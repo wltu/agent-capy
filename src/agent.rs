@@ -15,6 +15,9 @@ pub enum AgentEvent {
     ToolCallStarted {
         id: String,
         name: String,
+    },
+    ToolCallArguments {
+        id: String,
         arguments: String,
     },
     ApprovalNeeded {
@@ -66,7 +69,9 @@ pub async fn run(
                 let agent_event = match event {
                     ollama::StreamEvent::Text(s) => AgentEvent::TextDelta(s),
                     ollama::StreamEvent::Reasoning(s) => AgentEvent::ReasoningDelta(s),
-                    ollama::StreamEvent::ToolCallStarted { .. } => return true,
+                    ollama::StreamEvent::ToolCallStarted { id, name } => {
+                        AgentEvent::ToolCallStarted { id, name }
+                    }
                 };
                 let ok = emit(&events, agent_event).await;
                 if !ok {
@@ -142,11 +147,24 @@ pub async fn run(
         }
 
         for tool_call in &reply.tool_calls {
+            // Streaming already announced non-empty names as they arrived; non-streaming
+            // (and any empty-name call) announces right before execution.
+            if (!*stream || tool_call.name.is_empty())
+                && !emit(
+                    &events,
+                    AgentEvent::ToolCallStarted {
+                        id: tool_call.id.clone(),
+                        name: tool_call.name.clone(),
+                    },
+                )
+                .await
+            {
+                return Ok(());
+            }
             if !emit(
                 &events,
-                AgentEvent::ToolCallStarted {
+                AgentEvent::ToolCallArguments {
                     id: tool_call.id.clone(),
-                    name: tool_call.name.clone(),
                     arguments: tool_call.arguments.clone(),
                 },
             )
@@ -745,6 +763,9 @@ mod tests {
         ToolCallStarted {
             id: String,
             name: String,
+        },
+        ToolCallArguments {
+            id: String,
             arguments: String,
         },
         ApprovalNeeded {
@@ -760,22 +781,23 @@ mod tests {
         TurnDone,
     }
 
-    async fn run_collecting(
-        replies: Vec<(u16, String)>,
+    async fn collect_run(
+        url: String,
+        seen: crate::testutil::Seen,
+        stream: bool,
         max_turns: u32,
         approve: impl Fn(&str) -> bool,
     ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
-        let (url, seen) = fake_ollama(replies).await;
         let config = Config {
             url,
             model: "fake".into(),
             max_turns,
-            stream: false,
+            stream,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let history = vec![Message::User("task".into())];
         let client = reqwest::Client::new();
-        let (tx, mut rx) = mpsc::channel(64);
+        let (tx, mut rx) = mpsc::channel(256);
 
         let (res, events) =
             tokio::join!(run(&client, &config, &registry, history, tx), async move {
@@ -791,15 +813,12 @@ mod tests {
                             prompt_tokens,
                             completion_tokens,
                         },
-                        AgentEvent::ToolCallStarted {
-                            id,
-                            name,
-                            arguments,
-                        } => RecordedEvent::ToolCallStarted {
-                            id,
-                            name,
-                            arguments,
-                        },
+                        AgentEvent::ToolCallStarted { id, name } => {
+                            RecordedEvent::ToolCallStarted { id, name }
+                        }
+                        AgentEvent::ToolCallArguments { id, arguments } => {
+                            RecordedEvent::ToolCallArguments { id, arguments }
+                        }
                         AgentEvent::ApprovalNeeded {
                             tool,
                             preview,
@@ -827,6 +846,15 @@ mod tests {
             });
         let requests = seen.lock().unwrap().clone();
         (res, events, requests)
+    }
+
+    async fn run_collecting(
+        replies: Vec<(u16, String)>,
+        max_turns: u32,
+        approve: impl Fn(&str) -> bool,
+    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+        let (url, seen) = fake_ollama(replies).await;
+        collect_run(url, seen, false, max_turns, approve).await
     }
 
     #[tokio::test]
@@ -870,23 +898,29 @@ mod tests {
         )
         .await;
         res.unwrap();
-        assert_eq!(events.len(), 5, "{events:#?}");
+        assert_eq!(events.len(), 6, "{events:#?}");
         assert_eq!(
             events[0],
             RecordedEvent::ToolCallStarted {
                 id: "c1".into(),
                 name: "bash".into(),
-                arguments: args.to_string(),
             }
         );
         assert_eq!(
             events[1],
+            RecordedEvent::ToolCallArguments {
+                id: "c1".into(),
+                arguments: args.to_string(),
+            }
+        );
+        assert_eq!(
+            events[2],
             RecordedEvent::ApprovalNeeded {
                 tool: "bash".into(),
                 preview: "echo hi".into(),
             }
         );
-        match &events[2] {
+        match &events[3] {
             RecordedEvent::ToolResult {
                 id,
                 name,
@@ -900,8 +934,8 @@ mod tests {
             }
             other => panic!("expected ToolResult, got {other:?}"),
         }
-        assert_eq!(events[3], RecordedEvent::TextDelta("done".into()));
-        assert_eq!(events[4], RecordedEvent::TurnDone);
+        assert_eq!(events[4], RecordedEvent::TextDelta("done".into()));
+        assert_eq!(events[5], RecordedEvent::TurnDone);
     }
 
     #[tokio::test]
@@ -936,11 +970,17 @@ mod tests {
             events.as_slice(),
             [
                 RecordedEvent::TextDelta(pre),
-                RecordedEvent::ToolCallStarted { id, name, .. },
+                RecordedEvent::ToolCallStarted { id, name },
+                RecordedEvent::ToolCallArguments { id: args_id, arguments },
                 RecordedEvent::ToolResult { is_error: false, .. },
                 RecordedEvent::TextDelta(final_text),
                 RecordedEvent::TurnDone,
-            ] if pre == "Checking Cargo.toml..." && id == "c1" && name == "read_file" && final_text == "done"
+            ] if pre == "Checking Cargo.toml..."
+                && id == "c1"
+                && name == "read_file"
+                && args_id == "c1"
+                && arguments == r#"{"path":"Cargo.toml"}"#
+                && final_text == "done"
         ));
     }
 
@@ -964,6 +1004,7 @@ mod tests {
             events.as_slice(),
             [
                 RecordedEvent::ToolCallStarted { .. },
+                RecordedEvent::ToolCallArguments { .. },
                 RecordedEvent::ToolResult {
                     id,
                     name,
@@ -1245,5 +1286,299 @@ mod tests {
         let msg = format!("{:#}", res.unwrap_err());
         assert!(msg.contains("turn 1"), "{msg}");
         assert!(msg.contains("2 bytes of text"), "{msg}");
+    }
+
+    async fn run_stream_collecting(
+        replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
+        approve: impl Fn(&str) -> bool,
+    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+        let (url, seen) = crate::testutil::fake_ollama_stream(replies).await;
+        collect_run(url, seen, true, 5, approve).await
+    }
+
+    #[tokio::test]
+    async fn streaming_tool_loop_replays_tool_call_and_plain_fixtures() {
+        let turn1 = include_str!("../fixtures/stream_tool_call.txt");
+        let turn2 = include_str!("../fixtures/stream_plain.txt");
+        let (res, events, requests) = run_stream_collecting(
+            vec![
+                (200, "text/event-stream", vec![turn1.as_bytes().to_vec()]),
+                (200, "text/event-stream", vec![turn2.as_bytes().to_vec()]),
+            ],
+            |_| panic!("read_file should not ask for approval"),
+        )
+        .await;
+        res.unwrap();
+
+        let answer: String = events
+            .iter()
+            .filter_map(|e| match e {
+                RecordedEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answer, "Hi my friend");
+
+        let started_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    RecordedEvent::ToolCallStarted { id, name }
+                        if id == "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T" && name == "read_file"
+                )
+            })
+            .expect("missing ToolCallStarted");
+        let usage_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    RecordedEvent::Usage {
+                        prompt_tokens: 336,
+                        completion_tokens: 44
+                    }
+                )
+            })
+            .expect("missing turn 1 Usage");
+        let args_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    RecordedEvent::ToolCallArguments { id, arguments }
+                        if id == "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T"
+                            && arguments == r#"{"path":"Cargo.toml"}"#
+                )
+            })
+            .expect("missing ToolCallArguments");
+        let result_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    RecordedEvent::ToolResult {
+                        id,
+                        name,
+                        content,
+                        is_error: false
+                    } if id == "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T"
+                        && name == "read_file"
+                        && content.contains("[package]")
+                )
+            })
+            .expect("missing ToolResult");
+        assert!(started_pos < usage_pos && usage_pos < args_pos && args_pos < result_pos);
+        assert!(matches!(events.last(), Some(RecordedEvent::TurnDone)));
+
+        // Turn 2 must send [user, assistant(tool_calls), tool(call_id, Cargo.toml)].
+        assert_eq!(requests.len(), 2);
+        let turn2_msgs = messages(&requests, 1);
+        assert_eq!(turn2_msgs.len(), 3);
+        assert_eq!(turn2_msgs[0]["role"], "user");
+        assert_eq!(turn2_msgs[1]["role"], "assistant");
+        assert_eq!(
+            turn2_msgs[1]["tool_calls"][0]["id"],
+            "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T"
+        );
+        assert_eq!(
+            turn2_msgs[1]["tool_calls"][0]["function"]["name"],
+            "read_file"
+        );
+        assert_eq!(turn2_msgs[2]["role"], "tool");
+        assert_eq!(
+            turn2_msgs[2]["tool_call_id"],
+            "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T"
+        );
+        assert!(
+            turn2_msgs[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[package]")
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_fragmented_tool_loop_and_approval_work_end_to_end() {
+        let frag = include_str!("../fixtures/stream_tool_call_fragmented.txt");
+        let bash_stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"echo stream-ok\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+        let plain = include_str!("../fixtures/stream_plain.txt");
+
+        let (res, events, requests) = run_stream_collecting(
+            vec![
+                (
+                    200,
+                    "text/event-stream",
+                    frag.as_bytes().chunks(13).map(|c| c.to_vec()).collect(),
+                ),
+                (
+                    200,
+                    "text/event-stream",
+                    bash_stream
+                        .as_bytes()
+                        .chunks(11)
+                        .map(|c| c.to_vec())
+                        .collect(),
+                ),
+                (200, "text/event-stream", vec![plain.as_bytes().to_vec()]),
+            ],
+            |preview| preview == "echo stream-ok",
+        )
+        .await;
+        res.unwrap();
+
+        assert_eq!(requests.len(), 3);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedEvent::ApprovalNeeded { tool, preview }
+                if tool == "bash" && preview == "echo stream-ok"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedEvent::ToolResult { id, name, content, is_error: false }
+                if id == "b1" && name == "bash" && content.contains("stream-ok")
+        )));
+        let answer: String = events
+            .iter()
+            .filter_map(|e| match e {
+                RecordedEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answer, "Hi my friend");
+    }
+
+    #[tokio::test]
+    async fn streaming_malformed_arguments_become_tool_error_and_recover() {
+        let bad_call = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{oo\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ps\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+        let recovery = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+
+        let (res, events, requests) = run_stream_collecting(
+            vec![
+                (200, "text/event-stream", vec![bad_call.as_bytes().to_vec()]),
+                (200, "text/event-stream", vec![recovery.as_bytes().to_vec()]),
+            ],
+            |_| true,
+        )
+        .await;
+        res.unwrap();
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedEvent::ToolResult { id, name, content, is_error: true }
+                if id == "c1" && name == "read_file" && content.starts_with("error: read_file expected")
+        )));
+        assert_eq!(requests.len(), 2);
+        let tool_msg = messages(&requests, 1)[2]["content"].as_str().unwrap();
+        assert!(
+            tool_msg.starts_with("error: read_file expected"),
+            "{tool_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_empty_tool_name_returns_unknown_tool_error() {
+        let empty_name_call = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+        let recovery = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+
+        let (res, events, requests) = run_stream_collecting(
+            vec![
+                (
+                    200,
+                    "text/event-stream",
+                    vec![empty_name_call.as_bytes().to_vec()],
+                ),
+                (200, "text/event-stream", vec![recovery.as_bytes().to_vec()]),
+            ],
+            |_| true,
+        )
+        .await;
+        res.unwrap();
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedEvent::ToolResult { id, name, content, is_error: true }
+                if id == "c1" && name.is_empty() && content.starts_with("error: unknown tool ")
+        )));
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn streaming_receiver_drop_on_tool_call_started_skips_execution() {
+        let path = format!("target/capy_stream_drop_{}", std::process::id());
+        std::fs::remove_file(&path).ok();
+        let args_json =
+            serde_json::to_string(&json!({ "command": format!("touch {path}") }).to_string())
+                .unwrap();
+        let bash_call = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"b1\",\"function\":{{\"name\":\"bash\",\"arguments\":\"\"}}}}]}}}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":{args_json}}}}}]}}}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+             data: [DONE]\n"
+        );
+
+        let (url, seen) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![bash_call.into_bytes()],
+        )])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+            stream: true,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let (res, ()) = tokio::join!(
+            run(
+                &client,
+                &config,
+                &registry,
+                vec![Message::User("touch".into())],
+                tx
+            ),
+            async move {
+                let first = rx.recv().await;
+                assert!(matches!(
+                    first,
+                    Some(AgentEvent::ToolCallStarted { id, name }) if id == "b1" && name == "bash"
+                ));
+                drop(rx);
+            }
+        );
+        res.unwrap();
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "tool executed after receiver dropped mid-stream"
+        );
+        std::fs::remove_file(&path).ok();
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }
