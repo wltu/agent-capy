@@ -1,0 +1,310 @@
+use crate::agent::{self, ApprovalDecision, TurnOutcome};
+use crate::cli::{self, DIM, RED, RESET};
+use crate::message::Message;
+use crate::tools;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use reedline::{Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal};
+use std::borrow::Cow;
+use std::io::{self, Write};
+use std::path::Path;
+use tokio::sync::mpsc;
+
+struct CapyPrompt {
+    label: String,
+}
+
+impl CapyPrompt {
+    fn from_cwd(cwd: &Path) -> Self {
+        Self {
+            label: prompt_label(cwd),
+        }
+    }
+}
+
+fn prompt_label(cwd: &Path) -> String {
+    let dir = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| cwd.to_string_lossy());
+    format!("capy ({dir})> ")
+}
+
+impl Prompt for CapyPrompt {
+    fn render_prompt_left(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.label)
+    }
+
+    fn render_prompt_right(&self) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+
+    fn render_prompt_indicator(&self, _prompt_mode: PromptEditMode) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+
+    fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
+        Cow::Borrowed("... ")
+    }
+
+    fn render_prompt_history_search_indicator(
+        &self,
+        _history_search: PromptHistorySearch,
+    ) -> Cow<'_, str> {
+        Cow::Borrowed("(search)> ")
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReplInput<'a> {
+    Empty,
+    Exit,
+    Clear,
+    Task(&'a str),
+}
+
+fn classify_input(line: &str) -> ReplInput<'_> {
+    let trimmed = line.trim();
+    match trimmed {
+        "" => ReplInput::Empty,
+        "/exit" | "/quit" => ReplInput::Exit,
+        "/clear" => ReplInput::Clear,
+        other => ReplInput::Task(other),
+    }
+}
+
+// Restores cooked terminal mode on drop, including early returns or panics.
+struct RawModeGuard;
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+fn key_to_decision(key: KeyEvent) -> Option<ApprovalDecision> {
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c' | 'C') => Some(ApprovalDecision::Cancel),
+            KeyCode::Char('d' | 'D') => Some(ApprovalDecision::Decline),
+            _ => None,
+        };
+    }
+    if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::Approve),
+        KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => Some(ApprovalDecision::Decline),
+        _ => None,
+    }
+}
+
+// Single-keypress approval prompt in raw mode so Ctrl-C cancels immediately
+// instead of blocking inside std::io::stdin().read_line() after SIGINT is installed.
+fn prompt_approval_repl(preview: &str) -> ApprovalDecision {
+    eprint!("{}\nApprove? [y/N] ", cli::format_preview(preview));
+    let _ = io::stderr().flush();
+
+    if let Err(e) = enable_raw_mode() {
+        eprintln!("\n{DIM}Failed to enter raw mode for approval: {e:#}{RESET}");
+        return ApprovalDecision::Decline;
+    }
+    let guard = RawModeGuard;
+
+    // Discard any type-ahead keys queued before the prompt appeared.
+    while event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+        if event::read().is_err() {
+            break;
+        }
+    }
+
+    let decision = loop {
+        match event::read() {
+            Ok(Event::Key(key)) => {
+                if let Some(d) = key_to_decision(key) {
+                    break d;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                drop(guard);
+                eprintln!("\n{DIM}Failed to read approval input: {e:#}{RESET}");
+                return ApprovalDecision::Decline;
+            }
+        }
+    };
+    drop(guard);
+
+    match decision {
+        ApprovalDecision::Approve => eprintln!("yes"),
+        ApprovalDecision::Decline => eprintln!("no"),
+        ApprovalDecision::Cancel => eprintln!("^C"),
+    }
+    decision
+}
+
+pub async fn run(
+    client: &reqwest::Client,
+    config: &agent::Config,
+    registry: &tools::Registry,
+    system_prompt: String,
+    show_reasoning: bool,
+) -> anyhow::Result<()> {
+    let cwd_path = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let prompt = CapyPrompt::from_cwd(&cwd_path);
+
+    eprintln!(
+        "{DIM}→ {} @ {} ({}) · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
+        config.model,
+        config.url,
+        cwd_path.display()
+    );
+
+    let mut line_editor = Reedline::create();
+    let mut history = vec![Message::System(system_prompt.clone())];
+
+    loop {
+        match line_editor.read_line(&prompt) {
+            Ok(Signal::CtrlD) => {
+                eprintln!();
+                break;
+            }
+            Ok(Signal::CtrlC(_)) => continue,
+            Ok(Signal::Success(line)) => match classify_input(&line) {
+                ReplInput::Empty => continue,
+                ReplInput::Exit => break,
+                ReplInput::Clear => {
+                    history = vec![Message::System(system_prompt.clone())];
+                    eprintln!("{DIM}history cleared{RESET}");
+                }
+                ReplInput::Task(task) => {
+                    history.push(Message::User(task.to_string()));
+                    let (tx, rx) = mpsc::channel(64);
+                    let render = async {
+                        match cli::render_events_to(
+                            rx,
+                            io::stdout(),
+                            io::stderr(),
+                            show_reasoning,
+                            prompt_approval_repl,
+                        )
+                        .await
+                        {
+                            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                            res => res,
+                        }
+                    };
+
+                    let (outcome, render_res) = tokio::join!(
+                        agent::run_cancellable(
+                            client,
+                            config,
+                            registry,
+                            &mut history,
+                            tx,
+                            tokio::signal::ctrl_c(),
+                        ),
+                        render,
+                    );
+                    if let Err(e) = render_res {
+                        eprintln!("\n{RED}output error: {e:#}{RESET}");
+                    }
+                    match outcome {
+                        TurnOutcome::Completed(Ok(())) => {}
+                        TurnOutcome::Cancelled => eprintln!("\n{DIM}[cancelled]{RESET}"),
+                        TurnOutcome::Completed(Err(e)) => eprintln!("\n{RED}error: {e:#}{RESET}"),
+                    }
+                }
+            },
+            Ok(_) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_shows_project_folder_basename() {
+        assert_eq!(
+            prompt_label(Path::new("/Users/wltu/workspace/agent-capy")),
+            "capy (agent-capy)> "
+        );
+        assert_eq!(prompt_label(Path::new("/")), "capy (/)> ");
+        assert_eq!(
+            CapyPrompt::from_cwd(Path::new("/tmp/tally")).render_prompt_left(),
+            "capy (tally)> "
+        );
+    }
+
+    #[test]
+    fn classifies_repl_inputs() {
+        assert_eq!(classify_input(""), ReplInput::Empty);
+        assert_eq!(classify_input("   \t "), ReplInput::Empty);
+        assert_eq!(classify_input("/exit"), ReplInput::Exit);
+        assert_eq!(classify_input(" /quit "), ReplInput::Exit);
+        assert_eq!(classify_input("/clear"), ReplInput::Clear);
+        assert_eq!(
+            classify_input("  read Cargo.toml  "),
+            ReplInput::Task("read Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn maps_approval_keys_properly() {
+        let press = |code, modifiers| KeyEvent::new(code, modifiers);
+        let release =
+            |code| KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Release);
+
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            Some(ApprovalDecision::Approve)
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+            Some(ApprovalDecision::Approve)
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('n'), KeyModifiers::NONE)),
+            Some(ApprovalDecision::Decline)
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(ApprovalDecision::Decline)
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(ApprovalDecision::Decline)
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(ApprovalDecision::Cancel)
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Some(ApprovalDecision::Decline)
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('x'), KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('y'), KeyModifiers::ALT)),
+            None
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('y'), KeyModifiers::SUPER)),
+            None
+        );
+        assert_eq!(key_to_decision(release(KeyCode::Char('y'))), None);
+    }
+}

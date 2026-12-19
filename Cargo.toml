@@ -18,6 +18,8 @@ ignore = "0.4.35"
 globset = "0.4.22"
 regex = "1.13.2"
 similar = "3.3.0"
+reedline = "0.53.0"
+crossterm = "0.29.0"
 
 [[bin]]
 name = "capy"

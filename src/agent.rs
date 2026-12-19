@@ -4,6 +4,13 @@ use crate::tools;
 use anyhow::Context;
 use tokio::sync::{mpsc, oneshot};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approve,
+    Decline,
+    Cancel,
+}
+
 #[derive(Debug)]
 pub enum AgentEvent {
     TextDelta(String),
@@ -24,7 +31,7 @@ pub enum AgentEvent {
         #[allow(dead_code)]
         tool: String,
         preview: String,
-        respond: oneshot::Sender<bool>,
+        respond: oneshot::Sender<ApprovalDecision>,
     },
     ToolResult {
         #[allow(dead_code)]
@@ -84,9 +91,7 @@ where
     let outcome = tokio::select! {
         biased;
         _ = cancel => TurnOutcome::Cancelled,
-        res = run_inner(client, config, registry, history, &mut progress, events) => {
-            TurnOutcome::Completed(res)
-        }
+        res = run_inner(client, config, registry, history, &mut progress, events) => res,
     };
     let reason = match &outcome {
         TurnOutcome::Cancelled => TurnEndReason::Cancelled,
@@ -216,7 +221,7 @@ async fn run_inner(
     history: &mut Vec<Message>,
     progress: &mut TurnProgress,
     events: mpsc::Sender<AgentEvent>,
-) -> anyhow::Result<()> {
+) -> TurnOutcome {
     let Config {
         url,
         model,
@@ -228,7 +233,7 @@ async fn run_inner(
     for turn in 1..=*max_turns {
         let mut receiver_closed = false;
         // say what already happened: earlier commands' effects remain
-        let reply = if *stream {
+        let reply = match if *stream {
             ollama::chat_stream(client, url, model, history, &specs, async |event| {
                 let agent_event = match event {
                     ollama::StreamEvent::Text(s) => AgentEvent::TextDelta(s),
@@ -253,9 +258,12 @@ async fn run_inner(
                 "model call failed on turn {turn}; {n} tool call(s) already ran \
                  and their effects remain"
             ),
-        })?;
+        }) {
+            Ok(reply) => reply,
+            Err(e) => return TurnOutcome::Completed(Err(e)),
+        };
         if receiver_closed {
-            return Ok(());
+            return TurnOutcome::Completed(Ok(()));
         }
 
         if !*stream && let Some(reasoning) = reply.reasoning {
@@ -263,7 +271,7 @@ async fn run_inner(
             if !trimmed.is_empty()
                 && !emit(&events, AgentEvent::ReasoningDelta(trimmed.to_string())).await
             {
-                return Ok(());
+                return TurnOutcome::Completed(Ok(()));
             }
         }
 
@@ -277,7 +285,7 @@ async fn run_inner(
             )
             .await
         {
-            return Ok(());
+            return TurnOutcome::Completed(Ok(()));
         }
 
         // Cloned because the loop below still reads `reply`. Pushing after the
@@ -288,18 +296,18 @@ async fn run_inner(
         });
 
         if reply.tool_calls.is_empty() {
-            return match reply.text {
+            return TurnOutcome::Completed(match reply.text {
                 Some(t) if !t.trim().is_empty() => {
                     if *stream || emit(&events, AgentEvent::TextDelta(t)).await {
                         let _ = emit(&events, AgentEvent::TurnDone).await;
                     }
                     Ok(())
                 }
-                _ => anyhow::bail!(
+                _ => Err(anyhow::anyhow!(
                     "the model ended without an answer (any reasoning it gave is shown above). \
                      Try rephrasing the task, or another --model."
-                ),
-            };
+                )),
+            });
         }
 
         if !*stream
@@ -307,7 +315,7 @@ async fn run_inner(
             && !text.trim().is_empty()
             && !emit(&events, AgentEvent::TextDelta(text.clone())).await
         {
-            return Ok(());
+            return TurnOutcome::Completed(Ok(()));
         }
 
         for tool_call in &reply.tool_calls {
@@ -323,7 +331,7 @@ async fn run_inner(
                 )
                 .await
             {
-                return Ok(());
+                return TurnOutcome::Completed(Ok(()));
             }
             if !emit(
                 &events,
@@ -334,7 +342,7 @@ async fn run_inner(
             )
             .await
             {
-                return Ok(());
+                return TurnOutcome::Completed(Ok(()));
             }
             // Every failure here is a result the model sees, never an end to the run.
             let result = match registry.get(&tool_call.name) {
@@ -345,30 +353,39 @@ async fn run_inner(
                 )),
                 Some(tool) => {
                     tools_run += 1;
-                    // `?` in here leaves this block, not `run`
-                    let outcome: anyhow::Result<Option<String>> = async {
+                    enum ToolStep {
+                        Output(String),
+                        ReceiverClosed,
+                        Cancelled,
+                    }
+                    // `?` in here leaves this block, not `run_inner`
+                    let outcome: anyhow::Result<ToolStep> = async {
                         let input = tools::parse_input(tool, &tool_call.arguments)?;
                         if let Some(text) = tool.preview(&input)? {
                             progress.active =
                                 Some((tool_call.id.clone(), ToolPhase::AwaitingApproval));
                             match request_approval(&events, tool.name(), &text).await {
-                                None => Ok(None),
-                                Some(true) => {
+                                None => Ok(ToolStep::ReceiverClosed),
+                                Some(ApprovalDecision::Approve) => {
                                     progress.active =
                                         Some((tool_call.id.clone(), ToolPhase::Running));
-                                    tool.run(input).await.map(Some)
+                                    tool.run(input).await.map(ToolStep::Output)
                                 }
-                                Some(false) => Ok(Some(declined(tool.name(), &text))),
+                                Some(ApprovalDecision::Decline) => {
+                                    Ok(ToolStep::Output(declined(tool.name(), &text)))
+                                }
+                                Some(ApprovalDecision::Cancel) => Ok(ToolStep::Cancelled),
                             }
                         } else {
                             progress.active = Some((tool_call.id.clone(), ToolPhase::Running));
-                            tool.run(input).await.map(Some)
+                            tool.run(input).await.map(ToolStep::Output)
                         }
                     }
                     .await;
                     match outcome {
-                        Ok(None) => return Ok(()),
-                        Ok(Some(output)) => Ok(output),
+                        Ok(ToolStep::ReceiverClosed) => return TurnOutcome::Completed(Ok(())),
+                        Ok(ToolStep::Cancelled) => return TurnOutcome::Cancelled,
+                        Ok(ToolStep::Output(output)) => Ok(output),
                         Err(e) => Err(e),
                     }
                 }
@@ -394,14 +411,14 @@ async fn run_inner(
             )
             .await
             {
-                return Ok(());
+                return TurnOutcome::Completed(Ok(()));
             }
         }
     }
-    anyhow::bail!(
+    TurnOutcome::Completed(Err(anyhow::anyhow!(
         "stopped after {max_turns} turns without a final answer. \
          Rerun with a higher --max-turns, or give capy a smaller task."
-    )
+    )))
 }
 
 async fn emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> bool {
@@ -409,12 +426,12 @@ async fn emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> bool {
 }
 
 // Returns None if the event receiver closed before approval completed.
-// A dropped oneshot responder while the receiver is still open defaults to deny (false).
+// A dropped oneshot responder while the receiver is still open defaults to Decline.
 async fn request_approval(
     tx: &mpsc::Sender<AgentEvent>,
     tool: &str,
     preview: &str,
-) -> Option<bool> {
+) -> Option<ApprovalDecision> {
     let (respond, rx) = oneshot::channel();
     if !emit(
         tx,
@@ -429,9 +446,9 @@ async fn request_approval(
         return None;
     }
     match rx.await {
-        Ok(approved) => Some(approved),
+        Ok(decision) => Some(decision),
         Err(_) if tx.is_closed() => None,
-        Err(_) => Some(false),
+        Err(_) => Some(ApprovalDecision::Decline),
     }
 }
 
@@ -542,7 +559,12 @@ mod tests {
                         AgentEvent::ApprovalNeeded {
                             preview, respond, ..
                         } => {
-                            let _ = respond.send(approve(&preview));
+                            let decision = if approve(&preview) {
+                                ApprovalDecision::Approve
+                            } else {
+                                ApprovalDecision::Decline
+                            };
+                            let _ = respond.send(decision);
                         }
                         _ => {}
                     }
@@ -1005,7 +1027,12 @@ mod tests {
                             preview,
                             respond,
                         } => {
-                            let _ = respond.send(approve(&preview));
+                            let decision = if approve(&preview) {
+                                ApprovalDecision::Approve
+                            } else {
+                                ApprovalDecision::Decline
+                            };
+                            let _ = respond.send(decision);
                             RecordedEvent::ApprovalNeeded { tool, preview }
                         }
                         AgentEvent::ToolResult {
@@ -2188,7 +2215,7 @@ mod tests {
             async move {
                 while let Some(ev) = rx.recv().await {
                     if let AgentEvent::ApprovalNeeded { respond, .. } = ev {
-                        let _ = respond.send(true);
+                        let _ = respond.send(ApprovalDecision::Approve);
                         let tx = cancel_tx;
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2301,7 +2328,7 @@ mod tests {
                     if let AgentEvent::ApprovalNeeded { respond, .. } = ev {
                         approvals += 1;
                         if approvals == 1 {
-                            let _ = respond.send(true);
+                            let _ = respond.send(ApprovalDecision::Approve);
                         } else {
                             // Hold responder without replying and trigger cancel.
                             _held_respond = Some(respond);
@@ -2427,5 +2454,71 @@ mod tests {
             .map(|m| m["role"].as_str().unwrap())
             .collect();
         assert_eq!(roles, vec!["system", "user"]);
+    }
+
+    #[tokio::test]
+    async fn approval_cancel_decision_returns_cancelled_and_repairs_history() {
+        let marker = format!("target/capy_approval_cancel_enum_{}", std::process::id());
+        std::fs::remove_file(&marker).ok();
+        let (url, seen) = fake_ollama(vec![(
+            200,
+            tool_reply(&[(
+                "b1",
+                "bash",
+                json!({ "command": format!("touch {marker}") }),
+            )])
+            .to_string(),
+        )])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+            stream: false,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("run it".into())];
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move {
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ApprovalNeeded { respond, .. } = ev {
+                        let _ = respond.send(ApprovalDecision::Cancel);
+                        break;
+                    }
+                }
+            }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Cancelled));
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "tool ran despite ApprovalDecision::Cancel"
+        );
+        std::fs::remove_file(&marker).ok();
+        assert_eq!(
+            &history[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "b1".into(),
+                    content: "Cancelled by user before running (awaiting approval).".into(),
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

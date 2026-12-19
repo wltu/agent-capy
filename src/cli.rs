@@ -1,22 +1,22 @@
-use crate::agent::AgentEvent;
+use crate::agent::{AgentEvent, ApprovalDecision};
 use std::io::{self, IsTerminal, Write};
 use tokio::sync::mpsc;
 
 // ANSI escape codes for terminal output.
 pub const DIM: &str = "\x1b[2m";
-const RED: &str = "\x1b[31m";
+pub const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const CYAN: &str = "\x1b[36m";
 pub const RESET: &str = "\x1b[0m";
 
 pub async fn render_events(rx: mpsc::Receiver<AgentEvent>, show_reasoning: bool) -> io::Result<()> {
-    match render_events_to(
-        rx,
-        io::stdout(),
-        io::stderr(),
-        show_reasoning,
-        prompt_approval,
-    )
+    match render_events_to(rx, io::stdout(), io::stderr(), show_reasoning, |preview| {
+        if prompt_approval(preview) {
+            ApprovalDecision::Approve
+        } else {
+            ApprovalDecision::Decline
+        }
+    })
     .await
     {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -29,7 +29,7 @@ pub async fn render_events_to(
     mut out: impl Write,
     mut err: impl Write,
     show_reasoning: bool,
-    mut approve: impl FnMut(&str) -> bool,
+    mut approve: impl FnMut(&str) -> ApprovalDecision,
 ) -> io::Result<()> {
     let mut text_needs_nl = false;
     let mut reasoning_open = false;
@@ -100,11 +100,17 @@ pub async fn render_events_to(
                 preview,
                 respond,
             } => {
+                if respond.is_closed() {
+                    continue;
+                }
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 err.flush()?;
-                let ok = approve(&preview);
-                let _ = respond.send(ok);
+                let decision = approve(&preview);
+                let _ = respond.send(decision);
+                if decision == ApprovalDecision::Cancel {
+                    break;
+                }
             }
             AgentEvent::ToolResult {
                 id: _,
@@ -168,7 +174,7 @@ fn shown(cmd: &str) -> String {
         .collect()
 }
 
-fn format_preview(preview: &str) -> String {
+pub fn format_preview(preview: &str) -> String {
     let safe = shown(preview);
     if !safe.starts_with("--- ") {
         return safe;
@@ -334,7 +340,7 @@ mod tests {
                 }
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| true)
+            render_events_to(rx, &mut out, &mut err, true, |_| ApprovalDecision::Approve)
         );
         res.unwrap();
 
@@ -378,7 +384,7 @@ mod tests {
                     .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| true)
+            render_events_to(rx, &mut out, &mut err, true, |_| ApprovalDecision::Approve)
         );
         res.unwrap();
 
@@ -426,12 +432,19 @@ mod tests {
             },
             render_events_to(rx, &mut out, &mut err, true, |preview| {
                 seen_previews.push(preview.to_string());
-                preview == "ls -la"
+                if preview == "ls -la" {
+                    ApprovalDecision::Approve
+                } else {
+                    ApprovalDecision::Decline
+                }
             })
         );
         res.unwrap();
 
-        assert_eq!(responses, (true, false));
+        assert_eq!(
+            responses,
+            (ApprovalDecision::Approve, ApprovalDecision::Decline)
+        );
         assert_eq!(seen_previews, vec!["ls -la", "rm -rf tmp"]);
         assert!(out.is_empty());
         assert!(err.is_empty());
@@ -455,7 +468,9 @@ mod tests {
             async move {
                 let _ = tx.send(AgentEvent::TextDelta("answer".into())).await;
             },
-            render_events_to(rx, FailWriter, &mut err, true, |_| true)
+            render_events_to(rx, FailWriter, &mut err, true, |_| {
+                ApprovalDecision::Approve
+            })
         );
         assert_eq!(res.unwrap_err().kind(), io::ErrorKind::StorageFull);
     }
@@ -480,7 +495,7 @@ mod tests {
                 .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, false, |_| true)
+            render_events_to(rx, &mut out, &mut err, false, |_| ApprovalDecision::Approve)
         );
         res.unwrap();
 
@@ -517,7 +532,7 @@ mod tests {
                 .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| true)
+            render_events_to(rx, &mut out, &mut err, true, |_| ApprovalDecision::Approve)
         );
         res.unwrap();
 
@@ -574,7 +589,7 @@ mod tests {
                     .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| true)
+            render_events_to(rx, &mut out, &mut err, true, |_| ApprovalDecision::Approve)
         );
         res.unwrap();
 
@@ -591,5 +606,59 @@ mod tests {
                  {DIM}← [package]\n  name = \"capy\"{RESET}\n"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn approval_cancel_sends_cancel_and_stops_rendering() {
+        let (tx, rx) = mpsc::channel(16);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let (reply, res) = tokio::join!(
+            async move {
+                let (resp_tx, resp_rx) = oneshot::channel();
+                tx.send(AgentEvent::ApprovalNeeded {
+                    tool: "bash".into(),
+                    preview: "echo nope".into(),
+                    respond: resp_tx,
+                })
+                .await
+                .unwrap();
+                let outcome = resp_rx.await.unwrap();
+                let _ = tx.send(AgentEvent::TextDelta("after cancel".into())).await;
+                outcome
+            },
+            render_events_to(rx, &mut out, &mut err, true, |_| ApprovalDecision::Cancel)
+        );
+        res.unwrap();
+        assert_eq!(reply, ApprovalDecision::Cancel);
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_approval_responder_is_skipped_without_prompting() {
+        let (tx, rx) = mpsc::channel(16);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let ((), res) = tokio::join!(
+            async move {
+                let (resp_tx, resp_rx) = oneshot::channel();
+                drop(resp_rx);
+                tx.send(AgentEvent::ApprovalNeeded {
+                    tool: "bash".into(),
+                    preview: "rm -rf /tmp/nope".into(),
+                    respond: resp_tx,
+                })
+                .await
+                .unwrap();
+            },
+            render_events_to(rx, &mut out, &mut err, true, |_| {
+                panic!("approver must not be called after responder closed")
+            })
+        );
+        res.unwrap();
+        assert!(out.is_empty());
+        assert!(err.is_empty());
     }
 }
