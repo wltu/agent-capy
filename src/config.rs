@@ -155,6 +155,7 @@ pub fn load(
     load_with_requirement(user_path, user_required, Some(&project_path))
 }
 
+#[cfg(test)]
 pub fn load_from(
     user_path: Option<&Path>,
     project_path: Option<&Path>,
