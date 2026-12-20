@@ -219,7 +219,8 @@ async fn main() -> anyhow::Result<()> {
             if args.dry_run {
                 // Diagnostics go to stderr, so stdout holds only the payload.
                 eprintln!("{DIM}→ {} @ {}{RESET}", config.model, config.url);
-                let payload = ollama::build_request(&config.model, &messages, &registry.specs());
+                let specs = registry.specs();
+                let payload = ollama::build_request(&config.model, &messages, &specs);
                 println!("{}", serde_json::to_string_pretty(&payload)?);
                 return Ok(());
             }
