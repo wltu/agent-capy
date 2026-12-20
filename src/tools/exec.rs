@@ -4,26 +4,49 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[cfg(unix)]
-struct KillGroupOnDrop(Option<u32>);
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
 
-#[cfg(unix)]
-impl Drop for KillGroupOnDrop {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0.take() {
+impl ProcessGroupGuard {
+    fn new(#[cfg_attr(not(unix), allow(unused_variables))] pid: Option<u32>) -> Self {
+        #[cfg(unix)]
+        let pgid = pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 1);
+        Self {
+            #[cfg(unix)]
+            pgid,
+        }
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
             unsafe extern "C" {
                 fn kill(pid: i32, sig: i32) -> i32;
             }
             const SIGKILL: i32 = 9;
-            if let Ok(pgid) = i32::try_from(pid)
-                && pgid > 0
-            {
-                // Negative PID targets the whole process group started by process_group(0).
+            // Double-check `pgid > 1`: kill(0) hits our own group and kill(-1) hits all user procs.
+            if pgid > 1 {
+                // ESRCH (process already exited) is expected and safely ignored.
                 unsafe {
                     kill(-pgid, SIGKILL);
                 }
             }
         }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
     }
 }
 
@@ -52,23 +75,34 @@ pub(super) async fn exec_command(
         };
         ToolError::io(context, e)
     })?;
-    // Declared after `child` so drop kills the whole process group before `child` is reaped.
-    #[cfg(unix)]
-    let mut group = KillGroupOnDrop(child.id());
+    let mut group = ProcessGroupGuard::new(child.id());
 
     // Both streams are set to piped() above, so take() can't return None.
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
-    let run = async { tokio::try_join!(read_capped(stdout), read_capped(stderr), child.wait()) };
-    // On timeout or cancel `group` drops first (killing the process group) and then `child`.
-    let ((out, out_total), (err, err_total), status) = tokio::time::timeout(timeout, run)
-        .await
-        .map_err(|_| ToolError::Timeout(timeout))?
-        .map_err(|e| ToolError::io("failed to read command output", e))?;
-    #[cfg(unix)]
-    {
-        group.0 = None;
-    }
+    let outcome = tokio::time::timeout(timeout, async {
+        tokio::try_join!(read_capped(stdout), read_capped(stderr), child.wait())
+    })
+    .await;
+
+    let ((out, out_total), (err, err_total), status) = match outcome {
+        Ok(Ok(res)) => {
+            group.disarm();
+            res
+        }
+        Ok(Err(e)) => {
+            group.kill_now();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(ToolError::io("failed to read command output", e));
+        }
+        Err(_) => {
+            group.kill_now();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(ToolError::Timeout(timeout));
+        }
+    };
 
     // stdout first and each stream capped on its own, so a flood of
     // compiler warnings on stderr can't push the results out
@@ -98,5 +132,75 @@ async fn read_capped(mut r: impl AsyncRead + Unpin) -> std::io::Result<(Vec<u8>,
         total += n as u64;
         let room = (READ_LIMIT + 4).saturating_sub(kept.len());
         kept.extend_from_slice(&chunk[..n.min(room)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn happy_path_echo_disarms_guard() {
+        let out = exec_command("echo", &["hi".into()], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(out.contains("exit status: 0"), "{out}");
+        assert!(out.contains("hi"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grandchild_killed_on_timeout() {
+        let marker = format!("target/capy_pg_timeout_{}", std::process::id());
+        let _ = std::fs::remove_file(&marker);
+        let cmd = format!("(sleep 0.5; touch {marker}) & sleep 5");
+        let start = std::time::Instant::now();
+        let err = exec_command("bash", &["-c".into(), cmd], Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Timeout(_)), "{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let survived = std::path::Path::new(&marker).exists();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!survived, "background grandchild survived timeout");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grandchild_holding_stdout_does_not_hang_timeout() {
+        let start = std::time::Instant::now();
+        let err = exec_command(
+            "bash",
+            &["-c".into(), "sleep 30 & echo started".into()],
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ToolError::Timeout(_)), "{err:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "hung waiting for grandchild stdout pipe"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grandchild_killed_on_future_drop() {
+        let marker = format!("target/capy_pg_drop_{}", std::process::id());
+        let _ = std::fs::remove_file(&marker);
+        let cmd = format!("(sleep 0.5; touch {marker}) & sleep 5");
+        let args = ["-c".into(), cmd];
+        let fut = exec_command("bash", &args, Duration::from_secs(10));
+        tokio::select! {
+            _ = fut => panic!("command finished before drop timer"),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let survived = std::path::Path::new(&marker).exists();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!survived, "background grandchild survived future drop");
     }
 }
