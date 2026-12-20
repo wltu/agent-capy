@@ -3234,6 +3234,9 @@ mod tests {
                 "assistant"
             ]
         );
+        assert_eq!(writer.usage().prompt_tokens, 350);
+        assert_eq!(writer.usage().completion_tokens, 35);
+        assert_eq!(writer.usage().model_calls, 2);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

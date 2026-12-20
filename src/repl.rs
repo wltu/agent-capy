@@ -63,6 +63,7 @@ enum ReplInput<'a> {
     Empty,
     Exit,
     Clear,
+    Usage,
     Task(&'a str),
 }
 
@@ -72,6 +73,7 @@ fn classify_input(line: &str) -> ReplInput<'_> {
         "" => ReplInput::Empty,
         "/exit" | "/quit" => ReplInput::Exit,
         "/clear" => ReplInput::Clear,
+        "/usage" => ReplInput::Usage,
         other => ReplInput::Task(other),
     }
 }
@@ -201,6 +203,18 @@ pub async fn run(
                     state.session = None;
                     eprintln!("{DIM}history cleared{RESET}");
                 }
+                ReplInput::Usage => {
+                    let usage = state
+                        .session
+                        .as_ref()
+                        .map(SessionWriter::usage)
+                        .unwrap_or_default();
+                    if usage.model_calls == 0 {
+                        eprintln!("{DIM}no model calls yet in this session{RESET}");
+                    } else {
+                        eprintln!("{DIM}{usage}{RESET}");
+                    }
+                }
                 ReplInput::Task(task) => {
                     if state.session.is_none() {
                         match SessionWriter::create(cwd, &rt.config.model) {
@@ -248,6 +262,11 @@ pub async fn run(
             Err(e) => return Err(e.into()),
         }
     }
+    if let Some(session) = state.session.as_ref()
+        && session.usage().model_calls > 0
+    {
+        eprintln!("{DIM}{}{RESET}", session.usage());
+    }
     Ok(())
 }
 
@@ -275,6 +294,7 @@ mod tests {
         assert_eq!(classify_input("/exit"), ReplInput::Exit);
         assert_eq!(classify_input(" /quit "), ReplInput::Exit);
         assert_eq!(classify_input("/clear"), ReplInput::Clear);
+        assert_eq!(classify_input("/usage"), ReplInput::Usage);
         assert_eq!(
             classify_input("  read Cargo.toml  "),
             ReplInput::Task("read Cargo.toml")

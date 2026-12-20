@@ -192,6 +192,9 @@ async fn main() -> anyhow::Result<()> {
             "{DIM}→ resumed session {} ({msg_count} messages){RESET}",
             session::short_id_str(&loaded_session.id)
         );
+        if loaded_session.usage.model_calls > 0 {
+            eprintln!("{DIM}→ prior {}{RESET}", loaded_session.usage);
+        }
         for warning in &loaded_session.warnings {
             eprintln!("{DIM}warning: {warning}{RESET}");
         }
@@ -225,6 +228,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(loaded_session) => session::SessionWriter::open_append(
                     loaded_session.path,
                     loaded_session.id,
+                    loaded_session.usage,
                     loaded_session.truncate_to,
                     &loaded_session.repair_events,
                 )?,
@@ -266,6 +270,9 @@ async fn main() -> anyhow::Result<()> {
                 }),
             );
             render_res?;
+            if session.usage().model_calls > 0 {
+                eprintln!("{DIM}{}{RESET}", session.usage());
+            }
             match outcome {
                 agent::TurnOutcome::Completed(res) => res?,
                 agent::TurnOutcome::Cancelled => {
@@ -283,6 +290,7 @@ async fn main() -> anyhow::Result<()> {
                     session::SessionWriter::open_append(
                         loaded_session.path,
                         loaded_session.id,
+                        loaded_session.usage,
                         loaded_session.truncate_to,
                         &loaded_session.repair_events,
                     )

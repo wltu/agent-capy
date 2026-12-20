@@ -135,12 +135,43 @@ pub struct SessionSummary {
     pub first_prompt: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TokenTotals {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub model_calls: u32,
+}
+
+impl TokenTotals {
+    pub fn record(&mut self, prompt: u32, completion: u32) {
+        self.prompt_tokens += u64::from(prompt);
+        self.completion_tokens += u64::from(completion);
+        self.model_calls += 1;
+    }
+}
+
+impl std::fmt::Display for TokenTotals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let call_word = if self.model_calls == 1 {
+            "call"
+        } else {
+            "calls"
+        };
+        write!(
+            f,
+            "session total: {} in, {} out ({} {call_word})",
+            self.prompt_tokens, self.completion_tokens, self.model_calls
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedSession {
     pub id: String,
     pub path: PathBuf,
     pub model: Option<String>,
     pub messages: Vec<Message>,
+    pub usage: TokenTotals,
     pub warnings: Vec<String>,
     pub truncate_to: Option<u64>,
     pub repair_events: Vec<SessionEvent>,
@@ -358,6 +389,7 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         .to_string();
     let mut model = None;
     let mut messages = Vec::new();
+    let mut usage = TokenTotals::default();
 
     let StreamMeta {
         mut warnings,
@@ -385,7 +417,13 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         } => {
             messages.push(Message::ToolResult { call_id, content });
         }
-        SessionEvent::Usage { .. } => {}
+        SessionEvent::Usage {
+            prompt_tokens,
+            completion_tokens,
+            ..
+        } => {
+            usage.record(prompt_tokens, completion_tokens);
+        }
     })?;
 
     let repair = agent::repair_resumed_history(&mut messages);
@@ -396,6 +434,7 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         path: path.to_path_buf(),
         model,
         messages,
+        usage,
         warnings,
         truncate_to,
         repair_events: repair.events,
@@ -494,6 +533,7 @@ pub struct SessionWriter {
     id: String,
     path: PathBuf,
     writer: BufWriter<File>,
+    usage: TokenTotals,
     warned_write_err: bool,
 }
 
@@ -506,6 +546,7 @@ impl SessionWriter {
     pub fn open_append(
         path: PathBuf,
         id: String,
+        usage: TokenTotals,
         truncate_to: Option<u64>,
         repair_events: &[SessionEvent],
     ) -> Result<Self, SessionError> {
@@ -571,6 +612,7 @@ impl SessionWriter {
             id,
             path,
             writer: BufWriter::new(file),
+            usage,
             warned_write_err: false,
         };
         for event in repair_events {
@@ -623,6 +665,7 @@ impl SessionWriter {
             id: id.clone(),
             path,
             writer: BufWriter::new(file),
+            usage: TokenTotals::default(),
             warned_write_err: false,
         };
         session.append(&SessionEvent::SessionStarted {
@@ -636,6 +679,14 @@ impl SessionWriter {
     }
 
     pub fn append(&mut self, event: &SessionEvent) -> Result<(), SessionError> {
+        if let SessionEvent::Usage {
+            prompt_tokens,
+            completion_tokens,
+            ..
+        } = *event
+        {
+            self.usage.record(prompt_tokens, completion_tokens);
+        }
         let mut line = serde_json::to_string(event)?;
         line.push('\n');
         self.writer
@@ -645,6 +696,10 @@ impl SessionWriter {
                 path: self.path.clone(),
                 source,
             })
+    }
+
+    pub fn usage(&self) -> TokenTotals {
+        self.usage
     }
 
     pub fn append_or_warn(&mut self, event: &SessionEvent) {
@@ -970,9 +1025,17 @@ mod tests {
         );
 
         // Resume with open_append and append a follow-up turn.
-        let mut resumed =
-            SessionWriter::open_append(path.clone(), id, loaded.truncate_to, &loaded.repair_events)
-                .unwrap();
+        assert_eq!(loaded.usage.prompt_tokens, 100);
+        assert_eq!(loaded.usage.completion_tokens, 20);
+        assert_eq!(loaded.usage.model_calls, 1);
+        let mut resumed = SessionWriter::open_append(
+            path.clone(),
+            id,
+            loaded.usage,
+            loaded.truncate_to,
+            &loaded.repair_events,
+        )
+        .unwrap();
         resumed
             .append(&SessionEvent::UserMessage {
                 text: "thanks".into(),
@@ -1041,9 +1104,14 @@ mod tests {
         );
 
         // open_append must clean the tail so new events land cleanly and reload without error.
-        let mut resumed =
-            SessionWriter::open_append(path.clone(), id, loaded.truncate_to, &loaded.repair_events)
-                .unwrap();
+        let mut resumed = SessionWriter::open_append(
+            path.clone(),
+            id,
+            loaded.usage,
+            loaded.truncate_to,
+            &loaded.repair_events,
+        )
+        .unwrap();
         resumed
             .append(&SessionEvent::UserMessage {
                 text: "after crash".into(),
@@ -1092,7 +1160,9 @@ mod tests {
         assert_eq!(bytes.pop(), Some(b'\n'));
         fs::write(&path, bytes).unwrap();
 
-        let mut resumed = SessionWriter::open_append(path.clone(), id, None, &[]).unwrap();
+        let mut resumed =
+            SessionWriter::open_append(path.clone(), id, TokenTotals::default(), None, &[])
+                .unwrap();
         resumed
             .append(&SessionEvent::UserMessage {
                 text: "second".into(),
@@ -1214,6 +1284,7 @@ mod tests {
         let mut resumed = SessionWriter::open_append(
             loaded.path,
             loaded.id,
+            loaded.usage,
             loaded.truncate_to,
             &loaded.repair_events,
         )
@@ -1288,6 +1359,7 @@ mod tests {
         let mut resumed2 = SessionWriter::open_append(
             loaded2.path,
             loaded2.id,
+            loaded2.usage,
             loaded2.truncate_to,
             &loaded2.repair_events,
         )
@@ -1342,5 +1414,64 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].id, valid_id);
         assert_eq!(find_latest_in(&data_dir, &project).unwrap(), valid_path);
+    }
+
+    #[test]
+    fn token_totals_accumulate_format_and_restore_across_resume() {
+        let mut totals = TokenTotals::default();
+        assert_eq!(totals.model_calls, 0);
+
+        totals.record(1000, 150);
+        assert_eq!(
+            totals.to_string(),
+            "session total: 1000 in, 150 out (1 call)"
+        );
+
+        totals.record(2500, 300);
+        assert_eq!(
+            totals.to_string(),
+            "session total: 3500 in, 450 out (2 calls)"
+        );
+
+        let dir = TempDir::new("usage_resume");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        let path = writer.path().to_path_buf();
+        let id = writer.id().to_string();
+        writer
+            .append(&SessionEvent::Usage {
+                prompt_tokens: 1000,
+                completion_tokens: 150,
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        drop(writer);
+
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.usage.prompt_tokens, 1000);
+        assert_eq!(loaded.usage.completion_tokens, 150);
+        assert_eq!(loaded.usage.model_calls, 1);
+
+        let mut resumed = SessionWriter::open_append(
+            path.clone(),
+            id,
+            loaded.usage,
+            loaded.truncate_to,
+            &loaded.repair_events,
+        )
+        .unwrap();
+        resumed
+            .append(&SessionEvent::Usage {
+                prompt_tokens: 2500,
+                completion_tokens: 300,
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        assert_eq!(resumed.usage(), totals);
+        drop(resumed);
+
+        let reloaded = load_session(&path).unwrap();
+        assert_eq!(reloaded.usage, totals);
     }
 }
