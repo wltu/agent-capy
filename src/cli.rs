@@ -119,6 +119,18 @@ pub async fn render_events_to(
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 writeln!(err, "{DIM}{}{RESET}", result_preview(&content))?;
             }
+            AgentEvent::ContextWarning {
+                estimated_tokens,
+                threshold_tokens,
+                context_window,
+            } => {
+                close_text(&mut out, &mut text_needs_nl)?;
+                close_reasoning(&mut err, &mut reasoning_open)?;
+                writeln!(
+                    err,
+                    "{DIM}⚠ context: ~{estimated_tokens} / {context_window} tokens (threshold {threshold_tokens}){RESET}"
+                )?;
+            }
             AgentEvent::TurnDone => {
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 close_text(&mut out, &mut text_needs_nl)?;

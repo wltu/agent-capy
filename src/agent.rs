@@ -1,3 +1,4 @@
+use crate::context::ContextManager;
 use crate::message::Message;
 use crate::ollama;
 use crate::policy;
@@ -76,6 +77,11 @@ pub enum AgentEvent {
         #[allow(dead_code)]
         is_error: bool,
     },
+    ContextWarning {
+        estimated_tokens: u32,
+        threshold_tokens: u32,
+        context_window: u32,
+    },
     TurnDone,
 }
 
@@ -122,6 +128,7 @@ pub struct TurnState<'a> {
     pub policy: &'a mut policy::Policy,
     pub history: &'a mut Vec<Message>,
     pub session: Option<&'a mut SessionWriter>,
+    pub context: &'a mut ContextManager,
 }
 
 pub async fn run_cancellable<F>(
@@ -399,6 +406,7 @@ async fn run(
     history: &mut Vec<Message>,
     events: mpsc::Sender<AgentEvent>,
 ) -> Result<(), AgentError> {
+    let mut context = ContextManager::default();
     let rt = Runtime {
         client,
         config,
@@ -408,6 +416,7 @@ async fn run(
         policy,
         history,
         session: None,
+        context: &mut context,
     };
     match run_cancellable(rt, state, events, std::future::pending::<()>()).await {
         TurnOutcome::Completed(res) => res,
@@ -434,10 +443,27 @@ async fn run_inner(
         policy,
         history,
         session,
+        context,
     } = state;
     let specs = registry.specs();
     let mut tools_run = 0;
     for turn in 1..=*max_turns {
+        let status = context.status(history, &specs);
+        if status.over_threshold
+            && !emit(
+                &events,
+                AgentEvent::ContextWarning {
+                    estimated_tokens: status.estimated_tokens,
+                    threshold_tokens: status.threshold_tokens,
+                    context_window: status.context_window,
+                },
+            )
+            .await
+        {
+            return TurnOutcome::Completed(Ok(()));
+        }
+
+        let sent_msg_count = history.len();
         let mut receiver_closed = false;
         // say what already happened: earlier commands' effects remain
         let reply = match ollama::chat_stream(client, url, model, history, &specs, async |event| {
@@ -468,6 +494,7 @@ async fn run_inner(
         }
 
         if let Some((prompt_tokens, completion_tokens)) = reply.usage {
+            context.record_usage(sent_msg_count, prompt_tokens);
             if let Some(writer) = session.as_deref_mut() {
                 writer.append_or_warn(&SessionEvent::Usage {
                     prompt_tokens,
@@ -1308,6 +1335,7 @@ mod tests {
                             content,
                             is_error,
                         },
+                        AgentEvent::ContextWarning { .. } => continue,
                         AgentEvent::TurnDone => RecordedEvent::TurnDone,
                     };
                     log.push(recorded);
@@ -2422,6 +2450,7 @@ mod tests {
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("explain everything".into())];
         let mut policy = policy::Policy::default();
+        let mut context = ContextManager::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
@@ -2437,6 +2466,7 @@ mod tests {
                         policy: &mut policy,
                         history: &mut history,
                         session: None,
+                        context: &mut context,
                     },
                     tx,
                     async move {
@@ -2480,6 +2510,7 @@ mod tests {
                     policy: &mut policy,
                     history: &mut history,
                     session: None,
+                    context: &mut context,
                 },
                 tx,
                 std::future::pending::<()>(),
@@ -2523,6 +2554,7 @@ mod tests {
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run slow command".into())];
         let mut policy = policy::Policy::default();
+        let mut context = ContextManager::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
@@ -2538,6 +2570,7 @@ mod tests {
                     policy: &mut policy,
                     history: &mut history,
                     session: None,
+                    context: &mut context,
                 },
                 tx,
                 async move {
@@ -2601,6 +2634,7 @@ mod tests {
                     policy: &mut policy,
                     history: &mut history,
                     session: None,
+                    context: &mut context,
                 },
                 tx,
                 std::future::pending::<()>(),
@@ -2651,6 +2685,7 @@ mod tests {
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run three".into())];
         let mut policy = policy::Policy::default();
+        let mut context = ContextManager::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
@@ -2665,6 +2700,7 @@ mod tests {
                     policy: &mut policy,
                     history: &mut history,
                     session: None,
+                    context: &mut context,
                 },
                 tx,
                 async move {
@@ -2743,6 +2779,7 @@ mod tests {
                     policy: &mut policy,
                     history: &mut history,
                     session: None,
+                    context: &mut context,
                 },
                 tx,
                 std::future::pending::<()>(),
@@ -2773,6 +2810,7 @@ mod tests {
             Message::User("fail this".into()),
         ];
         let mut policy = policy::Policy::default();
+        let mut context = ContextManager::default();
 
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
@@ -2786,6 +2824,7 @@ mod tests {
                     policy: &mut policy,
                     history: &mut history,
                     session: None,
+                    context: &mut context,
                 },
                 tx,
                 std::future::pending::<()>(),
@@ -2809,6 +2848,7 @@ mod tests {
                     policy: &mut policy,
                     history: &mut history,
                     session: None,
+                    context: &mut context,
                 },
                 tx,
                 std::future::pending::<()>(),
@@ -2848,6 +2888,7 @@ mod tests {
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run it".into())];
         let mut policy = policy::Policy::default();
+        let mut context = ContextManager::default();
 
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
@@ -2861,6 +2902,7 @@ mod tests {
                     policy: &mut policy,
                     history: &mut history,
                     session: None,
+                    context: &mut context,
                 },
                 tx,
                 std::future::pending::<()>(),
@@ -3180,6 +3222,7 @@ mod tests {
         let mut policy = policy::Policy::default();
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("read Cargo.toml".into())];
+        let mut context = ContextManager::default();
         writer
             .append(&SessionEvent::UserMessage {
                 text: "read Cargo.toml".into(),
@@ -3199,6 +3242,7 @@ mod tests {
                     policy: &mut policy,
                     history: &mut history,
                     session: Some(&mut writer),
+                    context: &mut context,
                 },
                 tx,
                 std::future::pending::<()>(),
@@ -3285,5 +3329,70 @@ mod tests {
                 ..
             }) if t == "[failed]" && tool_calls.is_empty()
         ));
+    }
+
+    #[tokio::test]
+    async fn context_warning_emits_when_bulky_tool_output_crosses_threshold() {
+        let mut r1 = tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]);
+        r1["usage"] = json!({ "prompt_tokens": 200, "completion_tokens": 20 });
+        let mut r2 = text_reply("read it");
+        r2["usage"] = json!({ "prompt_tokens": 500, "completion_tokens": 10 });
+        let (url, _) = fake_ollama(vec![(200, r1.to_string()), (200, r2.to_string())]).await;
+
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("read Cargo.toml".into())];
+        let mut context = ContextManager::new(crate::context::ContextBudget {
+            context_window: 1024,
+            reserve_output_tokens: 256,
+            compact_threshold_pct: 50, // threshold = 384 tokens
+        });
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, warnings) = tokio::join!(
+            run_cancellable(
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move {
+                let mut warnings = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ContextWarning {
+                        estimated_tokens,
+                        threshold_tokens,
+                        context_window,
+                    } = ev
+                    {
+                        warnings.push((estimated_tokens, threshold_tokens, context_window));
+                    }
+                }
+                warnings
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            warnings
+                .iter()
+                .any(|&(est, thresh, win)| est >= thresh && thresh == 384 && win == 1024),
+            "expected ContextWarning, got {warnings:?}"
+        );
     }
 }

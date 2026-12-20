@@ -1,5 +1,6 @@
 use crate::agent::{self, ApprovalDecision, TurnOutcome};
 use crate::cli::{self, DIM, RED, RESET};
+use crate::context::ContextManager;
 use crate::message::Message;
 use crate::policy;
 use crate::session::{self, SessionEvent, SessionWriter};
@@ -160,6 +161,7 @@ pub struct ReplState {
     pub system_prompt: String,
     pub history: Vec<Message>,
     pub session: Option<SessionWriter>,
+    pub context: ContextManager,
 }
 
 pub async fn run(
@@ -169,6 +171,7 @@ pub async fn run(
     show_reasoning: bool,
 ) -> anyhow::Result<()> {
     let prompt = CapyPrompt::from_cwd(cwd);
+    let specs = rt.registry.specs();
 
     match &state.session {
         Some(session) => eprintln!(
@@ -200,6 +203,7 @@ pub async fn run(
                 ReplInput::Exit => break,
                 ReplInput::Clear => {
                     state.history = vec![Message::System(state.system_prompt.clone())];
+                    state.context.invalidate_anchor();
                     state.session = None;
                     eprintln!("{DIM}history cleared{RESET}");
                 }
@@ -209,10 +213,21 @@ pub async fn run(
                         .as_ref()
                         .map(SessionWriter::usage)
                         .unwrap_or_default();
+                    let status = state.context.status(&state.history, &specs);
                     if usage.model_calls == 0 {
-                        eprintln!("{DIM}no model calls yet in this session{RESET}");
+                        eprintln!(
+                            "{DIM}no model calls yet · context: ~{} / {} tokens ({}%){RESET}",
+                            status.estimated_tokens,
+                            status.context_window,
+                            status.pct_of_window()
+                        );
                     } else {
-                        eprintln!("{DIM}{usage}{RESET}");
+                        eprintln!(
+                            "{DIM}{usage} · context: ~{} / {} tokens ({}%){RESET}",
+                            status.estimated_tokens,
+                            status.context_window,
+                            status.pct_of_window()
+                        );
                     }
                 }
                 ReplInput::Task(task) => {
@@ -241,6 +256,7 @@ pub async fn run(
                         policy: &mut state.policy,
                         history: &mut state.history,
                         session: state.session.as_mut(),
+                        context: &mut state.context,
                     };
                     let (outcome, render_res) = tokio::join!(
                         agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),

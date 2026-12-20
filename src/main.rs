@@ -1,6 +1,7 @@
 mod agent;
 mod cli;
 mod config;
+mod context;
 mod message;
 mod ollama;
 mod policy;
@@ -220,6 +221,12 @@ async fn main() -> anyhow::Result<()> {
         messages.extend(loaded_session.messages.iter().cloned());
     }
 
+    let mut context = context::ContextManager::new(context::ContextBudget {
+        context_window: app_config.context_window,
+        reserve_output_tokens: app_config.reserve_output_tokens,
+        compact_threshold_pct: app_config.compact_threshold_pct,
+    });
+
     match args.task {
         Some(task) => {
             messages.push(message::Message::User(task.clone()));
@@ -266,6 +273,7 @@ async fn main() -> anyhow::Result<()> {
                 policy: &mut policy,
                 history: &mut messages,
                 session: Some(&mut session),
+                context: &mut context,
             };
             let (outcome, render_res) = tokio::join!(
                 agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
@@ -314,6 +322,7 @@ async fn main() -> anyhow::Result<()> {
                 system_prompt,
                 history: messages,
                 session,
+                context,
             };
             repl::run(rt, &cwd_path, state, show_reasoning).await?;
         }
