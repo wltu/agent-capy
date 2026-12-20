@@ -156,6 +156,7 @@ pub fn prompt_approval(preview: &str, allow_session: bool) -> ApprovalDecision {
 pub struct ReplState {
     pub policy: policy::Policy,
     pub system_prompt: String,
+    pub history: Vec<Message>,
     pub session: Option<SessionWriter>,
 }
 
@@ -184,7 +185,6 @@ pub async fn run(
     }
 
     let mut line_editor = Reedline::create();
-    let mut history = vec![Message::System(state.system_prompt.clone())];
 
     loop {
         match line_editor.read_line(&prompt) {
@@ -197,7 +197,7 @@ pub async fn run(
                 ReplInput::Empty => continue,
                 ReplInput::Exit => break,
                 ReplInput::Clear => {
-                    history = vec![Message::System(state.system_prompt.clone())];
+                    state.history = vec![Message::System(state.system_prompt.clone())];
                     state.session = None;
                     eprintln!("{DIM}history cleared{RESET}");
                 }
@@ -215,7 +215,7 @@ pub async fn run(
                             }
                         }
                     }
-                    history.push(Message::User(task.to_string()));
+                    state.history.push(Message::User(task.to_string()));
                     if let Some(session) = state.session.as_mut() {
                         session.append_or_warn(&SessionEvent::UserMessage {
                             text: task.to_string(),
@@ -225,7 +225,7 @@ pub async fn run(
                     let (tx, rx) = mpsc::channel(64);
                     let turn_state = agent::TurnState {
                         policy: &mut state.policy,
-                        history: &mut history,
+                        history: &mut state.history,
                         session: state.session.as_mut(),
                     };
                     let (outcome, render_res) = tokio::join!(

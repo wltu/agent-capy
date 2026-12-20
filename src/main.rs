@@ -9,16 +9,25 @@ mod repl;
 mod session;
 mod tools;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use cli::{DIM, RESET};
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+enum Command {
+    /// List saved sessions for the current project
+    Sessions,
+}
 
 /// capy: a small coding agent that drives a local model
 #[derive(Parser, Debug)]
-#[command(author, version)]
+#[command(author, version, args_conflicts_with_subcommands = true)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// OpenAI-compatible API base URL [default: http://localhost:11434/v1]
     #[arg(short, long)]
     endpoint: Option<String>,
@@ -43,6 +52,14 @@ struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
 
+    /// Resume the most recent saved session for this project
+    #[arg(short = 'c', long, conflicts_with = "resume")]
+    r#continue: bool,
+
+    /// Resume a specific saved session by full ID or unique prefix
+    #[arg(long, value_name = "ID", conflicts_with = "continue")]
+    resume: Option<String>,
+
     #[arg(long, requires = "task")]
     dry_run: bool,
 
@@ -61,10 +78,42 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
     }
 }
 
+fn print_sessions(cwd: &Path) -> anyhow::Result<()> {
+    let sessions = session::list(cwd)?;
+    if sessions.is_empty() {
+        println!("No saved sessions for this project.");
+        return Ok(());
+    }
+    for s in sessions {
+        let ts = s
+            .updated_at
+            .as_deref()
+            .or(s.started_at.as_deref())
+            .unwrap_or("-");
+        let model = s.model.as_deref().unwrap_or("-");
+        let prompt = s.first_prompt.as_deref().unwrap_or("(empty)");
+        let turn_word = if s.turns == 1 { "turn" } else { "turns" };
+        println!(
+            "{}  {}  {:>2} {:<5}  {}  {}",
+            session::short_id_str(&s.id),
+            ts,
+            s.turns,
+            turn_word,
+            model,
+            prompt
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    if matches!(args.command, Some(Command::Sessions)) {
+        return print_sessions(&cwd_path);
+    }
 
     let loaded = config::load(&cwd_path, args.config.as_deref())?;
     let mut app_config = loaded.config;
@@ -127,12 +176,40 @@ async fn main() -> anyhow::Result<()> {
     let system_prompt = loaded_prompts.system(&cwd_path.display().to_string());
     let client = reqwest::Client::new();
 
+    let resumed = if args.r#continue {
+        let path = session::find_latest(&cwd_path)?;
+        Some(session::load_session(&path)?)
+    } else if let Some(prefix) = args.resume.as_deref() {
+        let path = session::resolve_id(&cwd_path, prefix)?;
+        Some(session::load_session(&path)?)
+    } else {
+        None
+    };
+
+    if let Some(ref loaded_session) = resumed {
+        let msg_count = loaded_session.messages.len();
+        eprintln!(
+            "{DIM}→ resumed session {} ({msg_count} messages){RESET}",
+            session::short_id_str(&loaded_session.id)
+        );
+        if let Some(prev_model) = loaded_session.model.as_deref()
+            && prev_model != config.model
+        {
+            eprintln!(
+                "{DIM}→ note: session originally used `{prev_model}`, now using `{}`{RESET}",
+                config.model
+            );
+        }
+    }
+
+    let mut messages = vec![message::Message::System(system_prompt.clone())];
+    if let Some(ref loaded_session) = resumed {
+        messages.extend(loaded_session.messages.iter().cloned());
+    }
+
     match args.task {
         Some(task) => {
-            let mut messages = vec![
-                message::Message::System(system_prompt),
-                message::Message::User(task.clone()),
-            ];
+            messages.push(message::Message::User(task.clone()));
             if args.dry_run {
                 // Diagnostics go to stderr, so stdout holds only the payload.
                 eprintln!("{DIM}→ {} @ {}{RESET}", config.model, config.url);
@@ -141,7 +218,12 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            let mut session = session::SessionWriter::create(&cwd_path, &config.model)?;
+            let mut session = match resumed {
+                Some(loaded_session) => {
+                    session::SessionWriter::open_append(loaded_session.path, loaded_session.id)?
+                }
+                None => session::SessionWriter::create(&cwd_path, &config.model)?,
+            };
             // Diagnostics go to stderr, so stdout holds only the answer.
             eprintln!(
                 "{DIM}→ {} @ {} · session {}{RESET}",
@@ -190,6 +272,11 @@ async fn main() -> anyhow::Result<()> {
             if !std::io::stdin().is_terminal() {
                 anyhow::bail!("pass a task argument when stdin is not a terminal");
             }
+            let session = resumed
+                .map(|loaded_session| {
+                    session::SessionWriter::open_append(loaded_session.path, loaded_session.id)
+                })
+                .transpose()?;
             let rt = agent::Runtime {
                 client: &client,
                 config: &config,
@@ -198,7 +285,8 @@ async fn main() -> anyhow::Result<()> {
             let state = repl::ReplState {
                 policy: policy::Policy::from_config(&app_config.permissions),
                 system_prompt,
-                session: None,
+                history: messages,
+                session,
             };
             repl::run(rt, &cwd_path, state, show_reasoning).await?;
         }
@@ -285,5 +373,30 @@ mod tests {
 
         assert!(Args::try_parse_from(["capy", "--dry-run", "hi"]).is_ok());
         assert!(Args::try_parse_from(["capy", "--dry-run"]).is_err());
+    }
+
+    #[test]
+    fn sessions_subcommand_and_resume_flags_parse_and_reject_conflicts() {
+        let sessions = Args::try_parse_from(["capy", "sessions"]).unwrap();
+        assert_eq!(sessions.command, Some(Command::Sessions));
+
+        let cont = Args::try_parse_from(["capy", "--continue"]).unwrap();
+        assert!(cont.r#continue);
+        assert_eq!(cont.task, None);
+
+        let cont_task = Args::try_parse_from(["capy", "-c", "follow up"]).unwrap();
+        assert!(cont_task.r#continue);
+        assert_eq!(cont_task.task.as_deref(), Some("follow up"));
+
+        let resume = Args::try_parse_from(["capy", "--resume", "019b"]).unwrap();
+        assert_eq!(resume.resume.as_deref(), Some("019b"));
+        assert!(!resume.r#continue);
+
+        let resume_task = Args::try_parse_from(["capy", "--resume", "019b", "next"]).unwrap();
+        assert_eq!(resume_task.resume.as_deref(), Some("019b"));
+        assert_eq!(resume_task.task.as_deref(), Some("next"));
+
+        assert!(Args::try_parse_from(["capy", "--continue", "--resume", "019b"]).is_err());
+        assert!(Args::try_parse_from(["capy", "sessions", "--continue"]).is_err());
     }
 }
