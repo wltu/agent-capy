@@ -9,16 +9,19 @@ pub struct ReadFileTool {
 }
 
 impl ReadFileTool {
+    #[cfg(test)]
     pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
-        Box::new(Typed::new(
-            "read_file",
-            "Read a UTF-8 text file from the project and return its contents. \
-                          Paths are relative to the project root. Each line starts with its \
-                          line number and a tab, which are not part of the file. Output stops \
-                          at 10 KB or `limit` lines; when it's cut, it ends with the file's line \
-                          count and the offset to continue from.",
-            ReadFileTool { guard },
-        ))
+        Self::boxed_with_description(
+            guard,
+            crate::prompts::render_default_tool("read_file", super::DEFAULT_TIMEOUT.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        guard: PathGuard,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new("read_file", description, ReadFileTool { guard }))
     }
 }
 

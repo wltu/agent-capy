@@ -9,16 +9,19 @@ pub struct EditFileTool {
 }
 
 impl EditFileTool {
+    #[cfg(test)]
     pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
-        Box::new(Typed::new(
-            "edit_file",
-            "Replace one exact occurrence of `old_string` with `new_string` in an existing UTF-8 \
-             project file. `old_string` must match verbatim (including indentation and line endings) \
-             and uniquely — if it appears more than once, include more surrounding lines. Do not \
-             include the `N\\t` line-number prefixes shown by `read_file`. The user approves a \
-             unified diff before any change is written.",
-            EditFileTool { guard },
-        ))
+        Self::boxed_with_description(
+            guard,
+            crate::prompts::render_default_tool("edit_file", super::DEFAULT_TIMEOUT.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        guard: PathGuard,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new("edit_file", description, EditFileTool { guard }))
     }
 }
 

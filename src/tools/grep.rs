@@ -1,6 +1,5 @@
 use super::{
-    MAX_LINE_BYTES, PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool,
-    truncate_line, walk_files,
+    PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, truncate_line, walk_files,
 };
 use globset::GlobMatcher;
 use regex::Regex;
@@ -9,29 +8,27 @@ use serde::Deserialize;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-const MAX_MATCHES: usize = 100;
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_MATCHES: usize = 100;
+pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct GrepTool {
     guard: PathGuard,
 }
 
 impl GrepTool {
+    #[cfg(test)]
     pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
-        Box::new(Typed::new(
-            "grep",
-            format!(
-                "Search file contents in the project using a Rust regular expression. \
-                 Returns matching lines as `path:line:text` with 1-based line numbers \
-                 matching `read_file` (sorted deterministically). `path` can be a file or \
-                 a directory (default `.`). Respects `.gitignore`, skips `.git/`, binary \
-                 files, and files over {} MB. Stops at {MAX_MATCHES} matches or {} KB \
-                 (truncating lines over {MAX_LINE_BYTES} bytes).",
-                MAX_FILE_BYTES / (1024 * 1024),
-                READ_LIMIT / 1000,
-            ),
-            GrepTool { guard },
-        ))
+        Self::boxed_with_description(
+            guard,
+            crate::prompts::render_default_tool("grep", super::DEFAULT_TIMEOUT.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        guard: PathGuard,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new("grep", description, GrepTool { guard }))
     }
 }
 
@@ -195,8 +192,8 @@ pub struct GrepArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_MATCHES};
-    use crate::tools::PathGuard;
+    use super::{MAX_FILE_BYTES, MAX_MATCHES};
+    use crate::tools::{MAX_LINE_BYTES, PathGuard};
 
     fn grep_in(
         root: &std::path::Path,

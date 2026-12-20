@@ -13,7 +13,9 @@ pub use bash::BashTool;
 pub use edit_file::EditFileTool;
 pub use exec::DEFAULT_TIMEOUT;
 pub use glob::GlobTool;
+pub(crate) use glob::MAX_RESULTS as GLOB_MAX_RESULTS;
 pub use grep::GrepTool;
+pub(crate) use grep::{MAX_FILE_BYTES as GREP_MAX_FILE_BYTES, MAX_MATCHES as GREP_MAX_MATCHES};
 use ignore::WalkBuilder;
 pub use path_guard::PathGuard;
 pub use read_file::ReadFileTool;
@@ -28,8 +30,8 @@ use std::path::{Path, PathBuf};
 pub use write_file::WriteFileTool;
 
 // Fixed cap (~5k tokens worst case); size from the model's context in Phase 4.
-const READ_LIMIT: usize = 10_000;
-const MAX_LINE_BYTES: usize = 250;
+pub(crate) const READ_LIMIT: usize = 10_000;
+pub(crate) const MAX_LINE_BYTES: usize = 250;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]

@@ -1,5 +1,5 @@
 use super::exec::exec_command;
-use super::{READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool};
+use super::{Tool, ToolError, ToolFuture, Typed, TypedTool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::time::Duration;
@@ -9,24 +9,19 @@ pub struct RunTool {
 }
 
 impl RunTool {
+    #[cfg(test)]
     pub fn boxed(timeout: Duration) -> Box<dyn Tool> {
-        Box::new(Typed::new(
-            "run",
-            format!(
-                "Run a single executable directly in the project root with no shell (preferred \
-                 over `bash` for commands like `cargo test`, `git status`, `git diff`, etc.; \
-                 use `bash` only for pipes, redirections, `&&`, or shell expressions; use \
-                 `glob`, `grep`, and `read_file` for finding or reading files, and `edit_file` \
-                 or `write_file` for editing or writing files). Pass the binary name in \
-                 `program` and each flag or argument as a separate element of `args`; shell \
-                 metacharacters are passed literally and never interpreted. There is no terminal \
-                 and no stdin. Commands are killed after {} seconds. Returns the exit status, \
-                 then stdout, then stderr; each stream is cut after its first {} KB.",
-                timeout.as_secs(),
-                READ_LIMIT / 1000,
-            ),
-            RunTool { timeout },
-        ))
+        Self::boxed_with_description(
+            timeout,
+            crate::prompts::render_default_tool("run", timeout.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        timeout: Duration,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new("run", description, RunTool { timeout }))
     }
 }
 

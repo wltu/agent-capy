@@ -1,5 +1,5 @@
 use super::exec::exec_command;
-use super::{READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool};
+use super::{Tool, ToolError, ToolFuture, Typed, TypedTool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::time::Duration;
@@ -9,25 +9,19 @@ pub struct BashTool {
 }
 
 impl BashTool {
+    #[cfg(test)]
     pub fn boxed(timeout: Duration) -> Box<dyn Tool> {
-        Box::new(Typed::new(
-            "bash",
-            format!(
-                "Run a shell command with `bash -c` in the project root. Prefer `run` for single \
-                 commands without shell syntax (`cargo test`, `git status`, `git diff`); use \
-                 `bash` only when you need pipes, redirections, `&&`, or shell expressions. Use \
-                 `glob`, `grep`, and `read_file` for finding or reading files, and `edit_file` \
-                 or `write_file` for editing or writing files. The user \
-                 approves each command first; a declined command is a normal result. There is no terminal \
-             and no stdin, so interactive programs fail: use non-interactive flags such as \
-             `git commit -m`, `git --no-pager` and `-y`. Commands are killed after {} \
-             seconds. Returns the exit status, then stdout, then stderr; each stream is cut \
-             after its first {} KB.",
-                timeout.as_secs(),
-                READ_LIMIT / 1000,
-            ),
-            BashTool { timeout },
-        ))
+        Self::boxed_with_description(
+            timeout,
+            crate::prompts::render_default_tool("bash", timeout.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        timeout: Duration,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new("bash", description, BashTool { timeout }))
     }
 }
 

@@ -8,13 +8,21 @@ pub struct WriteFileTool {
 }
 
 impl WriteFileTool {
+    #[cfg(test)]
     pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
+        Self::boxed_with_description(
+            guard,
+            crate::prompts::render_default_tool("write_file", super::DEFAULT_TIMEOUT.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        guard: PathGuard,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
         Box::new(Typed::new(
             "write_file",
-            "Create a new UTF-8 text file or overwrite an existing UTF-8 file in the project. \
-             Paths are relative to the project root, and missing parent directories are created \
-             automatically. The user approves a unified diff before anything is written. Prefer \
-             `edit_file` for targeted changes to existing files.",
+            description,
             WriteFileTool { guard },
         ))
     }

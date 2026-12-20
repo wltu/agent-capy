@@ -4,6 +4,7 @@ mod config;
 mod message;
 mod ollama;
 mod policy;
+mod prompts;
 mod repl;
 mod tools;
 
@@ -59,9 +60,6 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
     }
 }
 
-// Loaded at compile time; edit prompts/system.md and rebuild.
-const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -77,15 +75,42 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let timeout = Duration::from_secs(app_config.timeout_secs);
+    let timeout_secs = app_config.timeout_secs;
+    let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+    for path in loaded_prompts.overrides() {
+        eprintln!("{DIM}→ prompt override: {}{RESET}", path.display());
+    }
+
     let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
     let mut registry = tools::Registry::new();
-    registry.register(tools::ReadFileTool::boxed(guard.clone()));
-    registry.register(tools::RunTool::boxed(timeout));
-    registry.register(tools::BashTool::boxed(timeout));
-    registry.register(tools::GlobTool::boxed(guard.clone()));
-    registry.register(tools::GrepTool::boxed(guard.clone()));
-    registry.register(tools::WriteFileTool::boxed(guard.clone()));
-    registry.register(tools::EditFileTool::boxed(guard));
+    registry.register(tools::ReadFileTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("read_file", timeout_secs),
+    ));
+    registry.register(tools::RunTool::boxed_with_description(
+        timeout,
+        loaded_prompts.tool("run", timeout_secs),
+    ));
+    registry.register(tools::BashTool::boxed_with_description(
+        timeout,
+        loaded_prompts.tool("bash", timeout_secs),
+    ));
+    registry.register(tools::GlobTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("glob", timeout_secs),
+    ));
+    registry.register(tools::GrepTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("grep", timeout_secs),
+    ));
+    registry.register(tools::WriteFileTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("write_file", timeout_secs),
+    ));
+    registry.register(tools::EditFileTool::boxed_with_description(
+        guard,
+        loaded_prompts.tool("edit_file", timeout_secs),
+    ));
 
     let model = app_config.model.expect("validate() ensures model is set");
     let config = agent::Config {
@@ -98,7 +123,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let show_reasoning = app_config.show_reasoning;
 
-    let system_prompt = SYSTEM_PROMPT.replace("{cwd}", &cwd_path.display().to_string());
+    let system_prompt = loaded_prompts.system(&cwd_path.display().to_string());
     let client = reqwest::Client::new();
 
     match args.task {

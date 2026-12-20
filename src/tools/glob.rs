@@ -5,26 +5,26 @@ use serde::Deserialize;
 use std::path::Path;
 
 // Max glob results
-const MAX_RESULTS: usize = 200;
+pub(crate) const MAX_RESULTS: usize = 200;
 
 pub struct GlobTool {
     guard: PathGuard,
 }
 
 impl GlobTool {
+    #[cfg(test)]
     pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
-        Box::new(Typed::new(
-            "glob",
-            format!(
-                "Find files in the project matching a glob pattern. Paths are returned relative \
-                 to the project root (sorted deterministically, one per line). `*` does not match \
-                 `/` — use `**` to search subdirectories (e.g. `**/*.rs`). The pattern is matched \
-                 relative to `path` (default `.`). Respects `.gitignore`, skips `.git/`, and stops \
-                 at {MAX_RESULTS} files or {} KB.",
-                READ_LIMIT / 1000,
-            ),
-            GlobTool { guard },
-        ))
+        Self::boxed_with_description(
+            guard,
+            crate::prompts::render_default_tool("glob", super::DEFAULT_TIMEOUT.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        guard: PathGuard,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new("glob", description, GlobTool { guard }))
     }
 }
 
