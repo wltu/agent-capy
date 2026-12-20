@@ -3,7 +3,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
-const DEFAULT_MODEL: &str = "qwen3.8-27b";
 const DEFAULT_MAX_TURNS: u32 = 20;
 const DEFAULT_SHOW_REASONING: bool = true;
 
@@ -47,7 +46,7 @@ pub struct PermissionsConfig {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub endpoint: String,
-    pub model: String,
+    pub model: Option<String>,
     pub max_turns: u32,
     pub timeout_secs: u64,
     pub show_reasoning: bool,
@@ -59,7 +58,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             endpoint: DEFAULT_ENDPOINT.to_string(),
-            model: DEFAULT_MODEL.to_string(),
+            model: None,
             max_turns: DEFAULT_MAX_TURNS,
             timeout_secs: crate::tools::DEFAULT_TIMEOUT.as_secs(),
             show_reasoning: DEFAULT_SHOW_REASONING,
@@ -86,7 +85,7 @@ impl AppConfig {
             self.endpoint = endpoint;
         }
         if let Some(model) = layer.model {
-            self.model = model;
+            self.model = Some(model);
         }
         if let Some(max_turns) = layer.max_turns {
             self.max_turns = max_turns;
@@ -105,6 +104,17 @@ impl AppConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.endpoint.trim().is_empty() {
             return Err(ConfigError::Invalid("endpoint must not be empty".into()));
+        }
+        match self.model.as_deref() {
+            None => {
+                return Err(ConfigError::Invalid(
+                    "model is required (set `model` in config or pass --model)".into(),
+                ));
+            }
+            Some(model) if model.trim().is_empty() => {
+                return Err(ConfigError::Invalid("model must not be empty".into()));
+            }
+            Some(_) => {}
         }
         if self.max_turns == 0 {
             return Err(ConfigError::Invalid("max_turns must be at least 1".into()));
@@ -292,7 +302,7 @@ mod tests {
             "model = \"user-model\"\nmax_turns = 12\ntimeout_secs = 45\n",
         );
         let loaded_user = load_from(Some(&user), None).unwrap();
-        assert_eq!(loaded_user.config.model, "user-model");
+        assert_eq!(loaded_user.config.model.as_deref(), Some("user-model"));
         assert_eq!(loaded_user.config.max_turns, 12);
         assert_eq!(loaded_user.config.timeout_secs, 45);
         assert_eq!(loaded_user.config.endpoint, DEFAULT_ENDPOINT);
@@ -304,7 +314,7 @@ mod tests {
             "model = \"repo-model\"\nshow_reasoning = false\n",
         );
         let loaded_both = load_from(Some(&user), Some(&project)).unwrap();
-        assert_eq!(loaded_both.config.model, "repo-model");
+        assert_eq!(loaded_both.config.model.as_deref(), Some("repo-model"));
         assert_eq!(loaded_both.config.max_turns, 12);
         assert_eq!(loaded_both.config.timeout_secs, 45);
         assert_eq!(loaded_both.config.endpoint, DEFAULT_ENDPOINT);
@@ -363,26 +373,46 @@ mod tests {
 
     #[test]
     fn invalid_values_fail_validation() {
+        let valid = AppConfig {
+            model: Some("test-model".into()),
+            ..AppConfig::default()
+        };
+        assert!(valid.validate().is_ok());
+
         for (name, bad) in [
+            (
+                "model",
+                AppConfig {
+                    model: None,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "model",
+                AppConfig {
+                    model: Some("   ".into()),
+                    ..valid.clone()
+                },
+            ),
             (
                 "max_turns",
                 AppConfig {
                     max_turns: 0,
-                    ..AppConfig::default()
+                    ..valid.clone()
                 },
             ),
             (
                 "timeout_secs",
                 AppConfig {
                     timeout_secs: 0,
-                    ..AppConfig::default()
+                    ..valid.clone()
                 },
             ),
             (
                 "endpoint",
                 AppConfig {
                     endpoint: "   ".into(),
-                    ..AppConfig::default()
+                    ..valid
                 },
             ),
         ] {
