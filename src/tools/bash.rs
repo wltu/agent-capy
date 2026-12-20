@@ -1,5 +1,4 @@
-use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, truncate};
-use anyhow::Context;
+use super::{READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, truncate};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::time::Duration;
@@ -40,10 +39,12 @@ impl TypedTool for BashTool {
     }
 
     // The command itself is what the user approves.
-    fn preview(&self, input: &Self::Input) -> anyhow::Result<Option<String>> {
+    fn preview(&self, input: &Self::Input) -> Result<Option<String>, ToolError> {
         // never ask the user to approve a blank command
         if input.command.trim().is_empty() {
-            anyhow::bail!("bash needs a non-empty command");
+            return Err(ToolError::InvalidInput(
+                "bash needs a non-empty command".into(),
+            ));
         }
         Ok(Some(input.command.clone()))
     }
@@ -76,7 +77,7 @@ impl Drop for KillGroupOnDrop {
     }
 }
 
-async fn run_command(cmd: &str, timeout: Duration) -> anyhow::Result<String> {
+async fn run_command(cmd: &str, timeout: Duration) -> Result<String, ToolError> {
     let mut command = tokio::process::Command::new("bash");
     command
         .arg("-c")
@@ -88,7 +89,9 @@ async fn run_command(cmd: &str, timeout: Duration) -> anyhow::Result<String> {
     #[cfg(unix)]
     command.process_group(0);
 
-    let mut child = command.spawn().context("failed to start bash")?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| ToolError::io("failed to start bash", e))?;
     // Declared after `child` so drop kills the whole process group before `child` is reaped.
     #[cfg(unix)]
     let mut group = KillGroupOnDrop(child.id());
@@ -100,14 +103,8 @@ async fn run_command(cmd: &str, timeout: Duration) -> anyhow::Result<String> {
     // On timeout or cancel `group` drops first (killing the process group) and then `child`.
     let ((out, out_total), (err, err_total), status) = tokio::time::timeout(timeout, run)
         .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "command timed out and was killed after {timeout:?}. It may have partly run \
-                 (check for changes it made); its output is not shown. Try a faster command, \
-                 limit its work (e.g. one test, `head`), or run it in the background."
-            )
-        })?
-        .context("failed to read command output")?;
+        .map_err(|_| ToolError::Timeout(timeout))?
+        .map_err(|e| ToolError::io("failed to read command output", e))?;
     #[cfg(unix)]
     {
         group.0 = None;
@@ -199,7 +196,8 @@ mod tests {
         let err = run_command("sleep 5", Duration::from_millis(200))
             .await
             .unwrap_err();
-        let msg = format!("{err:#}");
+        assert!(matches!(err, ToolError::Timeout(_)), "{err:?}");
+        let msg = err.to_string();
         assert!(msg.contains("timed out") && msg.contains("200ms"), "{msg}");
         assert!(msg.contains("partly run"), "{msg}");
         assert!(start.elapsed() < Duration::from_secs(2), "waited for sleep");

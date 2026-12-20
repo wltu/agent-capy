@@ -1,8 +1,38 @@
 use crate::message::Message;
 use crate::ollama;
 use crate::tools;
-use anyhow::Context;
 use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error("{}", provider_error_header(*.turn, *.tools_run))]
+    Provider {
+        turn: u32,
+        tools_run: usize,
+        #[source]
+        source: ollama::ProviderError,
+    },
+    #[error(
+        "the model ended without an answer (any reasoning it gave is shown above). \
+         Try rephrasing the task, or another --model."
+    )]
+    EmptyReply,
+    #[error(
+        "stopped after {0} turns without a final answer. \
+         Rerun with a higher --max-turns, or give capy a smaller task."
+    )]
+    MaxTurns(u32),
+}
+
+fn provider_error_header(turn: u32, tools_run: usize) -> String {
+    match tools_run {
+        0 => format!("model call failed on turn {turn}"),
+        n => format!(
+            "model call failed on turn {turn}; {n} tool call(s) already ran \
+             and their effects remain"
+        ),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
@@ -64,7 +94,7 @@ struct TurnProgress {
 
 #[derive(Debug)]
 pub enum TurnOutcome {
-    Completed(anyhow::Result<()>),
+    Completed(Result<(), AgentError>),
     Cancelled,
 }
 
@@ -200,7 +230,7 @@ async fn run(
     registry: &tools::Registry,
     history: &mut Vec<Message>,
     events: mpsc::Sender<AgentEvent>,
-) -> anyhow::Result<()> {
+) -> Result<(), AgentError> {
     match run_cancellable(
         client,
         config,
@@ -249,12 +279,10 @@ async fn run_inner(
             ok
         })
         .await
-        .with_context(|| match tools_run {
-            0 => format!("model call failed on turn {turn}"),
-            n => format!(
-                "model call failed on turn {turn}; {n} tool call(s) already ran \
-                 and their effects remain"
-            ),
+        .map_err(|source| AgentError::Provider {
+            turn,
+            tools_run,
+            source,
         }) {
             Ok(reply) => reply,
             Err(e) => return TurnOutcome::Completed(Err(e)),
@@ -289,10 +317,7 @@ async fn run_inner(
                     let _ = emit(&events, AgentEvent::TurnDone).await;
                     Ok(())
                 }
-                _ => Err(anyhow::anyhow!(
-                    "the model ended without an answer (any reasoning it gave is shown above). \
-                     Try rephrasing the task, or another --model."
-                )),
+                _ => Err(AgentError::EmptyReply),
             });
         }
 
@@ -324,7 +349,7 @@ async fn run_inner(
             }
             // Every failure here is a result the model sees, never an end to the run.
             let result = match registry.get(&tool_call.name) {
-                None => Err(anyhow::anyhow!(
+                None => Err(format!(
                     "unknown tool {}: available tools {}",
                     tool_call.name,
                     registry.names().join(", "),
@@ -336,7 +361,7 @@ async fn run_inner(
                         Cancelled,
                     }
                     // `?` in here leaves this block, not `run_inner`
-                    let outcome: anyhow::Result<ToolStep> = async {
+                    let outcome: Result<ToolStep, tools::ToolError> = async {
                         let input = tools::parse_input(tool, &tool_call.arguments)?;
                         if let Some(text) = tool.preview(&input)? {
                             progress.active = Some((call_idx, ToolPhase::AwaitingApproval));
@@ -363,13 +388,13 @@ async fn run_inner(
                         Ok(ToolStep::ReceiverClosed) => return TurnOutcome::Completed(Ok(())),
                         Ok(ToolStep::Cancelled) => return TurnOutcome::Cancelled,
                         Ok(ToolStep::Output(output)) => Ok(output),
-                        Err(e) => Err(e),
+                        Err(e) => Err(e.to_string()),
                     }
                 }
             };
 
             let is_error = result.is_err();
-            let content = result.unwrap_or_else(|e| format!("error: {e:#}"));
+            let content = result.unwrap_or_else(|e| format!("error: {e}"));
             // Record in history before emitting so a cancellation right after the tool finishes
             // cannot drop a completed result.
             history.push(Message::ToolResult {
@@ -392,10 +417,7 @@ async fn run_inner(
             }
         }
     }
-    TurnOutcome::Completed(Err(anyhow::anyhow!(
-        "stopped after {max_turns} turns without a final answer. \
-         Rerun with a higher --max-turns, or give capy a smaller task."
-    )))
+    TurnOutcome::Completed(Err(AgentError::MaxTurns(*max_turns)))
 }
 
 async fn emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> bool {
@@ -463,7 +485,7 @@ mod tests {
             Box::pin(async move { Ok(input.input) })
         }
 
-        fn preview(&self, _: &Self::Input) -> anyhow::Result<Option<String>> {
+        fn preview(&self, _: &Self::Input) -> Result<Option<String>, tools::ToolError> {
             Ok(None)
         }
     }
@@ -477,7 +499,7 @@ mod tests {
     async fn run_with(
         replies: Vec<Value>,
         approve: impl Fn(&str) -> bool,
-    ) -> (anyhow::Result<String>, Vec<Value>) {
+    ) -> (Result<String, AgentError>, Vec<Value>) {
         run_with_turns(replies, &default_registry(DEFAULT_TIMEOUT), approve, 10).await
     }
 
@@ -486,7 +508,7 @@ mod tests {
         registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
-    ) -> (anyhow::Result<String>, Vec<Value>) {
+    ) -> (Result<String, AgentError>, Vec<Value>) {
         let replies = replies.iter().map(|v| (200, v.to_string())).collect();
         run_raw(replies, registry, approve, max_turns).await
     }
@@ -497,7 +519,7 @@ mod tests {
         registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
-    ) -> (anyhow::Result<String>, Vec<Value>) {
+    ) -> (Result<String, AgentError>, Vec<Value>) {
         let (url, seen) = fake_ollama(replies).await;
         let out = run_at(&url, registry, approve, max_turns).await;
         let requests = seen.lock().unwrap().clone();
@@ -516,7 +538,7 @@ mod tests {
         registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
-    ) -> anyhow::Result<String> {
+    ) -> Result<String, AgentError> {
         let config = Config {
             url: url.into(),
             model: "fake".into(),
@@ -551,9 +573,20 @@ mod tests {
         res.map(|()| answer)
     }
 
-    // The full error chain, as main would print it.
-    fn err_text(out: anyhow::Result<String>) -> String {
-        format!("{:#}", out.expect_err("expected the run to fail"))
+    // The full error chain, as main and repl print it.
+    fn err_chain(err: &dyn std::error::Error) -> String {
+        let mut msg = err.to_string();
+        let mut src = err.source();
+        while let Some(cause) = src {
+            msg.push_str(": ");
+            msg.push_str(&cause.to_string());
+            src = cause.source();
+        }
+        msg
+    }
+
+    fn err_text(out: Result<String, AgentError>) -> String {
+        err_chain(&out.expect_err("expected the run to fail"))
     }
 
     // The `messages` array of request `i`.
@@ -571,6 +604,7 @@ mod tests {
     #[tokio::test]
     async fn empty_reply_is_an_error_without_looping() {
         let (out, requests) = run_with(vec![text_reply("  ")], |_| true).await;
+        assert!(matches!(out, Err(AgentError::EmptyReply)), "{out:?}");
         let msg = err_text(out);
         assert!(msg.contains("without an answer"), "{msg}");
         assert_eq!(
@@ -723,6 +757,17 @@ mod tests {
             10,
         )
         .await;
+        assert!(
+            matches!(
+                out,
+                Err(AgentError::Provider {
+                    turn: 2,
+                    tools_run: 1,
+                    ..
+                })
+            ),
+            "{out:?}"
+        );
         let msg = err_text(out);
         assert!(
             msg.contains("turn 2") && msg.contains("1 tool call"),
@@ -828,7 +873,9 @@ mod tests {
             3,
         )
         .await;
-        let msg = format!("{:#}", out.expect_err("expected an error after 3 turns"));
+        let err = out.expect_err("expected an error after 3 turns");
+        assert!(matches!(err, AgentError::MaxTurns(3)), "{err:?}");
+        let msg = err.to_string();
         assert!(msg.contains('3') && msg.contains("--max-turns"), "{msg}");
         assert_eq!(requests.len(), 3);
     }
@@ -982,7 +1029,7 @@ mod tests {
         seen: crate::testutil::Seen,
         max_turns: u32,
         approve: impl Fn(&str) -> bool,
-    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+    ) -> (Result<(), AgentError>, Vec<RecordedEvent>, Vec<Value>) {
         let config = Config {
             url,
             model: "fake".into(),
@@ -1053,7 +1100,7 @@ mod tests {
         replies: Vec<(u16, String)>,
         max_turns: u32,
         approve: impl Fn(&str) -> bool,
-    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+    ) -> (Result<(), AgentError>, Vec<RecordedEvent>, Vec<Value>) {
         let (url, seen) = fake_ollama(replies).await;
         collect_run(url, seen, max_turns, approve).await
     }
@@ -1339,7 +1386,7 @@ mod tests {
         )
         .await
         .expect("timed out waiting for channel to close on 500 error");
-        let msg = format!("{:#}", result.0.unwrap_err());
+        let msg = err_chain(&result.0.unwrap_err());
         assert!(msg.contains("500"), "{msg}");
 
         let max_turns_result = tokio::time::timeout(
@@ -1355,7 +1402,7 @@ mod tests {
         )
         .await
         .expect("timed out waiting for channel to close on max_turns");
-        let msg = format!("{:#}", max_turns_result.0.unwrap_err());
+        let msg = err_chain(&max_turns_result.0.unwrap_err());
         assert!(msg.contains("--max-turns"), "{msg}");
     }
 
@@ -1472,7 +1519,7 @@ mod tests {
             run(&client, &config, &registry, &mut history, tx),
             async move { while rx.recv().await.is_some() {} }
         );
-        let msg = format!("{:#}", res.unwrap_err());
+        let msg = err_chain(&res.unwrap_err());
         assert!(msg.contains("turn 1"), "{msg}");
         assert!(msg.contains("2 bytes of text"), "{msg}");
     }
@@ -1480,7 +1527,7 @@ mod tests {
     async fn run_stream_collecting(
         replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
         approve: impl Fn(&str) -> bool,
-    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+    ) -> (Result<(), AgentError>, Vec<RecordedEvent>, Vec<Value>) {
         let (url, seen) = crate::testutil::fake_ollama_stream(replies).await;
         collect_run(url, seen, 5, approve).await
     }

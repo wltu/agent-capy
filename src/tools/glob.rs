@@ -1,5 +1,6 @@
-use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project, walk_files};
-use anyhow::Context;
+use super::{
+    READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, resolve_in_project, walk_files,
+};
 use globset::{GlobBuilder, GlobMatcher};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -34,7 +35,11 @@ impl TypedTool for GlobTool {
         Box::pin(async move {
             let raw_path = input.path.as_deref().unwrap_or(".");
             let (start, root) = resolve_in_project(raw_path).await?;
-            anyhow::ensure!(start.is_dir(), "{raw_path} is not a directory");
+            if !start.is_dir() {
+                return Err(ToolError::InvalidInput(format!(
+                    "{raw_path} is not a directory"
+                )));
+            }
 
             let pattern = input.pattern;
             tokio::task::spawn_blocking(move || glob_in(&root, &start, &pattern)).await?
@@ -42,21 +47,25 @@ impl TypedTool for GlobTool {
     }
 
     // Reading never asks for approval.
-    fn preview(&self, _: &Self::Input) -> anyhow::Result<Option<String>> {
+    fn preview(&self, _: &Self::Input) -> Result<Option<String>, ToolError> {
         Ok(None)
     }
 }
 
-pub(super) fn compile_glob(pattern: &str) -> anyhow::Result<GlobMatcher> {
-    anyhow::ensure!(!pattern.trim().is_empty(), "glob needs a non-empty pattern");
+pub(super) fn compile_glob(pattern: &str) -> Result<GlobMatcher, ToolError> {
+    if pattern.trim().is_empty() {
+        return Err(ToolError::InvalidInput(
+            "glob needs a non-empty pattern".into(),
+        ));
+    }
     Ok(GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
-        .with_context(|| format!("invalid glob pattern `{pattern}`"))?
+        .map_err(|e| ToolError::InvalidInput(format!("invalid glob pattern `{pattern}`: {e}")))?
         .compile_matcher())
 }
 
-fn glob_in(root: &Path, start: &Path, pattern: &str) -> anyhow::Result<String> {
+fn glob_in(root: &Path, start: &Path, pattern: &str) -> Result<String, ToolError> {
     let matcher = compile_glob(pattern)?;
 
     let mut matches = String::new();
@@ -225,11 +234,11 @@ mod tests {
             .run(json!({ "pattern": "[unclosed" }))
             .await
             .unwrap_err();
-        let msg = format!("{err:#}");
+        let msg = err.to_string();
         assert!(msg.contains("[unclosed"), "{msg}");
 
         let blank = glob().run(json!({ "pattern": "   " })).await.unwrap_err();
-        assert!(format!("{blank:#}").contains("non-empty"), "{blank:#}");
+        assert!(blank.to_string().contains("non-empty"), "{blank}");
 
         let empty = model_sees(&*glob(), json!({ "pattern": "**/*.nonexistent_ext" })).await;
         assert!(!empty.starts_with("error:"), "{empty}");

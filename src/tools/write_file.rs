@@ -2,7 +2,7 @@ use super::file_ops::{
     project_root, read_existing_utf8, rel_display, resolve_write_path_in, unified_diff,
     write_atomic,
 };
-use super::{Tool, ToolFuture, Typed, TypedTool};
+use super::{Tool, ToolError, ToolFuture, Typed, TypedTool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
@@ -35,7 +35,7 @@ impl TypedTool for WriteFileTool {
         })
     }
 
-    fn preview(&self, input: &Self::Input) -> anyhow::Result<Option<String>> {
+    fn preview(&self, input: &Self::Input) -> Result<Option<String>, ToolError> {
         let root = project_root()?;
         preview_write_in(&root, &input.path, &input.content).map(Some)
     }
@@ -49,7 +49,7 @@ pub struct WriteFileArgs {
     content: String,
 }
 
-fn preview_write_in(root: &Path, path: &str, content: &str) -> anyhow::Result<String> {
+fn preview_write_in(root: &Path, path: &str, content: &str) -> Result<String, ToolError> {
     let target = resolve_write_path_in(root, path)?;
     let existing = read_existing_utf8(&target, path)?;
     let is_new = existing.is_none();
@@ -62,7 +62,7 @@ fn preview_write_in(root: &Path, path: &str, content: &str) -> anyhow::Result<St
     ))
 }
 
-fn write_file_in(root: &Path, path: &str, content: &str) -> anyhow::Result<String> {
+fn write_file_in(root: &Path, path: &str, content: &str) -> Result<String, ToolError> {
     let target = resolve_write_path_in(root, path)?;
     read_existing_utf8(&target, path)?;
     write_atomic(&target, content.as_bytes())?;

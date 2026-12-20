@@ -2,7 +2,7 @@ use super::file_ops::{
     project_root, read_existing_utf8, rel_display, resolve_write_path_in, unified_diff,
     write_atomic,
 };
-use super::{Tool, ToolFuture, Typed, TypedTool, truncate_line};
+use super::{Tool, ToolError, ToolFuture, Typed, TypedTool, truncate_line};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use similar::TextDiff;
@@ -37,7 +37,7 @@ impl TypedTool for EditFileTool {
         })
     }
 
-    fn preview(&self, input: &Self::Input) -> anyhow::Result<Option<String>> {
+    fn preview(&self, input: &Self::Input) -> Result<Option<String>, ToolError> {
         let root = project_root()?;
         preview_edit_in(&root, &input.path, &input.old_string, &input.new_string).map(Some)
     }
@@ -144,7 +144,7 @@ fn closest_lines(original: &str, old_string: &str) -> Option<String> {
     Some(snippet)
 }
 
-fn zero_match_error(path_label: &str, original: &str, old_string: &str) -> anyhow::Error {
+fn zero_match_error(path_label: &str, original: &str, old_string: &str) -> ToolError {
     let mut msg = format!("old_string matched 0 places in {path_label}");
     if has_read_file_line_prefixes(old_string) {
         msg.push_str(
@@ -159,7 +159,7 @@ fn zero_match_error(path_label: &str, original: &str, old_string: &str) -> anyho
     if let Some(snippet) = closest_lines(original, old_string) {
         msg.push_str(&format!("\nclosest lines in {path_label}:\n{snippet}"));
     }
-    anyhow::anyhow!(msg)
+    ToolError::EditFailed(msg)
 }
 
 fn plan_edit(
@@ -167,12 +167,15 @@ fn plan_edit(
     original: &str,
     old_string: &str,
     new_string: &str,
-) -> anyhow::Result<EditPlan> {
-    anyhow::ensure!(!old_string.is_empty(), "old_string must not be empty");
-    anyhow::ensure!(
-        old_string != new_string,
-        "old_string and new_string are identical; nothing to change"
-    );
+) -> Result<EditPlan, ToolError> {
+    if old_string.is_empty() {
+        return Err(ToolError::EditFailed("old_string must not be empty".into()));
+    }
+    if old_string == new_string {
+        return Err(ToolError::EditFailed(
+            "old_string and new_string are identical; nothing to change".into(),
+        ));
+    }
 
     let matches = find_all_matches(original, old_string);
     match matches.as_slice() {
@@ -207,10 +210,10 @@ fn plan_edit(
             if many.len() > MAX_LISTED_MATCHES {
                 lines.push_str(", ...");
             }
-            anyhow::bail!(
+            Err(ToolError::EditFailed(format!(
                 "old_string matched {} places in {path_label} (lines {lines}); include more surrounding lines so it matches once",
                 many.len()
-            );
+            )))
         }
     }
 }
@@ -218,11 +221,11 @@ fn plan_edit(
 fn read_target_for_edit(
     root: &Path,
     path: &str,
-) -> anyhow::Result<(std::path::PathBuf, String, String)> {
+) -> Result<(std::path::PathBuf, String, String), ToolError> {
     let target = resolve_write_path_in(root, path)?;
     let rel = rel_display(root, &target, path);
     let original = read_existing_utf8(&target, &rel)?
-        .ok_or_else(|| anyhow::anyhow!("{path} does not exist"))?;
+        .ok_or_else(|| ToolError::NotFound(format!("{path} does not exist")))?;
     Ok((target, rel, original))
 }
 
@@ -231,7 +234,7 @@ fn preview_edit_in(
     path: &str,
     old_string: &str,
     new_string: &str,
-) -> anyhow::Result<String> {
+) -> Result<String, ToolError> {
     let (_, rel, original) = read_target_for_edit(root, path)?;
     let plan = plan_edit(&rel, &original, old_string, new_string)?;
     Ok(unified_diff(&rel, &original, &plan.updated, false))
@@ -242,7 +245,7 @@ fn edit_file_in(
     path: &str,
     old_string: &str,
     new_string: &str,
-) -> anyhow::Result<String> {
+) -> Result<String, ToolError> {
     let (target, rel, original) = read_target_for_edit(root, path)?;
     let plan = plan_edit(&rel, &original, old_string, new_string)?;
     write_atomic(&target, plan.updated.as_bytes())?;
