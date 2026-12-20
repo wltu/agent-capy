@@ -165,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
         guard.clone(),
         loaded_prompts.tool("write_file", timeout_secs),
     ));
+    let loaded_agents = prompts::load_agents_md(&guard);
     registry.register(tools::EditFileTool::boxed_with_description(
         guard,
         loaded_prompts.tool("edit_file", timeout_secs),
@@ -181,7 +182,17 @@ async fn main() -> anyhow::Result<()> {
     };
     let show_reasoning = app_config.show_reasoning;
 
-    let system_prompt = loaded_prompts.system(&cwd_path.display().to_string());
+    if let Some(ref agents) = loaded_agents {
+        let note = if agents.truncated { ", truncated" } else { "" };
+        eprintln!(
+            "{DIM}→ project instructions: AGENTS.md ({} bytes{note}){RESET}",
+            agents.total_bytes
+        );
+    }
+    let system_prompt = loaded_prompts.system_with_agents(
+        &cwd_path.display().to_string(),
+        loaded_agents.as_ref().map(|a| a.text.as_str()),
+    );
     let client = reqwest::Client::new();
 
     let resumed = if args.r#continue {
