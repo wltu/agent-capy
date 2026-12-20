@@ -24,24 +24,43 @@ v1 roadmap:
 
 ## Try it
 
-Needs Rust and a running [Ollama](https://ollama.com) server with the model pulled (`ollama pull qwen3.8-27b`).
+Needs Rust and a running [Ollama](https://ollama.com) server with a model pulled (for example, `ollama pull qwen3.8-27b`).
 
 ```sh
 cargo install --path .
 cd some/project
-capy                          # interactive REPL (Ctrl-C cancels a turn, Ctrl-D exits)
-capy "what does this repo do?" # one-shot mode
+capy --model qwen3.8-27b                          # interactive REPL (Ctrl-C cancels a turn, Ctrl-D exits)
+capy --model qwen3.8-27b "what does this repo do?" # one-shot mode
 ```
 
-The directory you start `capy` in is the project root. Answers go to stdout; reasoning, tool calls, diffs, and token counts go to stderr. In the REPL, `/clear` resets conversation history and `/exit` or `/quit` (or Ctrl-D) exits.
+Set `model` in a config file (below) to omit `--model`. The directory you start `capy` in is the project root. Answers go to stdout; reasoning, tool calls, diffs, and token counts go to stderr. In the REPL, `/clear` resets conversation history and `/exit` or `/quit` (or Ctrl-D) exits.
 
 | Flag | Default | |
 | --- | --- | --- |
 | `-e, --endpoint` | `http://localhost:11434/v1` | OpenAI-compatible base URL |
-| `-m, --model` | `qwen3.8-27b` | Model name |
+| `-m, --model` | *(required)* | Model name (required here or in config) |
 | `--max-turns` | `20` | Model calls before giving up (exit 1) |
+| `--timeout` | `30` | Command timeout in seconds |
 | `--show-reasoning` | `true` | Pass `--show-reasoning=false` to hide reasoning on stderr |
+| `--config` | | Path to a user config TOML file (replaces `~/.config/capy/config.toml`) |
 | `--dry-run` | | Print the request JSON and exit (requires `<task>`) |
+
+### Configuration
+
+Settings merge in precedence order: built-in defaults → user config → project `.capy/config.toml` → CLI flags.
+
+- **User config (macOS & Linux):** `$XDG_CONFIG_HOME/capy/config.toml`, falling back to `~/.config/capy/config.toml`.
+- **Project config:** `<project_root>/.capy/config.toml`. When present, `capy` prints `→ config: .capy/config.toml` on stderr. `endpoint` is rejected in project config so untrusted repositories cannot redirect model traffic.
+
+```toml
+endpoint = "http://localhost:11434/v1"
+model = "qwen3.8-27b"
+max_turns = 20
+timeout_secs = 30
+show_reasoning = true
+```
+
+Unknown keys, TOML syntax errors, and invalid values (such as a missing `model`, `max_turns = 0`, or `timeout_secs = 0`) fail immediately on startup; parse errors include the file path, line, and column. Passing `--config <path>` requires that file to exist and replaces the user config layer (project `.capy/config.toml` still applies on top).
 
 ## Tools & approval
 
@@ -53,7 +72,7 @@ The directory you start `capy` in is the project root. Answers go to stdout; rea
 
 - `bash` can read or write anything your user can; the approval prompt is the only guard. There's no command allowlist yet, so `cargo test` asks every time.
 - Tool output is cut at 10 KB per file or stream (head only).
-- Commands are killed after 30 seconds, and there's no stdin, so interactive programs fail.
+- Commands are killed after 30 seconds by default (configurable via `timeout_secs` or `--timeout`), and there's no stdin, so interactive programs fail.
 - REPL history is in memory only (no saved/resumable sessions or compaction yet).
 
 ## License
