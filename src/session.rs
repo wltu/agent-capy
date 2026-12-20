@@ -540,7 +540,10 @@ fn prompt_snippet(text: &str) -> String {
 }
 
 pub fn short_id_str(id: &str) -> &str {
-    &id[..id.floor_char_boundary(8)]
+    // First 8 hex chars of a UUIDv7 only change every ~65.5 s; 18 chars
+    // (`xxxxxxxx-xxxx-xxxx`) include the full 48-bit ms timestamp and 12-bit
+    // sub-millisecond random/counter field so back-to-back sessions stay unique.
+    &id[..id.floor_char_boundary(18)]
 }
 
 pub struct SessionWriter {
@@ -1549,5 +1552,14 @@ mod tests {
         ));
         assert_eq!(loaded.messages[2], Message::User("turn 4 prompt".into()));
         assert_eq!(loaded.messages[4], Message::User("turn 5 prompt".into()));
+    }
+
+    #[test]
+    fn short_id_distinguishes_sessions_within_same_minute() {
+        let a = Uuid::now_v7().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = Uuid::now_v7().to_string();
+        assert_ne!(short_id_str(&a), short_id_str(&b));
+        assert_eq!(short_id_str(&a).len(), 18);
     }
 }
