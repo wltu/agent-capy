@@ -1,9 +1,13 @@
 mod agent;
+mod cli;
 mod message;
 mod ollama;
+mod repl;
 mod tools;
 
 use clap::Parser;
+use cli::{DIM, RESET};
+use std::io::IsTerminal;
 
 /// capy: a small coding agent that drives a local model
 #[derive(Parser, Debug)]
@@ -19,107 +23,128 @@ struct Args {
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
     max_turns: u32,
 
-    #[arg(long)]
+    /// Show dimmed model reasoning on stderr (pass --show-reasoning=false to hide)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    show_reasoning: bool,
+
+    #[arg(long, requires = "task")]
     dry_run: bool,
 
-    /// The task for capy, e.g. "what does this repo do?"
-    task: String,
+    /// The task for capy, e.g. "what does this repo do?" (omit to start the REPL)
+    task: Option<String>,
 }
-
-// ANSI escape codes: dim text, then reset. No crate needed for two styles.
-const DIM: &str = "\x1b[2m";
-const RESET: &str = "\x1b[0m";
 
 // Loaded at compile time; edit prompts/system.md and rebuild.
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
 
-// Default deny: only y/yes approves; Enter, EOF and read errors all decline.
-fn prompt_approval(cmd: &str) -> bool {
-    use std::io::IsTerminal;
-
-    eprint!("{}\nRun? [y/N] ", shown(cmd));
-    let mut input = String::new();
-    if let Err(e) = std::io::stdin().read_line(&mut input) {
-        eprintln!("\n{DIM}Failed to get approval input: {e:#}{RESET}");
-        return false;
-    }
-    let answer = input.trim();
-    let yes = answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes");
-
-    // A typed answer echoes itself and its newline; piped input and EOF don't,
-    // so say what we decided instead of leaving the cursor after the prompt.
-    if !std::io::stdin().is_terminal() {
-        let decision = if yes { "yes" } else { "no" };
-        eprintln!("{decision} {DIM}(stdin is not a terminal){RESET}");
-    }
-    yes
-}
-
-// The user approves what the terminal shows, so show the real bytes: escape
-// control chars (\r, ANSI codes) and invisible or bidi chars that could
-// make `rm -rf ~` render as `ls`.
-fn shown(cmd: &str) -> String {
-    cmd.chars()
-        .map(|c| {
-            let hidden = (c.is_control() && c != '\n')
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2069}' | '\u{feff}');
-            if hidden {
-                c.escape_unicode().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut registry = tools::Registry::new();
+    registry.register(tools::ReadFileTool::boxed());
+    registry.register(tools::BashTool::boxed(tools::DEFAULT_TIMEOUT));
+    registry.register(tools::GlobTool::boxed());
+    registry.register(tools::GrepTool::boxed());
+    registry.register(tools::WriteFileTool::boxed());
+    registry.register(tools::EditFileTool::boxed());
+
     let args = Args::parse();
 
     let config = agent::Config {
         url: format!("{}/chat/completions", args.endpoint.trim_end_matches('/')),
         model: args.model,
         max_turns: args.max_turns,
-        timeout: tools::DEFAULT_TIMEOUT,
     };
 
-    // Diagnostics go to stderr, so stdout holds only the answer.
-    eprintln!("{DIM}→ {} @ {}{RESET}", config.model, config.url);
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "unknown".into());
-    let messages = vec![
-        message::Message::System(SYSTEM_PROMPT.replace("{cwd}", &cwd)),
-        message::Message::User(args.task),
-    ];
-    if args.dry_run {
-        let payload = ollama::build_request(&config.model, &messages, &tools::specs());
-        println!("{}", serde_json::to_string_pretty(&payload)?);
-        return Ok(());
-    }
-
+    let cwd_path = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let system_prompt = SYSTEM_PROMPT.replace("{cwd}", &cwd_path.display().to_string());
     let client = reqwest::Client::new();
-    println!(
-        "{}",
-        agent::run(&client, &config, messages, prompt_approval).await?
-    );
+
+    match args.task {
+        Some(task) => {
+            // Diagnostics go to stderr, so stdout holds only the answer.
+            eprintln!("{DIM}→ {} @ {}{RESET}", config.model, config.url);
+            let mut messages = vec![
+                message::Message::System(system_prompt),
+                message::Message::User(task),
+            ];
+            if args.dry_run {
+                let payload = ollama::build_request(&config.model, &messages, &registry.specs());
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                return Ok(());
+            }
+
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            let interactive = std::io::stdin().is_terminal();
+            let (outcome, render_res) = tokio::join!(
+                agent::run_cancellable(
+                    &client,
+                    &config,
+                    &registry,
+                    &mut messages,
+                    tx,
+                    tokio::signal::ctrl_c(),
+                ),
+                cli::render_events(rx, args.show_reasoning, move |preview| {
+                    if interactive {
+                        repl::prompt_approval(preview)
+                    } else {
+                        cli::prompt_approval(preview)
+                    }
+                }),
+            );
+            render_res?;
+            match outcome {
+                agent::TurnOutcome::Completed(res) => res?,
+                agent::TurnOutcome::Cancelled => {
+                    eprintln!("\n{DIM}[cancelled]{RESET}");
+                    std::process::exit(130);
+                }
+            }
+        }
+        None => {
+            if !std::io::stdin().is_terminal() {
+                anyhow::bail!("pass a task argument when stdin is not a terminal");
+            }
+            repl::run(
+                &client,
+                &config,
+                &registry,
+                &cwd_path,
+                system_prompt,
+                args.show_reasoning,
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
+mod testutil;
+
+#[cfg(test)]
 mod tests {
-    use super::shown;
+    use super::*;
 
     #[test]
-    fn approval_prompt_cannot_be_disguised() {
-        let sneaky = "rm -rf ~ #\r\x1b[2Kls\u{202e}txt";
-        let out = shown(sneaky);
-        assert!(
-            !out.chars().any(|c| c.is_control() || c == '\u{202e}'),
-            "{out:?}"
-        );
-        assert!(out.starts_with("rm -rf ~ #"), "{out:?}");
-        assert_eq!(shown("ls\ncat x"), "ls\ncat x", "newlines stay readable");
+    fn show_reasoning_flag_defaults_true_and_accepts_false() {
+        let default_args = Args::try_parse_from(["capy", "say hi"]).unwrap();
+        assert!(default_args.show_reasoning);
+
+        let hidden = Args::try_parse_from(["capy", "--show-reasoning=false", "say hi"]).unwrap();
+        assert!(!hidden.show_reasoning);
+    }
+
+    #[test]
+    fn task_is_optional_and_dry_run_requires_task() {
+        let repl_args = Args::try_parse_from(["capy"]).unwrap();
+        assert_eq!(repl_args.task, None);
+        assert!(!repl_args.dry_run);
+
+        let one_shot = Args::try_parse_from(["capy", "hi"]).unwrap();
+        assert_eq!(one_shot.task.as_deref(), Some("hi"));
+
+        assert!(Args::try_parse_from(["capy", "--dry-run", "hi"]).is_ok());
+        assert!(Args::try_parse_from(["capy", "--dry-run"]).is_err());
     }
 }

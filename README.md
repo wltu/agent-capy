@@ -6,16 +6,17 @@ A terminal AI coding agent in Rust, shipped as one binary. It runs Claude or loc
 
 ## Status
 
-Phase 1 done. `capy` takes one task, runs a tool-use loop against a local model through Ollama's OpenAI-compatible API, and prints the answer. It has two tools: `read_file` and `bash`. The Gate 1 run against a real repo is in [`evals/gate1.md`](evals/gate1.md).
+Phase 2 done. `capy` streams text, reasoning, and tool calls over SSE from Ollama's OpenAI-compatible API, exposes six native tools (`read_file`, `bash`, `glob`, `grep`, `write_file`, `edit_file`), shows context-limited unified diffs before writes/edits, and runs either as an interactive `reedline` REPL (with multi-turn history and Ctrl-C turn cancellation) or in one-shot mode. Gate evaluations: [`evals/gate1.md`](evals/gate1.md) · [`evals/gate2.md`](evals/gate2.md).
 
 v1 roadmap:
 
 - [x] Single model call to a local model (Ollama)
 - [x] Agent loop with tool use
-- [ ] Built-in tools: read, write, edit, glob, grep, bash (read and bash done)
-- [ ] Permission prompts and a config allowlist (prompts done)
+- [x] Built-in tools: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`
+- [ ] Permission prompts and a config allowlist (prompts and diffs done)
 - [ ] Anthropic API behind a shared `Provider` trait
-- [ ] Streaming output
+- [x] Streaming output (text, reasoning, and tool calls)
+- [x] Interactive REPL with Ctrl-C cancellation
 - [ ] Saved, resumable sessions
 - [ ] Context compaction
 - [ ] MCP client support
@@ -28,29 +29,32 @@ Needs Rust and a running [Ollama](https://ollama.com) server with the model pull
 ```sh
 cargo install --path .
 cd some/project
-capy "what does this repo do?"
+capy                          # interactive REPL (Ctrl-C cancels a turn, Ctrl-D exits)
+capy "what does this repo do?" # one-shot mode
 ```
 
-The directory you start `capy` in is the project root. The answer goes to stdout; reasoning, tool calls and token counts go to stderr.
+The directory you start `capy` in is the project root. Answers go to stdout; reasoning, tool calls, diffs, and token counts go to stderr. In the REPL, `/clear` resets conversation history and `/exit` or `/quit` (or Ctrl-D) exits.
 
-| Flag             | Default                     |                                       |
-| ---------------- | --------------------------- | ------------------------------------- |
-| `-e, --endpoint` | `http://localhost:11434/v1` | OpenAI-compatible base URL            |
-| `-m, --model`    | `qwen3.8-27b`               | Model name                            |
-| `--max-turns`    | `20`                        | Model calls before giving up (exit 1) |
-| `--dry-run`      |                             | Print the request JSON and exit       |
+| Flag | Default | |
+| --- | --- | --- |
+| `-e, --endpoint` | `http://localhost:11434/v1` | OpenAI-compatible base URL |
+| `-m, --model` | `qwen3.8-27b` | Model name |
+| `--max-turns` | `20` | Model calls before giving up (exit 1) |
+| `--show-reasoning` | `true` | Pass `--show-reasoning=false` to hide reasoning on stderr |
+| `--dry-run` | | Print the request JSON and exit (requires `<task>`) |
 
-## Approval
+## Tools & approval
 
-`read_file` runs without asking but refuses paths outside the project root. Every `bash` command is shown, with control and invisible characters escaped, and runs only if you answer `y`. Anything else, including Enter or EOF on piped stdin, declines. A declined command goes back to the model as a normal result.
+- **Read-only (no prompt):** `read_file` (with `offset`/`limit` paging), `glob`, and `grep` (gitignore-aware, capped, project-root confined).
+- **Approval required:** `write_file` and `edit_file` show a context-limited unified diff (and refuse outside-project paths, binary files, and ambiguous/missing `edit_file` matches *before* prompting). `bash` shows the exact command with control/bidi characters escaped.
+- Only `y` approves; `n`, Enter, Esc, or EOF declines. In the REPL, single-key `crossterm` input lets Ctrl-C cancel immediately during an approval prompt without freezing.
 
 ## Known limits
 
-- `bash` can read anything your user can; the approval prompt is the only guard. Read-only commands ask too.
-- Tool output is cut at 10 KB per file or stream. `read_file` has no offset, so the rest of a large file needs `bash`.
+- `bash` can read or write anything your user can; the approval prompt is the only guard. There's no command allowlist yet, so `cargo test` asks every time.
+- Tool output is cut at 10 KB per file or stream (head only).
 - Commands are killed after 30 seconds, and there's no stdin, so interactive programs fail.
-- One task per run: no REPL, and the model can't wait for your reply when it asks a question.
-- No streaming; you wait for each full reply.
+- REPL history is in memory only (no saved/resumable sessions or compaction yet).
 
 ## License
 

@@ -1,52 +1,279 @@
 use crate::message::Message;
 use crate::ollama;
 use crate::tools;
-use crate::{DIM, RESET};
 use anyhow::Context;
-use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approve,
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug)]
+pub enum AgentEvent {
+    TextDelta(String),
+    ReasoningDelta(String),
+    Usage {
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    },
+    ToolCallStarted {
+        id: String,
+        name: String,
+    },
+    ToolCallArguments {
+        id: String,
+        arguments: String,
+    },
+    ApprovalNeeded {
+        #[allow(dead_code)]
+        tool: String,
+        preview: String,
+        respond: oneshot::Sender<ApprovalDecision>,
+    },
+    ToolResult {
+        #[allow(dead_code)]
+        id: String,
+        #[allow(dead_code)]
+        name: String,
+        content: String,
+        #[allow(dead_code)]
+        is_error: bool,
+    },
+    TurnDone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolPhase {
+    AwaitingApproval, // guaranteed not started
+    Running,          // may have partially run
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnEndReason {
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Default)]
+struct TurnProgress {
+    active: Option<(usize, ToolPhase)>, // (tool_call index, phase)
+}
+
+#[derive(Debug)]
+pub enum TurnOutcome {
+    Completed(anyhow::Result<()>),
+    Cancelled,
+}
 
 // Settings for one run, fixed before it starts.
 pub struct Config {
     pub url: String, // full chat completions URL
     pub model: String,
     pub max_turns: u32,
-    pub timeout: Duration, // per bash command
 }
 
-pub async fn run(
+pub async fn run_cancellable<F>(
     client: &reqwest::Client,
     config: &Config,
-    mut history: Vec<Message>,
-    approve: impl Fn(&str) -> bool,
-) -> anyhow::Result<String> {
+    registry: &tools::Registry,
+    history: &mut Vec<Message>,
+    events: mpsc::Sender<AgentEvent>,
+    cancel: F,
+) -> TurnOutcome
+where
+    F: std::future::Future,
+{
+    let mut progress = TurnProgress::default();
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel => TurnOutcome::Cancelled,
+        res = run_inner(client, config, registry, history, &mut progress, events) => res,
+    };
+    let reason = match &outcome {
+        TurnOutcome::Cancelled => TurnEndReason::Cancelled,
+        // Also run on Completed(Ok(())) so an early stop (closed event receiver)
+        // still repairs dangling messages; a cleanly finished turn is untouched.
+        TurnOutcome::Completed(_) => TurnEndReason::Failed,
+    };
+    repair_history(history, &mut progress, reason);
+    outcome
+}
+
+// Keep conversation history valid after a cancelled, failed, or cut-short turn.
+// Idempotent: calling it again on a repaired or already-valid history changes nothing.
+fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reason: TurnEndReason) {
+    // Drop an empty assistant reply (e.g. from "ended without an answer").
+    if matches!(
+        history.last(),
+        Some(Message::Assistant { text, tool_calls })
+            if tool_calls.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty())
+    ) {
+        history.pop();
+    }
+
+    // Count trailing ToolResult messages and find the Assistant message before them.
+    let mut seen_count = 0usize;
+    let mut idx = history.len();
+    while idx > 0 {
+        match &history[idx - 1] {
+            Message::ToolResult { .. } => {
+                seen_count += 1;
+                idx -= 1;
+            }
+            _ => break,
+        }
+    }
+    let missing = if let Some(Message::Assistant { tool_calls, .. }) =
+        idx.checked_sub(1).and_then(|i| history.get(i))
+        && !tool_calls.is_empty()
+    {
+        // Tools always execute sequentially in `tool_calls` order, so matching by index
+        // handles backends that emit empty or duplicate call IDs.
+        tool_calls
+            .iter()
+            .enumerate()
+            .skip(seen_count)
+            .map(|(i, tc)| {
+                let phase = progress
+                    .active
+                    .filter(|(active_idx, _)| *active_idx == i)
+                    .map(|(_, p)| p);
+                let content = match (reason, phase) {
+                    (TurnEndReason::Cancelled, Some(ToolPhase::AwaitingApproval)) => {
+                        "Cancelled by user before running (awaiting approval)."
+                    }
+                    (TurnEndReason::Failed, Some(ToolPhase::AwaitingApproval)) => {
+                        "Failed before running (awaiting approval)."
+                    }
+                    (TurnEndReason::Cancelled, Some(ToolPhase::Running)) => {
+                        "Cancelled by user while running; side effects may remain."
+                    }
+                    (TurnEndReason::Failed, Some(ToolPhase::Running)) => {
+                        "Failed while running; side effects may remain."
+                    }
+                    (TurnEndReason::Cancelled, None) => "Not run because the turn was cancelled.",
+                    (TurnEndReason::Failed, None) => "Not run because the turn failed.",
+                };
+                (tc.id.clone(), content)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for (call_id, content) in missing {
+        history.push(Message::ToolResult {
+            call_id,
+            content: content.into(),
+        });
+    }
+
+    match (history.last(), reason) {
+        (Some(Message::User(_)) | Some(Message::ToolResult { .. }), TurnEndReason::Cancelled) => {
+            history.push(Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: Vec::new(),
+            });
+        }
+        (Some(Message::ToolResult { .. }), TurnEndReason::Failed) => {
+            history.push(Message::Assistant {
+                text: Some("[failed]".into()),
+                tool_calls: Vec::new(),
+            });
+        }
+        (Some(Message::User(_)), TurnEndReason::Failed) => {
+            history.pop();
+        }
+        _ => {}
+    }
+
+    progress.active = None;
+}
+
+#[cfg(test)]
+async fn run(
+    client: &reqwest::Client,
+    config: &Config,
+    registry: &tools::Registry,
+    history: &mut Vec<Message>,
+    events: mpsc::Sender<AgentEvent>,
+) -> anyhow::Result<()> {
+    match run_cancellable(
+        client,
+        config,
+        registry,
+        history,
+        events,
+        std::future::pending::<()>(),
+    )
+    .await
+    {
+        TurnOutcome::Completed(res) => res,
+        TurnOutcome::Cancelled => Ok(()),
+    }
+}
+
+async fn run_inner(
+    client: &reqwest::Client,
+    config: &Config,
+    registry: &tools::Registry,
+    history: &mut Vec<Message>,
+    progress: &mut TurnProgress,
+    events: mpsc::Sender<AgentEvent>,
+) -> TurnOutcome {
     let Config {
         url,
         model,
         max_turns,
-        timeout,
     } = config;
-    let specs = tools::specs();
+    let specs = registry.specs();
     let mut tools_run = 0;
     for turn in 1..=*max_turns {
+        let mut receiver_closed = false;
         // say what already happened: earlier commands' effects remain
-        let reply = ollama::chat(client, url, model, &history, &specs)
-            .await
-            .with_context(|| match tools_run {
-                0 => format!("model call failed on turn {turn}"),
-                n => format!(
-                    "model call failed on turn {turn}; {n} tool call(s) already ran \
-                     and their effects remain"
-                ),
-            })?;
-        if let Some(reasoning) = reply.reasoning {
-            eprintln!("{DIM}{}{RESET}\n", reasoning.trim());
+        let reply = match ollama::chat_stream(client, url, model, history, &specs, async |event| {
+            let agent_event = match event {
+                ollama::StreamEvent::Text(s) => AgentEvent::TextDelta(s),
+                ollama::StreamEvent::Reasoning(s) => AgentEvent::ReasoningDelta(s),
+                ollama::StreamEvent::ToolCallStarted { id, name } => {
+                    AgentEvent::ToolCallStarted { id, name }
+                }
+            };
+            let ok = emit(&events, agent_event).await;
+            if !ok {
+                receiver_closed = true;
+            }
+            ok
+        })
+        .await
+        .with_context(|| match tools_run {
+            0 => format!("model call failed on turn {turn}"),
+            n => format!(
+                "model call failed on turn {turn}; {n} tool call(s) already ran \
+                 and their effects remain"
+            ),
+        }) {
+            Ok(reply) => reply,
+            Err(e) => return TurnOutcome::Completed(Err(e)),
+        };
+        if receiver_closed {
+            return TurnOutcome::Completed(Ok(()));
         }
 
-        if let Some((prompt_tokens, completion_tokens)) = &reply.usage {
-            eprintln!(
-                "{DIM}tokens: {} in, {} out{RESET}",
-                prompt_tokens, completion_tokens
-            );
+        if let Some((prompt_tokens, completion_tokens)) = reply.usage
+            && !emit(
+                &events,
+                AgentEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                },
+            )
+            .await
+        {
+            return TurnOutcome::Completed(Ok(()));
         }
 
         // Cloned because the loop below still reads `reply`. Pushing after the
@@ -57,147 +284,271 @@ pub async fn run(
         });
 
         if reply.tool_calls.is_empty() {
-            return match reply.text {
-                Some(t) if !t.trim().is_empty() => Ok(t),
-                _ => anyhow::bail!(
+            return TurnOutcome::Completed(match reply.text {
+                Some(t) if !t.trim().is_empty() => {
+                    let _ = emit(&events, AgentEvent::TurnDone).await;
+                    Ok(())
+                }
+                _ => Err(anyhow::anyhow!(
                     "the model ended without an answer (any reasoning it gave is shown above). \
                      Try rephrasing the task, or another --model."
-                ),
-            };
+                )),
+            });
         }
 
-        for tool in &reply.tool_calls {
-            tools_run += 1;
-            eprintln!("{DIM}→ {} {}{RESET}", tool.name, tool.arguments);
-            let tool_result = Message::ToolResult {
-                call_id: tool.id.clone(),
-                content: tools::run(tool, &approve, *timeout)
-                    .await
-                    .unwrap_or_else(|e| format!("error: {e:#}")),
+        for (call_idx, tool_call) in reply.tool_calls.iter().enumerate() {
+            // Streaming already announced non-empty names as they arrived; any empty-name
+            // call is announced right before execution.
+            if tool_call.name.is_empty()
+                && !emit(
+                    &events,
+                    AgentEvent::ToolCallStarted {
+                        id: tool_call.id.clone(),
+                        name: tool_call.name.clone(),
+                    },
+                )
+                .await
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
+            if !emit(
+                &events,
+                AgentEvent::ToolCallArguments {
+                    id: tool_call.id.clone(),
+                    arguments: tool_call.arguments.clone(),
+                },
+            )
+            .await
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
+            // Every failure here is a result the model sees, never an end to the run.
+            let result = match registry.get(&tool_call.name) {
+                None => Err(anyhow::anyhow!(
+                    "unknown tool {}: available tools {}",
+                    tool_call.name,
+                    registry.names().join(", "),
+                )),
+                Some(tool) => {
+                    enum ToolStep {
+                        Output(String),
+                        ReceiverClosed,
+                        Cancelled,
+                    }
+                    // `?` in here leaves this block, not `run_inner`
+                    let outcome: anyhow::Result<ToolStep> = async {
+                        let input = tools::parse_input(tool, &tool_call.arguments)?;
+                        if let Some(text) = tool.preview(&input)? {
+                            progress.active = Some((call_idx, ToolPhase::AwaitingApproval));
+                            match request_approval(&events, tool.name(), &text).await {
+                                None => Ok(ToolStep::ReceiverClosed),
+                                Some(ApprovalDecision::Approve) => {
+                                    progress.active = Some((call_idx, ToolPhase::Running));
+                                    tools_run += 1;
+                                    tool.run(input).await.map(ToolStep::Output)
+                                }
+                                Some(ApprovalDecision::Decline) => {
+                                    Ok(ToolStep::Output(declined(tool.name(), &text)))
+                                }
+                                Some(ApprovalDecision::Cancel) => Ok(ToolStep::Cancelled),
+                            }
+                        } else {
+                            progress.active = Some((call_idx, ToolPhase::Running));
+                            tools_run += 1;
+                            tool.run(input).await.map(ToolStep::Output)
+                        }
+                    }
+                    .await;
+                    match outcome {
+                        Ok(ToolStep::ReceiverClosed) => return TurnOutcome::Completed(Ok(())),
+                        Ok(ToolStep::Cancelled) => return TurnOutcome::Cancelled,
+                        Ok(ToolStep::Output(output)) => Ok(output),
+                        Err(e) => Err(e),
+                    }
+                }
             };
-            history.push(tool_result);
+
+            let is_error = result.is_err();
+            let content = result.unwrap_or_else(|e| format!("error: {e:#}"));
+            // Record in history before emitting so a cancellation right after the tool finishes
+            // cannot drop a completed result.
+            history.push(Message::ToolResult {
+                call_id: tool_call.id.clone(),
+                content: content.clone(),
+            });
+            progress.active = None;
+            if !emit(
+                &events,
+                AgentEvent::ToolResult {
+                    id: tool_call.id.clone(),
+                    name: tool_call.name.clone(),
+                    content,
+                    is_error,
+                },
+            )
+            .await
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
         }
     }
-    anyhow::bail!(
+    TurnOutcome::Completed(Err(anyhow::anyhow!(
         "stopped after {max_turns} turns without a final answer. \
          Rerun with a higher --max-turns, or give capy a smaller task."
+    )))
+}
+
+async fn emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> bool {
+    tx.send(event).await.is_ok()
+}
+
+// Returns None if the event receiver closed before approval completed.
+// A dropped oneshot responder while the receiver is still open defaults to Decline.
+async fn request_approval(
+    tx: &mpsc::Sender<AgentEvent>,
+    tool: &str,
+    preview: &str,
+) -> Option<ApprovalDecision> {
+    let (respond, rx) = oneshot::channel();
+    if !emit(
+        tx,
+        AgentEvent::ApprovalNeeded {
+            tool: tool.to_string(),
+            preview: preview.to_string(),
+            respond,
+        },
+    )
+    .await
+    {
+        return None;
+    }
+    match rx.await {
+        Ok(decision) => Some(decision),
+        Err(_) if tx.is_closed() => None,
+        Err(_) => Some(ApprovalDecision::Decline),
+    }
+}
+
+fn declined(tool: &str, text: &str) -> String {
+    format!(
+        "The user declined this {tool} call: {text}\n\
+         Do not run it again. Continue without it, or ask the user what to do instead."
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        testutil::{fake_ollama, text_reply, tool_reply},
+        tools::DEFAULT_TIMEOUT,
+    };
+    use schemars::JsonSchema;
+    use serde::Deserialize;
     use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use std::time::Duration;
 
-    type Seen = Arc<Mutex<Vec<Value>>>;
+    // A tool agent.rs has never seen, for the extensibility test.
+    struct EchoTool;
 
-    // A fake Ollama: answers each request with the next canned (status, body)
-    // (the last one repeats forever) and records every request body it received.
-    async fn fake_ollama(replies: Vec<(u16, String)>) -> (String, Seen) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
-        let seen: Seen = Arc::default();
-        let log = seen.clone();
-        tokio::spawn(async move {
-            for i in 0..usize::MAX {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let request = read_json(&mut sock).await; // lock after the await, not across it
-                log.lock().unwrap().push(request);
-                let (status, body) = &replies[i.min(replies.len() - 1)];
-                let resp = format!(
-                    "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                sock.write_all(resp.as_bytes()).await.unwrap();
-            }
-        });
-        (url, seen)
+    #[derive(Deserialize, JsonSchema)]
+    struct EchoArgs {
+        input: String,
     }
 
-    // Reads one HTTP request and returns its JSON body.
-    async fn read_json(sock: &mut TcpStream) -> Value {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = sock.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "client closed before sending a full request");
-            buf.extend_from_slice(&chunk[..n]);
-            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                continue;
-            };
-            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
-            let len: usize = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .map_or(0, |v| v.trim().parse().unwrap());
-            let body = end + 4;
-            if buf.len() >= body + len {
-                return serde_json::from_slice(&buf[body..body + len]).unwrap();
-            }
+    impl tools::TypedTool for EchoTool {
+        type Input = EchoArgs;
+
+        fn run<'a>(&'a self, input: Self::Input) -> tools::ToolFuture<'a> {
+            Box::pin(async move { Ok(input.input) })
+        }
+
+        fn preview(&self, _: &Self::Input) -> anyhow::Result<Option<String>> {
+            Ok(None)
         }
     }
 
-    fn text_reply(text: &str) -> Value {
-        json!({ "choices": [{ "message": { "role": "assistant", "content": text } }] })
-    }
-
-    fn tool_reply(calls: &[(&str, &str, Value)]) -> Value {
-        let calls: Vec<Value> = calls
-            .iter()
-            .map(|(id, name, args)| {
-                json!({ "id": id, "type": "function",
-                        "function": { "name": name, "arguments": args.to_string() } })
-            })
-            .collect();
-        json!({ "choices": [{ "message": { "role": "assistant", "content": "", "tool_calls": calls } }] })
+    impl EchoTool {
+        pub fn boxed() -> Box<dyn tools::Tool> {
+            Box::new(tools::Typed::new("echo", "Echo any string.", EchoTool))
+        }
     }
 
     async fn run_with(
         replies: Vec<Value>,
         approve: impl Fn(&str) -> bool,
     ) -> (anyhow::Result<String>, Vec<Value>) {
-        run_with_turns(replies, approve, 10).await
+        run_with_turns(replies, &default_registry(DEFAULT_TIMEOUT), approve, 10).await
     }
 
     async fn run_with_turns(
         replies: Vec<Value>,
+        registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
     ) -> (anyhow::Result<String>, Vec<Value>) {
         let replies = replies.iter().map(|v| (200, v.to_string())).collect();
-        run_raw(replies, approve, max_turns).await
+        run_raw(replies, registry, approve, max_turns).await
     }
 
     // Like run_with, but each reply is a raw (status, body), for failure cases.
     async fn run_raw(
         replies: Vec<(u16, String)>,
+        registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
     ) -> (anyhow::Result<String>, Vec<Value>) {
         let (url, seen) = fake_ollama(replies).await;
-        let out = run_at(&url, approve, max_turns, tools::DEFAULT_TIMEOUT).await;
+        let out = run_at(&url, registry, approve, max_turns).await;
         let requests = seen.lock().unwrap().clone();
         (out, requests)
     }
 
+    fn default_registry(timeout: Duration) -> tools::Registry {
+        let mut registry = tools::Registry::new();
+        registry.register(tools::ReadFileTool::boxed());
+        registry.register(tools::BashTool::boxed(timeout));
+        registry
+    }
+
     async fn run_at(
         url: &str,
+        registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
-        timeout: Duration,
     ) -> anyhow::Result<String> {
         let config = Config {
             url: url.into(),
             model: "fake".into(),
             max_turns,
-            timeout,
         };
-        let history = vec![Message::User("task".into())];
-        run(&reqwest::Client::new(), &config, history, approve).await
+        let mut history = vec![Message::User("task".into())];
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(64);
+        let (res, answer) = tokio::join!(
+            run(&client, &config, registry, &mut history, tx),
+            async move {
+                let mut text = String::new();
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        AgentEvent::TextDelta(chunk) => text.push_str(&chunk),
+                        AgentEvent::ApprovalNeeded {
+                            preview, respond, ..
+                        } => {
+                            let decision = if approve(&preview) {
+                                ApprovalDecision::Approve
+                            } else {
+                                ApprovalDecision::Decline
+                            };
+                            let _ = respond.send(decision);
+                        }
+                        _ => {}
+                    }
+                }
+                text
+            }
+        );
+        res.map(|()| answer)
     }
 
     // The full error chain, as main would print it.
@@ -244,7 +595,13 @@ mod tests {
             ),
             (500, r#"{"error":"out of memory"}"#, "server log"),
         ] {
-            let (out, requests) = run_raw(vec![(status, body.into())], |_| true, 10).await;
+            let (out, requests) = run_raw(
+                vec![(status, body.into())],
+                &default_registry(DEFAULT_TIMEOUT),
+                |_| true,
+                10,
+            )
+            .await;
             let msg = err_text(out);
             assert!(msg.contains(&status.to_string()), "{status}: {msg}");
             assert!(msg.contains("error"), "{status}: body missing: {msg}");
@@ -255,8 +612,14 @@ mod tests {
 
     #[tokio::test]
     async fn unparseable_body_is_capped_and_sized() {
-        let garbage = "x".repeat(10_000);
-        let (out, _) = run_raw(vec![(200, garbage)], |_| true, 10).await;
+        let garbage = format!("data: {}\n\n", "x".repeat(10_000));
+        let (out, _) = run_raw(
+            vec![(200, garbage)],
+            &default_registry(DEFAULT_TIMEOUT),
+            |_| true,
+            10,
+        )
+        .await;
         let msg = err_text(out);
         assert!(msg.contains("can't parse"), "{msg}");
         assert!(msg.contains("10000 bytes"), "{msg}");
@@ -273,7 +636,16 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
         drop(listener);
-        let msg = err_text(run_at(&url, |_| true, 10, tools::DEFAULT_TIMEOUT).await);
+
+        let msg = err_text(
+            run_at(
+                &url,
+                &default_registry(tools::DEFAULT_TIMEOUT),
+                |_| true,
+                10,
+            )
+            .await,
+        );
         assert!(msg.contains(&url), "{msg}");
     }
 
@@ -288,7 +660,13 @@ mod tests {
         ])
         .await;
         let start = std::time::Instant::now();
-        let out = run_at(&url, |_| true, 10, Duration::from_millis(200)).await;
+        let out = run_at(
+            &url,
+            &default_registry(Duration::from_millis(200)),
+            |_| true,
+            10,
+        )
+        .await;
         assert!(start.elapsed() < Duration::from_secs(2), "waited for sleep");
         assert_eq!(out.unwrap(), "gave up on sleep");
 
@@ -308,11 +686,39 @@ mod tests {
         );
     }
 
+    // The Gate 2 check as a test: a tool agent.rs has never seen works with one
+    // `impl Tool` and one `register`, and no change to `agent::run`.
+    #[tokio::test]
+    async fn a_new_tool_needs_only_registering() {
+        let mut registry = tools::Registry::new();
+        registry.register(EchoTool::boxed());
+        let (out, requests) = run_with_turns(
+            vec![
+                tool_reply(&[("c1", "echo", json!({ "input": "Hello World" }))]),
+                text_reply("done"),
+            ],
+            &registry,
+            |_| true,
+            10,
+        )
+        .await;
+
+        assert_eq!(out.unwrap(), "done");
+        // the model was offered the tool...
+        assert_eq!(requests[0]["tools"][0]["function"]["name"], "echo");
+        // ...and its output came back on the next turn, paired with its call
+        let tool_msg = messages(&requests, 1).last().unwrap();
+        assert_eq!(tool_msg["role"], "tool");
+        assert_eq!(tool_msg["tool_call_id"], "c1");
+        assert_eq!(tool_msg["content"], "Hello World");
+    }
+
     #[tokio::test]
     async fn mid_run_failure_says_what_already_ran() {
         let call = tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]);
         let (out, requests) = run_raw(
             vec![(200, call.to_string()), (500, "boom".into())],
+            &default_registry(DEFAULT_TIMEOUT),
             |_| true,
             10,
         )
@@ -324,6 +730,24 @@ mod tests {
         );
         assert!(msg.contains("500"), "{msg}");
         assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn declined_tool_is_not_counted_as_already_ran() {
+        let call = tool_reply(&[("c1", "bash", json!({ "command": "echo nope" }))]);
+        let (out, _) = run_raw(
+            vec![(200, call.to_string()), (500, "boom".into())],
+            &default_registry(DEFAULT_TIMEOUT),
+            |_| false,
+            10,
+        )
+        .await;
+        let msg = err_text(out);
+        assert!(msg.contains("turn 2"), "{msg}");
+        assert!(
+            !msg.contains("already ran"),
+            "declined tool should not count as run: {msg}"
+        );
     }
 
     #[tokio::test]
@@ -384,7 +808,7 @@ mod tests {
         assert!(content[1].contains("nope.txt"), "{}", content[1]);
         assert!(!content[2].starts_with("error:"), "{}", content[2]);
         assert!(
-            content[2].contains("The user declined to run this command"),
+            content[2].starts_with("The user declined this bash call: ls"),
             "{}",
             content[2]
         );
@@ -399,6 +823,7 @@ mod tests {
                 "read_file",
                 json!({ "path": "Cargo.toml" }),
             )])],
+            &default_registry(DEFAULT_TIMEOUT),
             |_| true,
             3,
         )
@@ -406,6 +831,36 @@ mod tests {
         let msg = format!("{:#}", out.expect_err("expected an error after 3 turns"));
         assert!(msg.contains('3') && msg.contains("--max-turns"), "{msg}");
         assert_eq!(requests.len(), 3);
+    }
+
+    // Bad arguments to a registry tool are results the model can correct, not the end of the run.
+    #[tokio::test]
+    async fn bad_arguments_are_results_and_the_run_continues() {
+        let not_json = json!({ "choices": [{ "message": { "role": "assistant", "content": "",
+            "tool_calls": [{ "id": "c1", "type": "function",
+                             "function": { "name": "read_file", "arguments": "{oops" } }] } }] });
+        let (out, requests) = run_with(
+            vec![
+                not_json,
+                tool_reply(&[("c2", "read_file", json!({ "path": 7 }))]),
+                text_reply("done"),
+            ],
+            |_| true,
+        )
+        .await;
+        assert_eq!(out.unwrap(), "done");
+        let m = messages(&requests, 2);
+        for (i, got) in [(2, "{oops"), (4, "7")] {
+            let content = m[i]["content"].as_str().unwrap();
+            assert!(
+                content.starts_with("error: read_file expected"),
+                "{content}"
+            );
+            assert!(
+                content.contains("\"path\"") && content.contains(got),
+                "{content}"
+            );
+        }
     }
 
     // Runs one `touch {path}` call through the agent with the given approver.
@@ -445,8 +900,12 @@ mod tests {
         .await;
         assert!(!exists, "declined command ran anyway");
         assert!(
-            tool_msg.contains("The user declined to run this command"),
+            tool_msg.starts_with("The user declined this bash call: touch "),
             "{tool_msg}"
+        );
+        assert!(
+            !tool_msg.contains("variant"),
+            "Gate 1: no 'or a variant of it'"
         );
         // the user must be shown the command itself, not the JSON arguments
         let asked = asked.into_inner();
@@ -457,10 +916,1627 @@ mod tests {
         );
     }
 
+    // The checks the agent makes before running anything: each is a result, and none asks.
+    #[tokio::test]
+    async fn unknown_tool_and_blank_command_are_results_without_asking() {
+        let (out, requests) = run_with(
+            vec![
+                tool_reply(&[
+                    ("c1", "web_search", json!({})),
+                    ("c2", "bash", json!({ "command": "  " })),
+                ]),
+                text_reply("ok"),
+            ],
+            |cmd| panic!("asked to approve {cmd:?}"),
+        )
+        .await;
+        assert_eq!(out.unwrap(), "ok");
+        let m = messages(&requests, 1);
+        let unknown = m[2]["content"].as_str().unwrap();
+        assert!(
+            unknown.starts_with("error: unknown tool web_search: available tools read_file, bash"),
+            "{unknown}"
+        );
+        let blank = m[3]["content"].as_str().unwrap();
+        assert!(blank.contains("non-empty command"), "{blank}");
+    }
+
     #[tokio::test]
     async fn approved_command_runs() {
         let (tool_msg, exists) = touch_through_agent("approved", |_| true).await;
         assert!(exists, "approved command didn't run");
         assert!(tool_msg.contains("exit status: 0"), "{tool_msg}");
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum RecordedEvent {
+        TextDelta(String),
+        ReasoningDelta(String),
+        Usage {
+            prompt_tokens: u32,
+            completion_tokens: u32,
+        },
+        ToolCallStarted {
+            id: String,
+            name: String,
+        },
+        ToolCallArguments {
+            id: String,
+            arguments: String,
+        },
+        ApprovalNeeded {
+            tool: String,
+            preview: String,
+        },
+        ToolResult {
+            id: String,
+            name: String,
+            content: String,
+            is_error: bool,
+        },
+        TurnDone,
+    }
+
+    async fn collect_run(
+        url: String,
+        seen: crate::testutil::Seen,
+        max_turns: u32,
+        approve: impl Fn(&str) -> bool,
+    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut history = vec![Message::User("task".into())];
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(256);
+
+        let (res, events) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move {
+                let mut log = Vec::new();
+                while let Some(event) = rx.recv().await {
+                    let recorded = match event {
+                        AgentEvent::TextDelta(s) => RecordedEvent::TextDelta(s),
+                        AgentEvent::ReasoningDelta(s) => RecordedEvent::ReasoningDelta(s),
+                        AgentEvent::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                        } => RecordedEvent::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                        },
+                        AgentEvent::ToolCallStarted { id, name } => {
+                            RecordedEvent::ToolCallStarted { id, name }
+                        }
+                        AgentEvent::ToolCallArguments { id, arguments } => {
+                            RecordedEvent::ToolCallArguments { id, arguments }
+                        }
+                        AgentEvent::ApprovalNeeded {
+                            tool,
+                            preview,
+                            respond,
+                        } => {
+                            let decision = if approve(&preview) {
+                                ApprovalDecision::Approve
+                            } else {
+                                ApprovalDecision::Decline
+                            };
+                            let _ = respond.send(decision);
+                            RecordedEvent::ApprovalNeeded { tool, preview }
+                        }
+                        AgentEvent::ToolResult {
+                            id,
+                            name,
+                            content,
+                            is_error,
+                        } => RecordedEvent::ToolResult {
+                            id,
+                            name,
+                            content,
+                            is_error,
+                        },
+                        AgentEvent::TurnDone => RecordedEvent::TurnDone,
+                    };
+                    log.push(recorded);
+                }
+                log
+            }
+        );
+        let requests = seen.lock().unwrap().clone();
+        (res, events, requests)
+    }
+
+    async fn run_collecting(
+        replies: Vec<(u16, String)>,
+        max_turns: u32,
+        approve: impl Fn(&str) -> bool,
+    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+        let (url, seen) = fake_ollama(replies).await;
+        collect_run(url, seen, max_turns, approve).await
+    }
+
+    #[tokio::test]
+    async fn plain_answer_emits_reasoning_text_usage_then_turn_done() {
+        let reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "hello",
+                    "reasoning": "let me think"
+                }
+            }],
+            "usage": { "prompt_tokens": 11, "completion_tokens": 7 }
+        });
+        let (res, events, _) = run_collecting(vec![(200, reply.to_string())], 10, |_| true).await;
+        res.unwrap();
+        assert_eq!(
+            events,
+            vec![
+                RecordedEvent::ReasoningDelta("let me think".into()),
+                RecordedEvent::TextDelta("hello".into()),
+                RecordedEvent::Usage {
+                    prompt_tokens: 11,
+                    completion_tokens: 7,
+                },
+                RecordedEvent::TurnDone,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_turn_emits_started_approval_result_text_and_turn_done() {
+        let args = json!({ "command": "echo hi" });
+        let (res, events, _) = run_collecting(
+            vec![
+                (200, tool_reply(&[("c1", "bash", args.clone())]).to_string()),
+                (200, text_reply("done").to_string()),
+            ],
+            10,
+            |_| true,
+        )
+        .await;
+        res.unwrap();
+        assert_eq!(events.len(), 6, "{events:#?}");
+        assert_eq!(
+            events[0],
+            RecordedEvent::ToolCallStarted {
+                id: "c1".into(),
+                name: "bash".into(),
+            }
+        );
+        assert_eq!(
+            events[1],
+            RecordedEvent::ToolCallArguments {
+                id: "c1".into(),
+                arguments: args.to_string(),
+            }
+        );
+        assert_eq!(
+            events[2],
+            RecordedEvent::ApprovalNeeded {
+                tool: "bash".into(),
+                preview: "echo hi".into(),
+            }
+        );
+        match &events[3] {
+            RecordedEvent::ToolResult {
+                id,
+                name,
+                content,
+                is_error,
+            } => {
+                assert_eq!(id, "c1");
+                assert_eq!(name, "bash");
+                assert!(!is_error);
+                assert!(content.contains("hi"), "{content}");
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        assert_eq!(events[4], RecordedEvent::TextDelta("done".into()));
+        assert_eq!(events[5], RecordedEvent::TurnDone);
+    }
+
+    #[tokio::test]
+    async fn tool_turn_emits_text_before_tool_call_started() {
+        let reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Checking Cargo.toml...",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": r#"{"path":"Cargo.toml"}"#
+                        }
+                    }]
+                }
+            }]
+        });
+        let (res, events, _) = run_collecting(
+            vec![
+                (200, reply.to_string()),
+                (200, text_reply("done").to_string()),
+            ],
+            10,
+            |_| true,
+        )
+        .await;
+        res.unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                RecordedEvent::TextDelta(pre),
+                RecordedEvent::ToolCallStarted { id, name },
+                RecordedEvent::ToolCallArguments { id: args_id, arguments },
+                RecordedEvent::ToolResult { is_error: false, .. },
+                RecordedEvent::TextDelta(final_text),
+                RecordedEvent::TurnDone,
+            ] if pre == "Checking Cargo.toml..."
+                && id == "c1"
+                && name == "read_file"
+                && args_id == "c1"
+                && arguments == r#"{"path":"Cargo.toml"}"#
+                && final_text == "done"
+        ));
+    }
+
+    #[tokio::test]
+    async fn tool_error_sets_is_error_and_run_still_completes() {
+        let (res, events, _) = run_collecting(
+            vec![
+                (
+                    200,
+                    tool_reply(&[("c1", "read_file", json!({ "path": "missing_file.txt" }))])
+                        .to_string(),
+                ),
+                (200, text_reply("handled").to_string()),
+            ],
+            10,
+            |_| true,
+        )
+        .await;
+        res.unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                RecordedEvent::ToolCallStarted { .. },
+                RecordedEvent::ToolCallArguments { .. },
+                RecordedEvent::ToolResult {
+                    id,
+                    name,
+                    is_error: true,
+                    ..
+                },
+                RecordedEvent::TextDelta(t),
+                RecordedEvent::TurnDone,
+            ] if id == "c1" && name == "read_file" && t == "handled"
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropped_approval_responder_defaults_to_deny() {
+        let path = format!("target/capy_drop_sender_{}", std::process::id());
+        std::fs::remove_file(&path).ok();
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "bash", json!({ "command": format!("touch {path}") }))])
+                    .to_string(),
+            ),
+            (200, text_reply("ok").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 10,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(64);
+
+        let mut history = vec![Message::User("task".into())];
+        let (res, text) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move {
+                let mut answer = String::new();
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        AgentEvent::ApprovalNeeded { respond, .. } => {
+                            drop(respond); // never reply -> must default deny
+                        }
+                        AgentEvent::TextDelta(s) => answer.push_str(&s),
+                        _ => {}
+                    }
+                }
+                answer
+            }
+        );
+        res.unwrap();
+        assert_eq!(text, "ok");
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "command ran despite dropped approval sender"
+        );
+        std::fs::remove_file(&path).ok();
+
+        let requests = seen.lock().unwrap().clone();
+        let tool_msg = messages(&requests, 1)[2]["content"].as_str().unwrap();
+        assert!(
+            tool_msg.starts_with("The user declined this bash call:"),
+            "{tool_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_event_receiver_stops_agent_cleanly_without_running_tools() {
+        let path = format!("target/capy_closed_rx_{}", std::process::id());
+        std::fs::remove_file(&path).ok();
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "bash", json!({ "command": format!("touch {path}") }))])
+                    .to_string(),
+            ),
+            (200, text_reply("should not reach").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 10,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(64);
+
+        let mut history = vec![Message::User("task".into())];
+        let (res, ()) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move {
+                // Close receiver right after ToolCallArguments (after Assistant was pushed),
+                // before ApprovalNeeded.
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, AgentEvent::ToolCallArguments { .. }) {
+                        drop(rx);
+                        break;
+                    }
+                }
+            }
+        );
+        res.unwrap();
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "tool ran after receiver closed"
+        );
+        std::fs::remove_file(&path).ok();
+        assert_eq!(seen.lock().unwrap().len(), 1, "started a second turn");
+        assert_eq!(
+            &history[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Failed before running (awaiting approval).".into(),
+                },
+                Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_error_drops_sender_so_consumer_never_hangs() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_collecting(vec![(500, r#"{"error":"boom"}"#.into())], 10, |_| true),
+        )
+        .await
+        .expect("timed out waiting for channel to close on 500 error");
+        let msg = format!("{:#}", result.0.unwrap_err());
+        assert!(msg.contains("500"), "{msg}");
+
+        let max_turns_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_collecting(
+                vec![(
+                    200,
+                    tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]).to_string(),
+                )],
+                2,
+                |_| true,
+            ),
+        )
+        .await
+        .expect("timed out waiting for channel to close on max_turns");
+        let msg = format!("{:#}", max_turns_result.0.unwrap_err());
+        assert!(msg.contains("--max-turns"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn streaming_plain_fixture_emits_deltas_usage_and_turn_done() {
+        let raw = include_str!("../fixtures/stream_plain.txt");
+        let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![raw.as_bytes().to_vec()],
+        )])
+        .await;
+        let config = Config {
+            url,
+            model: "qwen3.8-27b".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(256);
+
+        let mut history = vec![Message::User("say hi in three words".into())];
+        let (res, events) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move {
+                let mut log = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    log.push(ev);
+                }
+                log
+            }
+        );
+        res.unwrap();
+
+        let reasoning_count = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ReasoningDelta(_)))
+            .count();
+        assert!(
+            reasoning_count > 10,
+            "expected many reasoning deltas, got {reasoning_count}"
+        );
+
+        let text_deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_deltas, vec!["Hi", " my", " friend"]);
+
+        assert!(matches!(
+            events.get(events.len() - 2),
+            Some(AgentEvent::Usage {
+                prompt_tokens: 57,
+                completion_tokens: 170
+            })
+        ));
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));
+    }
+
+    #[tokio::test]
+    async fn streaming_receiver_drop_stops_cleanly() {
+        let raw = include_str!("../fixtures/stream_plain.txt");
+        let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![raw.as_bytes().to_vec()],
+        )])
+        .await;
+        let config = Config {
+            url,
+            model: "qwen3.8-27b".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let mut history = vec![Message::User("say hi".into())];
+        let (res, ()) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move {
+                let first = rx.recv().await;
+                assert!(matches!(first, Some(AgentEvent::ReasoningDelta(_))));
+                drop(rx);
+            }
+        );
+        res.unwrap();
+        assert!(history.is_empty(), "dangling user popped after closed rx");
+    }
+
+    #[tokio::test]
+    async fn streaming_mid_stream_drop_reports_turn_and_partial_progress() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n";
+        let (url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![sse.as_bytes().to_vec()],
+        )])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let mut history = vec![Message::User("say hi".into())];
+        let (res, ()) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(msg.contains("turn 1"), "{msg}");
+        assert!(msg.contains("2 bytes of text"), "{msg}");
+    }
+
+    async fn run_stream_collecting(
+        replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
+        approve: impl Fn(&str) -> bool,
+    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+        let (url, seen) = crate::testutil::fake_ollama_stream(replies).await;
+        collect_run(url, seen, 5, approve).await
+    }
+
+    #[tokio::test]
+    async fn streaming_tool_loop_replays_tool_call_and_plain_fixtures() {
+        let turn1 = include_str!("../fixtures/stream_tool_call.txt");
+        let turn2 = include_str!("../fixtures/stream_plain.txt");
+        let (res, events, requests) = run_stream_collecting(
+            vec![
+                (200, "text/event-stream", vec![turn1.as_bytes().to_vec()]),
+                (200, "text/event-stream", vec![turn2.as_bytes().to_vec()]),
+            ],
+            |_| panic!("read_file should not ask for approval"),
+        )
+        .await;
+        res.unwrap();
+
+        let answer: String = events
+            .iter()
+            .filter_map(|e| match e {
+                RecordedEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answer, "Hi my friend");
+
+        let started_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    RecordedEvent::ToolCallStarted { id, name }
+                        if id == "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T" && name == "read_file"
+                )
+            })
+            .expect("missing ToolCallStarted");
+        let usage_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    RecordedEvent::Usage {
+                        prompt_tokens: 336,
+                        completion_tokens: 44
+                    }
+                )
+            })
+            .expect("missing turn 1 Usage");
+        let args_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    RecordedEvent::ToolCallArguments { id, arguments }
+                        if id == "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T"
+                            && arguments == r#"{"path":"Cargo.toml"}"#
+                )
+            })
+            .expect("missing ToolCallArguments");
+        let result_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    RecordedEvent::ToolResult {
+                        id,
+                        name,
+                        content,
+                        is_error: false
+                    } if id == "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T"
+                        && name == "read_file"
+                        && content.contains("[package]")
+                )
+            })
+            .expect("missing ToolResult");
+        assert!(started_pos < usage_pos && usage_pos < args_pos && args_pos < result_pos);
+        assert!(matches!(events.last(), Some(RecordedEvent::TurnDone)));
+
+        // Turn 2 must send [user, assistant(tool_calls), tool(call_id, Cargo.toml)].
+        assert_eq!(requests.len(), 2);
+        let turn2_msgs = messages(&requests, 1);
+        assert_eq!(turn2_msgs.len(), 3);
+        assert_eq!(turn2_msgs[0]["role"], "user");
+        assert_eq!(turn2_msgs[1]["role"], "assistant");
+        assert_eq!(
+            turn2_msgs[1]["tool_calls"][0]["id"],
+            "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T"
+        );
+        assert_eq!(
+            turn2_msgs[1]["tool_calls"][0]["function"]["name"],
+            "read_file"
+        );
+        assert_eq!(turn2_msgs[2]["role"], "tool");
+        assert_eq!(
+            turn2_msgs[2]["tool_call_id"],
+            "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T"
+        );
+        assert!(
+            turn2_msgs[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[package]")
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_fragmented_tool_loop_and_approval_work_end_to_end() {
+        let frag = include_str!("../fixtures/stream_tool_call_fragmented.txt");
+        let bash_stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"echo stream-ok\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+        let plain = include_str!("../fixtures/stream_plain.txt");
+
+        let (res, events, requests) = run_stream_collecting(
+            vec![
+                (
+                    200,
+                    "text/event-stream",
+                    frag.as_bytes().chunks(13).map(|c| c.to_vec()).collect(),
+                ),
+                (
+                    200,
+                    "text/event-stream",
+                    bash_stream
+                        .as_bytes()
+                        .chunks(11)
+                        .map(|c| c.to_vec())
+                        .collect(),
+                ),
+                (200, "text/event-stream", vec![plain.as_bytes().to_vec()]),
+            ],
+            |preview| preview == "echo stream-ok",
+        )
+        .await;
+        res.unwrap();
+
+        assert_eq!(requests.len(), 3);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedEvent::ApprovalNeeded { tool, preview }
+                if tool == "bash" && preview == "echo stream-ok"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedEvent::ToolResult { id, name, content, is_error: false }
+                if id == "b1" && name == "bash" && content.contains("stream-ok")
+        )));
+        let answer: String = events
+            .iter()
+            .filter_map(|e| match e {
+                RecordedEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answer, "Hi my friend");
+    }
+
+    #[tokio::test]
+    async fn streaming_malformed_arguments_become_tool_error_and_recover() {
+        let bad_call = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{oo\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ps\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+        let recovery = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+
+        let (res, events, requests) = run_stream_collecting(
+            vec![
+                (200, "text/event-stream", vec![bad_call.as_bytes().to_vec()]),
+                (200, "text/event-stream", vec![recovery.as_bytes().to_vec()]),
+            ],
+            |_| true,
+        )
+        .await;
+        res.unwrap();
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedEvent::ToolResult { id, name, content, is_error: true }
+                if id == "c1" && name == "read_file" && content.starts_with("error: read_file expected")
+        )));
+        assert_eq!(requests.len(), 2);
+        let tool_msg = messages(&requests, 1)[2]["content"].as_str().unwrap();
+        assert!(
+            tool_msg.starts_with("error: read_file expected"),
+            "{tool_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_empty_tool_name_returns_unknown_tool_error() {
+        let empty_name_call = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+        let recovery = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n"
+        );
+
+        let (res, events, requests) = run_stream_collecting(
+            vec![
+                (
+                    200,
+                    "text/event-stream",
+                    vec![empty_name_call.as_bytes().to_vec()],
+                ),
+                (200, "text/event-stream", vec![recovery.as_bytes().to_vec()]),
+            ],
+            |_| true,
+        )
+        .await;
+        res.unwrap();
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RecordedEvent::ToolResult { id, name, content, is_error: true }
+                if id == "c1" && name.is_empty() && content.starts_with("error: unknown tool ")
+        )));
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn streaming_receiver_drop_on_tool_call_started_skips_execution() {
+        let path = format!("target/capy_stream_drop_{}", std::process::id());
+        std::fs::remove_file(&path).ok();
+        let args_json =
+            serde_json::to_string(&json!({ "command": format!("touch {path}") }).to_string())
+                .unwrap();
+        let bash_call = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"b1\",\"function\":{{\"name\":\"bash\",\"arguments\":\"\"}}}}]}}}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":{args_json}}}}}]}}}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+             data: [DONE]\n"
+        );
+
+        let (url, seen) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![bash_call.into_bytes()],
+        )])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let mut history = vec![Message::User("touch".into())];
+        let (res, ()) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move {
+                let first = rx.recv().await;
+                assert!(matches!(
+                    first,
+                    Some(AgentEvent::ToolCallStarted { id, name }) if id == "b1" && name == "bash"
+                ));
+                drop(rx);
+            }
+        );
+        res.unwrap();
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "tool executed after receiver dropped mid-stream"
+        );
+        std::fs::remove_file(&path).ok();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    fn tc(id: &str) -> crate::message::ToolCall {
+        crate::message::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"echo ok"}"#.into(),
+        }
+    }
+
+    #[test]
+    fn repair_history_leaves_completed_conversation_untouched() {
+        let base = vec![
+            Message::System("sys".into()),
+            Message::User("hi".into()),
+            Message::Assistant {
+                text: Some("hello".into()),
+                tool_calls: vec![],
+            },
+        ];
+        for reason in [TurnEndReason::Cancelled, TurnEndReason::Failed] {
+            let mut h = base.clone();
+            let mut p = TurnProgress::default();
+            repair_history(&mut h, &mut p, reason);
+            assert_eq!(h, base);
+            assert_eq!(p.active, None);
+        }
+    }
+
+    #[test]
+    fn repair_history_handles_dangling_user_and_empty_assistant() {
+        let completed = vec![
+            Message::System("sys".into()),
+            Message::User("q1".into()),
+            Message::Assistant {
+                text: Some("a1".into()),
+                tool_calls: vec![],
+            },
+        ];
+
+        // Cancelled with dangling User -> stub Assistant("[cancelled]")
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        let mut p = TurnProgress::default();
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h.len(), 5);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+        let once = h.clone();
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h, once, "idempotent");
+
+        // Failed with dangling User -> popped
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h, completed);
+
+        // Empty Assistant after User on Failed -> pops both
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        h.push(Message::Assistant {
+            text: Some("   ".into()),
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h, completed);
+
+        // Empty Assistant after User on Cancelled -> pops empty, pushes stub
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        h.push(Message::Assistant {
+            text: None,
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h.len(), 5);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+
+        // Empty Assistant after completed ToolResult -> closes turn with stub on both Failed and Cancelled
+        let with_tool = vec![
+            Message::User("q".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1")],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "ok".into(),
+            },
+        ];
+        let mut h = with_tool.clone();
+        h.push(Message::Assistant {
+            text: Some("".into()),
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h.len(), 4);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[failed]".into()),
+                tool_calls: vec![],
+            })
+        );
+        let once = h.clone();
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h, once, "idempotent");
+
+        let mut h = with_tool.clone();
+        h.push(Message::Assistant {
+            text: None,
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h.len(), 4);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn repair_history_tracks_per_tool_state_and_is_idempotent() {
+        // Zero results, c1 running, c2/c3 not reached (Cancelled)
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((0, ToolPhase::Running)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(p.active, None);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Cancelled by user while running; side effects may remain.".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c2".into(),
+                    content: "Not run because the turn was cancelled.".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c3".into(),
+                    content: "Not run because the turn was cancelled.".into(),
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+        let once = h.clone();
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h, once, "idempotent");
+
+        // c1 completed, c2 awaiting approval, c3 not reached (Cancelled)
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "real output".into(),
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((1, ToolPhase::AwaitingApproval)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "real output".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c2".into(),
+                    content: "Cancelled by user before running (awaiting approval).".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c3".into(),
+                    content: "Not run because the turn was cancelled.".into(),
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        // Failed wording differs from Cancelled
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((0, ToolPhase::Running)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Failed while running; side effects may remain.".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c2".into(),
+                    content: "Not run because the turn failed.".into(),
+                },
+                Message::ToolResult {
+                    call_id: "c3".into(),
+                    content: "Not run because the turn failed.".into(),
+                },
+                Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1")],
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((0, ToolPhase::AwaitingApproval)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Failed before running (awaiting approval).".into(),
+                },
+                Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        // Duplicate/empty tool call IDs still get one ToolResult per missing call.
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc(""), tc("")],
+            },
+            Message::ToolResult {
+                call_id: "".into(),
+                content: "first ok".into(),
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((1, ToolPhase::Running)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "".into(),
+                    content: "first ok".into(),
+                },
+                Message::ToolResult {
+                    call_id: "".into(),
+                    content: "Cancelled by user while running; side effects may remain.".into(),
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_turn_shares_history_across_runs() {
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]).to_string(),
+            ),
+            (200, text_reply("read it").to_string()),
+            (200, text_reply("edition 2024").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("read Cargo.toml".into())];
+
+        // Turn 1
+        let (tx, mut rx) = mpsc::channel(32);
+        let (res, ()) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        res.unwrap();
+
+        // Turn 2
+        history.push(Message::User("what edition does it use?".into()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let (res, ()) = tokio::join!(
+            run(&client, &config, &registry, &mut history, tx),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        res.unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        let roles: Vec<&str> = messages(&requests, 2)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "tool", "assistant", "user"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_stream_stubs_assistant_and_next_turn_succeeds() {
+        let first_chunks = vec![
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n".to_vec(),
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"lo \"}}]}\n\n".to_vec(),
+        ];
+        let follow_up = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi again\"}}]}\n\n\
+                          data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                          data: [DONE]\n"
+            .to_vec();
+        let (url, seen) = crate::testutil::fake_ollama_stream_hold(
+            first_chunks,
+            Duration::from_secs(5),
+            vec![(200, "text/event-stream", vec![follow_up])],
+        )
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("explain everything".into())];
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = mpsc::channel(32);
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                run_cancellable(&client, &config, &registry, &mut history, tx, async move {
+                    let _ = cancel_rx.await;
+                }),
+                async move {
+                    let mut cancel_tx = Some(cancel_tx);
+                    while let Some(ev) = rx.recv().await {
+                        if matches!(ev, AgentEvent::TextDelta(_))
+                            && let Some(tx) = cancel_tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+            )
+        })
+        .await
+        .expect("mid-stream cancel timed out");
+        assert!(matches!(outcome, TurnOutcome::Cancelled));
+        assert_eq!(
+            history.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+
+        // Follow-up turn succeeds with valid history.
+        history.push(Message::User("say hi".into()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        let roles: Vec<&str> = messages(&requests, 1)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_slow_bash_kills_child_and_repairs_history() {
+        let marker = format!("target/capy_cancel_bash_{}", std::process::id());
+        std::fs::remove_file(&marker).ok();
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[(
+                    "b1",
+                    "bash",
+                    json!({ "command": format!("sleep 0.5; touch {marker}") }),
+                )])
+                .to_string(),
+            ),
+            (200, text_reply("ok after cancel").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("run slow command".into())];
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = mpsc::channel(32);
+        let started = std::time::Instant::now();
+        let (outcome, ()) = tokio::join!(
+            run_cancellable(&client, &config, &registry, &mut history, tx, async move {
+                let _ = cancel_rx.await;
+            }),
+            async move {
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ApprovalNeeded { respond, .. } = ev {
+                        let _ = respond.send(ApprovalDecision::Approve);
+                        let tx = cancel_tx;
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            let _ = tx.send(());
+                        });
+                        break;
+                    }
+                }
+                while rx.recv().await.is_some() {}
+            }
+        );
+        let elapsed = started.elapsed();
+        assert!(matches!(outcome, TurnOutcome::Cancelled));
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "expected prompt cancel, took {elapsed:?}"
+        );
+        assert_eq!(
+            &history[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "b1".into(),
+                    content: "Cancelled by user while running; side effects may remain.".into(),
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        // Wait past the sleep duration to verify kill_on_drop terminated bash.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "slow bash command was not killed on drop"
+        );
+        std::fs::remove_file(&marker).ok();
+
+        // Follow-up turn succeeds with valid history.
+        history.push(Message::User("hi".into()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        let roles: Vec<&str> = messages(&requests, 1)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "tool", "assistant", "user"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_while_awaiting_approval_skips_tool_and_records_phase() {
+        let marker = format!("target/capy_cancel_approval_{}", std::process::id());
+        std::fs::remove_file(&marker).ok();
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[
+                    ("b1", "bash", json!({ "command": "echo first" })),
+                    (
+                        "b2",
+                        "bash",
+                        json!({ "command": format!("touch {marker}") }),
+                    ),
+                    ("b3", "bash", json!({ "command": "echo third" })),
+                ])
+                .to_string(),
+            ),
+            (200, text_reply("recovered").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("run three".into())];
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = mpsc::channel(32);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable(&client, &config, &registry, &mut history, tx, async move {
+                let _ = cancel_rx.await;
+            }),
+            async move {
+                let mut approvals = 0;
+                let mut _held_respond = None;
+                let mut cancel_tx = Some(cancel_tx);
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ApprovalNeeded { respond, .. } = ev {
+                        approvals += 1;
+                        if approvals == 1 {
+                            let _ = respond.send(ApprovalDecision::Approve);
+                        } else {
+                            // Hold responder without replying and trigger cancel.
+                            _held_respond = Some(respond);
+                            if let Some(tx) = cancel_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                }
+            }
+        );
+        assert!(matches!(outcome, TurnOutcome::Cancelled));
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "tool ran despite cancel during approval"
+        );
+        std::fs::remove_file(&marker).ok();
+
+        match &history[2..] {
+            [
+                Message::ToolResult {
+                    call_id: id1,
+                    content: c1,
+                },
+                Message::ToolResult {
+                    call_id: id2,
+                    content: c2,
+                },
+                Message::ToolResult {
+                    call_id: id3,
+                    content: c3,
+                },
+                Message::Assistant {
+                    text: Some(stub),
+                    tool_calls,
+                },
+            ] => {
+                assert_eq!(id1, "b1");
+                assert!(c1.contains("first"), "{c1}");
+                assert_eq!(id2, "b2");
+                assert_eq!(c2, "Cancelled by user before running (awaiting approval).");
+                assert_eq!(id3, "b3");
+                assert_eq!(c3, "Not run because the turn was cancelled.");
+                assert_eq!(stub, "[cancelled]");
+                assert!(tool_calls.is_empty());
+            }
+            other => panic!("unexpected repaired tool results: {other:#?}"),
+        }
+
+        // Follow-up turn succeeds.
+        history.push(Message::User("next".into()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn error_in_run_cancellable_pops_dangling_user() {
+        let (url, seen) = fake_ollama(vec![
+            (500, r#"{"error":"boom"}"#.into()),
+            (200, text_reply("recovered").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("fail this".into()),
+        ];
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Completed(Err(_))));
+        assert_eq!(history, vec![Message::System("sys".into())]);
+
+        history.push(Message::User("retry".into()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        let requests = seen.lock().unwrap().clone();
+        let roles: Vec<&str> = messages(&requests, 1)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["system", "user"]);
+    }
+
+    #[tokio::test]
+    async fn approval_cancel_decision_returns_cancelled_and_repairs_history() {
+        let marker = format!("target/capy_approval_cancel_enum_{}", std::process::id());
+        std::fs::remove_file(&marker).ok();
+        let (url, seen) = fake_ollama(vec![(
+            200,
+            tool_reply(&[(
+                "b1",
+                "bash",
+                json!({ "command": format!("touch {marker}") }),
+            )])
+            .to_string(),
+        )])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("run it".into())];
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = tokio::join!(
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut history,
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move {
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ApprovalNeeded { respond, .. } = ev {
+                        let _ = respond.send(ApprovalDecision::Cancel);
+                        break;
+                    }
+                }
+            }
+        )
+        .0;
+        assert!(matches!(outcome, TurnOutcome::Cancelled));
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "tool ran despite ApprovalDecision::Cancel"
+        );
+        std::fs::remove_file(&marker).ok();
+        assert_eq!(
+            &history[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "b1".into(),
+                    content: "Cancelled by user before running (awaiting approval).".into(),
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }
