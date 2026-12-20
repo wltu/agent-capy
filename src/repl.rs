@@ -107,7 +107,7 @@ fn key_to_decision(key: KeyEvent) -> Option<ApprovalDecision> {
 
 // Single-keypress approval prompt in raw mode so Ctrl-C cancels immediately
 // instead of blocking inside std::io::stdin().read_line() after SIGINT is installed.
-fn prompt_approval_repl(preview: &str) -> ApprovalDecision {
+pub fn prompt_approval(preview: &str) -> ApprovalDecision {
     eprint!("{}\nApprove? [y/N] ", cli::format_preview(preview));
     let _ = io::stderr().flush();
 
@@ -153,17 +153,17 @@ pub async fn run(
     client: &reqwest::Client,
     config: &agent::Config,
     registry: &tools::Registry,
+    cwd: &Path,
     system_prompt: String,
     show_reasoning: bool,
 ) -> anyhow::Result<()> {
-    let cwd_path = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    let prompt = CapyPrompt::from_cwd(&cwd_path);
+    let prompt = CapyPrompt::from_cwd(cwd);
 
     eprintln!(
         "{DIM}→ {} @ {} ({}) · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
         config.model,
         config.url,
-        cwd_path.display()
+        cwd.display()
     );
 
     let mut line_editor = Reedline::create();
@@ -186,21 +186,6 @@ pub async fn run(
                 ReplInput::Task(task) => {
                     history.push(Message::User(task.to_string()));
                     let (tx, rx) = mpsc::channel(64);
-                    let render = async {
-                        match cli::render_events_to(
-                            rx,
-                            io::stdout(),
-                            io::stderr(),
-                            show_reasoning,
-                            prompt_approval_repl,
-                        )
-                        .await
-                        {
-                            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-                            res => res,
-                        }
-                    };
-
                     let (outcome, render_res) = tokio::join!(
                         agent::run_cancellable(
                             client,
@@ -210,7 +195,7 @@ pub async fn run(
                             tx,
                             tokio::signal::ctrl_c(),
                         ),
-                        render,
+                        cli::render_events(rx, show_reasoning, prompt_approval),
                     );
                     if let Err(e) = render_res {
                         eprintln!("\n{RED}output error: {e:#}{RESET}");

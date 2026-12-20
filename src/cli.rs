@@ -9,16 +9,12 @@ const GREEN: &str = "\x1b[32m";
 const CYAN: &str = "\x1b[36m";
 pub const RESET: &str = "\x1b[0m";
 
-pub async fn render_events(rx: mpsc::Receiver<AgentEvent>, show_reasoning: bool) -> io::Result<()> {
-    match render_events_to(rx, io::stdout(), io::stderr(), show_reasoning, |preview| {
-        if prompt_approval(preview) {
-            ApprovalDecision::Approve
-        } else {
-            ApprovalDecision::Decline
-        }
-    })
-    .await
-    {
+pub async fn render_events(
+    rx: mpsc::Receiver<AgentEvent>,
+    show_reasoning: bool,
+    approve: impl FnMut(&str) -> ApprovalDecision,
+) -> io::Result<()> {
+    match render_events_to(rx, io::stdout(), io::stderr(), show_reasoning, approve).await {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         res => res,
     }
@@ -135,12 +131,12 @@ pub async fn render_events_to(
 }
 
 // Default deny: only y/yes approves; Enter, EOF and read errors all decline.
-pub fn prompt_approval(cmd: &str) -> bool {
+pub fn prompt_approval(cmd: &str) -> ApprovalDecision {
     eprint!("{}\nApprove? [y/N] ", format_preview(cmd));
     let mut input = String::new();
     if let Err(e) = io::stdin().read_line(&mut input) {
         eprintln!("\n{DIM}Failed to get approval input: {e:#}{RESET}");
-        return false;
+        return ApprovalDecision::Decline;
     }
 
     let answer = input.trim();
@@ -153,7 +149,11 @@ pub fn prompt_approval(cmd: &str) -> bool {
             if yes { "yes" } else { "no" }
         );
     }
-    yes
+    if yes {
+        ApprovalDecision::Approve
+    } else {
+        ApprovalDecision::Decline
+    }
 }
 
 // The user approves what the terminal shows, so show the real bytes: escape
@@ -217,7 +217,7 @@ fn result_preview(content: &str) -> String {
         .map(|(i, l)| {
             let cut = &l[..l.floor_char_boundary(WIDTH)];
             let more = if cut.len() < l.len() { "…" } else { "" };
-            format!("{} {cut}{more}", if i == 0 { "←" } else { " " })
+            format!("{} {}{more}", if i == 0 { "←" } else { " " }, shown(cut))
         })
         .collect();
     if lines.len() > LINES {
@@ -289,6 +289,18 @@ mod tests {
         assert!(p.contains("…\n  … 2 more lines"), "{p}");
         assert!(!p.contains("23\tc"), "{p}");
         assert_eq!(result_preview(""), "← (empty)");
+    }
+
+    #[test]
+    fn result_preview_escapes_terminal_control_sequences() {
+        let hostile = "ok\x1b]52;c;ZWFzdGVy\x07\n\x1b[2Jclear\rspoof\u{202e}txt\n";
+        let out = result_preview(hostile);
+        assert!(
+            !out.chars()
+                .any(|c| (c.is_control() && c != '\n' && c != '\t') || c == '\u{202e}'),
+            "{out:?}"
+        );
+        assert!(out.contains("\\u{1b}]52;c;"), "{out:?}");
     }
 
     #[tokio::test]

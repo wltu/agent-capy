@@ -27,9 +27,11 @@ impl TypedTool for WriteFileTool {
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
         Box::pin(async move {
-            let root = project_root()?;
-            tokio::task::spawn_blocking(move || write_file_in(&root, &input.path, &input.content))
-                .await?
+            tokio::task::spawn_blocking(move || {
+                let root = project_root()?;
+                write_file_in(&root, &input.path, &input.content)
+            })
+            .await?
         })
     }
 

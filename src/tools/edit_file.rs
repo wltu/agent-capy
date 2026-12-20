@@ -29,8 +29,8 @@ impl TypedTool for EditFileTool {
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
         Box::pin(async move {
-            let root = project_root()?;
             tokio::task::spawn_blocking(move || {
+                let root = project_root()?;
                 edit_file_in(&root, &input.path, &input.old_string, &input.new_string)
             })
             .await?
@@ -61,6 +61,7 @@ struct EditPlan {
 
 const MAX_CLOSEST_FILE_LINES: usize = 2_000;
 const MAX_CLOSEST_NEEDLE_BYTES: usize = 2_000;
+const MAX_CLOSEST_CHAR_BYTES: usize = 400;
 const MAX_LISTED_MATCHES: usize = 20;
 
 fn byte_to_line(text: &str, byte_offset: usize) -> usize {
@@ -102,17 +103,18 @@ fn closest_lines(original: &str, old_string: &str) -> Option<String> {
     }
 
     let win_len = old_lines.len().min(orig_lines.len());
+    let orig_trimmed: Vec<&str> = orig_lines.iter().map(|l| l.trim()).collect();
     let old_trimmed: Vec<&str> = old_lines.iter().map(|l| l.trim()).collect();
     let old_joined = old_trimmed.join("\n");
     if old_joined.len() > MAX_CLOSEST_NEEDLE_BYTES {
         return None;
     }
+    let use_char_diff = old_lines.len() <= 20 && old_joined.len() <= MAX_CLOSEST_CHAR_BYTES;
 
     let mut best: Option<(usize, f32)> = None;
     for idx in 0..=orig_lines.len() - win_len {
-        let win = &orig_lines[idx..idx + win_len];
-        let win_trimmed: Vec<&str> = win.iter().map(|l| l.trim()).collect();
-        let score = if old_lines.len() <= 20 {
+        let win_trimmed = &orig_trimmed[idx..idx + win_len];
+        let score = if use_char_diff {
             let win_joined = win_trimmed.join("\n");
             // Char-level ratio >= 0.5 is impossible when byte lengths differ by > 4x.
             if win_joined.len() > old_joined.len() * 4 + 16
@@ -122,7 +124,7 @@ fn closest_lines(original: &str, old_string: &str) -> Option<String> {
             }
             TextDiff::from_chars(&win_joined, &old_joined).ratio()
         } else {
-            TextDiff::from_slices(&win_trimmed, &old_trimmed).ratio()
+            TextDiff::from_slices(win_trimmed, &old_trimmed).ratio()
         };
         if best.is_none_or(|(_, best_score)| score > best_score) {
             best = Some((idx, score));

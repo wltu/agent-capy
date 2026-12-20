@@ -7,12 +7,76 @@ pub(crate) type Seen = Arc<Mutex<Vec<Value>>>;
 
 // A fake Ollama: answers each request with the next canned (status, body)
 // (the last one repeats forever) and records every request body it received.
+// 200 JSON `{ choices: [{ message: ... }] }` replies are converted to SSE automatically.
 pub(crate) async fn fake_ollama(replies: Vec<(u16, String)>) -> (String, Seen) {
     let stream_replies = replies
         .into_iter()
-        .map(|(status, body)| (status, "application/json", vec![body.into_bytes()]))
+        .map(|(status, body)| {
+            if status == 200 {
+                let sse = json_reply_to_sse(&body).unwrap_or(body);
+                (status, "text/event-stream", vec![sse.into_bytes()])
+            } else {
+                (status, "application/json", vec![body.into_bytes()])
+            }
+        })
         .collect();
     fake_ollama_stream(stream_replies).await
+}
+
+fn json_reply_to_sse(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let msg = v.get("choices")?.as_array()?.first()?.get("message")?;
+    let mut sse = String::new();
+    if let Some(r) = msg.get("reasoning").and_then(Value::as_str)
+        && !r.is_empty()
+    {
+        sse.push_str(&format!(
+            "data: {}\n\n",
+            json!({ "choices": [{ "delta": { "reasoning": r } }] })
+        ));
+    }
+    if let Some(c) = msg.get("content").and_then(Value::as_str)
+        && !c.is_empty()
+    {
+        sse.push_str(&format!(
+            "data: {}\n\n",
+            json!({ "choices": [{ "delta": { "content": c } }] })
+        ));
+    }
+    let mut has_tools = false;
+    if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+        has_tools = !calls.is_empty();
+        for (idx, call) in calls.iter().enumerate() {
+            sse.push_str(&format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": idx,
+                                "id": call.get("id").and_then(Value::as_str).unwrap_or(""),
+                                "type": "function",
+                                "function": call.get("function").cloned().unwrap_or(Value::Null),
+                            }]
+                        }
+                    }]
+                })
+            ));
+        }
+    }
+    let finish = if has_tools { "tool_calls" } else { "stop" };
+    sse.push_str(&format!(
+        "data: {}\n\n",
+        json!({ "choices": [{ "delta": {}, "finish_reason": finish }] })
+    ));
+    if let Some(usage) = v.get("usage") {
+        sse.push_str(&format!(
+            "data: {}\n\n",
+            json!({ "choices": [], "usage": usage })
+        ));
+    }
+    sse.push_str("data: [DONE]\n");
+    Some(sse)
 }
 
 // A streaming fake Ollama: answers each request with `(status, content_type, chunks)`,

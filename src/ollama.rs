@@ -1,13 +1,11 @@
 use crate::message::{Message, ToolCall};
 use crate::tools::ToolSpec;
 use anyhow::Context;
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 pub struct Reply {
     pub text: Option<String>,
     pub tool_calls: Vec<ToolCall>,
-    pub reasoning: Option<String>, // display only, never sent back
     pub usage: Option<(u32, u32)>, // (prompt, completion); a small struct is nicer later
 }
 
@@ -23,18 +21,11 @@ pub fn build_request(model: &str, messages: &[Message], tools: &[ToolSpec]) -> P
         model: model.into(),
         messages: messages.iter().map(to_wire).collect(),
         tools: tools.iter().map(WireTool::from).collect(),
-        stream: None,
-        stream_options: None,
+        stream: true,
+        stream_options: StreamOptions {
+            include_usage: true,
+        },
     }
-}
-
-pub fn build_stream_request(model: &str, messages: &[Message], tools: &[ToolSpec]) -> PostData {
-    let mut req = build_request(model, messages, tools);
-    req.stream = Some(true);
-    req.stream_options = Some(StreamOptions {
-        include_usage: true,
-    });
-    req
 }
 
 async fn send_request(
@@ -58,55 +49,6 @@ async fn send_request(
         );
     }
     Ok(response)
-}
-
-pub async fn chat(
-    client: &reqwest::Client,
-    url: &str,
-    model: &str,
-    messages: &[Message],
-    tools: &[ToolSpec],
-) -> anyhow::Result<Reply> {
-    let payload = build_request(model, messages, tools);
-    let response = send_request(client, url, &payload).await?;
-
-    // text first, then parse: `.json()` would consume the body, leaving
-    // nothing to show when parsing fails
-    let body = response
-        .text()
-        .await
-        .context("couldn't read Ollama's response")?;
-    let data: ChatResponse = serde_json::from_str(&body).with_context(|| {
-        format!(
-            "Ollama sent a response capy can't parse ({} bytes): {}",
-            body.len(),
-            snippet(&body)
-        )
-    })?;
-
-    let ChatResponse { choices, usage } = data; // split the struct
-    let mut wire = choices
-        .into_iter()
-        .next()
-        .context("Ollama returned no choices")?
-        .message;
-    let reasoning = wire.reasoning.take(); // move it out before `.into()` consumes `wire`
-
-    Ok(Reply {
-        text: wire.content.filter(|c| !c.is_empty()),
-        tool_calls: wire
-            .tool_calls
-            .unwrap_or_default()
-            .into_iter()
-            .map(|tool_call| ToolCall {
-                id: tool_call.id,
-                name: tool_call.function.name,
-                arguments: tool_call.function.arguments,
-            })
-            .collect(),
-        reasoning,
-        usage: usage.map(|u| (u.prompt_tokens, u.completion_tokens)),
-    })
 }
 
 // Buffers raw bytes until `\n` so TCP splits mid-line or mid-UTF-8 char never corrupt decoding.
@@ -204,14 +146,13 @@ pub async fn chat_stream(
     tools: &[ToolSpec],
     mut on_event: impl AsyncFnMut(StreamEvent) -> bool,
 ) -> anyhow::Result<Reply> {
-    let payload = build_stream_request(model, messages, tools);
-    let response = send_request(client, url, &payload).await?;
+    let payload = build_request(model, messages, tools);
+    let mut response = send_request(client, url, &payload).await?;
 
-    let mut stream = std::pin::pin!(response.bytes_stream());
     let mut buf = Vec::new();
     let mut event_data = String::new();
     let mut text = String::new();
-    let mut reasoning = String::new();
+    let mut reasoning_bytes = 0usize;
     let mut tool_calls: std::collections::BTreeMap<usize, PartialToolCall> =
         std::collections::BTreeMap::new();
     let mut usage = None;
@@ -219,19 +160,18 @@ pub async fn chat_stream(
     let mut saw_finish_reason = false;
     let mut stopped_early = false;
 
-    'outer: while let Some(chunk) = stream.next().await {
-        let bytes = chunk.with_context(|| {
-            format!(
-                "stream error reading Ollama's response after {}",
-                progress_summary(text.len(), reasoning.len(), tool_calls.len())
-            )
-        })?;
+    'outer: while let Some(bytes) = response.chunk().await.with_context(|| {
+        format!(
+            "stream error reading Ollama's response after {}",
+            progress_summary(text.len(), reasoning_bytes, tool_calls.len())
+        )
+    })? {
         buf.extend_from_slice(&bytes);
 
         while let Some(data) = next_sse_event(
             &mut buf,
             &mut event_data,
-            (text.len(), reasoning.len(), tool_calls.len()),
+            (text.len(), reasoning_bytes, tool_calls.len()),
         )? {
             if data.trim() == "[DONE]" {
                 saw_done = true;
@@ -240,7 +180,7 @@ pub async fn chat_stream(
             let parsed: StreamChunk = serde_json::from_str(&data).with_context(|| {
                 format!(
                     "Ollama sent an SSE chunk capy can't parse (after {}): {}",
-                    progress_summary(text.len(), reasoning.len(), tool_calls.len()),
+                    progress_summary(text.len(), reasoning_bytes, tool_calls.len()),
                     snippet(&data)
                 )
             })?;
@@ -254,7 +194,7 @@ pub async fn chat_stream(
                 if let Some(reason) = choice.delta.reasoning
                     && !reason.is_empty()
                 {
-                    reasoning.push_str(&reason);
+                    reasoning_bytes += reason.len();
                     if !on_event(StreamEvent::Reasoning(reason)).await {
                         stopped_early = true;
                         break 'outer;
@@ -291,7 +231,7 @@ pub async fn chat_stream(
     if !stopped_early && !(saw_done || saw_finish_reason) {
         anyhow::bail!(
             "stream ended unexpectedly before completion (received {})",
-            progress_summary(text.len(), reasoning.len(), tool_calls.len())
+            progress_summary(text.len(), reasoning_bytes, tool_calls.len())
         );
     }
 
@@ -307,7 +247,6 @@ pub async fn chat_stream(
     Ok(Reply {
         text: (!text.is_empty()).then_some(text),
         tool_calls,
-        reasoning: (!reasoning.is_empty()).then_some(reasoning),
         usage: usage.map(|u| (u.prompt_tokens, u.completion_tokens)),
     })
 }
@@ -347,31 +286,29 @@ fn status_hint(status: reqwest::StatusCode) -> &'static str {
 }
 
 #[derive(Debug, Serialize)]
-pub struct WireRequestMessage {
-    pub role: &'static str, // "system" | "user" | "assistant" | "tool"
+struct WireRequestMessage {
+    role: &'static str, // "system" | "user" | "assistant" | "tool"
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<WireToolCall>>,
+    tool_calls: Option<Vec<WireToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>, // only for role "tool"
+    tool_call_id: Option<String>, // only for role "tool"
 }
 
 #[derive(Debug, Serialize)]
-pub struct StreamOptions {
-    pub include_usage: bool,
+struct StreamOptions {
+    include_usage: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct PostData {
-    pub model: String,
-    pub messages: Vec<WireRequestMessage>,
+    model: String,
+    messages: Vec<WireRequestMessage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<WireTool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream_options: Option<StreamOptions>,
+    tools: Vec<WireTool>,
+    stream: bool,
+    stream_options: StreamOptions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,69 +347,28 @@ struct StreamFunction {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ChatResponse {
-    pub choices: Vec<Choice>,
-    pub usage: Option<Usage>,
+struct Usage {
+    prompt_tokens: u32,
+    completion_tokens: u32,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Choice {
-    pub message: WireMessage,
+#[derive(Debug, Serialize)]
+struct WireToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireFunction,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct WireMessage {
-    pub content: Option<String>, // null when the model only makes tool calls
-    pub reasoning: Option<String>, // Ollama extra; thinking models fill it
-    pub tool_calls: Option<Vec<WireToolCall>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Usage {
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct WireToolCall {
-    #[serde(default)] // some backends omit it
-    pub id: String,
-    #[serde(rename = "type", default = "function_kind")]
-    pub kind: String,
-    pub function: WireFunction,
-}
-
-fn function_kind() -> String {
-    "function".into()
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct WireFunction {
-    pub name: String,
-    pub arguments: String,
-}
-
-impl From<WireMessage> for Message {
-    fn from(w: WireMessage) -> Self {
-        Message::Assistant {
-            text: w.content.filter(|c| !c.is_empty()),
-            tool_calls: w
-                .tool_calls
-                .unwrap_or_default()
-                .into_iter()
-                .map(|tool_call| ToolCall {
-                    id: tool_call.id,
-                    name: tool_call.function.name,
-                    arguments: tool_call.function.arguments,
-                })
-                .collect(),
-        }
-    }
+#[derive(Debug, Serialize)]
+struct WireFunction {
+    name: String,
+    arguments: String,
 }
 
 // Owned wire structs copy every message on each request. A borrowed
 // WireRequestMessage<'a> would remove the clones; worth it once histories get long (Phase 4).
-pub fn to_wire(m: &Message) -> WireRequestMessage {
+fn to_wire(m: &Message) -> WireRequestMessage {
     match m {
         Message::System(text) => WireRequestMessage {
             role: "system",
@@ -497,7 +393,7 @@ pub fn to_wire(m: &Message) -> WireRequestMessage {
                     .iter()
                     .map(|c| WireToolCall {
                         id: c.id.clone(),
-                        kind: function_kind(),
+                        kind: "function",
                         function: WireFunction {
                             name: c.name.clone(),
                             arguments: c.arguments.clone(),
@@ -517,16 +413,16 @@ pub fn to_wire(m: &Message) -> WireRequestMessage {
 }
 
 #[derive(Debug, Serialize)]
-pub struct WireTool {
+struct WireTool {
     #[serde(rename = "type")]
-    pub kind: String,
-    pub function: ToolSpec,
+    kind: &'static str,
+    function: ToolSpec,
 }
 
 impl From<&ToolSpec> for WireTool {
     fn from(t: &ToolSpec) -> Self {
         WireTool {
-            kind: "function".into(),
+            kind: "function",
             function: t.clone(),
         }
     }
@@ -536,38 +432,6 @@ impl From<&ToolSpec> for WireTool {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn converts_tool_call_reply() {
-        let raw = include_str!("../fixtures/chat_tool_call.json");
-        let resp: ChatResponse = serde_json::from_str(raw).unwrap();
-        let msg: Message = resp.choices.into_iter().next().unwrap().message.into();
-        assert_eq!(
-            msg,
-            Message::Assistant {
-                text: None,
-                tool_calls: vec![ToolCall {
-                    id: "kCM5JwEAHh9LUBJntaVdoTvShk1Fnf0O".into(),
-                    name: "read_file".into(),
-                    arguments: r#"{"path":"Cargo.toml"}"#.into()
-                }]
-            }
-        )
-    }
-
-    #[test]
-    fn converts_plain_reply() {
-        let raw = include_str!("../fixtures/chat_plain.json");
-        let resp: ChatResponse = serde_json::from_str(raw).unwrap();
-        let msg: Message = resp.choices.into_iter().next().unwrap().message.into();
-        assert_eq!(
-            msg,
-            Message::Assistant {
-                text: Some("Hello! How can I help you today?".into()),
-                tool_calls: vec![]
-            }
-        )
-    }
 
     #[test]
     fn tool_result_serializes_with_call_id() {
@@ -635,22 +499,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_reply_survives_round_trip() {
-        let raw = include_str!("../fixtures/chat_tool_call.json");
-        let fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
-        let sent = &fixture["choices"][0]["message"]["tool_calls"][0];
-
-        let resp: ChatResponse = serde_json::from_str(raw).unwrap();
-        let msg: Message = resp.choices.into_iter().next().unwrap().message.into();
-        let back = serde_json::to_value(to_wire(&msg)).unwrap();
-        let got = &back["tool_calls"][0];
-
-        assert_eq!(got["id"], sent["id"]);
-        assert_eq!(got["type"], sent["type"]);
-        assert_eq!(got["function"], sent["function"]);
-    }
-
-    #[test]
     fn request_includes_tools_in_ollama_shape() {
         let raw = include_str!("../fixtures/request_tools.json");
         let fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
@@ -675,8 +523,8 @@ mod tests {
     fn empty_tools_are_omitted() {
         let v = serde_json::to_value(build_request("test", &[], &[])).unwrap();
         assert!(v.get("tools").is_none());
-        assert!(v.get("stream").is_none());
-        assert!(v.get("stream_options").is_none());
+        assert_eq!(v["stream"], true);
+        assert_eq!(v["stream_options"]["include_usage"], true);
     }
 
     #[tokio::test]
@@ -709,7 +557,13 @@ mod tests {
         assert_eq!(requests[0]["stream_options"]["include_usage"], true);
 
         assert_eq!(reply.text.as_deref(), Some("Hi my friend"));
-        let reasoning = reply.reasoning.as_deref().unwrap();
+        let reasoning: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Reasoning(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
         assert!(reasoning.starts_with("We need to respond"), "{reasoning}");
         assert!(reasoning.ends_with("three words."), "{reasoning}");
         assert_eq!(reply.usage, Some((57, 170)));
@@ -723,11 +577,6 @@ mod tests {
             })
             .collect();
         assert_eq!(text_deltas, vec!["Hi", " my", " friend"]);
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, StreamEvent::Reasoning(_)))
-        );
     }
 
     #[tokio::test]
@@ -760,7 +609,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(reply.text.as_deref(), Some("Héllo 🌍!"));
-        assert_eq!(reply.reasoning.as_deref(), Some("Café 🤔"));
         assert_eq!(reply.usage, None);
         assert_eq!(
             events,
@@ -919,8 +767,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(seen.len(), 1);
-        assert_eq!(reply.reasoning.as_deref(), Some("We"));
+        assert_eq!(seen, vec![StreamEvent::Reasoning("We".into())]);
         assert_eq!(reply.text, None);
     }
 
@@ -980,10 +827,9 @@ mod tests {
 
         assert_eq!(whole_reply.text, None);
         assert!(
-            whole_reply
-                .reasoning
-                .as_deref()
-                .is_some_and(|r| !r.is_empty())
+            whole_events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Reasoning(r) if !r.is_empty()))
         );
         assert_eq!(whole_reply.usage, Some((336, 44)));
         assert_eq!(
@@ -1040,26 +886,16 @@ mod tests {
             }]
         );
 
-        // Verify parity with non-streaming `ollama::chat` on `chat_tool_call.json`.
-        let (chat_url, _) = crate::testutil::fake_ollama(vec![(200, json_raw.into())]).await;
-        let chat_reply = chat(
-            &reqwest::Client::new(),
-            &chat_url,
-            "qwen3.8-27b",
-            &[Message::User("read Cargo.toml".into())],
-            &[],
-        )
-        .await
+        // Verify streamed tool call round-trips back to wire JSON in the expected shape.
+        let expected_fixture: serde_json::Value = serde_json::from_str(json_raw).unwrap();
+        let expected_call = &expected_fixture["choices"][0]["message"]["tool_calls"][0];
+        let back = serde_json::to_value(to_wire(&Message::Assistant {
+            text: whole_reply.text.clone(),
+            tool_calls: whole_reply.tool_calls.clone(),
+        }))
         .unwrap();
-        assert_eq!(chat_reply.tool_calls.len(), 1);
-        assert_eq!(
-            chat_reply.tool_calls[0].name,
-            whole_reply.tool_calls[0].name
-        );
-        assert_eq!(
-            chat_reply.tool_calls[0].arguments,
-            whole_reply.tool_calls[0].arguments
-        );
+        assert_eq!(back["tool_calls"][0]["type"], expected_call["type"]);
+        assert_eq!(back["tool_calls"][0]["function"], expected_call["function"]);
     }
 
     #[tokio::test]
@@ -1104,25 +940,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_stream_matches_synthetic_non_streaming_chat_exactly() {
-        let non_stream = json!({
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "content": "Let me read it.",
-                    "reasoning": "Need Cargo.toml",
-                    "tool_calls": [{
-                        "id": "call_exact_1",
-                        "type": "function",
-                        "function": {
-                            "name": "read_file",
-                            "arguments": r#"{"path":"Cargo.toml"}"#
-                        }
-                    }]
-                }
-            }],
-            "usage": { "prompt_tokens": 100, "completion_tokens": 25 }
-        });
+    async fn chat_stream_combines_reasoning_text_tool_calls_and_usage() {
         let sse = concat!(
             "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Need Cargo.toml\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"Let me read it.\"}}]}\n\n",
@@ -1133,7 +951,6 @@ mod tests {
             "data: [DONE]\n"
         );
 
-        let (chat_url, _) = crate::testutil::fake_ollama(vec![(200, non_stream.to_string())]).await;
         let (stream_url, _) = crate::testutil::fake_ollama_stream(vec![(
             200,
             "text/event-stream",
@@ -1142,15 +959,25 @@ mod tests {
         .await;
 
         let client = reqwest::Client::new();
-        let chat_reply = chat(&client, &chat_url, "fake", &[], &[]).await.unwrap();
-        let stream_reply = chat_stream(&client, &stream_url, "fake", &[], &[], async |_| true)
-            .await
-            .unwrap();
+        let mut events = Vec::new();
+        let stream_reply = chat_stream(&client, &stream_url, "fake", &[], &[], async |ev| {
+            events.push(ev);
+            true
+        })
+        .await
+        .unwrap();
 
-        assert_eq!(stream_reply.text, chat_reply.text);
-        assert_eq!(stream_reply.reasoning, chat_reply.reasoning);
-        assert_eq!(stream_reply.tool_calls, chat_reply.tool_calls);
-        assert_eq!(stream_reply.usage, chat_reply.usage);
+        assert_eq!(stream_reply.text.as_deref(), Some("Let me read it."));
+        assert!(events.contains(&StreamEvent::Reasoning("Need Cargo.toml".into())));
+        assert_eq!(
+            stream_reply.tool_calls,
+            vec![ToolCall {
+                id: "call_exact_1".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"Cargo.toml"}"#.into(),
+            }]
+        );
+        assert_eq!(stream_reply.usage, Some((100, 25)));
     }
 
     #[tokio::test]

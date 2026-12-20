@@ -53,13 +53,10 @@ async fn main() -> anyhow::Result<()> {
         url: format!("{}/chat/completions", args.endpoint.trim_end_matches('/')),
         model: args.model,
         max_turns: args.max_turns,
-        stream: true,
     };
 
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "unknown".into());
-    let system_prompt = SYSTEM_PROMPT.replace("{cwd}", &cwd);
+    let cwd_path = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let system_prompt = SYSTEM_PROMPT.replace("{cwd}", &cwd_path.display().to_string());
     let client = reqwest::Client::new();
 
     match args.task {
@@ -71,19 +68,38 @@ async fn main() -> anyhow::Result<()> {
                 message::Message::User(task),
             ];
             if args.dry_run {
-                let payload =
-                    ollama::build_stream_request(&config.model, &messages, &registry.specs());
+                let payload = ollama::build_request(&config.model, &messages, &registry.specs());
                 println!("{}", serde_json::to_string_pretty(&payload)?);
                 return Ok(());
             }
 
             let (tx, rx) = tokio::sync::mpsc::channel(64);
-            let (run_res, render_res) = tokio::join!(
-                agent::run(&client, &config, &registry, &mut messages, tx),
-                cli::render_events(rx, args.show_reasoning),
+            let interactive = std::io::stdin().is_terminal();
+            let (outcome, render_res) = tokio::join!(
+                agent::run_cancellable(
+                    &client,
+                    &config,
+                    &registry,
+                    &mut messages,
+                    tx,
+                    tokio::signal::ctrl_c(),
+                ),
+                cli::render_events(rx, args.show_reasoning, move |preview| {
+                    if interactive {
+                        repl::prompt_approval(preview)
+                    } else {
+                        cli::prompt_approval(preview)
+                    }
+                }),
             );
-            run_res?;
             render_res?;
+            match outcome {
+                agent::TurnOutcome::Completed(res) => res?,
+                agent::TurnOutcome::Cancelled => {
+                    eprintln!("\n{DIM}[cancelled]{RESET}");
+                    std::process::exit(130);
+                }
+            }
         }
         None => {
             if !std::io::stdin().is_terminal() {
@@ -93,6 +109,7 @@ async fn main() -> anyhow::Result<()> {
                 &client,
                 &config,
                 &registry,
+                &cwd_path,
                 system_prompt,
                 args.show_reasoning,
             )

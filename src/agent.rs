@@ -59,7 +59,7 @@ enum TurnEndReason {
 
 #[derive(Debug, Default)]
 struct TurnProgress {
-    active: Option<(String, ToolPhase)>, // (call_id, phase)
+    active: Option<(usize, ToolPhase)>, // (tool_call index, phase)
 }
 
 #[derive(Debug)]
@@ -73,7 +73,6 @@ pub struct Config {
     pub url: String, // full chat completions URL
     pub model: String,
     pub max_turns: u32,
-    pub stream: bool,
 }
 
 pub async fn run_cancellable<F>(
@@ -115,13 +114,13 @@ fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reaso
         history.pop();
     }
 
-    // Collect call_ids from trailing ToolResult messages and find the message before them.
-    let mut seen_results: Vec<&str> = Vec::new();
+    // Count trailing ToolResult messages and find the Assistant message before them.
+    let mut seen_count = 0usize;
     let mut idx = history.len();
     while idx > 0 {
         match &history[idx - 1] {
-            Message::ToolResult { call_id, .. } => {
-                seen_results.push(call_id.as_str());
+            Message::ToolResult { .. } => {
+                seen_count += 1;
                 idx -= 1;
             }
             _ => break,
@@ -131,15 +130,17 @@ fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reaso
         idx.checked_sub(1).and_then(|i| history.get(i))
         && !tool_calls.is_empty()
     {
+        // Tools always execute sequentially in `tool_calls` order, so matching by index
+        // handles backends that emit empty or duplicate call IDs.
         tool_calls
             .iter()
-            .filter(|tc| !seen_results.contains(&tc.id.as_str()))
-            .map(|tc| {
+            .enumerate()
+            .skip(seen_count)
+            .map(|(i, tc)| {
                 let phase = progress
                     .active
-                    .as_ref()
-                    .filter(|(id, _)| id == &tc.id)
-                    .map(|(_, p)| *p);
+                    .filter(|(active_idx, _)| *active_idx == i)
+                    .map(|(_, p)| p);
                 let content = match (reason, phase) {
                     (TurnEndReason::Cancelled, Some(ToolPhase::AwaitingApproval)) => {
                         "Cancelled by user before running (awaiting approval)."
@@ -192,7 +193,8 @@ fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reaso
     progress.active = None;
 }
 
-pub async fn run(
+#[cfg(test)]
+async fn run(
     client: &reqwest::Client,
     config: &Config,
     registry: &tools::Registry,
@@ -226,32 +228,27 @@ async fn run_inner(
         url,
         model,
         max_turns,
-        stream,
     } = config;
     let specs = registry.specs();
     let mut tools_run = 0;
     for turn in 1..=*max_turns {
         let mut receiver_closed = false;
         // say what already happened: earlier commands' effects remain
-        let reply = match if *stream {
-            ollama::chat_stream(client, url, model, history, &specs, async |event| {
-                let agent_event = match event {
-                    ollama::StreamEvent::Text(s) => AgentEvent::TextDelta(s),
-                    ollama::StreamEvent::Reasoning(s) => AgentEvent::ReasoningDelta(s),
-                    ollama::StreamEvent::ToolCallStarted { id, name } => {
-                        AgentEvent::ToolCallStarted { id, name }
-                    }
-                };
-                let ok = emit(&events, agent_event).await;
-                if !ok {
-                    receiver_closed = true;
+        let reply = match ollama::chat_stream(client, url, model, history, &specs, async |event| {
+            let agent_event = match event {
+                ollama::StreamEvent::Text(s) => AgentEvent::TextDelta(s),
+                ollama::StreamEvent::Reasoning(s) => AgentEvent::ReasoningDelta(s),
+                ollama::StreamEvent::ToolCallStarted { id, name } => {
+                    AgentEvent::ToolCallStarted { id, name }
                 }
-                ok
-            })
-            .await
-        } else {
-            ollama::chat(client, url, model, history, &specs).await
-        }
+            };
+            let ok = emit(&events, agent_event).await;
+            if !ok {
+                receiver_closed = true;
+            }
+            ok
+        })
+        .await
         .with_context(|| match tools_run {
             0 => format!("model call failed on turn {turn}"),
             n => format!(
@@ -264,15 +261,6 @@ async fn run_inner(
         };
         if receiver_closed {
             return TurnOutcome::Completed(Ok(()));
-        }
-
-        if !*stream && let Some(reasoning) = reply.reasoning {
-            let trimmed = reasoning.trim();
-            if !trimmed.is_empty()
-                && !emit(&events, AgentEvent::ReasoningDelta(trimmed.to_string())).await
-            {
-                return TurnOutcome::Completed(Ok(()));
-            }
         }
 
         if let Some((prompt_tokens, completion_tokens)) = reply.usage
@@ -298,9 +286,7 @@ async fn run_inner(
         if reply.tool_calls.is_empty() {
             return TurnOutcome::Completed(match reply.text {
                 Some(t) if !t.trim().is_empty() => {
-                    if *stream || emit(&events, AgentEvent::TextDelta(t)).await {
-                        let _ = emit(&events, AgentEvent::TurnDone).await;
-                    }
+                    let _ = emit(&events, AgentEvent::TurnDone).await;
                     Ok(())
                 }
                 _ => Err(anyhow::anyhow!(
@@ -310,18 +296,10 @@ async fn run_inner(
             });
         }
 
-        if !*stream
-            && let Some(text) = &reply.text
-            && !text.trim().is_empty()
-            && !emit(&events, AgentEvent::TextDelta(text.clone())).await
-        {
-            return TurnOutcome::Completed(Ok(()));
-        }
-
-        for tool_call in &reply.tool_calls {
-            // Streaming already announced non-empty names as they arrived; non-streaming
-            // (and any empty-name call) announces right before execution.
-            if (!*stream || tool_call.name.is_empty())
+        for (call_idx, tool_call) in reply.tool_calls.iter().enumerate() {
+            // Streaming already announced non-empty names as they arrived; any empty-name
+            // call is announced right before execution.
+            if tool_call.name.is_empty()
                 && !emit(
                     &events,
                     AgentEvent::ToolCallStarted {
@@ -352,7 +330,6 @@ async fn run_inner(
                     registry.names().join(", "),
                 )),
                 Some(tool) => {
-                    tools_run += 1;
                     enum ToolStep {
                         Output(String),
                         ReceiverClosed,
@@ -362,13 +339,12 @@ async fn run_inner(
                     let outcome: anyhow::Result<ToolStep> = async {
                         let input = tools::parse_input(tool, &tool_call.arguments)?;
                         if let Some(text) = tool.preview(&input)? {
-                            progress.active =
-                                Some((tool_call.id.clone(), ToolPhase::AwaitingApproval));
+                            progress.active = Some((call_idx, ToolPhase::AwaitingApproval));
                             match request_approval(&events, tool.name(), &text).await {
                                 None => Ok(ToolStep::ReceiverClosed),
                                 Some(ApprovalDecision::Approve) => {
-                                    progress.active =
-                                        Some((tool_call.id.clone(), ToolPhase::Running));
+                                    progress.active = Some((call_idx, ToolPhase::Running));
+                                    tools_run += 1;
                                     tool.run(input).await.map(ToolStep::Output)
                                 }
                                 Some(ApprovalDecision::Decline) => {
@@ -377,7 +353,8 @@ async fn run_inner(
                                 Some(ApprovalDecision::Cancel) => Ok(ToolStep::Cancelled),
                             }
                         } else {
-                            progress.active = Some((tool_call.id.clone(), ToolPhase::Running));
+                            progress.active = Some((call_idx, ToolPhase::Running));
+                            tools_run += 1;
                             tool.run(input).await.map(ToolStep::Output)
                         }
                     }
@@ -544,7 +521,6 @@ mod tests {
             url: url.into(),
             model: "fake".into(),
             max_turns,
-            stream: false,
         };
         let mut history = vec![Message::User("task".into())];
         let client = reqwest::Client::new();
@@ -636,7 +612,7 @@ mod tests {
 
     #[tokio::test]
     async fn unparseable_body_is_capped_and_sized() {
-        let garbage = "x".repeat(10_000);
+        let garbage = format!("data: {}\n\n", "x".repeat(10_000));
         let (out, _) = run_raw(
             vec![(200, garbage)],
             &default_registry(DEFAULT_TIMEOUT),
@@ -754,6 +730,24 @@ mod tests {
         );
         assert!(msg.contains("500"), "{msg}");
         assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn declined_tool_is_not_counted_as_already_ran() {
+        let call = tool_reply(&[("c1", "bash", json!({ "command": "echo nope" }))]);
+        let (out, _) = run_raw(
+            vec![(200, call.to_string()), (500, "boom".into())],
+            &default_registry(DEFAULT_TIMEOUT),
+            |_| false,
+            10,
+        )
+        .await;
+        let msg = err_text(out);
+        assert!(msg.contains("turn 2"), "{msg}");
+        assert!(
+            !msg.contains("already ran"),
+            "declined tool should not count as run: {msg}"
+        );
     }
 
     #[tokio::test]
@@ -986,7 +980,6 @@ mod tests {
     async fn collect_run(
         url: String,
         seen: crate::testutil::Seen,
-        stream: bool,
         max_turns: u32,
         approve: impl Fn(&str) -> bool,
     ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
@@ -994,7 +987,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns,
-            stream,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let mut history = vec![Message::User("task".into())];
@@ -1063,17 +1055,17 @@ mod tests {
         approve: impl Fn(&str) -> bool,
     ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
         let (url, seen) = fake_ollama(replies).await;
-        collect_run(url, seen, false, max_turns, approve).await
+        collect_run(url, seen, max_turns, approve).await
     }
 
     #[tokio::test]
-    async fn plain_answer_emits_reasoning_usage_text_then_turn_done() {
+    async fn plain_answer_emits_reasoning_text_usage_then_turn_done() {
         let reply = json!({
             "choices": [{
                 "message": {
                     "role": "assistant",
                     "content": "hello",
-                    "reasoning": "  let me think  "
+                    "reasoning": "let me think"
                 }
             }],
             "usage": { "prompt_tokens": 11, "completion_tokens": 7 }
@@ -1084,11 +1076,11 @@ mod tests {
             events,
             vec![
                 RecordedEvent::ReasoningDelta("let me think".into()),
+                RecordedEvent::TextDelta("hello".into()),
                 RecordedEvent::Usage {
                     prompt_tokens: 11,
                     completion_tokens: 7,
                 },
-                RecordedEvent::TextDelta("hello".into()),
                 RecordedEvent::TurnDone,
             ]
         );
@@ -1243,7 +1235,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 10,
-            stream: false,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -1299,7 +1290,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 10,
-            stream: false,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -1309,10 +1299,14 @@ mod tests {
         let (res, ()) = tokio::join!(
             run(&client, &config, &registry, &mut history, tx),
             async move {
-                // Close receiver right after the first event (ToolCallStarted), before ApprovalNeeded.
-                let first = rx.recv().await;
-                assert!(matches!(first, Some(AgentEvent::ToolCallStarted { .. })));
-                drop(rx);
+                // Close receiver right after ToolCallArguments (after Assistant was pushed),
+                // before ApprovalNeeded.
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, AgentEvent::ToolCallArguments { .. }) {
+                        drop(rx);
+                        break;
+                    }
+                }
             }
         );
         res.unwrap();
@@ -1378,7 +1372,6 @@ mod tests {
             url,
             model: "qwen3.8-27b".into(),
             max_turns: 5,
-            stream: true,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -1438,7 +1431,6 @@ mod tests {
             url,
             model: "qwen3.8-27b".into(),
             max_turns: 5,
-            stream: true,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -1470,7 +1462,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 5,
-            stream: true,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -1491,7 +1482,7 @@ mod tests {
         approve: impl Fn(&str) -> bool,
     ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
         let (url, seen) = crate::testutil::fake_ollama_stream(replies).await;
-        collect_run(url, seen, true, 5, approve).await
+        collect_run(url, seen, 5, approve).await
     }
 
     #[tokio::test]
@@ -1748,7 +1739,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 5,
-            stream: true,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -1920,7 +1910,7 @@ mod tests {
             },
         ];
         let mut p = TurnProgress {
-            active: Some(("c1".into(), ToolPhase::Running)),
+            active: Some((0, ToolPhase::Running)),
         };
         repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
         assert_eq!(p.active, None);
@@ -1962,7 +1952,7 @@ mod tests {
             },
         ];
         let mut p = TurnProgress {
-            active: Some(("c2".into(), ToolPhase::AwaitingApproval)),
+            active: Some((1, ToolPhase::AwaitingApproval)),
         };
         repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
         assert_eq!(
@@ -1996,7 +1986,7 @@ mod tests {
             },
         ];
         let mut p = TurnProgress {
-            active: Some(("c1".into(), ToolPhase::Running)),
+            active: Some((0, ToolPhase::Running)),
         };
         repair_history(&mut h, &mut p, TurnEndReason::Failed);
         assert_eq!(
@@ -2029,7 +2019,7 @@ mod tests {
             },
         ];
         let mut p = TurnProgress {
-            active: Some(("c1".into(), ToolPhase::AwaitingApproval)),
+            active: Some((0, ToolPhase::AwaitingApproval)),
         };
         repair_history(&mut h, &mut p, TurnEndReason::Failed);
         assert_eq!(
@@ -2041,6 +2031,40 @@ mod tests {
                 },
                 Message::Assistant {
                     text: Some("[failed]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        // Duplicate/empty tool call IDs still get one ToolResult per missing call.
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc(""), tc("")],
+            },
+            Message::ToolResult {
+                call_id: "".into(),
+                content: "first ok".into(),
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((1, ToolPhase::Running)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "".into(),
+                    content: "first ok".into(),
+                },
+                Message::ToolResult {
+                    call_id: "".into(),
+                    content: "Cancelled by user while running; side effects may remain.".into(),
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
                     tool_calls: vec![],
                 },
             ]
@@ -2062,7 +2086,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 5,
-            stream: false,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -2117,7 +2140,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 5,
-            stream: true,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -2199,7 +2221,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 5,
-            stream: false,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -2308,7 +2329,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 5,
-            stream: false,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -2408,7 +2428,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 5,
-            stream: false,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
@@ -2474,7 +2493,6 @@ mod tests {
             url,
             model: "fake".into(),
             max_turns: 5,
-            stream: false,
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();

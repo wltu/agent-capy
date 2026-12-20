@@ -211,7 +211,7 @@ async fn resolve_in_project(path: &str) -> anyhow::Result<(PathBuf, PathBuf)> {
     let full = tokio::fs::canonicalize(path)
         .await
         .with_context(|| format!("can't open {path}"))?;
-    let root = std::env::current_dir()?.canonicalize()?;
+    let root = tokio::fs::canonicalize(std::env::current_dir()?).await?;
     if !full.starts_with(&root) {
         anyhow::bail!(
             "{path} is outside the project; only paths under {} can be accessed",

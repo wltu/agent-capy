@@ -55,21 +55,49 @@ pub struct BashArgs {
     command: String,
 }
 
+#[cfg(unix)]
+struct KillGroupOnDrop(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            if let Ok(pgid) = i32::try_from(pid) {
+                // Negative PID targets the whole process group started by process_group(0).
+                unsafe {
+                    kill(-pgid, SIGKILL);
+                }
+            }
+        }
+    }
+}
+
 async fn run_command(cmd: &str, timeout: Duration) -> anyhow::Result<String> {
-    let mut child = tokio::process::Command::new("bash")
+    let mut command = tokio::process::Command::new("bash");
+    command
         .arg("-c")
         .arg(cmd)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("failed to start bash")?;
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command.spawn().context("failed to start bash")?;
+    // Declared after `child` so drop kills the whole process group before `child` is reaped.
+    #[cfg(unix)]
+    let mut group = KillGroupOnDrop(child.id());
+
     // Both streams are set to piped() above, so take() can't return None.
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let run = async { tokio::try_join!(read_capped(stdout), read_capped(stderr), child.wait()) };
-    // on timeout `child` is dropped at return, and kill_on_drop kills bash
+    // On timeout or cancel `group` drops first (killing the process group) and then `child`.
     let ((out, out_total), (err, err_total), status) = tokio::time::timeout(timeout, run)
         .await
         .map_err(|_| {
@@ -80,6 +108,10 @@ async fn run_command(cmd: &str, timeout: Duration) -> anyhow::Result<String> {
             )
         })?
         .context("failed to read command output")?;
+    #[cfg(unix)]
+    {
+        group.0 = None;
+    }
 
     // stdout first and each stream capped on its own, so a flood of
     // compiler warnings on stderr can't push the results out
@@ -183,6 +215,19 @@ mod tests {
         let survived = std::path::Path::new(&marker).exists();
         std::fs::remove_file(&marker).ok();
         assert!(!survived, "command kept running after the timeout");
+    }
+
+    // Process-group kill: without it, nested subshells survive after bash is killed.
+    #[tokio::test]
+    async fn timed_out_command_kills_nested_subshells() {
+        let marker = format!("target/capy_killed_subshell_{}", std::process::id());
+        std::fs::remove_file(&marker).ok();
+        let cmd = format!("sh -c 'sleep 0.5; touch {marker}'");
+        assert!(run_command(&cmd, Duration::from_millis(100)).await.is_err());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let survived = std::path::Path::new(&marker).exists();
+        std::fs::remove_file(&marker).ok();
+        assert!(!survived, "nested subshell survived after the timeout");
     }
 
     // Stdio::null: `cat` with no file reads stdin; inherited stdin would hang to the timeout.
