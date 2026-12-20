@@ -1,8 +1,11 @@
-use super::{READ_LIMIT, ToolError, truncate};
+use super::ToolError;
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const HEAD_BYTES: usize = 4_000;
+const TAIL_BYTES: usize = 6_000;
 
 struct ProcessGroupGuard {
     #[cfg(unix)]
@@ -85,7 +88,7 @@ pub(super) async fn exec_command(
     })
     .await;
 
-    let ((out, out_total), (err, err_total), status) = match outcome {
+    let (out, err, status) = match outcome {
         Ok(Ok(res)) => {
             group.disarm();
             res
@@ -107,8 +110,8 @@ pub(super) async fn exec_command(
     // stdout first and each stream capped on its own, so a flood of
     // compiler warnings on stderr can't push the results out
     let mut text = format!("{status}\n");
-    for (label, bytes, total) in [("stdout", out, out_total), ("stderr", err, err_total)] {
-        let s = truncate(String::from_utf8_lossy(&bytes).into_owned(), total);
+    for (label, captured) in [("stdout", out), ("stderr", err)] {
+        let s = captured.into_string();
         let s = s.trim_end(); // trim_end, not trim: leading indentation matters
         if !s.is_empty() {
             text.push_str(&format!("{label}:\n{s}\n"));
@@ -117,21 +120,134 @@ pub(super) async fn exec_command(
     Ok(text)
 }
 
-// Keeps the first READ_LIMIT + 4 bytes (past the cap, so truncate sees the cut) and returns the full
-// byte count. It keeps reading past the cap and throws the rest away: if it
-// stopped, the child would block on a full pipe and never exit.
-async fn read_capped(mut r: impl AsyncRead + Unpin) -> std::io::Result<(Vec<u8>, u64)> {
-    let mut kept = Vec::new();
-    let mut total: u64 = 0; // u64, not usize: a 32-bit usize overflows at 4 GB
+/// Bounded collector that preserves the first `HEAD_BYTES` and rolling last `TAIL_BYTES`
+/// of a stream in O(`HEAD_BYTES + TAIL_BYTES`) memory while draining to EOF.
+#[derive(Debug, Default)]
+struct CapturedOutput {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: u64,
+    omitted_bytes: u64,
+    omitted_lines: u64,
+}
+
+impl CapturedOutput {
+    fn push(&mut self, slice: &[u8]) {
+        self.total += slice.len() as u64;
+        let head_room = HEAD_BYTES.saturating_sub(self.head.len());
+        let (to_head, rest) = slice.split_at(slice.len().min(head_room));
+        self.head.extend_from_slice(to_head);
+        if rest.is_empty() {
+            return;
+        }
+
+        if rest.len() >= TAIL_BYTES {
+            let skip = rest.len() - TAIL_BYTES;
+            self.omitted_bytes += (self.tail.len() + skip) as u64;
+            self.omitted_lines += self.tail.iter().filter(|&&b| b == b'\n').count() as u64;
+            self.omitted_lines += rest[..skip].iter().filter(|&&b| b == b'\n').count() as u64;
+            self.tail.clear();
+            self.tail.extend(&rest[skip..]);
+        } else {
+            let overflow = (self.tail.len() + rest.len()).saturating_sub(TAIL_BYTES);
+            for _ in 0..overflow {
+                if let Some(b) = self.tail.pop_front() {
+                    self.omitted_bytes += 1;
+                    if b == b'\n' {
+                        self.omitted_lines += 1;
+                    }
+                }
+            }
+            self.tail.extend(rest);
+        }
+    }
+
+    fn into_string(mut self) -> String {
+        if self.omitted_bytes == 0 {
+            // Concatenate before decoding so a UTF-8 char straddling HEAD_BYTES stays intact.
+            self.head.extend(self.tail);
+            return String::from_utf8_lossy(&self.head).into_owned();
+        }
+
+        self.omitted_bytes += trim_incomplete_utf8_tail(&mut self.head) as u64;
+        while let Some(&b) = self.tail.front() {
+            if (b & 0b1100_0000) == 0b1000_0000 {
+                self.tail.pop_front();
+                self.omitted_bytes += 1;
+            } else {
+                break;
+            }
+        }
+
+        // Snap cuts to line boundaries when a newline sits in the inner half of a segment.
+        if let Some(pos) = self.head.iter().rposition(|&b| b == b'\n')
+            && pos >= self.head.len() / 2
+        {
+            let trimmed = self.head.len() - (pos + 1);
+            self.head.truncate(pos + 1);
+            self.omitted_bytes += trimmed as u64;
+        }
+        let tail_slice = self.tail.make_contiguous();
+        let tail_start = if let Some(pos) = tail_slice.iter().position(|&b| b == b'\n')
+            && pos < tail_slice.len() / 2
+        {
+            self.omitted_bytes += (pos + 1) as u64;
+            self.omitted_lines += 1;
+            pos + 1
+        } else {
+            0
+        };
+
+        let head_str = String::from_utf8_lossy(&self.head);
+        let tail_str = String::from_utf8_lossy(&tail_slice[tail_start..]);
+        let head_trim = head_str.strip_suffix('\n').unwrap_or(&head_str);
+        let tail_trim = tail_str.strip_prefix('\n').unwrap_or(&tail_str);
+        format!(
+            "{head_trim}\n... [truncated: omitted {} bytes ({} lines) from the middle; {} bytes total] ...\n{tail_trim}",
+            self.omitted_bytes, self.omitted_lines, self.total
+        )
+    }
+}
+
+fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) -> usize {
+    let len = bytes.len();
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let b = bytes[i];
+        if (b & 0b1100_0000) == 0b1000_0000 {
+            continue;
+        }
+        let expected = if b < 0x80 {
+            1
+        } else if (b & 0b1110_0000) == 0b1100_0000 {
+            2
+        } else if (b & 0b1111_0000) == 0b1110_0000 {
+            3
+        } else if (b & 0b1111_1000) == 0b1111_0000 {
+            4
+        } else {
+            return 0;
+        };
+        let available = len - i;
+        if available < expected {
+            bytes.truncate(i);
+            return available;
+        }
+        return 0;
+    }
+    0
+}
+
+// Keeps draining past the cap so the child never blocks on a full pipe.
+async fn read_capped(mut r: impl AsyncRead + Unpin) -> std::io::Result<CapturedOutput> {
+    let mut captured = CapturedOutput::default();
     let mut chunk = [0u8; 8192];
     loop {
         let n = r.read(&mut chunk).await?;
         if n == 0 {
-            return Ok((kept, total));
+            return Ok(captured);
         }
-        total += n as u64;
-        let room = (READ_LIMIT + 4).saturating_sub(kept.len());
-        kept.extend_from_slice(&chunk[..n.min(room)]);
+        captured.push(&chunk[..n]);
     }
 }
 
@@ -202,5 +318,75 @@ mod tests {
         let survived = std::path::Path::new(&marker).exists();
         let _ = std::fs::remove_file(&marker);
         assert!(!survived, "background grandchild survived future drop");
+    }
+
+    #[test]
+    fn captured_output_under_and_exact_limit_has_no_marker() {
+        for len in [0, 10, HEAD_BYTES, HEAD_BYTES + 100, HEAD_BYTES + TAIL_BYTES] {
+            let input = "x".repeat(len);
+            let mut cap = CapturedOutput::default();
+            cap.push(input.as_bytes());
+            let out = cap.into_string();
+            assert_eq!(out, input, "len={len}");
+            assert!(!out.contains("[truncated"), "len={len}");
+        }
+    }
+
+    #[test]
+    fn captured_output_one_byte_over_limit_keeps_head_and_tail() {
+        let mut input = "a".repeat(HEAD_BYTES + TAIL_BYTES + 1);
+        input.replace_range(0..5, "START");
+        let end = input.len();
+        input.replace_range(end - 3..end, "END");
+
+        let mut cap = CapturedOutput::default();
+        cap.push(input.as_bytes());
+        let out = cap.into_string();
+        assert!(out.starts_with("START"), "{out}");
+        assert!(out.ends_with("END"), "{out}");
+        assert!(out.contains("[truncated: omitted 1 bytes"), "{out}");
+        assert!(
+            out.contains(&format!("{} bytes total", input.len())),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn captured_output_preserves_header_and_failure_summary() {
+        let mut input = String::from("HEADER_START\n");
+        for i in 0..5_000 {
+            input.push_str(&format!("warning[{i}]: unused variable x\n"));
+        }
+        input.push_str("FAIL: expected 5400, got 1800\n");
+
+        let mut cap = CapturedOutput::default();
+        for chunk in input.as_bytes().chunks(8192) {
+            cap.push(chunk);
+        }
+        let out = cap.into_string();
+        assert!(out.contains("HEADER_START"), "{out}");
+        assert!(out.contains("FAIL: expected 5400, got 1800"), "{out}");
+        assert!(out.contains("[truncated: omitted "), "{out}");
+        assert!(out.contains("lines) from the middle"), "{out}");
+        assert!(
+            out.contains(&format!("{} bytes total", input.len())),
+            "{out}"
+        );
+        assert!(out.len() < HEAD_BYTES + TAIL_BYTES + 200, "{}", out.len());
+    }
+
+    #[test]
+    fn captured_output_handles_multibyte_utf8_across_cut_boundaries() {
+        for prefix in ["", "a"] {
+            let input = format!("{prefix}{}", "é".repeat(20_000));
+            let mut cap = CapturedOutput::default();
+            for chunk in input.as_bytes().chunks(7) {
+                cap.push(chunk);
+            }
+            let out = cap.into_string();
+            assert!(!out.contains('\u{FFFD}'), "replacement char in output");
+            assert!(out.contains("[truncated: omitted "), "{out}");
+            assert!(out.ends_with('é'));
+        }
     }
 }

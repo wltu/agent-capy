@@ -184,7 +184,7 @@ mod tests {
             .unwrap();
         assert!(out.len() < 30_000, "not truncated: {}", out.len());
         assert!(
-            out.contains("of 200000 bytes"),
+            out.contains("200000 bytes total"),
             "{}",
             &out[out.len() - 80..]
         );
