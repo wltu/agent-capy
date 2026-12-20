@@ -77,14 +77,15 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let timeout = Duration::from_secs(app_config.timeout_secs);
+    let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
     let mut registry = tools::Registry::new();
-    registry.register(tools::ReadFileTool::boxed());
+    registry.register(tools::ReadFileTool::boxed(guard.clone()));
     registry.register(tools::RunTool::boxed(timeout));
     registry.register(tools::BashTool::boxed(timeout));
-    registry.register(tools::GlobTool::boxed());
-    registry.register(tools::GrepTool::boxed());
-    registry.register(tools::WriteFileTool::boxed());
-    registry.register(tools::EditFileTool::boxed());
+    registry.register(tools::GlobTool::boxed(guard.clone()));
+    registry.register(tools::GrepTool::boxed(guard.clone()));
+    registry.register(tools::WriteFileTool::boxed(guard.clone()));
+    registry.register(tools::EditFileTool::boxed(guard));
 
     let model = app_config.model.expect("validate() ensures model is set");
     let config = agent::Config {

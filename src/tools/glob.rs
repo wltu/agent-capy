@@ -1,6 +1,4 @@
-use super::{
-    READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, resolve_in_project, walk_files,
-};
+use super::{PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, walk_files};
 use globset::{GlobBuilder, GlobMatcher};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -9,10 +7,12 @@ use std::path::Path;
 // Max glob results
 const MAX_RESULTS: usize = 200;
 
-pub struct GlobTool;
+pub struct GlobTool {
+    guard: PathGuard,
+}
 
 impl GlobTool {
-    pub fn boxed() -> Box<dyn Tool> {
+    pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
         Box::new(Typed::new(
             "glob",
             format!(
@@ -23,7 +23,7 @@ impl GlobTool {
                  at {MAX_RESULTS} files or {} KB.",
                 READ_LIMIT / 1000,
             ),
-            GlobTool,
+            GlobTool { guard },
         ))
     }
 }
@@ -32,9 +32,10 @@ impl TypedTool for GlobTool {
     type Input = GlobArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
+        let guard = self.guard.clone();
         Box::pin(async move {
             let raw_path = input.path.as_deref().unwrap_or(".");
-            let (start, root) = resolve_in_project(raw_path).await?;
+            let start = guard.resolve_existing(raw_path)?;
             if !start.is_dir() {
                 return Err(ToolError::InvalidInput(format!(
                     "{raw_path} is not a directory"
@@ -42,7 +43,7 @@ impl TypedTool for GlobTool {
             }
 
             let pattern = input.pattern;
-            tokio::task::spawn_blocking(move || glob_in(&root, &start, &pattern)).await?
+            tokio::task::spawn_blocking(move || glob_in(&guard, &start, &pattern)).await?
         })
     }
 
@@ -64,20 +65,20 @@ pub(super) fn compile_glob(pattern: &str) -> Result<GlobMatcher, ToolError> {
         .compile_matcher())
 }
 
-fn glob_in(root: &Path, start: &Path, pattern: &str) -> Result<String, ToolError> {
+fn glob_in(guard: &PathGuard, start: &Path, pattern: &str) -> Result<String, ToolError> {
     let matcher = compile_glob(pattern)?;
 
     let mut matches = String::new();
     let mut count = 0;
     let mut truncated = false;
 
-    for path in walk_files(start) {
+    for path in walk_files(start, guard) {
         let match_path = path.strip_prefix(start).unwrap_or(&path);
         if !matcher.is_match(match_path) {
             continue;
         }
 
-        let rel_path = path.strip_prefix(root).unwrap_or(&path);
+        let rel_path = path.strip_prefix(guard.root()).unwrap_or(&path);
         let Some(rel_str) = rel_path.to_str() else {
             continue;
         };
@@ -114,9 +115,19 @@ pub struct GlobArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_RESULTS, glob_in};
+    use super::MAX_RESULTS;
+    use crate::tools::PathGuard;
     use crate::tools::tests::{TempTree, glob, model_sees};
     use serde_json::json;
+
+    fn glob_in(
+        root: &std::path::Path,
+        start: &std::path::Path,
+        pattern: &str,
+    ) -> Result<String, super::ToolError> {
+        let guard = PathGuard::default_for(root)?;
+        super::glob_in(&guard, start, pattern)
+    }
 
     #[test]
     fn the_model_sees_a_flat_schema_from_the_args_struct() {

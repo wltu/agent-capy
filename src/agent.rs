@@ -552,7 +552,9 @@ mod tests {
 
     fn default_registry(timeout: Duration) -> tools::Registry {
         let mut registry = tools::Registry::new();
-        registry.register(tools::ReadFileTool::boxed());
+        registry.register(tools::ReadFileTool::boxed(
+            tools::PathGuard::default_for(".").unwrap(),
+        ));
         registry.register(tools::BashTool::boxed(timeout));
         registry
     }

@@ -1,14 +1,15 @@
 use super::{
-    MAX_FILE_BYTES, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, resolve_in_project,
-    truncate,
+    MAX_FILE_BYTES, PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, truncate,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-pub struct ReadFileTool;
+pub struct ReadFileTool {
+    guard: PathGuard,
+}
 
 impl ReadFileTool {
-    pub fn boxed() -> Box<dyn Tool> {
+    pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
         Box::new(Typed::new(
             "read_file",
             "Read a UTF-8 text file from the project and return its contents. \
@@ -16,7 +17,7 @@ impl ReadFileTool {
                           line number and a tab, which are not part of the file. Output stops \
                           at 10 KB or `limit` lines; when it's cut, it ends with the file's line \
                           count and the offset to continue from.",
-            ReadFileTool,
+            ReadFileTool { guard },
         ))
     }
 }
@@ -25,7 +26,8 @@ impl TypedTool for ReadFileTool {
     type Input = ReadFileArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
-        Box::pin(async move { read_file(&input.path, input.offset, input.limit).await })
+        let guard = self.guard.clone();
+        Box::pin(async move { read_file_in(&guard, &input.path, input.offset, input.limit).await })
     }
 
     fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
@@ -58,12 +60,13 @@ pub struct ReadFileArgs {
 //   first line not shown whole.
 // - Past the end is an error that gives the exact line count, which is free
 //   because the whole file is in memory.
-async fn read_file(
+async fn read_file_in(
+    guard: &PathGuard,
     path: &str,
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> Result<String, ToolError> {
-    let (full, _) = resolve_in_project(path).await?;
+    let full = guard.resolve_existing(path)?;
 
     // read_file slices lines in memory, so check the size before loading anything
     let size = tokio::fs::metadata(&full)
@@ -132,6 +135,16 @@ async fn read_file(
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+async fn read_file(
+    path: &str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> Result<String, ToolError> {
+    let guard = PathGuard::default_for(".")?;
+    read_file_in(&guard, path, offset, limit).await
 }
 
 #[cfg(test)]

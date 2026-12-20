@@ -47,6 +47,7 @@ pub struct PermissionsConfig {
     pub allow_bash: Vec<String>,
     pub deny_bash: Vec<String>,
     pub deny_tools: Vec<String>,
+    pub deny_paths: Vec<String>,
 }
 
 impl PermissionsConfig {
@@ -56,6 +57,7 @@ impl PermissionsConfig {
         self.allow_bash.extend(other.allow_bash);
         self.deny_bash.extend(other.deny_bash);
         self.deny_tools.extend(other.deny_tools);
+        self.deny_paths.extend(other.deny_paths);
     }
 }
 
@@ -165,6 +167,7 @@ impl AppConfig {
             ("permissions.allow_bash", &self.permissions.allow_bash),
             ("permissions.deny_bash", &self.permissions.deny_bash),
             ("permissions.deny_tools", &self.permissions.deny_tools),
+            ("permissions.deny_paths", &self.permissions.deny_paths),
         ] {
             if entries.iter().any(|s| s.trim().is_empty()) {
                 return Err(ConfigError::Invalid(format!(
@@ -437,6 +440,7 @@ deny_tools = ["write_file"]
 [permissions]
 deny_run = [["cargo", "publish", "*"]]
 deny_bash = ["curl "]
+deny_paths = ["secrets"]
 "#,
         );
         let loaded = load_from(Some(&user), Some(&project)).unwrap();
@@ -449,6 +453,7 @@ deny_bash = ["curl "]
         assert_eq!(p.allow_bash, vec!["echo hi"]);
         assert_eq!(p.deny_bash, vec!["rm -rf", "curl "]);
         assert_eq!(p.deny_tools, vec!["write_file"]);
+        assert_eq!(p.deny_paths, vec!["secrets"]);
     }
 
     #[test]
@@ -496,6 +501,14 @@ deny_bash = ["curl "]
                 model: Some("m".into()),
                 permissions: PermissionsConfig {
                     deny_bash: vec!["   ".into()],
+                    ..PermissionsConfig::default()
+                },
+                ..AppConfig::default()
+            },
+            AppConfig {
+                model: Some("m".into()),
+                permissions: PermissionsConfig {
+                    deny_paths: vec!["".into()],
                     ..PermissionsConfig::default()
                 },
                 ..AppConfig::default()

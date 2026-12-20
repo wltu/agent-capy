@@ -4,6 +4,7 @@ mod exec;
 mod file_ops;
 mod glob;
 mod grep;
+mod path_guard;
 mod read_file;
 mod run;
 mod write_file;
@@ -14,6 +15,7 @@ pub use exec::DEFAULT_TIMEOUT;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
 use ignore::WalkBuilder;
+pub use path_guard::PathGuard;
 pub use read_file::ReadFileTool;
 pub use run::RunTool;
 use schemars::JsonSchema;
@@ -276,24 +278,8 @@ fn truncate_line(line: &str) -> Cow<'_, str> {
     }
 }
 
-async fn resolve_in_project(path: &str) -> Result<(PathBuf, PathBuf), ToolError> {
-    // canonicalize resolves `..` and symlinks, so the prefix check can't be dodged
-    let full = tokio::fs::canonicalize(path)
-        .await
-        .map_err(|e| ToolError::io(format!("can't open {path}"), e))?;
-    let cwd = std::env::current_dir()
-        .map_err(|e| ToolError::io("can't determine current directory", e))?;
-    let root = tokio::fs::canonicalize(cwd)
-        .await
-        .map_err(|e| ToolError::io("can't resolve current directory", e))?;
-    if !full.starts_with(&root) {
-        return Err(ToolError::outside_project(path, &root));
-    }
-    Ok((full, root))
-}
-
-// Regular files under `start`, respecting `.gitignore`, skipping `.git/` and symlinks.
-fn walk_files(start: &Path) -> impl Iterator<Item = PathBuf> {
+// Regular files under `start`, respecting `.gitignore`, skipping `.git/`, denied paths, and symlinks.
+fn walk_files<'a>(start: &Path, guard: &'a PathGuard) -> impl Iterator<Item = PathBuf> + 'a {
     WalkBuilder::new(start)
         .hidden(false)
         .follow_links(false)
@@ -303,6 +289,7 @@ fn walk_files(start: &Path) -> impl Iterator<Item = PathBuf> {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
         .map(ignore::DirEntry::into_path)
+        .filter(move |p| !guard.is_denied(p))
 }
 
 // Tests of the Tool contract across tools, and helpers the tool files' tests share.
@@ -364,23 +351,23 @@ mod tests {
     }
 
     pub(super) fn read() -> Box<dyn Tool> {
-        ReadFileTool::boxed()
+        ReadFileTool::boxed(PathGuard::default_for(".").unwrap())
     }
 
     pub(super) fn glob() -> Box<dyn Tool> {
-        GlobTool::boxed()
+        GlobTool::boxed(PathGuard::default_for(".").unwrap())
     }
 
     pub(super) fn grep() -> Box<dyn Tool> {
-        GrepTool::boxed()
+        GrepTool::boxed(PathGuard::default_for(".").unwrap())
     }
 
     pub(super) fn write_file() -> Box<dyn Tool> {
-        WriteFileTool::boxed()
+        WriteFileTool::boxed(PathGuard::default_for(".").unwrap())
     }
 
     pub(super) fn edit_file() -> Box<dyn Tool> {
-        EditFileTool::boxed()
+        EditFileTool::boxed(PathGuard::default_for(".").unwrap())
     }
 
     #[test]
@@ -499,50 +486,5 @@ mod tests {
     fn registering_a_name_twice_panics() {
         let mut registry = registry_with_tools();
         registry.register(bash());
-    }
-
-    #[tokio::test]
-    async fn resolve_in_project_accepts_dot_subdirs_and_normalized_paths() {
-        let (dot, root) = resolve_in_project(".").await.unwrap();
-        assert_eq!(dot, root);
-
-        let (tools_dir, root) = resolve_in_project("src/tools").await.unwrap();
-        assert_eq!(
-            tools_dir.strip_prefix(&root).unwrap(),
-            std::path::Path::new("src/tools")
-        );
-
-        let (cargo, root) = resolve_in_project("src/../Cargo.toml").await.unwrap();
-        assert_eq!(cargo, root.join("Cargo.toml"));
-    }
-
-    #[tokio::test]
-    async fn resolve_in_project_refuses_outside_and_missing_paths() {
-        for outside in ["..", "/etc", "src/../../"] {
-            let err = resolve_in_project(outside).await.unwrap_err();
-            assert!(
-                matches!(err, ToolError::OutsideProject { .. }),
-                "{outside}: {err:?}"
-            );
-            assert!(
-                err.to_string().contains("outside the project"),
-                "{outside}: {err}"
-            );
-        }
-
-        let err = resolve_in_project("no_such_path_xyz").await.unwrap_err();
-        assert!(matches!(err, ToolError::Io { .. }), "{err:?}");
-        assert!(err.to_string().contains("no_such_path_xyz"), "{err}");
-
-        #[cfg(unix)]
-        {
-            let link = format!("target/capy_resolve_link_{}", std::process::id());
-            std::os::unix::fs::symlink("/etc", &link).unwrap();
-            let res = resolve_in_project(&link).await;
-            std::fs::remove_file(&link).ok();
-            let err = res.unwrap_err();
-            assert!(matches!(err, ToolError::OutsideProject { .. }), "{err:?}");
-            assert!(err.to_string().contains("outside the project"), "{err}");
-        }
     }
 }

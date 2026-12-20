@@ -224,6 +224,7 @@ mod tests {
             allow_bash: vec!["rm -rf build".into()],
             deny_bash: vec!["rm -rf".into()],
             deny_tools: vec!["read_file".into()],
+            ..PermissionsConfig::default()
         };
         let mut policy = Policy::from_config(&rules);
         policy.allow_for_session("run", &json!({ "program": "cargo", "args": ["test"] }));

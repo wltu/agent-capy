@@ -1,5 +1,5 @@
 use super::{
-    MAX_LINE_BYTES, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, resolve_in_project,
+    MAX_LINE_BYTES, PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool,
     truncate_line, walk_files,
 };
 use globset::GlobMatcher;
@@ -12,10 +12,12 @@ use std::path::Path;
 const MAX_MATCHES: usize = 100;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-pub struct GrepTool;
+pub struct GrepTool {
+    guard: PathGuard,
+}
 
 impl GrepTool {
-    pub fn boxed() -> Box<dyn Tool> {
+    pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
         Box::new(Typed::new(
             "grep",
             format!(
@@ -28,7 +30,7 @@ impl GrepTool {
                 MAX_FILE_BYTES / (1024 * 1024),
                 READ_LIMIT / 1000,
             ),
-            GrepTool,
+            GrepTool { guard },
         ))
     }
 }
@@ -37,6 +39,7 @@ impl TypedTool for GrepTool {
     type Input = GrepArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
+        let guard = self.guard.clone();
         Box::pin(async move {
             if input.pattern.trim().is_empty() {
                 return Err(ToolError::InvalidInput(
@@ -45,7 +48,7 @@ impl TypedTool for GrepTool {
             }
 
             let raw_path = input.path.as_deref().unwrap_or(".");
-            let (start, root) = resolve_in_project(raw_path).await?;
+            let start = guard.resolve_existing(raw_path)?;
             if !(start.is_file() || start.is_dir()) {
                 return Err(ToolError::InvalidInput(format!(
                     "{raw_path} is not a file or directory"
@@ -54,7 +57,7 @@ impl TypedTool for GrepTool {
 
             let pattern = input.pattern;
             let glob = input.glob;
-            tokio::task::spawn_blocking(move || grep_in(&root, &start, &pattern, glob.as_deref()))
+            tokio::task::spawn_blocking(move || grep_in(&guard, &start, &pattern, glob.as_deref()))
                 .await?
         })
     }
@@ -65,11 +68,12 @@ impl TypedTool for GrepTool {
 }
 
 fn grep_in(
-    root: &Path,
+    guard: &PathGuard,
     start: &Path,
     pattern: &str,
     glob_pat: Option<&str>,
 ) -> Result<String, ToolError> {
+    let root = guard.root();
     if pattern.trim().is_empty() {
         return Err(ToolError::InvalidInput(
             "grep needs a non-empty pattern".into(),
@@ -99,7 +103,7 @@ fn grep_in(
             false
         }
     } else {
-        walk_files(start)
+        walk_files(start, guard)
             .filter(|p| matches_glob(glob_filter.as_ref(), root, p))
             .try_for_each(|p| {
                 let Some(rel_str) = p.strip_prefix(root).unwrap_or(&p).to_str() else {
@@ -191,7 +195,18 @@ pub struct GrepArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_MATCHES, grep_in};
+    use super::{MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_MATCHES};
+    use crate::tools::PathGuard;
+
+    fn grep_in(
+        root: &std::path::Path,
+        start: &std::path::Path,
+        pattern: &str,
+        glob_pat: Option<&str>,
+    ) -> Result<String, super::ToolError> {
+        let guard = PathGuard::default_for(root)?;
+        super::grep_in(&guard, start, pattern, glob_pat)
+    }
     use crate::tools::tests::{TempTree, grep, model_sees, read};
     use serde_json::json;
 
