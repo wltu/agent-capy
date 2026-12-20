@@ -5,6 +5,12 @@ use std::path::{Path, PathBuf};
 const DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
 const DEFAULT_MAX_TURNS: u32 = 20;
 const DEFAULT_SHOW_REASONING: bool = true;
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
+pub const DEFAULT_RESERVE_OUTPUT_TOKENS: u32 = 4_096;
+pub const DEFAULT_COMPACT_THRESHOLD_PCT: u8 = 80;
+const MIN_CONTEXT_WINDOW: u32 = 1_024;
+const MIN_COMPACT_THRESHOLD_PCT: u8 = 10;
+const MAX_COMPACT_THRESHOLD_PCT: u8 = 95;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -68,6 +74,9 @@ pub struct AppConfig {
     pub max_turns: u32,
     pub timeout_secs: u64,
     pub show_reasoning: bool,
+    pub context_window: u32,
+    pub reserve_output_tokens: u32,
+    pub compact_threshold_pct: u8,
     pub permissions: PermissionsConfig,
 }
 
@@ -79,6 +88,9 @@ impl Default for AppConfig {
             max_turns: DEFAULT_MAX_TURNS,
             timeout_secs: crate::tools::DEFAULT_TIMEOUT.as_secs(),
             show_reasoning: DEFAULT_SHOW_REASONING,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            reserve_output_tokens: DEFAULT_RESERVE_OUTPUT_TOKENS,
+            compact_threshold_pct: DEFAULT_COMPACT_THRESHOLD_PCT,
             permissions: PermissionsConfig::default(),
         }
     }
@@ -93,6 +105,9 @@ pub struct PartialConfig {
     pub max_turns: Option<u32>,
     pub timeout_secs: Option<u64>,
     pub show_reasoning: Option<bool>,
+    pub context_window: Option<u32>,
+    pub reserve_output_tokens: Option<u32>,
+    pub compact_threshold_pct: Option<u8>,
     pub permissions: Option<PermissionsConfig>,
 }
 
@@ -112,6 +127,15 @@ impl AppConfig {
         }
         if let Some(show_reasoning) = layer.show_reasoning {
             self.show_reasoning = show_reasoning;
+        }
+        if let Some(context_window) = layer.context_window {
+            self.context_window = context_window;
+        }
+        if let Some(reserve_output_tokens) = layer.reserve_output_tokens {
+            self.reserve_output_tokens = reserve_output_tokens;
+        }
+        if let Some(compact_threshold_pct) = layer.compact_threshold_pct {
+            self.compact_threshold_pct = compact_threshold_pct;
         }
         if let Some(permissions) = layer.permissions {
             self.permissions.merge(permissions);
@@ -140,6 +164,24 @@ impl AppConfig {
             return Err(ConfigError::Invalid(
                 "timeout_secs must be at least 1".into(),
             ));
+        }
+        if self.context_window < MIN_CONTEXT_WINDOW {
+            return Err(ConfigError::Invalid(format!(
+                "context_window must be at least {MIN_CONTEXT_WINDOW}"
+            )));
+        }
+        if self.reserve_output_tokens >= self.context_window {
+            return Err(ConfigError::Invalid(format!(
+                "reserve_output_tokens ({}) must be smaller than context_window ({})",
+                self.reserve_output_tokens, self.context_window
+            )));
+        }
+        if !(MIN_COMPACT_THRESHOLD_PCT..=MAX_COMPACT_THRESHOLD_PCT)
+            .contains(&self.compact_threshold_pct)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "compact_threshold_pct must be between {MIN_COMPACT_THRESHOLD_PCT} and {MAX_COMPACT_THRESHOLD_PCT}"
+            )));
         }
         for (field, rules) in [
             ("permissions.allow_run", &self.permissions.allow_run),
@@ -594,5 +636,56 @@ deny_paths = ["secrets"]
         assert_eq!(span_to_line_col(src, 0), (1, 1));
         assert_eq!(span_to_line_col(src, src.find('b').unwrap()), (2, 1));
         assert_eq!(span_to_line_col(src, 999), (3, 1));
+    }
+
+    #[test]
+    fn context_budget_fields_merge_and_validate() {
+        let dir = TempDir::new("ctx_budget");
+        let user = dir.write(
+            "user.toml",
+            "model = \"m\"\ncontext_window = 16384\nreserve_output_tokens = 2048\ncompact_threshold_pct = 75\n",
+        );
+        let loaded = load_from(Some(&user), None).unwrap();
+        assert_eq!(loaded.config.context_window, 16_384);
+        assert_eq!(loaded.config.reserve_output_tokens, 2_048);
+        assert_eq!(loaded.config.compact_threshold_pct, 75);
+        assert!(loaded.config.validate().is_ok());
+
+        let valid = loaded.config;
+        for (needle, bad) in [
+            (
+                "context_window",
+                AppConfig {
+                    context_window: 512,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "reserve_output_tokens",
+                AppConfig {
+                    context_window: 4096,
+                    reserve_output_tokens: 4096,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "compact_threshold_pct",
+                AppConfig {
+                    compact_threshold_pct: 5,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "compact_threshold_pct",
+                AppConfig {
+                    compact_threshold_pct: 100,
+                    ..valid
+                },
+            ),
+        ] {
+            let err = bad.validate().unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{needle}: {err:?}");
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
+        }
     }
 }

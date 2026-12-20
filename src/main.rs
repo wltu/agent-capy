@@ -48,6 +48,10 @@ struct Args {
     #[arg(long, action = clap::ArgAction::Set)]
     show_reasoning: Option<bool>,
 
+    /// Model context window in tokens [default: 32768]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1024..))]
+    context_window: Option<u32>,
+
     /// Path to a user config TOML file (replaces ~/.config/capy/config.toml)
     #[arg(long)]
     config: Option<PathBuf>,
@@ -74,6 +78,9 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         max_turns: args.max_turns,
         timeout_secs: args.timeout,
         show_reasoning: args.show_reasoning,
+        context_window: args.context_window,
+        reserve_output_tokens: None,
+        compact_threshold_pct: None,
         permissions: None,
     }
 }
@@ -341,7 +348,7 @@ mod tests {
             max_turns: 15,
             timeout_secs: 60,
             show_reasoning: false,
-            permissions: config::PermissionsConfig::default(),
+            ..config::AppConfig::default()
         };
 
         let args = Args::try_parse_from(["capy", "--model", "cli-model", "--timeout", "90", "hi"])
@@ -418,5 +425,13 @@ mod tests {
 
         assert!(Args::try_parse_from(["capy", "--continue", "--resume", "019b"]).is_err());
         assert!(Args::try_parse_from(["capy", "sessions", "--continue"]).is_err());
+    }
+
+    #[test]
+    fn context_window_flag_parses_and_enforces_minimum() {
+        let ok = Args::try_parse_from(["capy", "--context-window", "8192", "hi"]).unwrap();
+        assert_eq!(ok.context_window, Some(8192));
+
+        assert!(Args::try_parse_from(["capy", "--context-window", "512", "hi"]).is_err());
     }
 }
