@@ -1,5 +1,7 @@
 mod agent;
 mod cli;
+#[cfg_attr(not(test), allow(dead_code))]
+mod config;
 mod message;
 mod ollama;
 mod repl;

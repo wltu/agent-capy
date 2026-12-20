@@ -20,6 +20,8 @@ regex = "1.13.2"
 similar = "3.3.0"
 reedline = "0.53.0"
 crossterm = "0.29.0"
+toml = "1.2.3"
+directories = "6.0.0"
 
 [[bin]]
 name = "capy"
