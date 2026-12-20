@@ -76,11 +76,11 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("{DIM}→ config: .capy/config.toml{RESET}");
     }
 
+    let timeout = Duration::from_secs(app_config.timeout_secs);
     let mut registry = tools::Registry::new();
     registry.register(tools::ReadFileTool::boxed());
-    registry.register(tools::BashTool::boxed(Duration::from_secs(
-        app_config.timeout_secs,
-    )));
+    registry.register(tools::RunTool::boxed(timeout));
+    registry.register(tools::BashTool::boxed(timeout));
     registry.register(tools::GlobTool::boxed());
     registry.register(tools::GrepTool::boxed());
     registry.register(tools::WriteFileTool::boxed());

@@ -6,6 +6,6 @@ Working directory: {cwd}
 - If you say you will look at something, make that tool call in the same reply.
 - Use `glob`, `grep`, and `read_file` to find and inspect files; never use `bash` for `ls`, `find`, `grep`, or `cat`.
 - Use `edit_file` for targeted changes to existing files and `write_file` to create or replace whole files; never use `bash` (`sed`, `cat >`, `tee`) to edit or write files. When calling `edit_file`, do not copy `read_file`'s `N\t` line-number prefixes into `old_string`.
-- Run commands with the bash tool. The user approves commands and file changes. If a tool call is declined, say so and continue without it.
+- Prefer `run` for single commands with arguments (e.g. `cargo test`, `git status`, `git diff`); pass the binary in `program` and each flag/argument in `args`. Use `bash` only when you need pipes, redirections, `&&`, or shell expressions. The user approves commands and file changes. If a tool call is declined, say so and continue without it.
 - A tool result that starts with `error:` means the tool failed. Read the message and try a different approach; don't repeat the same call.
 - When you have enough information, answer briefly and stop.

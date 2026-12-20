@@ -1,17 +1,21 @@
 mod bash;
 mod edit_file;
+mod exec;
 mod file_ops;
 mod glob;
 mod grep;
 mod read_file;
+mod run;
 mod write_file;
 
-pub use bash::{BashTool, DEFAULT_TIMEOUT};
+pub use bash::BashTool;
 pub use edit_file::EditFileTool;
+pub use exec::DEFAULT_TIMEOUT;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
 use ignore::WalkBuilder;
 pub use read_file::ReadFileTool;
+pub use run::RunTool;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -351,6 +355,10 @@ mod tests {
         }
     }
 
+    pub(super) fn run_cmd() -> Box<dyn Tool> {
+        RunTool::boxed(DEFAULT_TIMEOUT)
+    }
+
     pub(super) fn bash() -> Box<dyn Tool> {
         BashTool::boxed(DEFAULT_TIMEOUT)
     }
@@ -379,6 +387,7 @@ mod tests {
     fn specs_are_valid_object_schemas() {
         for spec in [
             read().spec(),
+            run_cmd().spec(),
             bash().spec(),
             glob().spec(),
             grep().spec(),
@@ -406,6 +415,8 @@ mod tests {
         assert_eq!(glob.unwrap(), "glob *.rs");
         let grep = grep().preview(&json!({ "pattern": "fn main" }));
         assert_eq!(grep.unwrap(), "grep fn main");
+        let run_preview = run_cmd().preview(&json!({ "program": "cargo", "args": ["test"] }));
+        assert_eq!(run_preview.unwrap(), "cargo test");
         let cmd = bash().preview(&json!({ "command": "ls -la" }));
         assert_eq!(cmd.unwrap(), "ls -la");
         let write = write_file().preview(&json!({
@@ -446,6 +457,7 @@ mod tests {
     fn registry_with_tools() -> Registry {
         let mut registry = Registry::new();
         registry.register(read());
+        registry.register(run_cmd());
         registry.register(bash());
         registry.register(glob());
         registry.register(grep());
@@ -461,6 +473,7 @@ mod tests {
         let registry = registry_with_tools();
         let expected = [
             "read_file",
+            "run",
             "bash",
             "glob",
             "grep",

@@ -47,7 +47,7 @@ mod tests {
         for tool in ["read_file", "glob", "grep"] {
             assert_eq!(policy.decide(tool, &json!({})), Decision::Allow, "{tool}");
         }
-        for tool in ["write_file", "edit_file", "bash"] {
+        for tool in ["write_file", "edit_file", "run", "bash"] {
             assert_eq!(policy.decide(tool, &json!({})), Decision::Ask, "{tool}");
         }
     }
