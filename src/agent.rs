@@ -159,6 +159,110 @@ fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reaso
     repair_history_with_session(history, progress, reason, None);
 }
 
+pub struct ResumedRepair {
+    pub warnings: Vec<String>,
+    pub events: Vec<SessionEvent>,
+}
+
+// Keep conversation history valid after a resumed crash.
+// Returns human-readable notices and synthesized events to persist before appending.
+pub fn repair_resumed_history(history: &mut Vec<Message>) -> ResumedRepair {
+    let mut warnings = Vec::new();
+    let mut events = Vec::new();
+
+    if drop_trailing_empty_assistant(history) {
+        warnings.push("dropped incomplete empty assistant message from interrupted turn".into());
+    }
+
+    let missing_ids = missing_trailing_tool_call_ids(history);
+    if !missing_ids.is_empty() {
+        let count = missing_ids.len();
+        for call_id in missing_ids {
+            let content =
+                "Interrupted before completing (previous session ended unexpectedly).".to_string();
+            events.push(SessionEvent::ToolResult {
+                call_id: call_id.clone(),
+                content: content.clone(),
+                is_error: true,
+                ts: session::utc_now_rfc3339(),
+            });
+            history.push(Message::ToolResult { call_id, content });
+        }
+        warnings.push(format!(
+            "synthesized {count} interrupted tool result(s) for unfinished tool calls"
+        ));
+    }
+
+    match history.last() {
+        Some(Message::ToolResult { .. }) => {
+            events.push(SessionEvent::AssistantMessage {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+                ts: session::utc_now_rfc3339(),
+            });
+            history.push(Message::Assistant {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+            });
+            warnings.push("closed interrupted tool turn before resuming".into());
+        }
+        Some(Message::User(_)) => {
+            events.push(SessionEvent::AssistantMessage {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+                ts: session::utc_now_rfc3339(),
+            });
+            history.push(Message::Assistant {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+            });
+            warnings.push("previous prompt was interrupted before a reply".into());
+        }
+        _ => {}
+    }
+
+    ResumedRepair { warnings, events }
+}
+
+fn drop_trailing_empty_assistant(history: &mut Vec<Message>) -> bool {
+    if matches!(
+        history.last(),
+        Some(Message::Assistant { text, tool_calls })
+            if tool_calls.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty())
+    ) {
+        history.pop();
+        true
+    } else {
+        false
+    }
+}
+
+fn missing_trailing_tool_call_ids(history: &[Message]) -> Vec<String> {
+    let mut seen_count = 0usize;
+    let mut idx = history.len();
+    while idx > 0 {
+        match &history[idx - 1] {
+            Message::ToolResult { .. } => {
+                seen_count += 1;
+                idx -= 1;
+            }
+            _ => break,
+        }
+    }
+    if let Some(Message::Assistant { tool_calls, .. }) =
+        idx.checked_sub(1).and_then(|i| history.get(i))
+        && !tool_calls.is_empty()
+    {
+        tool_calls
+            .iter()
+            .skip(seen_count)
+            .map(|tc| tc.id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 // Keep conversation history valid after a cancelled, failed, or cut-short turn.
 // Idempotent: calling it again on a repaired or already-valid history changes nothing.
 fn repair_history_with_session(
@@ -168,13 +272,7 @@ fn repair_history_with_session(
     mut session: Option<&mut SessionWriter>,
 ) {
     // Drop an empty assistant reply (e.g. from "ended without an answer").
-    if matches!(
-        history.last(),
-        Some(Message::Assistant { text, tool_calls })
-            if tool_calls.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty())
-    ) {
-        history.pop();
-    }
+    drop_trailing_empty_assistant(history);
 
     // Count trailing ToolResult messages and find the Assistant message before them.
     let mut seen_count = 0usize;

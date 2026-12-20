@@ -1,8 +1,9 @@
+use crate::agent;
 use crate::cli::{DIM, RESET};
 use crate::message::{Message, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -29,6 +30,12 @@ pub enum SessionError {
     Ambiguous {
         prefix: String,
         matches: Vec<String>,
+    },
+    #[error("corrupt session transcript {path}:{line}: {message}", path = path.display())]
+    Corrupt {
+        path: PathBuf,
+        line: usize,
+        message: String,
     },
 }
 
@@ -134,6 +141,134 @@ pub struct LoadedSession {
     pub path: PathBuf,
     pub model: Option<String>,
     pub messages: Vec<Message>,
+    pub warnings: Vec<String>,
+    pub truncate_to: Option<u64>,
+    pub repair_events: Vec<SessionEvent>,
+}
+
+struct RawLine {
+    line_num: usize,
+    start_offset: u64,
+    bytes: Vec<u8>,
+}
+
+fn read_next_non_empty(
+    reader: &mut BufReader<File>,
+    path: &Path,
+    line_num: &mut usize,
+    offset: &mut u64,
+) -> Result<Option<RawLine>, SessionError> {
+    loop {
+        let mut buf = Vec::new();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let start_offset = *offset;
+        *offset += n as u64;
+        *line_num += 1;
+
+        while buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+            buf.pop();
+        }
+        if buf.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        return Ok(Some(RawLine {
+            line_num: *line_num,
+            start_offset,
+            bytes: buf,
+        }));
+    }
+}
+
+struct StreamMeta {
+    warnings: Vec<String>,
+    truncate_to: Option<u64>,
+    count: usize,
+}
+
+fn stream_raw_events<T, F>(path: &Path, mut on_event: F) -> Result<StreamMeta, SessionError>
+where
+    T: serde::de::DeserializeOwned,
+    F: FnMut(T),
+{
+    let file = File::open(path).map_err(|source| SessionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut reader = BufReader::new(file);
+    let mut line_num = 0usize;
+    let mut offset = 0u64;
+    let mut warnings = Vec::new();
+    let mut truncate_to = None;
+    let mut count = 0usize;
+
+    let mut current = read_next_non_empty(&mut reader, path, &mut line_num, &mut offset)?;
+    while let Some(raw) = current {
+        let next = read_next_non_empty(&mut reader, path, &mut line_num, &mut offset)?;
+        let is_last = next.is_none();
+        let parsed: Result<T, String> = match std::str::from_utf8(&raw.bytes) {
+            Ok(s) => serde_json::from_str(s).map_err(|e| e.to_string()),
+            Err(e) => Err(format!("invalid UTF-8: {e}")),
+        };
+        match parsed {
+            Ok(event) => {
+                count += 1;
+                on_event(event);
+            }
+            Err(_) if is_last => {
+                warnings.push(format!(
+                    "skipped truncated trailing line {} in {}",
+                    raw.line_num,
+                    path.display()
+                ));
+                truncate_to = Some(raw.start_offset);
+            }
+            Err(message) => {
+                return Err(SessionError::Corrupt {
+                    path: path.to_path_buf(),
+                    line: raw.line_num,
+                    message,
+                });
+            }
+        }
+        current = next;
+    }
+
+    Ok(StreamMeta {
+        warnings,
+        truncate_to,
+        count,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SummaryEvent {
+    SessionStarted {
+        id: String,
+        model: String,
+        ts: String,
+    },
+    UserMessage {
+        text: String,
+        ts: String,
+    },
+    AssistantMessage {
+        ts: String,
+    },
+    ToolResult {
+        ts: String,
+    },
+    Usage {
+        ts: String,
+    },
 }
 
 pub fn list(project_root: &Path) -> Result<Vec<SessionSummary>, SessionError> {
@@ -145,7 +280,13 @@ pub fn list_in(base_dir: &Path, project_root: &Path) -> Result<Vec<SessionSummar
     let entries = session_files_in(base_dir, project_root)?;
     let mut summaries = Vec::with_capacity(entries.len());
     for (id, path) in entries {
-        summaries.push(summarize_file(&id, &path)?);
+        match summarize_file(&id, &path) {
+            Ok(Some(summary)) => summaries.push(summary),
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("{DIM}warning: skipping unreadable session {id}: {err}{RESET}");
+            }
+        }
     }
     Ok(summaries)
 }
@@ -159,8 +300,14 @@ pub fn find_latest_in(base_dir: &Path, project_root: &Path) -> Result<PathBuf, S
     let entries = session_files_in(base_dir, project_root)?;
     for (id, path) in entries {
         match summarize_file(&id, &path) {
-            Ok(summary) if summary.turns > 0 => return Ok(path),
-            Ok(_) => {}
+            Ok(Some(summary)) if summary.turns > 0 => return Ok(path),
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                eprintln!(
+                    "{DIM}warning: skipping empty session file {}{RESET}",
+                    path.display()
+                );
+            }
             Err(err) => {
                 eprintln!("{DIM}warning: skipping unreadable session {id}: {err}{RESET}");
             }
@@ -204,11 +351,6 @@ pub fn resolve_id_in(
 }
 
 pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
-    let file = File::open(path).map_err(|source| SessionError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let reader = BufReader::new(file);
     let mut id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -217,47 +359,46 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
     let mut model = None;
     let mut messages = Vec::new();
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|source| SessionError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let StreamMeta {
+        mut warnings,
+        truncate_to,
+        ..
+    } = stream_raw_events::<SessionEvent, _>(path, |event| match event {
+        SessionEvent::SessionStarted {
+            id: started_id,
+            model: started_model,
+            ..
+        } => {
+            id = started_id;
+            model = Some(started_model);
         }
-        let event: SessionEvent = serde_json::from_str(trimmed)?;
-        match event {
-            SessionEvent::SessionStarted {
-                id: started_id,
-                model: started_model,
-                ..
-            } => {
-                id = started_id;
-                model = Some(started_model);
-            }
-            SessionEvent::UserMessage { text, .. } => {
-                messages.push(Message::User(text));
-            }
-            SessionEvent::AssistantMessage {
-                text, tool_calls, ..
-            } => {
-                messages.push(Message::Assistant { text, tool_calls });
-            }
-            SessionEvent::ToolResult {
-                call_id, content, ..
-            } => {
-                messages.push(Message::ToolResult { call_id, content });
-            }
-            SessionEvent::Usage { .. } => {}
+        SessionEvent::UserMessage { text, .. } => {
+            messages.push(Message::User(text));
         }
-    }
+        SessionEvent::AssistantMessage {
+            text, tool_calls, ..
+        } => {
+            messages.push(Message::Assistant { text, tool_calls });
+        }
+        SessionEvent::ToolResult {
+            call_id, content, ..
+        } => {
+            messages.push(Message::ToolResult { call_id, content });
+        }
+        SessionEvent::Usage { .. } => {}
+    })?;
+
+    let repair = agent::repair_resumed_history(&mut messages);
+    warnings.extend(repair.warnings);
 
     Ok(LoadedSession {
         id,
         path: path.to_path_buf(),
         model,
         messages,
+        warnings,
+        truncate_to,
+        repair_events: repair.events,
     })
 }
 
@@ -291,12 +432,7 @@ fn session_files_in(
     Ok(entries)
 }
 
-fn summarize_file(id: &str, path: &Path) -> Result<SessionSummary, SessionError> {
-    let file = File::open(path).map_err(|source| SessionError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let reader = BufReader::new(file);
+fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, SessionError> {
     let mut summary = SessionSummary {
         id: id.to_string(),
         started_at: None,
@@ -306,46 +442,37 @@ fn summarize_file(id: &str, path: &Path) -> Result<SessionSummary, SessionError>
         first_prompt: None,
     };
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|source| SessionError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let meta = stream_raw_events::<SummaryEvent, _>(path, |event| match event {
+        SummaryEvent::SessionStarted {
+            id: started_id,
+            model,
+            ts,
+        } => {
+            summary.id = started_id;
+            summary.model = Some(model);
+            if summary.started_at.is_none() {
+                summary.started_at = Some(ts.clone());
+            }
+            summary.updated_at = Some(ts);
         }
-        let event: SessionEvent = serde_json::from_str(trimmed)?;
-        match event {
-            SessionEvent::SessionStarted {
-                id: started_id,
-                model,
-                ts,
-                ..
-            } => {
-                summary.id = started_id;
-                summary.model = Some(model);
-                if summary.started_at.is_none() {
-                    summary.started_at = Some(ts.clone());
-                }
-                summary.updated_at = Some(ts);
+        SummaryEvent::UserMessage { text, ts } => {
+            summary.turns += 1;
+            if summary.first_prompt.is_none() {
+                summary.first_prompt = Some(prompt_snippet(&text));
             }
-            SessionEvent::UserMessage { text, ts } => {
-                summary.turns += 1;
-                if summary.first_prompt.is_none() {
-                    summary.first_prompt = Some(prompt_snippet(&text));
-                }
-                summary.updated_at = Some(ts);
-            }
-            SessionEvent::AssistantMessage { ts, .. }
-            | SessionEvent::ToolResult { ts, .. }
-            | SessionEvent::Usage { ts, .. } => {
-                summary.updated_at = Some(ts);
-            }
+            summary.updated_at = Some(ts);
         }
-    }
+        SummaryEvent::AssistantMessage { ts }
+        | SummaryEvent::ToolResult { ts }
+        | SummaryEvent::Usage { ts } => {
+            summary.updated_at = Some(ts);
+        }
+    })?;
 
-    Ok(summary)
+    if meta.count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(summary))
 }
 
 fn prompt_snippet(text: &str) -> String {
@@ -376,20 +503,80 @@ impl SessionWriter {
         Self::create_in(&base_dir, project_root, model)
     }
 
-    pub fn open_append(path: PathBuf, id: String) -> Result<Self, SessionError> {
-        let file = OpenOptions::new()
+    pub fn open_append(
+        path: PathBuf,
+        id: String,
+        truncate_to: Option<u64>,
+        repair_events: &[SessionEvent],
+    ) -> Result<Self, SessionError> {
+        // Trim any half-written corrupt trailing line from a prior crash so newly
+        // appended events never turn a crash tail into mid-file corruption.
+        if let Some(valid_end) = truncate_to {
+            let trunc_file = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(|source| SessionError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            trunc_file
+                .set_len(valid_end)
+                .map_err(|source| SessionError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+        }
+
+        let mut file = OpenOptions::new()
+            .read(true)
             .append(true)
             .open(&path)
             .map_err(|source| SessionError::Io {
                 path: path.clone(),
                 source,
             })?;
-        Ok(Self {
+
+        let len = file
+            .metadata()
+            .map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?
+            .len();
+        if len > 0 {
+            file.seek(SeekFrom::End(-1))
+                .map_err(|source| SessionError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)
+                .map_err(|source| SessionError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            if last[0] != b'\n' {
+                file.write_all(b"\n").map_err(|source| SessionError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                file.flush().map_err(|source| SessionError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            }
+        }
+
+        let mut session = Self {
             id,
             path,
             writer: BufWriter::new(file),
             warned_write_err: false,
-        })
+        };
+        for event in repair_events {
+            session.append(event)?;
+        }
+        Ok(session)
     }
 
     pub fn create_in(
@@ -783,7 +970,9 @@ mod tests {
         );
 
         // Resume with open_append and append a follow-up turn.
-        let mut resumed = SessionWriter::open_append(path.clone(), id).unwrap();
+        let mut resumed =
+            SessionWriter::open_append(path.clone(), id, loaded.truncate_to, &loaded.repair_events)
+                .unwrap();
         resumed
             .append(&SessionEvent::UserMessage {
                 text: "thanks".into(),
@@ -808,5 +997,350 @@ mod tests {
                 tool_calls: vec![],
             }
         );
+    }
+
+    #[test]
+    fn truncated_trailing_json_and_utf8_lines_skip_with_warning_and_append_cleanly() {
+        let dir = TempDir::new("crash_tail");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        let path = writer.path().to_path_buf();
+        let id = writer.id().to_string();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "hello".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionEvent::AssistantMessage {
+                text: Some("world".into()),
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        drop(writer);
+
+        // Append truncated UTF-8 JSON without trailing newline (simulating SIGKILL mid-write).
+        let mut raw = fs::read(&path).unwrap();
+        raw.extend_from_slice(br#"{"type":"user_message","text":"cut "#);
+        raw.extend_from_slice(&[0xE2, 0x82]); // incomplete 3-byte UTF-8 sequence for '€'
+        fs::write(&path, &raw).unwrap();
+
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.messages.len(), 2);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("truncated trailing line 4")),
+            "{:?}",
+            loaded.warnings
+        );
+
+        // open_append must clean the tail so new events land cleanly and reload without error.
+        let mut resumed =
+            SessionWriter::open_append(path.clone(), id, loaded.truncate_to, &loaded.repair_events)
+                .unwrap();
+        resumed
+            .append(&SessionEvent::UserMessage {
+                text: "after crash".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        resumed
+            .append(&SessionEvent::AssistantMessage {
+                text: Some("back online".into()),
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let reloaded = load_session(&path).unwrap();
+        assert!(reloaded.warnings.is_empty(), "{:?}", reloaded.warnings);
+        assert_eq!(reloaded.messages.len(), 4);
+        assert_eq!(reloaded.messages[2], Message::User("after crash".into()));
+    }
+
+    #[test]
+    fn open_append_adds_newline_when_valid_tail_lacks_one() {
+        let dir = TempDir::new("no_nl");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        let path = writer.path().to_path_buf();
+        let id = writer.id().to_string();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "hi".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionEvent::AssistantMessage {
+                text: Some("yo".into()),
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        drop(writer);
+
+        let mut bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.pop(), Some(b'\n'));
+        fs::write(&path, bytes).unwrap();
+
+        let mut resumed = SessionWriter::open_append(path.clone(), id, None, &[]).unwrap();
+        resumed
+            .append(&SessionEvent::UserMessage {
+                text: "second".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        resumed
+            .append(&SessionEvent::AssistantMessage {
+                text: Some("ok".into()),
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let reloaded = load_session(&path).unwrap();
+        assert!(reloaded.warnings.is_empty(), "{:?}", reloaded.warnings);
+        assert_eq!(reloaded.messages.len(), 4);
+    }
+
+    #[test]
+    fn corrupt_line_in_middle_returns_corrupt_error_with_line_number() {
+        let dir = TempDir::new("mid_corrupt");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+
+        let writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        let path = writer.path().to_path_buf();
+        drop(writer);
+
+        let mut raw = fs::read_to_string(&path).unwrap();
+        raw.push_str("{broken json in middle\n");
+        raw.push_str(
+            &serde_json::to_string(&SessionEvent::UserMessage {
+                text: "later".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap(),
+        );
+        raw.push('\n');
+        fs::write(&path, raw).unwrap();
+
+        let err = load_session(&path).unwrap_err();
+        assert!(
+            matches!(err, SessionError::Corrupt { line: 2, .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains(":2:"), "{err}");
+    }
+
+    #[test]
+    fn crash_mid_tool_loop_and_after_user_repair_cleanly() {
+        let dir = TempDir::new("mid_turn");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+
+        // Case 1: crashed between ToolResult c1 and c2.
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        let path = writer.path().to_path_buf();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "check two files".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionEvent::AssistantMessage {
+                text: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a"}"#.into(),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"b"}"#.into(),
+                    },
+                ],
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionEvent::ToolResult {
+                call_id: "c1".into(),
+                content: "contents of a".into(),
+                is_error: false,
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        drop(writer);
+
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.messages.len(), 5);
+        assert_eq!(
+            loaded.messages[2],
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "contents of a".into(),
+            }
+        );
+        assert!(matches!(
+            &loaded.messages[3],
+            Message::ToolResult { call_id, content }
+                if call_id == "c2" && content.contains("Interrupted")
+        ));
+        assert_eq!(
+            loaded.messages[4],
+            Message::Assistant {
+                text: Some("[interrupted]".into()),
+                tool_calls: vec![],
+            }
+        );
+        assert!(!loaded.warnings.is_empty());
+        assert_eq!(loaded.repair_events.len(), 2);
+
+        // Persisting the repairs via open_append and adding a follow-up turn must keep
+        // a SECOND resume clean with zero orphaned tool calls and zero warnings.
+        let mut resumed = SessionWriter::open_append(
+            loaded.path,
+            loaded.id,
+            loaded.truncate_to,
+            &loaded.repair_events,
+        )
+        .unwrap();
+        resumed
+            .append(&SessionEvent::UserMessage {
+                text: "try again".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        resumed
+            .append(&SessionEvent::AssistantMessage {
+                text: Some("all fixed".into()),
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        drop(resumed);
+
+        let second_resume = load_session(&path).unwrap();
+        assert!(
+            second_resume.warnings.is_empty(),
+            "{:?}",
+            second_resume.warnings
+        );
+        assert!(second_resume.repair_events.is_empty());
+        assert_eq!(second_resume.messages.len(), 7);
+        assert!(matches!(
+            &second_resume.messages[3],
+            Message::ToolResult { call_id, content }
+                if call_id == "c2" && content.contains("Interrupted")
+        ));
+        assert_eq!(
+            second_resume.messages[4],
+            Message::Assistant {
+                text: Some("[interrupted]".into()),
+                tool_calls: vec![],
+            }
+        );
+        assert_eq!(second_resume.messages[5], Message::User("try again".into()));
+
+        // Case 2: crashed immediately after UserMessage (no reply).
+        let mut w2 = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        let p2 = w2.path().to_path_buf();
+        w2.append(&SessionEvent::UserMessage {
+            text: "unanswered".into(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        drop(w2);
+
+        let loaded2 = load_session(&p2).unwrap();
+        assert_eq!(
+            loaded2.messages,
+            vec![
+                Message::User("unanswered".into()),
+                Message::Assistant {
+                    text: Some("[interrupted]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+        assert!(
+            loaded2
+                .warnings
+                .iter()
+                .any(|w| w.contains("interrupted before a reply")),
+            "{:?}",
+            loaded2.warnings
+        );
+        assert_eq!(loaded2.repair_events.len(), 1);
+        let mut resumed2 = SessionWriter::open_append(
+            loaded2.path,
+            loaded2.id,
+            loaded2.truncate_to,
+            &loaded2.repair_events,
+        )
+        .unwrap();
+        resumed2
+            .append(&SessionEvent::UserMessage {
+                text: "retry".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        resumed2
+            .append(&SessionEvent::AssistantMessage {
+                text: Some("done".into()),
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        drop(resumed2);
+
+        let second_resume2 = load_session(&p2).unwrap();
+        assert!(
+            second_resume2.warnings.is_empty(),
+            "{:?}",
+            second_resume2.warnings
+        );
+        assert_eq!(second_resume2.messages.len(), 4);
+    }
+
+    #[test]
+    fn list_in_and_find_latest_skip_zero_byte_crash_files() {
+        let dir = TempDir::new("zero_byte");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+
+        let mut valid = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        valid
+            .append(&SessionEvent::UserMessage {
+                text: "hello".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        let valid_id = valid.id().to_string();
+        let valid_path = valid.path().to_path_buf();
+        drop(valid);
+
+        // Create a newer-looking 0-byte leftover file.
+        let sdir = sessions_dir_for(&data_dir, &project);
+        let dead = sdir.join("ffff9999-0000-7000-8000-000000000000.jsonl");
+        fs::write(&dead, b"").unwrap();
+
+        let summaries = list_in(&data_dir, &project).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, valid_id);
+        assert_eq!(find_latest_in(&data_dir, &project).unwrap(), valid_path);
     }
 }

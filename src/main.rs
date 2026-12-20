@@ -192,6 +192,9 @@ async fn main() -> anyhow::Result<()> {
             "{DIM}→ resumed session {} ({msg_count} messages){RESET}",
             session::short_id_str(&loaded_session.id)
         );
+        for warning in &loaded_session.warnings {
+            eprintln!("{DIM}warning: {warning}{RESET}");
+        }
         if let Some(prev_model) = loaded_session.model.as_deref()
             && prev_model != config.model
         {
@@ -219,9 +222,12 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let mut session = match resumed {
-                Some(loaded_session) => {
-                    session::SessionWriter::open_append(loaded_session.path, loaded_session.id)?
-                }
+                Some(loaded_session) => session::SessionWriter::open_append(
+                    loaded_session.path,
+                    loaded_session.id,
+                    loaded_session.truncate_to,
+                    &loaded_session.repair_events,
+                )?,
                 None => session::SessionWriter::create(&cwd_path, &config.model)?,
             };
             // Diagnostics go to stderr, so stdout holds only the answer.
@@ -274,7 +280,12 @@ async fn main() -> anyhow::Result<()> {
             }
             let session = resumed
                 .map(|loaded_session| {
-                    session::SessionWriter::open_append(loaded_session.path, loaded_session.id)
+                    session::SessionWriter::open_append(
+                        loaded_session.path,
+                        loaded_session.id,
+                        loaded_session.truncate_to,
+                        &loaded_session.repair_events,
+                    )
                 })
                 .transpose()?;
             let rt = agent::Runtime {
