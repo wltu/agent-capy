@@ -116,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
 
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             let interactive = std::io::stdin().is_terminal();
-            let mut policy = policy::Policy::default();
+            let mut policy = policy::Policy::from_config(&app_config.permissions);
             let (outcome, render_res) = tokio::join!(
                 agent::run_cancellable(
                     &client,
@@ -127,11 +127,11 @@ async fn main() -> anyhow::Result<()> {
                     tx,
                     tokio::signal::ctrl_c(),
                 ),
-                cli::render_events(rx, show_reasoning, move |preview| {
+                cli::render_events(rx, show_reasoning, move |preview, allow_session| {
                     if interactive {
-                        repl::prompt_approval(preview)
+                        repl::prompt_approval(preview, allow_session)
                     } else {
-                        cli::prompt_approval(preview)
+                        cli::prompt_approval(preview, allow_session)
                     }
                 }),
             );
@@ -148,10 +148,12 @@ async fn main() -> anyhow::Result<()> {
             if !std::io::stdin().is_terminal() {
                 anyhow::bail!("pass a task argument when stdin is not a terminal");
             }
+            let policy = policy::Policy::from_config(&app_config.permissions);
             repl::run(
                 &client,
                 &config,
                 &registry,
+                policy,
                 &cwd_path,
                 system_prompt,
                 show_reasoning,

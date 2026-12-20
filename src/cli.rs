@@ -12,7 +12,7 @@ pub const RESET: &str = "\x1b[0m";
 pub async fn render_events(
     rx: mpsc::Receiver<AgentEvent>,
     show_reasoning: bool,
-    approve: impl FnMut(&str) -> ApprovalDecision,
+    approve: impl FnMut(&str, bool) -> ApprovalDecision,
 ) -> io::Result<()> {
     match render_events_to(rx, io::stdout(), io::stderr(), show_reasoning, approve).await {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -25,7 +25,7 @@ pub async fn render_events_to(
     mut out: impl Write,
     mut err: impl Write,
     show_reasoning: bool,
-    mut approve: impl FnMut(&str) -> ApprovalDecision,
+    mut approve: impl FnMut(&str, bool) -> ApprovalDecision,
 ) -> io::Result<()> {
     let mut text_needs_nl = false;
     let mut reasoning_open = false;
@@ -94,6 +94,7 @@ pub async fn render_events_to(
             AgentEvent::ApprovalNeeded {
                 tool: _,
                 preview,
+                allow_session,
                 respond,
             } => {
                 if respond.is_closed() {
@@ -102,7 +103,7 @@ pub async fn render_events_to(
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 err.flush()?;
-                let decision = approve(&preview);
+                let decision = approve(&preview, allow_session);
                 let _ = respond.send(decision);
                 if decision == ApprovalDecision::Cancel {
                     break;
@@ -130,9 +131,10 @@ pub async fn render_events_to(
     Ok(())
 }
 
-// Default deny: only y/yes approves; Enter, EOF and read errors all decline.
-pub fn prompt_approval(cmd: &str) -> ApprovalDecision {
-    eprint!("{}\nApprove? [y/N] ", format_preview(cmd));
+// Default deny: only y/yes approves once, and a/always approves for the session when offered.
+pub fn prompt_approval(cmd: &str, allow_session: bool) -> ApprovalDecision {
+    let suffix = if allow_session { "[y/N/a]" } else { "[y/N]" };
+    eprint!("{}\nApprove? {suffix} ", format_preview(cmd));
     let mut input = String::new();
     if let Err(e) = io::stdin().read_line(&mut input) {
         eprintln!("\n{DIM}Failed to get approval input: {e:#}{RESET}");
@@ -140,20 +142,26 @@ pub fn prompt_approval(cmd: &str) -> ApprovalDecision {
     }
 
     let answer = input.trim();
-    let yes = answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes");
+    let decision = if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+        ApprovalDecision::Approve
+    } else if allow_session
+        && (answer.eq_ignore_ascii_case("a") || answer.eq_ignore_ascii_case("always"))
+    {
+        ApprovalDecision::ApproveSession
+    } else {
+        ApprovalDecision::Decline
+    };
     // A typed answer echoes itself and its newline; piped input and EOF don't,
     // so say what we decided instead of leaving the cursor after the prompt.
     if !io::stdin().is_terminal() {
-        eprintln!(
-            "{} {DIM}(stdin is not a terminal){RESET}",
-            if yes { "yes" } else { "no" }
-        );
+        let label = match decision {
+            ApprovalDecision::Approve => "yes",
+            ApprovalDecision::ApproveSession => "always",
+            ApprovalDecision::Decline | ApprovalDecision::Cancel => "no",
+        };
+        eprintln!("{label} {DIM}(stdin is not a terminal){RESET}");
     }
-    if yes {
-        ApprovalDecision::Approve
-    } else {
-        ApprovalDecision::Decline
-    }
+    decision
 }
 
 // The user approves what the terminal shows, so show the real bytes: escape
@@ -325,7 +333,7 @@ mod tests {
                     .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| {
+            render_events_to(rx, &mut out, &mut err, true, |_, _| {
                 panic!("unexpected approval")
             })
         );
@@ -352,7 +360,9 @@ mod tests {
                 }
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| ApprovalDecision::Approve)
+            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+                ApprovalDecision::Approve
+            })
         );
         res.unwrap();
 
@@ -396,7 +406,9 @@ mod tests {
                     .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| ApprovalDecision::Approve)
+            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+                ApprovalDecision::Approve
+            })
         );
         res.unwrap();
 
@@ -425,6 +437,7 @@ mod tests {
                 tx.send(AgentEvent::ApprovalNeeded {
                     tool: "bash".into(),
                     preview: "ls -la".into(),
+                    allow_session: true,
                     respond: resp_tx1,
                 })
                 .await
@@ -435,6 +448,7 @@ mod tests {
                 tx.send(AgentEvent::ApprovalNeeded {
                     tool: "bash".into(),
                     preview: "rm -rf tmp".into(),
+                    allow_session: false,
                     respond: resp_tx2,
                 })
                 .await
@@ -442,8 +456,8 @@ mod tests {
                 let second = resp_rx2.await.unwrap();
                 (first, second)
             },
-            render_events_to(rx, &mut out, &mut err, true, |preview| {
-                seen_previews.push(preview.to_string());
+            render_events_to(rx, &mut out, &mut err, true, |preview, allow_session| {
+                seen_previews.push((preview.to_string(), allow_session));
                 if preview == "ls -la" {
                     ApprovalDecision::Approve
                 } else {
@@ -457,7 +471,10 @@ mod tests {
             responses,
             (ApprovalDecision::Approve, ApprovalDecision::Decline)
         );
-        assert_eq!(seen_previews, vec!["ls -la", "rm -rf tmp"]);
+        assert_eq!(
+            seen_previews,
+            vec![("ls -la".into(), true), ("rm -rf tmp".into(), false)]
+        );
         assert!(out.is_empty());
         assert!(err.is_empty());
     }
@@ -480,7 +497,7 @@ mod tests {
             async move {
                 let _ = tx.send(AgentEvent::TextDelta("answer".into())).await;
             },
-            render_events_to(rx, FailWriter, &mut err, true, |_| {
+            render_events_to(rx, FailWriter, &mut err, true, |_, _| {
                 ApprovalDecision::Approve
             })
         );
@@ -507,7 +524,9 @@ mod tests {
                 .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, false, |_| ApprovalDecision::Approve)
+            render_events_to(rx, &mut out, &mut err, false, |_, _| {
+                ApprovalDecision::Approve
+            })
         );
         res.unwrap();
 
@@ -544,7 +563,9 @@ mod tests {
                 .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| ApprovalDecision::Approve)
+            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+                ApprovalDecision::Approve
+            })
         );
         res.unwrap();
 
@@ -601,7 +622,9 @@ mod tests {
                     .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| ApprovalDecision::Approve)
+            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+                ApprovalDecision::Approve
+            })
         );
         res.unwrap();
 
@@ -632,6 +655,7 @@ mod tests {
                 tx.send(AgentEvent::ApprovalNeeded {
                     tool: "bash".into(),
                     preview: "echo nope".into(),
+                    allow_session: true,
                     respond: resp_tx,
                 })
                 .await
@@ -640,7 +664,9 @@ mod tests {
                 let _ = tx.send(AgentEvent::TextDelta("after cancel".into())).await;
                 outcome
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| ApprovalDecision::Cancel)
+            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+                ApprovalDecision::Cancel
+            })
         );
         res.unwrap();
         assert_eq!(reply, ApprovalDecision::Cancel);
@@ -660,12 +686,13 @@ mod tests {
                 tx.send(AgentEvent::ApprovalNeeded {
                     tool: "bash".into(),
                     preview: "rm -rf /tmp/nope".into(),
+                    allow_session: true,
                     respond: resp_tx,
                 })
                 .await
                 .unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_| {
+            render_events_to(rx, &mut out, &mut err, true, |_, _| {
                 panic!("approver must not be called after responder closed")
             })
         );

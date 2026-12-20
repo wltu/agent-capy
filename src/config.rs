@@ -38,10 +38,26 @@ fn format_parse_error(
     }
 }
 
-/// Permission rules stubbed for step 3.5.
+/// Permission rules merged across user and project config layers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PermissionsConfig {}
+#[serde(default, deny_unknown_fields)]
+pub struct PermissionsConfig {
+    pub allow_run: Vec<Vec<String>>,
+    pub deny_run: Vec<Vec<String>>,
+    pub allow_bash: Vec<String>,
+    pub deny_bash: Vec<String>,
+    pub deny_tools: Vec<String>,
+}
+
+impl PermissionsConfig {
+    pub fn merge(&mut self, other: PermissionsConfig) {
+        self.allow_run.extend(other.allow_run);
+        self.deny_run.extend(other.deny_run);
+        self.allow_bash.extend(other.allow_bash);
+        self.deny_bash.extend(other.deny_bash);
+        self.deny_tools.extend(other.deny_tools);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
@@ -50,7 +66,6 @@ pub struct AppConfig {
     pub max_turns: u32,
     pub timeout_secs: u64,
     pub show_reasoning: bool,
-    #[allow(dead_code)]
     pub permissions: PermissionsConfig,
 }
 
@@ -97,7 +112,7 @@ impl AppConfig {
             self.show_reasoning = show_reasoning;
         }
         if let Some(permissions) = layer.permissions {
-            self.permissions = permissions;
+            self.permissions.merge(permissions);
         }
     }
 
@@ -123,6 +138,39 @@ impl AppConfig {
             return Err(ConfigError::Invalid(
                 "timeout_secs must be at least 1".into(),
             ));
+        }
+        for (field, rules) in [
+            ("permissions.allow_run", &self.permissions.allow_run),
+            ("permissions.deny_run", &self.permissions.deny_run),
+        ] {
+            for rule in rules {
+                if rule.is_empty() || rule[0].trim().is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "{field} entries must start with a non-empty program name"
+                    )));
+                }
+            }
+        }
+        if self
+            .permissions
+            .allow_run
+            .iter()
+            .any(|rule| rule.first().is_some_and(|prog| prog == "*"))
+        {
+            return Err(ConfigError::Invalid(
+                "permissions.allow_run entries must name a specific program, not `*`".into(),
+            ));
+        }
+        for (field, entries) in [
+            ("permissions.allow_bash", &self.permissions.allow_bash),
+            ("permissions.deny_bash", &self.permissions.deny_bash),
+            ("permissions.deny_tools", &self.permissions.deny_tools),
+        ] {
+            if entries.iter().any(|s| s.trim().is_empty()) {
+                return Err(ConfigError::Invalid(format!(
+                    "{field} entries must not be empty"
+                )));
+            }
         }
         Ok(())
     }
@@ -190,6 +238,14 @@ fn load_with_requirement(
         if layer.endpoint.is_some() {
             return Err(ConfigError::Invalid(format!(
                 "{}: `endpoint` can only be set in user config or via --endpoint",
+                path.display()
+            )));
+        }
+        if let Some(perms) = &layer.permissions
+            && (!perms.allow_run.is_empty() || !perms.allow_bash.is_empty())
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `permissions.allow_run` and `permissions.allow_bash` can only be set in user config",
                 path.display()
             )));
         }
@@ -358,6 +414,95 @@ mod tests {
         assert!(msg.contains(&path.display().to_string()), "{msg}");
         assert!(msg.contains(":2:"), "{msg}");
         assert!(msg.contains("max_turn"), "{msg}");
+    }
+
+    #[test]
+    fn permissions_merge_unions_user_and_project_rules() {
+        let dir = TempDir::new("perms_merge");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "m"
+[permissions]
+allow_run = [["cargo", "test"]]
+allow_bash = ["echo hi"]
+deny_run = [["git", "push", "*"]]
+deny_bash = ["rm -rf"]
+deny_tools = ["write_file"]
+"#,
+        );
+        let project = dir.write(
+            ".capy/config.toml",
+            r#"
+[permissions]
+deny_run = [["cargo", "publish", "*"]]
+deny_bash = ["curl "]
+"#,
+        );
+        let loaded = load_from(Some(&user), Some(&project)).unwrap();
+        let p = &loaded.config.permissions;
+        assert_eq!(p.allow_run, vec![vec!["cargo", "test"]]);
+        assert_eq!(
+            p.deny_run,
+            vec![vec!["git", "push", "*"], vec!["cargo", "publish", "*"]]
+        );
+        assert_eq!(p.allow_bash, vec!["echo hi"]);
+        assert_eq!(p.deny_bash, vec!["rm -rf", "curl "]);
+        assert_eq!(p.deny_tools, vec!["write_file"]);
+    }
+
+    #[test]
+    fn project_config_cannot_add_allow_rules() {
+        let dir = TempDir::new("project_allow");
+        for (name, toml_text) in [
+            (
+                "allow_run",
+                "[permissions]\nallow_run = [[\"sh\", \"*\"]]\n",
+            ),
+            ("allow_bash", "[permissions]\nallow_bash = [\"echo hi\"]\n"),
+        ] {
+            let project = dir.write(&format!("{name}/.capy/config.toml"), toml_text);
+            let err = load_from(None, Some(&project)).err().unwrap();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{name}: {err:?}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("allow_run") && msg.contains("allow_bash"),
+                "{msg}"
+            );
+            assert!(msg.contains(&project.display().to_string()), "{msg}");
+        }
+    }
+
+    #[test]
+    fn empty_permissions_rules_fail_validation() {
+        for bad in [
+            AppConfig {
+                model: Some("m".into()),
+                permissions: PermissionsConfig {
+                    allow_run: vec![vec![]],
+                    ..PermissionsConfig::default()
+                },
+                ..AppConfig::default()
+            },
+            AppConfig {
+                model: Some("m".into()),
+                permissions: PermissionsConfig {
+                    allow_run: vec![vec!["*".into()]],
+                    ..PermissionsConfig::default()
+                },
+                ..AppConfig::default()
+            },
+            AppConfig {
+                model: Some("m".into()),
+                permissions: PermissionsConfig {
+                    deny_bash: vec!["   ".into()],
+                    ..PermissionsConfig::default()
+                },
+                ..AppConfig::default()
+            },
+        ] {
+            assert!(matches!(bad.validate(), Err(ConfigError::Invalid(_))));
+        }
     }
 
     #[test]

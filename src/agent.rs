@@ -38,6 +38,7 @@ fn provider_error_header(turn: u32, tools_run: usize) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Approve,
+    ApproveSession,
     Decline,
     Cancel,
 }
@@ -62,6 +63,7 @@ pub enum AgentEvent {
         #[allow(dead_code)]
         tool: String,
         preview: String,
+        allow_session: bool,
         respond: oneshot::Sender<ApprovalDecision>,
     },
     ToolResult {
@@ -377,10 +379,20 @@ async fn run_inner(
                             }
                             policy::Decision::Ask => {
                                 let text = tool.preview(&input)?;
+                                let allow_session =
+                                    policy.can_allow_for_session(tool.name(), &input);
                                 progress.active = Some((call_idx, ToolPhase::AwaitingApproval));
-                                match request_approval(&events, tool.name(), &text).await {
+                                match request_approval(&events, tool.name(), &text, allow_session)
+                                    .await
+                                {
                                     None => Ok(ToolStep::ReceiverClosed),
                                     Some(ApprovalDecision::Approve) => {
+                                        progress.active = Some((call_idx, ToolPhase::Running));
+                                        tools_run += 1;
+                                        tool.run(input).await.map(ToolStep::Output)
+                                    }
+                                    Some(ApprovalDecision::ApproveSession) => {
+                                        policy.allow_for_session(tool.name(), &input);
                                         progress.active = Some((call_idx, ToolPhase::Running));
                                         tools_run += 1;
                                         tool.run(input).await.map(ToolStep::Output)
@@ -440,6 +452,7 @@ async fn request_approval(
     tx: &mpsc::Sender<AgentEvent>,
     tool: &str,
     preview: &str,
+    allow_session: bool,
 ) -> Option<ApprovalDecision> {
     let (respond, rx) = oneshot::channel();
     if !emit(
@@ -447,6 +460,7 @@ async fn request_approval(
         AgentEvent::ApprovalNeeded {
             tool: tool.to_string(),
             preview: preview.to_string(),
+            allow_session,
             respond,
         },
     )
@@ -1077,6 +1091,7 @@ mod tests {
                             tool,
                             preview,
                             respond,
+                            ..
                         } => {
                             let decision = if approve(&preview) {
                                 ApprovalDecision::Approve
@@ -2794,8 +2809,10 @@ mod tests {
                         AgentEvent::ApprovalNeeded {
                             tool,
                             preview,
+                            allow_session,
                             respond,
                         } => {
+                            assert!(!allow_session, "read_file should not offer session always");
                             prompt = Some((tool, preview));
                             let _ = respond.send(ApprovalDecision::Decline);
                         }
@@ -2825,5 +2842,78 @@ mod tests {
             tool_msg.starts_with("The user declined this read_file call: read Cargo.toml"),
             "{tool_msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn approve_session_allows_identical_run_without_reprompting() {
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "run", json!({ "program": "echo", "args": ["hi"] }))])
+                    .to_string(),
+            ),
+            (
+                200,
+                tool_reply(&[("c2", "run", json!({ "program": "echo", "args": ["hi"] }))])
+                    .to_string(),
+            ),
+            (
+                200,
+                tool_reply(&[(
+                    "c3",
+                    "run",
+                    json!({ "program": "echo", "args": ["different"] }),
+                )])
+                .to_string(),
+            ),
+            (200, text_reply("done").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 10,
+        };
+        let mut registry = tools::Registry::new();
+        registry.register(tools::RunTool::boxed(DEFAULT_TIMEOUT));
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("echo twice".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let (res, (answer, prompts)) = tokio::join!(
+            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            async move {
+                let mut text = String::new();
+                let mut prompts = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::ApprovalNeeded {
+                            preview,
+                            allow_session,
+                            respond,
+                            ..
+                        } => {
+                            assert!(allow_session, "run should offer session always");
+                            let decision = if prompts.is_empty() {
+                                ApprovalDecision::ApproveSession
+                            } else {
+                                ApprovalDecision::Decline
+                            };
+                            prompts.push(preview);
+                            let _ = respond.send(decision);
+                        }
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        _ => {}
+                    }
+                }
+                (text, prompts)
+            }
+        );
+
+        res.unwrap();
+        assert_eq!(answer, "done");
+        assert_eq!(prompts, vec!["echo hi", "echo different"]);
+        assert_eq!(seen.lock().unwrap().len(), 4);
     }
 }
