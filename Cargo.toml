@@ -23,6 +23,9 @@ crossterm = "0.29.0"
 toml = "1.2.3"
 directories = "6.0.0"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [[bin]]
 name = "capy"
 path = "src/main.rs"

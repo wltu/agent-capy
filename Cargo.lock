@@ -12,6 +12,7 @@ dependencies = [
  "directories",
  "globset",
  "ignore",
+ "libc",
  "reedline",
  "regex",
  "reqwest",

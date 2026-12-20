@@ -9,13 +9,15 @@ const TAIL_BYTES: usize = 6_000;
 
 struct ProcessGroupGuard {
     #[cfg(unix)]
-    pgid: Option<i32>,
+    pgid: Option<libc::pid_t>,
 }
 
 impl ProcessGroupGuard {
     fn new(#[cfg_attr(not(unix), allow(unused_variables))] pid: Option<u32>) -> Self {
         #[cfg(unix)]
-        let pgid = pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 1);
+        let pgid = pid
+            .and_then(|p| libc::pid_t::try_from(p).ok())
+            .filter(|&p| p > 1);
         Self {
             #[cfg(unix)]
             pgid,
@@ -25,15 +27,11 @@ impl ProcessGroupGuard {
     fn kill_now(&mut self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid.take() {
-            unsafe extern "C" {
-                fn kill(pid: i32, sig: i32) -> i32;
-            }
-            const SIGKILL: i32 = 9;
             // Double-check `pgid > 1`: kill(0) hits our own group and kill(-1) hits all user procs.
             if pgid > 1 {
                 // ESRCH (process already exited) is expected and safely ignored.
                 unsafe {
-                    kill(-pgid, SIGKILL);
+                    libc::kill(-pgid, libc::SIGKILL);
                 }
             }
         }
