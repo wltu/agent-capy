@@ -6,6 +6,7 @@ mod ollama;
 mod policy;
 mod prompts;
 mod repl;
+mod session;
 mod tools;
 
 use clap::Parser;
@@ -128,31 +129,46 @@ async fn main() -> anyhow::Result<()> {
 
     match args.task {
         Some(task) => {
-            // Diagnostics go to stderr, so stdout holds only the answer.
-            eprintln!("{DIM}→ {} @ {}{RESET}", config.model, config.url);
             let mut messages = vec![
                 message::Message::System(system_prompt),
-                message::Message::User(task),
+                message::Message::User(task.clone()),
             ];
             if args.dry_run {
+                // Diagnostics go to stderr, so stdout holds only the payload.
+                eprintln!("{DIM}→ {} @ {}{RESET}", config.model, config.url);
                 let payload = ollama::build_request(&config.model, &messages, &registry.specs());
                 println!("{}", serde_json::to_string_pretty(&payload)?);
                 return Ok(());
             }
 
+            let mut session = session::SessionWriter::create(&cwd_path, &config.model)?;
+            // Diagnostics go to stderr, so stdout holds only the answer.
+            eprintln!(
+                "{DIM}→ {} @ {} · session {}{RESET}",
+                config.model,
+                config.url,
+                session.short_id()
+            );
+            session.append_or_warn(&session::SessionEvent::UserMessage {
+                text: task,
+                ts: session::utc_now_rfc3339(),
+            });
+
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             let interactive = std::io::stdin().is_terminal();
             let mut policy = policy::Policy::from_config(&app_config.permissions);
+            let rt = agent::Runtime {
+                client: &client,
+                config: &config,
+                registry: &registry,
+            };
+            let turn_state = agent::TurnState {
+                policy: &mut policy,
+                history: &mut messages,
+                session: Some(&mut session),
+            };
             let (outcome, render_res) = tokio::join!(
-                agent::run_cancellable(
-                    &client,
-                    &config,
-                    &registry,
-                    &mut policy,
-                    &mut messages,
-                    tx,
-                    tokio::signal::ctrl_c(),
-                ),
+                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
                 cli::render_events(rx, show_reasoning, move |preview, allow_session| {
                     if interactive {
                         repl::prompt_approval(preview, allow_session)
@@ -174,17 +190,17 @@ async fn main() -> anyhow::Result<()> {
             if !std::io::stdin().is_terminal() {
                 anyhow::bail!("pass a task argument when stdin is not a terminal");
             }
-            let policy = policy::Policy::from_config(&app_config.permissions);
-            repl::run(
-                &client,
-                &config,
-                &registry,
-                policy,
-                &cwd_path,
+            let rt = agent::Runtime {
+                client: &client,
+                config: &config,
+                registry: &registry,
+            };
+            let state = repl::ReplState {
+                policy: policy::Policy::from_config(&app_config.permissions),
                 system_prompt,
-                show_reasoning,
-            )
-            .await?;
+                session: None,
+            };
+            repl::run(rt, &cwd_path, state, show_reasoning).await?;
         }
     }
     Ok(())

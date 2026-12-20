@@ -1,6 +1,7 @@
 use crate::message::Message;
 use crate::ollama;
 use crate::policy;
+use crate::session::{self, SessionEvent, SessionWriter};
 use crate::tools;
 use tokio::sync::{mpsc, oneshot};
 
@@ -108,12 +109,24 @@ pub struct Config {
     pub max_turns: u32,
 }
 
+// Shared, immutable services for agent runs.
+#[derive(Clone, Copy)]
+pub struct Runtime<'a> {
+    pub client: &'a reqwest::Client,
+    pub config: &'a Config,
+    pub registry: &'a tools::Registry,
+}
+
+// Mutable per-turn conversation and persistence state.
+pub struct TurnState<'a> {
+    pub policy: &'a mut policy::Policy,
+    pub history: &'a mut Vec<Message>,
+    pub session: Option<&'a mut SessionWriter>,
+}
+
 pub async fn run_cancellable<F>(
-    client: &reqwest::Client,
-    config: &Config,
-    registry: &tools::Registry,
-    policy: &mut policy::Policy,
-    history: &mut Vec<Message>,
+    rt: Runtime<'_>,
+    mut state: TurnState<'_>,
     events: mpsc::Sender<AgentEvent>,
     cancel: F,
 ) -> TurnOutcome
@@ -124,7 +137,7 @@ where
     let outcome = tokio::select! {
         biased;
         _ = cancel => TurnOutcome::Cancelled,
-        res = run_inner(client, config, registry, policy, history, &mut progress, events) => res,
+        res = run_inner(rt, &mut state, &mut progress, events) => res,
     };
     let reason = match &outcome {
         TurnOutcome::Cancelled => TurnEndReason::Cancelled,
@@ -132,13 +145,28 @@ where
         // still repairs dangling messages; a cleanly finished turn is untouched.
         TurnOutcome::Completed(_) => TurnEndReason::Failed,
     };
-    repair_history(history, &mut progress, reason);
+    repair_history_with_session(
+        state.history,
+        &mut progress,
+        reason,
+        state.session.as_deref_mut(),
+    );
     outcome
+}
+
+#[cfg(test)]
+fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reason: TurnEndReason) {
+    repair_history_with_session(history, progress, reason, None);
 }
 
 // Keep conversation history valid after a cancelled, failed, or cut-short turn.
 // Idempotent: calling it again on a repaired or already-valid history changes nothing.
-fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reason: TurnEndReason) {
+fn repair_history_with_session(
+    history: &mut Vec<Message>,
+    progress: &mut TurnProgress,
+    reason: TurnEndReason,
+    mut session: Option<&mut SessionWriter>,
+) {
     // Drop an empty assistant reply (e.g. from "ended without an answer").
     if matches!(
         history.last(),
@@ -199,27 +227,64 @@ fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reaso
     };
 
     for (call_id, content) in missing {
+        let content_str = content.to_string();
+        if let Some(writer) = session.as_deref_mut() {
+            writer.append_or_warn(&SessionEvent::ToolResult {
+                call_id: call_id.clone(),
+                content: content_str.clone(),
+                is_error: true,
+                ts: session::utc_now_rfc3339(),
+            });
+        }
         history.push(Message::ToolResult {
             call_id,
-            content: content.into(),
+            content: content_str,
         });
     }
 
     match (history.last(), reason) {
         (Some(Message::User(_)) | Some(Message::ToolResult { .. }), TurnEndReason::Cancelled) => {
+            if let Some(writer) = session {
+                writer.append_or_warn(&SessionEvent::AssistantMessage {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: Vec::new(),
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
             history.push(Message::Assistant {
                 text: Some("[cancelled]".into()),
                 tool_calls: Vec::new(),
             });
         }
         (Some(Message::ToolResult { .. }), TurnEndReason::Failed) => {
+            if let Some(writer) = session {
+                writer.append_or_warn(&SessionEvent::AssistantMessage {
+                    text: Some("[failed]".into()),
+                    tool_calls: Vec::new(),
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
             history.push(Message::Assistant {
                 text: Some("[failed]".into()),
                 tool_calls: Vec::new(),
             });
         }
         (Some(Message::User(_)), TurnEndReason::Failed) => {
-            history.pop();
+            if let Some(writer) = session {
+                // UserMessage is already flushed to the append-only JSONL file, so close
+                // the turn on disk and in memory to keep transcript replay in sync.
+                writer.append_or_warn(&SessionEvent::AssistantMessage {
+                    text: Some("[failed]".into()),
+                    tool_calls: Vec::new(),
+                    ts: session::utc_now_rfc3339(),
+                });
+                history.push(Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: Vec::new(),
+                });
+            } else {
+                history.pop();
+            }
         }
         _ => {}
     }
@@ -236,36 +301,42 @@ async fn run(
     history: &mut Vec<Message>,
     events: mpsc::Sender<AgentEvent>,
 ) -> Result<(), AgentError> {
-    match run_cancellable(
+    let rt = Runtime {
         client,
         config,
         registry,
+    };
+    let state = TurnState {
         policy,
         history,
-        events,
-        std::future::pending::<()>(),
-    )
-    .await
-    {
+        session: None,
+    };
+    match run_cancellable(rt, state, events, std::future::pending::<()>()).await {
         TurnOutcome::Completed(res) => res,
         TurnOutcome::Cancelled => Ok(()),
     }
 }
 
 async fn run_inner(
-    client: &reqwest::Client,
-    config: &Config,
-    registry: &tools::Registry,
-    policy: &mut policy::Policy,
-    history: &mut Vec<Message>,
+    rt: Runtime<'_>,
+    state: &mut TurnState<'_>,
     progress: &mut TurnProgress,
     events: mpsc::Sender<AgentEvent>,
 ) -> TurnOutcome {
-    let Config {
-        url,
-        model,
-        max_turns,
-    } = config;
+    let Runtime {
+        client,
+        config: Config {
+            url,
+            model,
+            max_turns,
+        },
+        registry,
+    } = rt;
+    let TurnState {
+        policy,
+        history,
+        session,
+    } = state;
     let specs = registry.specs();
     let mut tools_run = 0;
     for turn in 1..=*max_turns {
@@ -298,8 +369,15 @@ async fn run_inner(
             return TurnOutcome::Completed(Ok(()));
         }
 
-        if let Some((prompt_tokens, completion_tokens)) = reply.usage
-            && !emit(
+        if let Some((prompt_tokens, completion_tokens)) = reply.usage {
+            if let Some(writer) = session.as_deref_mut() {
+                writer.append_or_warn(&SessionEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
+            if !emit(
                 &events,
                 AgentEvent::Usage {
                     prompt_tokens,
@@ -307,12 +385,22 @@ async fn run_inner(
                 },
             )
             .await
-        {
-            return TurnOutcome::Completed(Ok(()));
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
         }
 
         // Cloned because the loop below still reads `reply`. Pushing after the
         // tool loop would avoid it; one small copy per turn isn't worth the reorder.
+        let has_content = !reply.tool_calls.is_empty()
+            || reply.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        if has_content && let Some(writer) = session.as_deref_mut() {
+            writer.append_or_warn(&SessionEvent::AssistantMessage {
+                text: reply.text.clone(),
+                tool_calls: reply.tool_calls.clone(),
+                ts: session::utc_now_rfc3339(),
+            });
+        }
         history.push(Message::Assistant {
             text: reply.text.clone(),
             tool_calls: reply.tool_calls.clone(),
@@ -419,6 +507,14 @@ async fn run_inner(
             let content = result.unwrap_or_else(|e| format!("error: {e}"));
             // Record in history before emitting so a cancellation right after the tool finishes
             // cannot drop a completed result.
+            if let Some(writer) = session.as_deref_mut() {
+                writer.append_or_warn(&SessionEvent::ToolResult {
+                    call_id: tool_call.id.clone(),
+                    content: content.clone(),
+                    is_error,
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
             history.push(Message::ToolResult {
                 call_id: tool_call.id.clone(),
                 content: content.clone(),
@@ -2234,11 +2330,16 @@ mod tests {
         let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(
                 run_cancellable(
-                    &client,
-                    &config,
-                    &registry,
-                    &mut policy,
-                    &mut history,
+                    Runtime {
+                        client: &client,
+                        config: &config,
+                        registry: &registry,
+                    },
+                    TurnState {
+                        policy: &mut policy,
+                        history: &mut history,
+                        session: None,
+                    },
                     tx,
                     async move {
                         let _ = cancel_rx.await;
@@ -2272,11 +2373,16 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2325,11 +2431,16 @@ mod tests {
         let started = std::time::Instant::now();
         let (outcome, ()) = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                },
                 tx,
                 async move {
                     let _ = cancel_rx.await;
@@ -2383,11 +2494,16 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2442,11 +2558,16 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let (outcome, ()) = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                },
                 tx,
                 async move {
                     let _ = cancel_rx.await;
@@ -2515,11 +2636,16 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2553,11 +2679,16 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2571,11 +2702,16 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2618,11 +2754,16 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2917,5 +3058,131 @@ mod tests {
         assert_eq!(answer, "done");
         assert_eq!(prompts, vec!["echo hi", "echo different"]);
         assert_eq!(seen.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn session_writer_logs_full_tool_turn_in_order() {
+        let mut r1 = tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]);
+        r1["usage"] = json!({ "prompt_tokens": 100, "completion_tokens": 25 });
+        let mut r2 = text_reply("all good");
+        r2["usage"] = json!({ "prompt_tokens": 250, "completion_tokens": 10 });
+        let (url, _) = fake_ollama(vec![(200, r1.to_string()), (200, r2.to_string())]).await;
+
+        let tmp = std::env::temp_dir().join(format!("capy_agent_session_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut writer = SessionWriter::create_in(&tmp, std::path::Path::new("."), "fake").unwrap();
+
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("read Cargo.toml".into())];
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "read Cargo.toml".into(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable(
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: Some(&mut writer),
+                },
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+
+        let raw = std::fs::read_to_string(writer.path()).unwrap();
+        let events: Vec<SessionEvent> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| match e {
+                SessionEvent::SessionStarted { .. } => "started",
+                SessionEvent::UserMessage { .. } => "user",
+                SessionEvent::AssistantMessage { .. } => "assistant",
+                SessionEvent::ToolResult { .. } => "tool",
+                SessionEvent::Usage { .. } => "usage",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "started",
+                "user",
+                "usage",
+                "assistant",
+                "tool",
+                "usage",
+                "assistant"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn repair_history_with_session_closes_failed_user_on_disk_and_in_memory() {
+        let dir = crate::testutil::TempDir::new("failed_user");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "fail me".into(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("fail me".into()),
+        ];
+        let mut progress = TurnProgress::default();
+        repair_history_with_session(
+            &mut history,
+            &mut progress,
+            TurnEndReason::Failed,
+            Some(&mut writer),
+        );
+
+        assert_eq!(
+            history.last(),
+            Some(&Message::Assistant {
+                text: Some("[failed]".into()),
+                tool_calls: vec![],
+            })
+        );
+        let raw = std::fs::read_to_string(writer.path()).unwrap();
+        let events: Vec<SessionEvent> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(matches!(
+            events.last(),
+            Some(SessionEvent::AssistantMessage {
+                text: Some(t),
+                tool_calls,
+                ..
+            }) if t == "[failed]" && tool_calls.is_empty()
+        ));
     }
 }

@@ -136,44 +136,7 @@ fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct TempDir {
-        root: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir()
-                .join(format!("capy_prompts_{name}_{}_{id}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            Self { root }
-        }
-
-        fn write(&self, rel: &str, contents: &str) -> PathBuf {
-            let p = self.root.join(rel);
-            if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(&p, contents).unwrap();
-            p
-        }
-
-        fn mkdir(&self, rel: &str) -> PathBuf {
-            let p = self.root.join(rel);
-            std::fs::create_dir_all(&p).unwrap();
-            p
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
+    use crate::testutil::TempDir;
 
     #[test]
     fn builtin_defaults_render_all_placeholders_cleanly() {
