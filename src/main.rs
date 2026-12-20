@@ -3,6 +3,7 @@ mod cli;
 mod config;
 mod message;
 mod ollama;
+mod policy;
 mod repl;
 mod tools;
 
@@ -115,11 +116,13 @@ async fn main() -> anyhow::Result<()> {
 
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             let interactive = std::io::stdin().is_terminal();
+            let mut policy = policy::Policy::default();
             let (outcome, render_res) = tokio::join!(
                 agent::run_cancellable(
                     &client,
                     &config,
                     &registry,
+                    &mut policy,
                     &mut messages,
                     tx,
                     tokio::signal::ctrl_c(),

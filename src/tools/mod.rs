@@ -59,8 +59,7 @@ pub enum ToolError {
          limit its work (e.g. one test, `head`), or run it in the background."
     )]
     Timeout(std::time::Duration),
-    #[allow(dead_code)]
-    #[error("{0}")]
+    #[error("denied by policy: {0}")]
     Denied(String),
     #[error("{context}: {source}")]
     Io {
@@ -120,7 +119,7 @@ impl<T: TypedTool> Typed<T> {
 pub trait TypedTool {
     type Input: DeserializeOwned + JsonSchema;
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a>;
-    fn preview(&self, input: &Self::Input) -> Result<Option<String>, ToolError>;
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError>;
 }
 
 pub trait Tool: Send + Sync {
@@ -128,9 +127,9 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn spec(&self) -> ToolSpec;
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a>;
-    /// What the user is asked to approve, or None to run without asking.
+    /// Concise description of the action shown when asking the user to approve.
     /// An Err here means the input is unusable (nothing to ask about).
-    fn preview(&self, input: &Value) -> Result<Option<String>, ToolError>;
+    fn preview(&self, input: &Value) -> Result<String, ToolError>;
 }
 
 impl<T> Tool for Typed<T>
@@ -154,7 +153,7 @@ where
         })
     }
 
-    fn preview(&self, input: &Value) -> Result<Option<String>, ToolError> {
+    fn preview(&self, input: &Value) -> Result<String, ToolError> {
         let input: T::Input = parse_args(&self.spec, input)?;
         self.inner.preview(&input)
     }
@@ -402,24 +401,24 @@ mod tests {
     #[test]
     fn approval_preview_contract() {
         let read = read().preview(&json!({ "path": "Cargo.toml" }));
-        assert_eq!(read.unwrap(), None);
+        assert_eq!(read.unwrap(), "read Cargo.toml");
         let glob = glob().preview(&json!({ "pattern": "*.rs" }));
-        assert_eq!(glob.unwrap(), None);
+        assert_eq!(glob.unwrap(), "glob *.rs");
         let grep = grep().preview(&json!({ "pattern": "fn main" }));
-        assert_eq!(grep.unwrap(), None);
+        assert_eq!(grep.unwrap(), "grep fn main");
         let cmd = bash().preview(&json!({ "command": "ls -la" }));
-        assert_eq!(cmd.unwrap().as_deref(), Some("ls -la"));
+        assert_eq!(cmd.unwrap(), "ls -la");
         let write = write_file().preview(&json!({
             "path": "target/capy_preview_contract_test.txt",
             "content": "hello\n"
         }));
-        assert!(write.unwrap().is_some());
+        assert!(!write.unwrap().is_empty());
         let edit = edit_file().preview(&json!({
             "path": "Cargo.toml",
             "old_string": "name = \"agent-capy\"",
             "new_string": "name = \"capy\""
         }));
-        assert!(edit.unwrap().is_some());
+        assert!(!edit.unwrap().is_empty());
     }
 
     #[tokio::test]

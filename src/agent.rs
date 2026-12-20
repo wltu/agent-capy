@@ -1,5 +1,6 @@
 use crate::message::Message;
 use crate::ollama;
+use crate::policy;
 use crate::tools;
 use tokio::sync::{mpsc, oneshot};
 
@@ -109,6 +110,7 @@ pub async fn run_cancellable<F>(
     client: &reqwest::Client,
     config: &Config,
     registry: &tools::Registry,
+    policy: &mut policy::Policy,
     history: &mut Vec<Message>,
     events: mpsc::Sender<AgentEvent>,
     cancel: F,
@@ -120,7 +122,7 @@ where
     let outcome = tokio::select! {
         biased;
         _ = cancel => TurnOutcome::Cancelled,
-        res = run_inner(client, config, registry, history, &mut progress, events) => res,
+        res = run_inner(client, config, registry, policy, history, &mut progress, events) => res,
     };
     let reason = match &outcome {
         TurnOutcome::Cancelled => TurnEndReason::Cancelled,
@@ -228,6 +230,7 @@ async fn run(
     client: &reqwest::Client,
     config: &Config,
     registry: &tools::Registry,
+    policy: &mut policy::Policy,
     history: &mut Vec<Message>,
     events: mpsc::Sender<AgentEvent>,
 ) -> Result<(), AgentError> {
@@ -235,6 +238,7 @@ async fn run(
         client,
         config,
         registry,
+        policy,
         history,
         events,
         std::future::pending::<()>(),
@@ -250,6 +254,7 @@ async fn run_inner(
     client: &reqwest::Client,
     config: &Config,
     registry: &tools::Registry,
+    policy: &mut policy::Policy,
     history: &mut Vec<Message>,
     progress: &mut TurnProgress,
     events: mpsc::Sender<AgentEvent>,
@@ -363,24 +368,29 @@ async fn run_inner(
                     // `?` in here leaves this block, not `run_inner`
                     let outcome: Result<ToolStep, tools::ToolError> = async {
                         let input = tools::parse_input(tool, &tool_call.arguments)?;
-                        if let Some(text) = tool.preview(&input)? {
-                            progress.active = Some((call_idx, ToolPhase::AwaitingApproval));
-                            match request_approval(&events, tool.name(), &text).await {
-                                None => Ok(ToolStep::ReceiverClosed),
-                                Some(ApprovalDecision::Approve) => {
-                                    progress.active = Some((call_idx, ToolPhase::Running));
-                                    tools_run += 1;
-                                    tool.run(input).await.map(ToolStep::Output)
-                                }
-                                Some(ApprovalDecision::Decline) => {
-                                    Ok(ToolStep::Output(declined(tool.name(), &text)))
-                                }
-                                Some(ApprovalDecision::Cancel) => Ok(ToolStep::Cancelled),
+                        match policy.decide(tool.name(), &input) {
+                            policy::Decision::Deny(reason) => Err(tools::ToolError::Denied(reason)),
+                            policy::Decision::Allow => {
+                                progress.active = Some((call_idx, ToolPhase::Running));
+                                tools_run += 1;
+                                tool.run(input).await.map(ToolStep::Output)
                             }
-                        } else {
-                            progress.active = Some((call_idx, ToolPhase::Running));
-                            tools_run += 1;
-                            tool.run(input).await.map(ToolStep::Output)
+                            policy::Decision::Ask => {
+                                let text = tool.preview(&input)?;
+                                progress.active = Some((call_idx, ToolPhase::AwaitingApproval));
+                                match request_approval(&events, tool.name(), &text).await {
+                                    None => Ok(ToolStep::ReceiverClosed),
+                                    Some(ApprovalDecision::Approve) => {
+                                        progress.active = Some((call_idx, ToolPhase::Running));
+                                        tools_run += 1;
+                                        tool.run(input).await.map(ToolStep::Output)
+                                    }
+                                    Some(ApprovalDecision::Decline) => {
+                                        Ok(ToolStep::Output(declined(tool.name(), &text)))
+                                    }
+                                    Some(ApprovalDecision::Cancel) => Ok(ToolStep::Cancelled),
+                                }
+                            }
                         }
                     }
                     .await;
@@ -485,8 +495,8 @@ mod tests {
             Box::pin(async move { Ok(input.input) })
         }
 
-        fn preview(&self, _: &Self::Input) -> Result<Option<String>, tools::ToolError> {
-            Ok(None)
+        fn preview(&self, input: &Self::Input) -> Result<String, tools::ToolError> {
+            Ok(format!("echo {}", input.input))
         }
     }
 
@@ -545,10 +555,11 @@ mod tests {
             max_turns,
         };
         let mut history = vec![Message::User("task".into())];
+        let mut policy = policy::Policy::default();
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(64);
         let (res, answer) = tokio::join!(
-            run(&client, &config, registry, &mut history, tx),
+            run(&client, &config, registry, &mut policy, &mut history, tx,),
             async move {
                 let mut text = String::new();
                 while let Some(event) = rx.recv().await {
@@ -1037,11 +1048,12 @@ mod tests {
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let mut history = vec![Message::User("task".into())];
+        let mut policy = policy::Policy::default();
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(256);
 
         let (res, events) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let mut log = Vec::new();
                 while let Some(event) = rx.recv().await {
@@ -1288,8 +1300,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(64);
 
         let mut history = vec![Message::User("task".into())];
+        let mut policy = policy::Policy::default();
         let (res, text) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let mut answer = String::new();
                 while let Some(event) = rx.recv().await {
@@ -1343,8 +1356,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(64);
 
         let mut history = vec![Message::User("task".into())];
+        let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 // Close receiver right after ToolCallArguments (after Assistant was pushed),
                 // before ApprovalNeeded.
@@ -1425,8 +1439,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(256);
 
         let mut history = vec![Message::User("say hi in three words".into())];
+        let mut policy = policy::Policy::default();
         let (res, events) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let mut log = Vec::new();
                 while let Some(ev) = rx.recv().await {
@@ -1484,8 +1499,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
 
         let mut history = vec![Message::User("say hi".into())];
+        let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let first = rx.recv().await;
                 assert!(matches!(first, Some(AgentEvent::ReasoningDelta(_))));
@@ -1515,8 +1531,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
 
         let mut history = vec![Message::User("say hi".into())];
+        let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move { while rx.recv().await.is_some() {} }
         );
         let msg = err_chain(&res.unwrap_err());
@@ -1792,8 +1809,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
 
         let mut history = vec![Message::User("touch".into())];
+        let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let first = rx.recv().await;
                 assert!(matches!(
@@ -2137,11 +2155,12 @@ mod tests {
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("read Cargo.toml".into())];
+        let mut policy = policy::Policy::default();
 
         // Turn 1
         let (tx, mut rx) = mpsc::channel(32);
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move { while rx.recv().await.is_some() {} }
         );
         res.unwrap();
@@ -2150,7 +2169,7 @@ mod tests {
         history.push(Message::User("what edition does it use?".into()));
         let (tx, mut rx) = mpsc::channel(32);
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move { while rx.recv().await.is_some() {} }
         );
         res.unwrap();
@@ -2191,14 +2210,23 @@ mod tests {
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("explain everything".into())];
+        let mut policy = policy::Policy::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
         let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(
-                run_cancellable(&client, &config, &registry, &mut history, tx, async move {
-                    let _ = cancel_rx.await;
-                }),
+                run_cancellable(
+                    &client,
+                    &config,
+                    &registry,
+                    &mut policy,
+                    &mut history,
+                    tx,
+                    async move {
+                        let _ = cancel_rx.await;
+                    },
+                ),
                 async move {
                     let mut cancel_tx = Some(cancel_tx);
                     while let Some(ev) = rx.recv().await {
@@ -2230,6 +2258,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2272,14 +2301,23 @@ mod tests {
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run slow command".into())];
+        let mut policy = policy::Policy::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
         let started = std::time::Instant::now();
         let (outcome, ()) = tokio::join!(
-            run_cancellable(&client, &config, &registry, &mut history, tx, async move {
-                let _ = cancel_rx.await;
-            }),
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut policy,
+                &mut history,
+                tx,
+                async move {
+                    let _ = cancel_rx.await;
+                },
+            ),
             async move {
                 while let Some(ev) = rx.recv().await {
                     if let AgentEvent::ApprovalNeeded { respond, .. } = ev {
@@ -2331,6 +2369,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2380,13 +2419,22 @@ mod tests {
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run three".into())];
+        let mut policy = policy::Policy::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
         let (outcome, ()) = tokio::join!(
-            run_cancellable(&client, &config, &registry, &mut history, tx, async move {
-                let _ = cancel_rx.await;
-            }),
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut policy,
+                &mut history,
+                tx,
+                async move {
+                    let _ = cancel_rx.await;
+                },
+            ),
             async move {
                 let mut approvals = 0;
                 let mut _held_respond = None;
@@ -2453,6 +2501,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2482,6 +2531,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("fail this".into()),
         ];
+        let mut policy = policy::Policy::default();
 
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
@@ -2489,6 +2539,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2506,6 +2557,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2544,6 +2596,7 @@ mod tests {
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run it".into())];
+        let mut policy = policy::Policy::default();
 
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
@@ -2551,6 +2604,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2585,5 +2639,191 @@ mod tests {
             ]
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn denied_tool_never_asks_never_runs_and_is_not_counted() {
+        let marker = format!("target/capy_denied_policy_{}", std::process::id());
+        std::fs::remove_file(&marker).ok();
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[(
+                    "c1",
+                    "bash",
+                    json!({ "command": format!("touch {marker}") }),
+                )])
+                .to_string(),
+            ),
+            (200, text_reply("switching approach").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy = policy::Policy::default().with_override(
+            "bash",
+            policy::Decision::Deny("shell execution disabled".into()),
+        );
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("run it".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let (res, (answer, tool_result_event)) = tokio::join!(
+            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            async move {
+                let mut text = String::new();
+                let mut tool_ev = None;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::ApprovalNeeded { .. } => {
+                            panic!("denied tool must never request approval");
+                        }
+                        AgentEvent::ToolResult {
+                            content, is_error, ..
+                        } => {
+                            tool_ev = Some((content, is_error));
+                        }
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        _ => {}
+                    }
+                }
+                (text, tool_ev)
+            }
+        );
+
+        res.unwrap();
+        assert_eq!(answer, "switching approach");
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "denied tool must not execute"
+        );
+        std::fs::remove_file(&marker).ok();
+
+        let (content, is_error) = tool_result_event.expect("expected ToolResult event");
+        assert!(is_error, "policy denial must set is_error");
+        assert!(
+            content.starts_with("error: denied by policy: shell execution disabled"),
+            "{content}"
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "run must continue after denial");
+        let tool_msg = messages(&requests, 1)
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result sent to model");
+        assert_eq!(tool_msg["content"], content);
+
+        // Also confirm a denied call does not increment tools_run on a later provider failure.
+        let (url, _) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "bash", json!({ "command": "echo nope" }))]).to_string(),
+            ),
+            (500, "boom".into()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let mut policy = policy::Policy::default().with_override(
+            "bash",
+            policy::Decision::Deny("shell execution disabled".into()),
+        );
+        let mut history = vec![Message::User("run it".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+        let (res, ()) = tokio::join!(
+            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            async move {
+                while let Some(ev) = rx.recv().await {
+                    assert!(
+                        !matches!(ev, AgentEvent::ApprovalNeeded { .. }),
+                        "denied tool must never request approval"
+                    );
+                }
+            }
+        );
+        assert!(
+            matches!(
+                res,
+                Err(AgentError::Provider {
+                    turn: 2,
+                    tools_run: 0,
+                    ..
+                })
+            ),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_tool_set_to_ask_prompts_and_honors_decline() {
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]).to_string(),
+            ),
+            (200, text_reply("ok, skipped reading").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy =
+            policy::Policy::default().with_override("read_file", policy::Decision::Ask);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("read Cargo.toml".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let (res, (answer, prompt_seen)) = tokio::join!(
+            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            async move {
+                let mut text = String::new();
+                let mut prompt = None;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::ApprovalNeeded {
+                            tool,
+                            preview,
+                            respond,
+                        } => {
+                            prompt = Some((tool, preview));
+                            let _ = respond.send(ApprovalDecision::Decline);
+                        }
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        _ => {}
+                    }
+                }
+                (text, prompt)
+            }
+        );
+
+        res.unwrap();
+        assert_eq!(answer, "ok, skipped reading");
+        assert_eq!(
+            prompt_seen,
+            Some(("read_file".into(), "read Cargo.toml".into()))
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        let tool_msg = messages(&requests, 1)
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result sent to model")["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            tool_msg.starts_with("The user declined this read_file call: read Cargo.toml"),
+            "{tool_msg}"
+        );
     }
 }

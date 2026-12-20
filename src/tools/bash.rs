@@ -39,14 +39,14 @@ impl TypedTool for BashTool {
     }
 
     // The command itself is what the user approves.
-    fn preview(&self, input: &Self::Input) -> Result<Option<String>, ToolError> {
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
         // never ask the user to approve a blank command
         if input.command.trim().is_empty() {
             return Err(ToolError::InvalidInput(
                 "bash needs a non-empty command".into(),
             ));
         }
-        Ok(Some(input.command.clone()))
+        Ok(input.command.clone())
     }
 }
 

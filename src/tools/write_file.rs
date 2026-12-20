@@ -35,9 +35,9 @@ impl TypedTool for WriteFileTool {
         })
     }
 
-    fn preview(&self, input: &Self::Input) -> Result<Option<String>, ToolError> {
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
         let root = project_root()?;
-        preview_write_in(&root, &input.path, &input.content).map(Some)
+        preview_write_in(&root, &input.path, &input.content)
     }
 }
 

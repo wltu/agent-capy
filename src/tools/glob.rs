@@ -46,9 +46,8 @@ impl TypedTool for GlobTool {
         })
     }
 
-    // Reading never asks for approval.
-    fn preview(&self, _: &Self::Input) -> Result<Option<String>, ToolError> {
-        Ok(None)
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
+        Ok(format!("glob {}", input.pattern))
     }
 }
 

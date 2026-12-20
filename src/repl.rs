@@ -1,6 +1,7 @@
 use crate::agent::{self, ApprovalDecision, TurnOutcome};
 use crate::cli::{self, DIM, RED, RESET};
 use crate::message::Message;
+use crate::policy;
 use crate::tools;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -168,6 +169,7 @@ pub async fn run(
 
     let mut line_editor = Reedline::create();
     let mut history = vec![Message::System(system_prompt.clone())];
+    let mut policy = policy::Policy::default();
 
     loop {
         match line_editor.read_line(&prompt) {
@@ -191,6 +193,7 @@ pub async fn run(
                             client,
                             config,
                             registry,
+                            &mut policy,
                             &mut history,
                             tx,
                             tokio::signal::ctrl_c(),

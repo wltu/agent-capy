@@ -37,9 +37,9 @@ impl TypedTool for EditFileTool {
         })
     }
 
-    fn preview(&self, input: &Self::Input) -> Result<Option<String>, ToolError> {
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
         let root = project_root()?;
-        preview_edit_in(&root, &input.path, &input.old_string, &input.new_string).map(Some)
+        preview_edit_in(&root, &input.path, &input.old_string, &input.new_string)
     }
 }
 

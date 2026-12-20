@@ -28,9 +28,8 @@ impl TypedTool for ReadFileTool {
         Box::pin(async move { read_file(&input.path, input.offset, input.limit).await })
     }
 
-    // Reading never asks for approval.
-    fn preview(&self, _: &Self::Input) -> Result<Option<String>, ToolError> {
-        Ok(None)
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
+        Ok(format!("read {}", input.path))
     }
 }
 
