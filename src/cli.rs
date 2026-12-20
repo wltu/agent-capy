@@ -28,6 +28,7 @@ pub async fn render_events_to(
     mut approve: impl FnMut(&str, bool) -> ApprovalDecision,
 ) -> io::Result<()> {
     let mut text_needs_nl = false;
+    let mut text_since_diag = false;
     let mut reasoning_open = false;
 
     let close_text = |out: &mut dyn Write, text_needs_nl: &mut bool| -> io::Result<()> {
@@ -55,6 +56,7 @@ pub async fn render_events_to(
                     continue;
                 }
                 close_text(&mut out, &mut text_needs_nl)?;
+                text_since_diag = false;
                 write!(err, "{DIM}{chunk}{RESET}")?;
                 err.flush()?;
                 reasoning_open = true;
@@ -65,6 +67,7 @@ pub async fn render_events_to(
             } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
+                text_since_diag = false;
                 writeln!(
                     err,
                     "{DIM}tokens: {prompt_tokens} in, {completion_tokens} out{RESET}"
@@ -78,15 +81,21 @@ pub async fn render_events_to(
                 write!(out, "{chunk}")?;
                 out.flush()?;
                 text_needs_nl = !chunk.ends_with('\n');
+                text_since_diag = true;
             }
             AgentEvent::ToolCallStarted { id, name } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
+                if text_since_diag {
+                    writeln!(err)?;
+                    text_since_diag = false;
+                }
                 writeln!(err, "{DIM}→ [{id}] {name}{RESET}")?;
             }
             AgentEvent::ToolCallArguments { id, arguments } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
+                text_since_diag = false;
                 if !arguments.is_empty() {
                     writeln!(err, "{DIM}  [{id}] {arguments}{RESET}")?;
                 }
@@ -102,6 +111,7 @@ pub async fn render_events_to(
                 }
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
+                text_since_diag = false;
                 err.flush()?;
                 let decision = approve(&preview, allow_session);
                 let _ = respond.send(decision);
@@ -117,6 +127,7 @@ pub async fn render_events_to(
             } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
+                text_since_diag = false;
                 writeln!(err, "{DIM}{}{RESET}", result_preview(&content))?;
             }
             AgentEvent::ContextWarning {
@@ -126,6 +137,7 @@ pub async fn render_events_to(
             } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
+                text_since_diag = false;
                 writeln!(
                     err,
                     "{DIM}⚠ context: ~{estimated_tokens} / {context_window} tokens (threshold {threshold_tokens}){RESET}"
@@ -134,11 +146,13 @@ pub async fn render_events_to(
             AgentEvent::Compacted { stage, summary } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
+                text_since_diag = false;
                 writeln!(err, "{DIM}→ compacted (stage {stage}): {summary}{RESET}")?;
             }
             AgentEvent::TurnDone => {
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 close_text(&mut out, &mut text_needs_nl)?;
+                text_since_diag = false;
             }
         }
     }
@@ -716,5 +730,38 @@ mod tests {
         res.unwrap();
         assert!(out.is_empty());
         assert!(err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn streamed_preamble_text_separates_from_tool_header_on_stderr() {
+        let (tx, rx) = mpsc::channel(16);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let ((), res) = tokio::join!(
+            async move {
+                tx.send(AgentEvent::TextDelta("I'll fix it now:".into()))
+                    .await
+                    .unwrap();
+                tx.send(AgentEvent::ToolCallStarted {
+                    id: "c1".into(),
+                    name: "edit_file".into(),
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::TurnDone).await.unwrap();
+            },
+            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+                ApprovalDecision::Approve
+            })
+        );
+        res.unwrap();
+
+        // Stdout keeps a single trailing newline; visual spacing stays strictly on stderr.
+        assert_eq!(String::from_utf8(out).unwrap(), "I'll fix it now:\n");
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            format!("\n{DIM}→ [c1] edit_file{RESET}\n")
+        );
     }
 }
