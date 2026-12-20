@@ -82,6 +82,10 @@ pub enum AgentEvent {
         threshold_tokens: u32,
         context_window: u32,
     },
+    Compacted {
+        stage: u8,
+        summary: String,
+    },
     TurnDone,
 }
 
@@ -448,19 +452,33 @@ async fn run_inner(
     let specs = registry.specs();
     let mut tools_run = 0;
     for turn in 1..=*max_turns {
-        let status = context.status(history, &specs);
-        if status.over_threshold
-            && !emit(
-                &events,
-                AgentEvent::ContextWarning {
-                    estimated_tokens: status.estimated_tokens,
-                    threshold_tokens: status.threshold_tokens,
-                    context_window: status.context_window,
-                },
-            )
-            .await
-        {
-            return TurnOutcome::Completed(Ok(()));
+        let mut status = context.status(history, &specs);
+        if status.over_threshold {
+            let report = context.compact_stage1(history);
+            if report.elided_count > 0 {
+                let freed_tokens = report.bytes_freed.div_ceil(4);
+                let summary = format!(
+                    "elided {} tool output(s) (~{freed_tokens} tokens freed)",
+                    report.elided_count
+                );
+                if !emit(&events, AgentEvent::Compacted { stage: 1, summary }).await {
+                    return TurnOutcome::Completed(Ok(()));
+                }
+                status = context.status(history, &specs);
+            }
+            if status.over_threshold
+                && !emit(
+                    &events,
+                    AgentEvent::ContextWarning {
+                        estimated_tokens: status.estimated_tokens,
+                        threshold_tokens: status.threshold_tokens,
+                        context_window: status.context_window,
+                    },
+                )
+                .await
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
         }
 
         let sent_msg_count = history.len();
@@ -1335,7 +1353,9 @@ mod tests {
                             content,
                             is_error,
                         },
-                        AgentEvent::ContextWarning { .. } => continue,
+                        AgentEvent::ContextWarning { .. } | AgentEvent::Compacted { .. } => {
+                            continue;
+                        }
                         AgentEvent::TurnDone => RecordedEvent::TurnDone,
                     };
                     log.push(recorded);
@@ -3394,5 +3414,127 @@ mod tests {
                 .any(|&(est, thresh, win)| est >= thresh && thresh == 384 && win == 1024),
             "expected ContextWarning, got {warnings:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stage1_compaction_elides_old_tool_result_while_preserving_jsonl() {
+        let tmp = std::env::temp_dir().join(format!("capy_stage1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let project = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let big_content = (0..120)
+            .map(|i| format!("line {i}: {}", "x".repeat(40)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(project.join("a.txt"), &big_content).unwrap();
+        std::fs::write(project.join("b.txt"), &big_content).unwrap();
+        std::fs::write(project.join("c.txt"), &big_content).unwrap();
+
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "read_file", json!({ "path": "a.txt" }))]).to_string(),
+            ),
+            (
+                200,
+                tool_reply(&[("c2", "read_file", json!({ "path": "b.txt" }))]).to_string(),
+            ),
+            (
+                200,
+                tool_reply(&[("c3", "read_file", json!({ "path": "c.txt" }))]).to_string(),
+            ),
+            (200, text_reply("all three read").to_string()),
+        ])
+        .await;
+
+        let mut registry = tools::Registry::new();
+        registry.register(tools::ReadFileTool::boxed(
+            tools::PathGuard::default_for(&project).unwrap(),
+        ));
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 6,
+        };
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("read all".into()),
+        ];
+        // Tight window so after 3 bulky reads (~4500 tokens), turn 4 triggers Stage 1.
+        let mut context = ContextManager::new(crate::context::ContextBudget {
+            context_window: 4096,
+            reserve_output_tokens: 1024,
+            compact_threshold_pct: 70, // threshold = 2150 tokens
+        });
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, compacted_stages) = tokio::join!(
+            run_cancellable(
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: Some(&mut writer),
+                    context: &mut context,
+                },
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move {
+                let mut stages = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::Compacted { stage, summary } = ev {
+                        stages.push((stage, summary));
+                    }
+                }
+                stages
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            compacted_stages.iter().any(|(stage, _)| *stage == 1),
+            "expected Stage 1 compaction, got {compacted_stages:?}"
+        );
+
+        // Request 4 (index 3) should have turn 1's output elided and turn 3's output verbatim.
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4);
+        let req4_msgs = messages(&requests, 3);
+        let c1_msg = req4_msgs
+            .iter()
+            .find(|m| m["tool_call_id"] == "c1")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            c1_msg.starts_with("[output of read_file (a.txt) elided:"),
+            "{c1_msg}"
+        );
+        let c3_msg = req4_msgs
+            .iter()
+            .find(|m| m["tool_call_id"] == "c3")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(c3_msg.contains("line 0:"), "recent c3 should stay verbatim");
+
+        // JSONL transcript on disk must retain the full un-elided c1 output.
+        let raw_jsonl = std::fs::read_to_string(writer.path()).unwrap();
+        assert!(
+            raw_jsonl.contains("line 119:"),
+            "JSONL transcript should preserve full raw tool output"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

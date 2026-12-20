@@ -131,6 +131,11 @@ pub async fn render_events_to(
                     "{DIM}⚠ context: ~{estimated_tokens} / {context_window} tokens (threshold {threshold_tokens}){RESET}"
                 )?;
             }
+            AgentEvent::Compacted { stage, summary } => {
+                close_text(&mut out, &mut text_needs_nl)?;
+                close_reasoning(&mut err, &mut reasoning_open)?;
+                writeln!(err, "{DIM}→ compacted (stage {stage}): {summary}{RESET}")?;
+            }
             AgentEvent::TurnDone => {
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 close_text(&mut out, &mut text_needs_nl)?;

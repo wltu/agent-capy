@@ -3,10 +3,15 @@ use crate::config::{
 };
 use crate::message::Message;
 use crate::tools::ToolSpec;
+use std::collections::HashMap;
 
 const MESSAGE_OVERHEAD_TOKENS: u32 = 8;
 const TOOL_CALL_OVERHEAD_TOKENS: u32 = 12;
 const TOOL_SPEC_OVERHEAD_TOKENS: u32 = 24;
+pub const DEFAULT_STAGE1_KEEP_GROUPS: usize = 2;
+const MIN_ELIDE_BYTES: usize = 400;
+const ELIDED_PREFIX: &str = "[output of ";
+const MAX_ARG_LABEL_CHARS: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextBudget {
@@ -105,6 +110,118 @@ impl ContextManager {
             context_window: self.budget.context_window,
             over_threshold,
         }
+    }
+
+    pub fn compact_stage1(&mut self, history: &mut [Message]) -> ElideReport {
+        let report = elide_old_tool_outputs(history, DEFAULT_STAGE1_KEEP_GROUPS);
+        if report.elided_count > 0 {
+            self.invalidate_anchor();
+        }
+        report
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ElideReport {
+    pub elided_count: usize,
+    pub bytes_freed: usize,
+}
+
+/// Stage 1 compaction: replaces bulky `Message::ToolResult` payloads outside the
+/// most recent `keep_recent_groups` assistant steps with informative one-line stubs.
+pub fn elide_old_tool_outputs(history: &mut [Message], keep_recent_groups: usize) -> ElideReport {
+    let protected_start = protected_assistant_start(history, keep_recent_groups);
+    if protected_start == 0 {
+        return ElideReport::default();
+    }
+
+    // Pass 1: collect owned call_id -> display label before mutating the slice.
+    let mut call_labels: HashMap<String, String> = HashMap::new();
+    for msg in &history[..protected_start] {
+        if let Message::Assistant { tool_calls, .. } = msg {
+            for call in tool_calls {
+                call_labels.insert(
+                    call.id.clone(),
+                    tool_call_label(&call.name, &call.arguments),
+                );
+            }
+        }
+    }
+
+    // Pass 2: elide bulky old ToolResult contents in place.
+    let mut report = ElideReport::default();
+    for msg in &mut history[..protected_start] {
+        if let Message::ToolResult { call_id, content } = msg {
+            if content.len() < MIN_ELIDE_BYTES || content.starts_with(ELIDED_PREFIX) {
+                continue;
+            }
+            let lines = content.lines().count();
+            let bytes = content.len();
+            let label = call_labels
+                .get(call_id.as_str())
+                .map(String::as_str)
+                .unwrap_or("tool");
+            let stub = format!("{ELIDED_PREFIX}{label} elided: {lines} lines, {bytes} bytes]");
+            let freed = bytes.saturating_sub(stub.len());
+            *content = stub;
+            report.elided_count += 1;
+            report.bytes_freed += freed;
+        }
+    }
+    report
+}
+
+fn protected_assistant_start(history: &[Message], keep_recent_groups: usize) -> usize {
+    if keep_recent_groups == 0 {
+        return history.len();
+    }
+    let mut seen = 0usize;
+    for (idx, msg) in history.iter().enumerate().rev() {
+        if matches!(msg, Message::Assistant { .. }) {
+            seen += 1;
+            if seen == keep_recent_groups {
+                return idx;
+            }
+        }
+    }
+    0
+}
+
+fn tool_call_label(name: &str, arguments: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return name.to_string();
+    };
+    let detail = if let Some(path) = val.get("path").and_then(|v| v.as_str()) {
+        Some(path.to_string())
+    } else if let Some(cmd) = val.get("command").and_then(|v| v.as_str()) {
+        Some(cmd.to_string())
+    } else if let Some(program) = val.get("program").and_then(|v| v.as_str()) {
+        let mut parts = vec![program.to_string()];
+        if let Some(args) = val.get("args").and_then(|v| v.as_array()) {
+            for arg in args.iter().filter_map(|a| a.as_str()) {
+                parts.push(arg.to_string());
+            }
+        }
+        Some(parts.join(" "))
+    } else {
+        val.get("pattern")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+    };
+
+    match detail {
+        Some(raw) if !raw.trim().is_empty() => {
+            let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut chars = compact.chars();
+            let short: String = chars.by_ref().take(MAX_ARG_LABEL_CHARS).collect();
+            let shown = if chars.next().is_some() {
+                format!("{short}…")
+            } else {
+                short
+            };
+            format!("{name} ({shown})")
+        }
+        _ => name.to_string(),
     }
 }
 
@@ -322,5 +439,148 @@ mod tests {
             },
         ];
         assert_eq!(turn_boundaries(&multi_step), vec![1, 4, 6]);
+    }
+
+    #[test]
+    fn stage1_elides_old_bulky_outputs_protects_recent_and_is_idempotent() {
+        let bulky_read = (0..100)
+            .map(|i| format!("{i}\tline of rust code here"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bulky_run = format!("{}\n", "test result line ".repeat(40));
+        let recent_bulky = "recent output ".repeat(60);
+
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("fix bug".into()),
+            // Old step 1: bulky read_file + short edit_file confirmation.
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"src/agent.rs"}"#.into(),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "edit_file".into(),
+                        arguments: r#"{"path":"src/agent.rs"}"#.into(),
+                    },
+                ],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: bulky_read.clone(),
+            },
+            Message::ToolResult {
+                call_id: "c2".into(),
+                content: "edited src/agent.rs (replaced line 25)".into(),
+            },
+            // Old step 2: bulky run output + malformed JSON args.
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c3".into(),
+                        name: "run".into(),
+                        arguments: r#"{"program":"cargo","args":["test"]}"#.into(),
+                    },
+                    ToolCall {
+                        id: "c4".into(),
+                        name: "grep".into(),
+                        arguments: "{not json".into(),
+                    },
+                ],
+            },
+            Message::ToolResult {
+                call_id: "c3".into(),
+                content: bulky_run.clone(),
+            },
+            Message::ToolResult {
+                call_id: "c4".into(),
+                content: "m".repeat(500),
+            },
+            // Protected recent step 1.
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c5")],
+            },
+            Message::ToolResult {
+                call_id: "c5".into(),
+                content: recent_bulky.clone(),
+            },
+            // Protected recent step 2.
+            Message::Assistant {
+                text: Some("all done".into()),
+                tool_calls: vec![],
+            },
+        ];
+
+        let report = elide_old_tool_outputs(&mut history, 2);
+        assert_eq!(report.elided_count, 3);
+        assert!(report.bytes_freed > 2000, "{report:?}");
+
+        // c1 elided with tool name, path, lines, and bytes.
+        match &history[3] {
+            Message::ToolResult { call_id, content } => {
+                assert_eq!(call_id, "c1");
+                assert!(
+                    content.starts_with("[output of read_file (src/agent.rs) elided: 100 lines,"),
+                    "{content}"
+                );
+                assert!(
+                    content.contains(&format!("{} bytes]", bulky_read.len())),
+                    "{content}"
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // c2 was short -> untouched verbatim.
+        assert_eq!(
+            history[4],
+            Message::ToolResult {
+                call_id: "c2".into(),
+                content: "edited src/agent.rs (replaced line 25)".into(),
+            }
+        );
+
+        // c3 elided with run program + args.
+        match &history[6] {
+            Message::ToolResult { call_id, content } => {
+                assert_eq!(call_id, "c3");
+                assert!(
+                    content.starts_with("[output of run (cargo test) elided:"),
+                    "{content}"
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // c4 malformed JSON args did not panic and fell back to tool name.
+        match &history[7] {
+            Message::ToolResult { call_id, content } => {
+                assert_eq!(call_id, "c4");
+                assert!(
+                    content.starts_with("[output of grep elided: 1 lines, 500 bytes]"),
+                    "{content}"
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // c5 is inside the protected recent 2 assistant steps -> 100% verbatim.
+        assert_eq!(
+            history[9],
+            Message::ToolResult {
+                call_id: "c5".into(),
+                content: recent_bulky,
+            }
+        );
+
+        // Strictly idempotent on second call.
+        let second = elide_old_tool_outputs(&mut history, 2);
+        assert_eq!(second, ElideReport::default());
     }
 }
