@@ -2,8 +2,10 @@ use crate::config::{
     DEFAULT_COMPACT_THRESHOLD_PCT, DEFAULT_CONTEXT_WINDOW, DEFAULT_RESERVE_OUTPUT_TOKENS,
 };
 use crate::message::Message;
+use crate::prompts;
 use crate::tools::ToolSpec;
 use std::collections::HashMap;
+use std::ops::Range;
 
 const MESSAGE_OVERHEAD_TOKENS: u32 = 8;
 const TOOL_CALL_OVERHEAD_TOKENS: u32 = 12;
@@ -12,6 +14,10 @@ pub const DEFAULT_STAGE1_KEEP_GROUPS: usize = 2;
 const MIN_ELIDE_BYTES: usize = 400;
 const ELIDED_PREFIX: &str = "[output of ";
 const MAX_ARG_LABEL_CHARS: usize = 60;
+const STAGE2_TAIL_BUDGET_PCT: u64 = 35;
+const MIN_SUMMARY_INPUT_BYTES: usize = 2_000;
+const SUMMARY_HEADER: &str = "[Summary of earlier conversation]";
+const CONTINUE_BRIDGE: &str = "Continue the task using the summary above.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextBudget {
@@ -64,10 +70,17 @@ struct TokenAnchor {
     prompt_tokens: u32,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ContextManager {
     budget: ContextBudget,
     anchor: Option<TokenAnchor>,
+    compact_prompt: String,
+}
+
+impl Default for ContextManager {
+    fn default() -> Self {
+        Self::new(ContextBudget::default())
+    }
 }
 
 impl ContextManager {
@@ -75,7 +88,26 @@ impl ContextManager {
         Self {
             budget,
             anchor: None,
+            compact_prompt: prompts::default_compact_prompt().to_string(),
         }
+    }
+
+    pub fn with_compact_prompt(mut self, prompt: String) -> Self {
+        self.compact_prompt = prompt;
+        self
+    }
+
+    pub fn compact_prompt(&self) -> &str {
+        &self.compact_prompt
+    }
+
+    pub fn stage2_target_tail_tokens(&self) -> u32 {
+        ((u64::from(self.budget.usable_input()) * STAGE2_TAIL_BUDGET_PCT) / 100) as u32
+    }
+
+    pub fn stage2_max_summary_input_bytes(&self) -> usize {
+        let budget_tokens = self.budget.usable_input().saturating_sub(512) as usize;
+        budget_tokens.saturating_mul(4).max(MIN_SUMMARY_INPUT_BYTES)
     }
 
     pub fn record_usage(&mut self, sent_msg_count: usize, prompt_tokens: u32) {
@@ -113,7 +145,15 @@ impl ContextManager {
     }
 
     pub fn compact_stage1(&mut self, history: &mut [Message]) -> ElideReport {
-        let report = elide_old_tool_outputs(history, DEFAULT_STAGE1_KEEP_GROUPS);
+        self.compact_stage1_keeping(history, DEFAULT_STAGE1_KEEP_GROUPS)
+    }
+
+    pub fn compact_stage1_keeping(
+        &mut self,
+        history: &mut [Message],
+        keep_recent_groups: usize,
+    ) -> ElideReport {
+        let report = elide_old_tool_outputs(history, keep_recent_groups);
         if report.elided_count > 0 {
             self.invalidate_anchor();
         }
@@ -225,6 +265,182 @@ fn tool_call_label(name: &str, arguments: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionPlan {
+    pub middle_range: Range<usize>,
+    pub kept_tail_start: usize,
+}
+
+fn is_summary_or_bridge(msg: &Message) -> bool {
+    match msg {
+        Message::Assistant {
+            text: Some(text),
+            tool_calls,
+        } => tool_calls.is_empty() && text.starts_with(SUMMARY_HEADER),
+        Message::User(text) => text == CONTINUE_BRIDGE,
+        _ => false,
+    }
+}
+
+/// Plans a Stage 2 compaction split strictly at safe `turn_boundaries`, keeping
+/// `System` (if present), the original `User` task, and a recent verbatim tail
+/// within `target_tail_tokens` (at least the latest turn/step boundary).
+/// Returns `None` if there is no new middle content worth summarizing.
+pub fn plan_stage2(history: &[Message], target_tail_tokens: u32) -> Option<CompactionPlan> {
+    let conv_start = usize::from(matches!(history.first(), Some(Message::System(_))));
+    let middle_start = if matches!(history.get(conv_start), Some(Message::User(_))) {
+        conv_start + 1
+    } else {
+        conv_start
+    };
+    if middle_start >= history.len() {
+        return None;
+    }
+
+    let bounds = turn_boundaries(history);
+    let all_candidates: Vec<usize> = bounds
+        .into_iter()
+        .filter(|&b| b > middle_start && b < history.len())
+        .collect();
+    if all_candidates.is_empty() {
+        return None;
+    }
+
+    // Pick the earliest cut point in `candidates` whose kept tail fits inside
+    // `target_tail_tokens` while leaving at least one non-summary message in the middle.
+    let pick_from = |candidates: &[usize]| -> Option<usize> {
+        let &last = candidates.last()?;
+        if !history[middle_start..last]
+            .iter()
+            .any(|m| !is_summary_or_bridge(m))
+        {
+            return None;
+        }
+        let mut chosen = last;
+        for &b in candidates.iter().rev().skip(1) {
+            if estimate_messages_tokens(&history[b..]) <= target_tail_tokens
+                && history[middle_start..b]
+                    .iter()
+                    .any(|m| !is_summary_or_bridge(m))
+            {
+                chosen = b;
+            } else {
+                break;
+            }
+        }
+        Some(chosen)
+    };
+
+    // Prefer real user-turn boundaries (excluding synthetic bridge messages) so
+    // multi-turn history alternates cleanly; fall back to assistant step boundaries
+    // when no real user boundary can shrink the history or the latest user turn
+    // itself holds a long tool loop exceeding `target_tail_tokens`.
+    let user_candidates: Vec<usize> = all_candidates
+        .iter()
+        .copied()
+        .filter(|&b| matches!(history[b], Message::User(_)) && !is_summary_or_bridge(&history[b]))
+        .collect();
+    let chosen = match pick_from(&user_candidates) {
+        Some(b)
+            if estimate_messages_tokens(&history[b..]) <= target_tail_tokens
+                || all_candidates.last() == Some(&b) =>
+        {
+            b
+        }
+        _ => pick_from(&all_candidates)?,
+    };
+
+    let middle = middle_start..chosen;
+    Some(CompactionPlan {
+        middle_range: middle,
+        kept_tail_start: chosen,
+    })
+}
+
+/// Renders a slice of conversation messages into compact plain text for the
+/// Stage 2 summarizer, capped at `max_bytes` on a UTF-8 char boundary.
+pub fn format_for_summary(messages: &[Message], max_bytes: usize) -> String {
+    let mut out = String::new();
+    for msg in messages {
+        match msg {
+            Message::System(text) => {
+                out.push_str("SYSTEM:\n");
+                out.push_str(text);
+                out.push_str("\n\n");
+            }
+            Message::User(text) => {
+                out.push_str("USER:\n");
+                out.push_str(text);
+                out.push_str("\n\n");
+            }
+            Message::Assistant { text, tool_calls } => {
+                out.push_str("ASSISTANT:\n");
+                if let Some(t) = text
+                    && !t.trim().is_empty()
+                {
+                    out.push_str(t);
+                    out.push('\n');
+                }
+                for call in tool_calls {
+                    out.push_str(&format!(
+                        "  [tool_call {}] {} {}\n",
+                        call.id, call.name, call.arguments
+                    ));
+                }
+                out.push('\n');
+            }
+            Message::ToolResult { call_id, content } => {
+                out.push_str(&format!("TOOL RESULT [{call_id}]:\n{content}\n\n"));
+            }
+        }
+    }
+    if out.len() <= max_bytes {
+        return out;
+    }
+    let marker = "\n...[earlier details truncated for summarization]\n";
+    let cut = out.floor_char_boundary(max_bytes.saturating_sub(marker.len()));
+    format!("{}{marker}", &out[..cut])
+}
+
+/// Applies Stage 2 compaction in place to `history` using `plan` and `summary`.
+/// Returns `kept_tail` (the number of verbatim trailing messages kept), suitable
+/// for persisting in `SessionEvent::Compaction` and replaying identically.
+pub fn apply_stage2(history: &mut Vec<Message>, plan: &CompactionPlan, summary: &str) -> usize {
+    let kept_tail = history.len().saturating_sub(plan.kept_tail_start);
+    apply_compaction_to_messages(history, kept_tail, summary);
+    kept_tail
+}
+
+/// Shared compaction transform used by both live `apply_stage2` (where index 0 is
+/// `Message::System`) and `session::load_session` replay (where `System` is prepended
+/// after replay). Preserves `System` (if present), the original `User` task, the
+/// summary block (with role-alternation bridge if the kept tail begins with `Assistant`),
+/// and the last `kept_tail` messages verbatim.
+pub fn apply_compaction_to_messages(messages: &mut Vec<Message>, kept_tail: usize, summary: &str) {
+    let conv_start = usize::from(matches!(messages.first(), Some(Message::System(_))));
+    let max_tail = messages.len().saturating_sub(conv_start);
+    let kept_tail = kept_tail.min(max_tail);
+    let tail_start = messages.len() - kept_tail;
+
+    let replace_start =
+        if conv_start < tail_start && matches!(messages.get(conv_start), Some(Message::User(_))) {
+            conv_start + 1
+        } else {
+            conv_start
+        };
+
+    let summary_text = format!("{SUMMARY_HEADER}\n{}", summary.trim());
+    let mut replacement = vec![Message::Assistant {
+        text: Some(summary_text),
+        tool_calls: Vec::new(),
+    }];
+    if matches!(messages.get(tail_start), Some(Message::Assistant { .. })) {
+        replacement.push(Message::User(CONTINUE_BRIDGE.into()));
+    }
+
+    messages.splice(replace_start..tail_start, replacement);
+}
+
 fn estimate_str_tokens(s: &str) -> u32 {
     s.len().div_ceil(4).min(u32::MAX as usize) as u32
 }
@@ -279,7 +495,6 @@ pub fn estimate_tools_tokens(tools: &[ToolSpec]) -> u32 {
 /// Returns every safe slice start index in `messages` where cutting never
 /// separates an `Assistant { tool_calls }` message from its `ToolResult`s.
 /// Index 0 (`Message::System`) is never included as a turn boundary.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn turn_boundaries(messages: &[Message]) -> Vec<usize> {
     let start = usize::from(matches!(messages.first(), Some(Message::System(_))));
     let mut out = Vec::new();
@@ -582,5 +797,215 @@ mod tests {
         // Strictly idempotent on second call.
         let second = elide_old_tool_outputs(&mut history, 2);
         assert_eq!(second, ElideReport::default());
+    }
+
+    fn assert_no_orphaned_tool_calls(messages: &[Message]) {
+        let mut expected_ids: Vec<String> = Vec::new();
+        for msg in messages {
+            match msg {
+                Message::Assistant { tool_calls, .. } => {
+                    assert!(
+                        expected_ids.is_empty(),
+                        "unclosed tool calls before next assistant: {expected_ids:?}"
+                    );
+                    expected_ids = tool_calls.iter().map(|c| c.id.clone()).collect();
+                }
+                Message::ToolResult { call_id, .. } => {
+                    assert!(
+                        !expected_ids.is_empty(),
+                        "stray ToolResult({call_id}) without preceding Assistant tool_calls"
+                    );
+                    let pos = expected_ids
+                        .iter()
+                        .position(|id| id == call_id)
+                        .unwrap_or_else(|| {
+                            panic!("ToolResult({call_id}) not in expected {expected_ids:?}")
+                        });
+                    expected_ids.remove(pos);
+                }
+                Message::User(_) | Message::System(_) => {
+                    assert!(
+                        expected_ids.is_empty(),
+                        "unclosed tool calls before User/System: {expected_ids:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            expected_ids.is_empty(),
+            "unclosed tool calls at end of history: {expected_ids:?}"
+        );
+    }
+
+    #[test]
+    fn stage2_plan_and_apply_preserve_task_tool_pairs_and_role_alternation() {
+        // Case 1: multi-turn history where kept tail starts with User.
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("fix parse_duration".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1")],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "file contents".into(),
+            },
+            Message::Assistant {
+                text: Some("fixed line 25".into()),
+                tool_calls: vec![],
+            },
+            Message::User("add a test".into()),
+            Message::Assistant {
+                text: Some("added test".into()),
+                tool_calls: vec![],
+            },
+        ];
+
+        let plan = plan_stage2(&history, 40).expect("should plan compaction");
+        assert_eq!(plan.middle_range, 2..5);
+        assert_eq!(plan.kept_tail_start, 5);
+
+        let kept_tail = apply_stage2(&mut history, &plan, "Edited src/parse.rs line 25.");
+        assert_eq!(kept_tail, 2);
+        assert_no_orphaned_tool_calls(&history);
+        assert_eq!(history[0], Message::System("sys".into()));
+        assert_eq!(history[1], Message::User("fix parse_duration".into()));
+        assert!(matches!(
+            &history[2],
+            Message::Assistant { text: Some(t), tool_calls }
+                if tool_calls.is_empty() && t.contains("Edited src/parse.rs line 25.")
+        ));
+        assert_eq!(history[3], Message::User("add a test".into()));
+        assert_eq!(
+            history[4],
+            Message::Assistant {
+                text: Some("added test".into()),
+                tool_calls: vec![],
+            }
+        );
+
+        // No further compactable middle turns -> plan_stage2 returns None (no infinite loop).
+        assert_eq!(plan_stage2(&history, 40), None);
+    }
+
+    #[test]
+    fn stage2_mid_turn_tool_loop_inserts_user_bridge_for_role_alternation() {
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("big single-turn task".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1")],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "output 1".into(),
+            },
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c2")],
+            },
+            Message::ToolResult {
+                call_id: "c2".into(),
+                content: "output 2".into(),
+            },
+        ];
+
+        let plan = plan_stage2(&history, 50).expect("should compact step 1 inside turn 1");
+        assert_eq!(plan.middle_range, 2..4);
+        assert_eq!(plan.kept_tail_start, 4);
+
+        let kept_tail = apply_stage2(&mut history, &plan, "Read file a.");
+        assert_eq!(kept_tail, 2);
+        assert_no_orphaned_tool_calls(&history);
+        assert_eq!(history[0], Message::System("sys".into()));
+        assert_eq!(history[1], Message::User("big single-turn task".into()));
+        assert!(matches!(history[2], Message::Assistant { .. }));
+        assert_eq!(history[3], Message::User(CONTINUE_BRIDGE.into()));
+        assert!(matches!(history[4], Message::Assistant { .. }));
+        assert!(matches!(history[5], Message::ToolResult { .. }));
+
+        // Trying to compact again with no new steps returns None.
+        assert_eq!(plan_stage2(&history, 50), None);
+
+        // Appending more tool steps in the same turn must still allow a SECOND Stage 2
+        // compaction (the synthetic CONTINUE_BRIDGE must not mask later step boundaries).
+        history.push(Message::Assistant {
+            text: None,
+            tool_calls: vec![tc("c3")],
+        });
+        history.push(Message::ToolResult {
+            call_id: "c3".into(),
+            content: "output 3 ".repeat(30),
+        });
+        history.push(Message::Assistant {
+            text: None,
+            tool_calls: vec![tc("c4")],
+        });
+        history.push(Message::ToolResult {
+            call_id: "c4".into(),
+            content: "output 4 ".repeat(30),
+        });
+
+        let plan2 = plan_stage2(&history, 50).expect("should compact a second time in tool loop");
+        assert_eq!(plan2.middle_range, 2..8);
+        assert_eq!(plan2.kept_tail_start, 8);
+        let kept_tail2 = apply_stage2(&mut history, &plan2, "Read files a, b, c.");
+        assert_eq!(kept_tail2, 2);
+        assert_no_orphaned_tool_calls(&history);
+        assert_eq!(history[1], Message::User("big single-turn task".into()));
+        assert_eq!(history[3], Message::User(CONTINUE_BRIDGE.into()));
+        assert_eq!(plan_stage2(&history, 50), None);
+    }
+
+    #[test]
+    fn stage2_multi_turn_falls_back_to_step_boundaries_inside_long_latest_tool_loop() {
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("turn 1".into()),
+            Message::Assistant {
+                text: Some("done 1".into()),
+                tool_calls: vec![],
+            },
+            Message::User("big refactor".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1")],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "step 1 ".repeat(40),
+            },
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c2")],
+            },
+            Message::ToolResult {
+                call_id: "c2".into(),
+                content: "step 2 ".repeat(40),
+            },
+        ];
+
+        // Tail from User("big refactor") exceeds target_tail_tokens (50), so Stage 2
+        // falls back to step boundary 6 instead of getting stuck at user boundary 3.
+        let plan = plan_stage2(&history, 50).expect("should compact into latest tool loop");
+        assert_eq!(plan.middle_range, 2..6);
+        assert_eq!(plan.kept_tail_start, 6);
+        apply_stage2(&mut history, &plan, "Finished turn 1 and step 1.");
+        assert_no_orphaned_tool_calls(&history);
+        assert_eq!(history[1], Message::User("turn 1".into()));
+        assert_eq!(history[3], Message::User(CONTINUE_BRIDGE.into()));
+    }
+
+    #[test]
+    fn stage2_returns_none_on_minimal_history_and_caps_summary_input() {
+        let minimal = vec![Message::System("sys".into()), Message::User("hi".into())];
+        assert_eq!(plan_stage2(&minimal, 500), None);
+
+        let huge = vec![Message::User("é".repeat(5000))];
+        let formatted = format_for_summary(&huge, 1000);
+        assert!(formatted.len() <= 1000);
+        assert!(formatted.contains("truncated for summarization"));
     }
 }

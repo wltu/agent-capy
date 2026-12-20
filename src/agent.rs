@@ -1,4 +1,4 @@
-use crate::context::ContextManager;
+use crate::context::{self, ContextManager};
 use crate::message::Message;
 use crate::ollama;
 use crate::policy;
@@ -451,10 +451,24 @@ async fn run_inner(
     } = state;
     let specs = registry.specs();
     let mut tools_run = 0;
+    let mut stage2_disabled = false;
     for turn in 1..=*max_turns {
         let mut status = context.status(history, &specs);
         if status.over_threshold {
-            let report = context.compact_stage1(history);
+            let mut report = context.compact_stage1(history);
+            if report.elided_count > 0 {
+                status = context.status(history, &specs);
+            }
+            // Before escalating to a Stage 2 model call, try eliding down to the
+            // single most recent assistant+tool exchange (still keeping fresh outputs verbatim).
+            if status.over_threshold {
+                let extra = context.compact_stage1_keeping(history, 1);
+                report.elided_count += extra.elided_count;
+                report.bytes_freed += extra.bytes_freed;
+                if extra.elided_count > 0 {
+                    status = context.status(history, &specs);
+                }
+            }
             if report.elided_count > 0 {
                 let freed_tokens = report.bytes_freed.div_ceil(4);
                 let summary = format!(
@@ -464,7 +478,81 @@ async fn run_inner(
                 if !emit(&events, AgentEvent::Compacted { stage: 1, summary }).await {
                     return TurnOutcome::Completed(Ok(()));
                 }
-                status = context.status(history, &specs);
+            }
+            if status.over_threshold
+                && !stage2_disabled
+                && let Some(plan) =
+                    context::plan_stage2(history, context.stage2_target_tail_tokens())
+            {
+                let transcript = context::format_for_summary(
+                    &history[plan.middle_range.clone()],
+                    context.stage2_max_summary_input_bytes(),
+                );
+                let summary_messages = [
+                    Message::System(context.compact_prompt().to_string()),
+                    Message::User(transcript),
+                ];
+                match ollama::chat_stream(client, url, model, &summary_messages, &[], async |_| {
+                    true
+                })
+                .await
+                {
+                    Ok(summary_reply) => {
+                        if let Some((prompt_tokens, completion_tokens)) = summary_reply.usage
+                            && let Some(writer) = session.as_deref_mut()
+                        {
+                            writer.append_or_warn(&SessionEvent::Usage {
+                                prompt_tokens,
+                                completion_tokens,
+                                ts: session::utc_now_rfc3339(),
+                            });
+                        }
+                        if let Some(summary_text) =
+                            summary_reply.text.filter(|text| !text.trim().is_empty())
+                        {
+                            let before_tokens = status.estimated_tokens;
+                            let compacted_msgs = plan.middle_range.len();
+                            let kept_tail = context::apply_stage2(history, &plan, &summary_text);
+                            context.invalidate_anchor();
+                            if let Some(writer) = session.as_deref_mut() {
+                                writer.append_or_warn(&SessionEvent::Compaction {
+                                    summary: summary_text,
+                                    kept_tail,
+                                    ts: session::utc_now_rfc3339(),
+                                });
+                            }
+                            status = context.status(history, &specs);
+                            let summary = format!(
+                                "summarized {compacted_msgs} messages (~{before_tokens} → ~{} tokens)",
+                                status.estimated_tokens
+                            );
+                            if !emit(&events, AgentEvent::Compacted { stage: 2, summary }).await {
+                                return TurnOutcome::Completed(Ok(()));
+                            }
+                        } else {
+                            stage2_disabled = true;
+                            let _ = emit(
+                                &events,
+                                AgentEvent::Compacted {
+                                    stage: 2,
+                                    summary: "skipped (empty summary)".into(),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        stage2_disabled = true;
+                        let _ = emit(
+                            &events,
+                            AgentEvent::Compacted {
+                                stage: 2,
+                                summary: format!("skipped (summarizer error: {err})"),
+                            },
+                        )
+                        .await;
+                    }
+                }
             }
             if status.over_threshold
                 && !emit(
@@ -3284,6 +3372,7 @@ mod tests {
                 SessionEvent::AssistantMessage { .. } => "assistant",
                 SessionEvent::ToolResult { .. } => "tool",
                 SessionEvent::Usage { .. } => "usage",
+                SessionEvent::Compaction { .. } => "compaction",
             })
             .collect();
         assert_eq!(
@@ -3536,5 +3625,220 @@ mod tests {
             "JSONL transcript should preserve full raw tool output"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stage2_compaction_summarizes_tool_lessly_persists_checkpoint_and_replays() {
+        let tmp = std::env::temp_dir().join(format!("capy_stage2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let project = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let mut summary_reply = text_reply("Summary: edited src/parse.rs line 25.");
+        summary_reply["usage"] = json!({ "prompt_tokens": 180, "completion_tokens": 25 });
+        let mut final_reply = text_reply("continuing after compaction");
+        final_reply["usage"] = json!({ "prompt_tokens": 300, "completion_tokens": 15 });
+
+        let (url, seen) = fake_ollama(vec![
+            (200, summary_reply.to_string()),
+            (200, final_reply.to_string()),
+        ])
+        .await;
+
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+
+        // Pre-populate 3 turns of prose (so Stage 1 has no bulky ToolResults to elide)
+        // that push past a tight 1024-token window.
+        let filler = "detailed architecture discussion ".repeat(40);
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("fix parse_duration in src/parse.rs".into()),
+            Message::Assistant {
+                text: Some(format!("turn 1: {filler}")),
+                tool_calls: vec![],
+            },
+            Message::User(format!("turn 2: {filler}")),
+            Message::Assistant {
+                text: Some(format!("turn 2 reply: {filler}")),
+                tool_calls: vec![],
+            },
+            Message::User("now check what we changed".into()),
+        ];
+        for msg in &history[1..] {
+            match msg {
+                Message::User(text) => writer
+                    .append(&SessionEvent::UserMessage {
+                        text: text.clone(),
+                        ts: session::utc_now_rfc3339(),
+                    })
+                    .unwrap(),
+                Message::Assistant { text, tool_calls } => writer
+                    .append(&SessionEvent::AssistantMessage {
+                        text: text.clone(),
+                        tool_calls: tool_calls.clone(),
+                        ts: session::utc_now_rfc3339(),
+                    })
+                    .unwrap(),
+                _ => {}
+            }
+        }
+
+        let mut context = ContextManager::new(crate::context::ContextBudget {
+            context_window: 1024,
+            reserve_output_tokens: 256,
+            compact_threshold_pct: 60, // threshold = 460 tokens
+        });
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, (text_out, compacted_stages)) = tokio::join!(
+            run_cancellable(
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: Some(&mut writer),
+                    context: &mut context,
+                },
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move {
+                let mut text = String::new();
+                let mut stages = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        AgentEvent::Compacted { stage, summary } => stages.push((stage, summary)),
+                        _ => {}
+                    }
+                }
+                (text, stages)
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert_eq!(text_out, "continuing after compaction");
+        assert!(
+            compacted_stages.iter().any(|(stage, _)| *stage == 2),
+            "expected Stage 2 compaction, got {compacted_stages:?}"
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        // Request 0 is the tool-less summarizer call.
+        assert!(
+            requests[0].get("tools").is_none(),
+            "summarizer call must not pass tools: {}",
+            requests[0]
+        );
+        // Request 1 is the compacted conversation preserving original task + summary + latest user turn.
+        let req1_msgs = messages(&requests, 1);
+        assert_eq!(
+            req1_msgs[1]["content"],
+            "fix parse_duration in src/parse.rs"
+        );
+        assert!(
+            req1_msgs[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("edited src/parse.rs line 25."),
+            "{req1_msgs:#?}"
+        );
+        assert_eq!(req1_msgs[3]["content"], "now check what we changed");
+
+        // Summarizer usage (180+25) + real turn usage (300+15) both counted in TokenTotals.
+        assert_eq!(writer.usage().prompt_tokens, 480);
+        assert_eq!(writer.usage().completion_tokens, 40);
+        assert_eq!(writer.usage().model_calls, 2);
+
+        // Reloading the JSONL transcript reproduces the exact compacted history.
+        let loaded = session::load_session(writer.path()).unwrap();
+        assert_eq!(loaded.messages, history[1..]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stage2_loop_guard_never_summarizes_twice_on_same_turn() {
+        // Return a huge summary that is STILL over threshold; agent must still make
+        // only 1 summarizer call + 1 normal model call and emit ContextWarning.
+        let huge_summary = "still very long summary ".repeat(150);
+        let (url, seen) = fake_ollama(vec![
+            (200, text_reply(&huge_summary).to_string()),
+            (200, text_reply("final answer").to_string()),
+        ])
+        .await;
+
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 3,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let filler = "long message ".repeat(100);
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("orig".into()),
+            Message::Assistant {
+                text: Some(filler.clone()),
+                tool_calls: vec![],
+            },
+            Message::User("latest".into()),
+        ];
+        let mut context = ContextManager::new(crate::context::ContextBudget {
+            context_window: 1024,
+            reserve_output_tokens: 256,
+            compact_threshold_pct: 50,
+        });
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, warned) = tokio::join!(
+            run_cancellable(
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move {
+                let mut warned = false;
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, AgentEvent::ContextWarning { .. }) {
+                        warned = true;
+                    }
+                }
+                warned
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            warned,
+            "expected ContextWarning after still-over-threshold Stage 2"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }

@@ -69,6 +69,11 @@ pub enum SessionEvent {
         completion_tokens: u32,
         ts: String,
     },
+    Compaction {
+        summary: String,
+        kept_tail: usize,
+        ts: String,
+    },
 }
 
 /// Returns `$XDG_DATA_HOME/capy`, falling back to `~/.local/share/capy` on all platforms.
@@ -300,6 +305,9 @@ enum SummaryEvent {
     Usage {
         ts: String,
     },
+    Compaction {
+        ts: String,
+    },
 }
 
 pub fn list(project_root: &Path) -> Result<Vec<SessionSummary>, SessionError> {
@@ -424,6 +432,11 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         } => {
             usage.record(prompt_tokens, completion_tokens);
         }
+        SessionEvent::Compaction {
+            summary, kept_tail, ..
+        } => {
+            crate::context::apply_compaction_to_messages(&mut messages, kept_tail, &summary);
+        }
     })?;
 
     let repair = agent::repair_resumed_history(&mut messages);
@@ -503,7 +516,8 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
         }
         SummaryEvent::AssistantMessage { ts }
         | SummaryEvent::ToolResult { ts }
-        | SummaryEvent::Usage { ts } => {
+        | SummaryEvent::Usage { ts }
+        | SummaryEvent::Compaction { ts } => {
             summary.updated_at = Some(ts);
         }
     })?;
@@ -1473,5 +1487,67 @@ mod tests {
 
         let reloaded = load_session(&path).unwrap();
         assert_eq!(reloaded.usage, totals);
+    }
+
+    #[test]
+    fn compaction_event_replays_from_checkpoint_without_reinflating_old_turns() {
+        let dir = TempDir::new("compaction_replay");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        let path = writer.path().to_path_buf();
+
+        for i in 1..=4 {
+            writer
+                .append(&SessionEvent::UserMessage {
+                    text: format!("turn {i} prompt"),
+                    ts: utc_now_rfc3339(),
+                })
+                .unwrap();
+            writer
+                .append(&SessionEvent::AssistantMessage {
+                    text: Some(format!("turn {i} answer")),
+                    tool_calls: vec![],
+                    ts: utc_now_rfc3339(),
+                })
+                .unwrap();
+        }
+        // Compact turns 2-3 while keeping turn 4 (2 messages) verbatim.
+        writer
+            .append(&SessionEvent::Compaction {
+                summary: "Summary of turns 1-3: edited src/parse.rs.".into(),
+                kept_tail: 2,
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        // Append turn 5 after compaction.
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "turn 5 prompt".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionEvent::AssistantMessage {
+                text: Some("turn 5 answer".into()),
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        drop(writer);
+
+        let loaded = load_session(&path).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        // Expected: [User("turn 1 prompt"), Assistant("[Summary...]"), User("turn 4"), Assistant("turn 4"), User("turn 5"), Assistant("turn 5")]
+        assert_eq!(loaded.messages.len(), 6, "{:#?}", loaded.messages);
+        assert_eq!(loaded.messages[0], Message::User("turn 1 prompt".into()));
+        assert!(matches!(
+            &loaded.messages[1],
+            Message::Assistant { text: Some(t), tool_calls }
+                if tool_calls.is_empty() && t.contains("edited src/parse.rs.")
+        ));
+        assert_eq!(loaded.messages[2], Message::User("turn 4 prompt".into()));
+        assert_eq!(loaded.messages[4], Message::User("turn 5 prompt".into()));
     }
 }

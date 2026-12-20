@@ -225,7 +225,8 @@ async fn main() -> anyhow::Result<()> {
         context_window: app_config.context_window,
         reserve_output_tokens: app_config.reserve_output_tokens,
         compact_threshold_pct: app_config.compact_threshold_pct,
-    });
+    })
+    .with_compact_prompt(loaded_prompts.compact().to_string());
 
     match args.task {
         Some(task) => {

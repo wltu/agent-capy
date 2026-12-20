@@ -5,6 +5,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const BUILTIN_SYSTEM: &str = include_str!("../prompts/system.md");
+const BUILTIN_COMPACT: &str = include_str!("../prompts/compact.md");
+
+pub fn default_compact_prompt() -> &'static str {
+    BUILTIN_COMPACT.trim()
+}
 
 const TOOL_DEFAULTS: &[(&str, &str)] = &[
     ("read_file", include_str!("../prompts/tools/read_file.md")),
@@ -42,6 +47,7 @@ fn substitute_tool(template: &str, timeout_secs: u64) -> String {
 #[derive(Debug)]
 pub struct Prompts {
     system: String,
+    compact: String,
     tools: HashMap<String, String>,
     overrides: Vec<PathBuf>,
 }
@@ -53,6 +59,12 @@ impl Prompts {
     pub fn load(user_config_dir: Option<&Path>) -> Result<Self, ConfigError> {
         let mut overrides = Vec::new();
         let system = load_one(user_config_dir, "system.md", BUILTIN_SYSTEM, &mut overrides)?;
+        let compact = load_one(
+            user_config_dir,
+            "compact.md",
+            BUILTIN_COMPACT,
+            &mut overrides,
+        )?;
         let mut tools = HashMap::with_capacity(TOOL_DEFAULTS.len());
         for &(name, default_text) in TOOL_DEFAULTS {
             let rel = format!("tools/{name}.md");
@@ -61,6 +73,7 @@ impl Prompts {
         }
         Ok(Self {
             system,
+            compact,
             tools,
             overrides,
         })
@@ -70,6 +83,7 @@ impl Prompts {
     pub fn builtin() -> Self {
         Self {
             system: BUILTIN_SYSTEM.trim().to_string(),
+            compact: BUILTIN_COMPACT.trim().to_string(),
             tools: TOOL_DEFAULTS
                 .iter()
                 .map(|&(name, text)| (name.to_string(), text.trim().to_string()))
@@ -80,6 +94,10 @@ impl Prompts {
 
     pub fn system(&self, cwd: &str) -> String {
         self.system.replace("{cwd}", cwd)
+    }
+
+    pub fn compact(&self) -> &str {
+        &self.compact
     }
 
     pub fn tool(&self, name: &str, timeout_secs: u64) -> String {
@@ -146,6 +164,7 @@ mod tests {
         let system = prompts.system("/work/repo");
         assert!(system.contains("/work/repo"), "{system}");
         assert!(!system.contains("{cwd}"), "{system}");
+        assert!(prompts.compact().contains("file paths"));
 
         for &(name, _) in TOOL_DEFAULTS {
             let rendered = prompts.tool(name, 42);
