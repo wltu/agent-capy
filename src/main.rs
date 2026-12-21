@@ -49,6 +49,10 @@ struct Args {
     #[arg(long, action = clap::ArgAction::Set)]
     show_reasoning: Option<bool>,
 
+    /// Load project AGENTS.md into the system prompt (pass --load-agents-md=false to skip) [default: true]
+    #[arg(long, action = clap::ArgAction::Set)]
+    load_agents_md: Option<bool>,
+
     /// Model context window in tokens [default: 32768]
     #[arg(long, value_parser = clap::value_parser!(u32).range(1024..))]
     context_window: Option<u32>,
@@ -83,6 +87,7 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         max_turns: args.max_turns,
         timeout_secs: args.timeout,
         show_reasoning: args.show_reasoning,
+        load_agents_md: args.load_agents_md,
         context_window: args.context_window,
         reserve_output_tokens: args.reserve_output,
         compact_threshold_pct: None,
@@ -169,7 +174,11 @@ async fn main() -> anyhow::Result<()> {
         guard.clone(),
         loaded_prompts.tool("write_file", timeout_secs),
     ));
-    let loaded_agents = prompts::load_agents_md(&guard);
+    let loaded_agents = if app_config.load_agents_md {
+        prompts::load_agents_md(&guard)
+    } else {
+        None
+    };
     registry.register(tools::EditFileTool::boxed_with_description(
         guard,
         loaded_prompts.tool("edit_file", timeout_secs),
@@ -468,5 +477,17 @@ mod tests {
         assert_eq!(ok.reserve_output, Some(1024));
 
         assert!(Args::try_parse_from(["capy", "--context-window", "512", "hi"]).is_err());
+    }
+
+    #[test]
+    fn load_agents_md_flag_defaults_none_and_accepts_bool() {
+        let default_args = Args::try_parse_from(["capy", "hi"]).unwrap();
+        assert_eq!(default_args.load_agents_md, None);
+
+        let disabled = Args::try_parse_from(["capy", "--load-agents-md=false", "hi"]).unwrap();
+        assert_eq!(disabled.load_agents_md, Some(false));
+
+        let enabled = Args::try_parse_from(["capy", "--load-agents-md=true", "hi"]).unwrap();
+        assert_eq!(enabled.load_agents_md, Some(true));
     }
 }

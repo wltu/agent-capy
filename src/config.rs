@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
 const DEFAULT_MAX_TURNS: u32 = 20;
 const DEFAULT_SHOW_REASONING: bool = true;
+const DEFAULT_LOAD_AGENTS_MD: bool = true;
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
 pub const DEFAULT_RESERVE_OUTPUT_TOKENS: u32 = 4_096;
 pub const DEFAULT_COMPACT_THRESHOLD_PCT: u8 = 80;
@@ -79,6 +80,7 @@ pub struct AppConfig {
     pub max_turns: u32,
     pub timeout_secs: u64,
     pub show_reasoning: bool,
+    pub load_agents_md: bool,
     pub context_window: u32,
     pub reserve_output_tokens: Option<u32>,
     pub compact_threshold_pct: u8,
@@ -93,6 +95,7 @@ impl Default for AppConfig {
             max_turns: DEFAULT_MAX_TURNS,
             timeout_secs: crate::tools::DEFAULT_TIMEOUT.as_secs(),
             show_reasoning: DEFAULT_SHOW_REASONING,
+            load_agents_md: DEFAULT_LOAD_AGENTS_MD,
             context_window: DEFAULT_CONTEXT_WINDOW,
             reserve_output_tokens: None,
             compact_threshold_pct: DEFAULT_COMPACT_THRESHOLD_PCT,
@@ -110,6 +113,7 @@ pub struct PartialConfig {
     pub max_turns: Option<u32>,
     pub timeout_secs: Option<u64>,
     pub show_reasoning: Option<bool>,
+    pub load_agents_md: Option<bool>,
     pub context_window: Option<u32>,
     pub reserve_output_tokens: Option<u32>,
     pub compact_threshold_pct: Option<u8>,
@@ -132,6 +136,9 @@ impl AppConfig {
         }
         if let Some(show_reasoning) = layer.show_reasoning {
             self.show_reasoning = show_reasoning;
+        }
+        if let Some(load_agents_md) = layer.load_agents_md {
+            self.load_agents_md = load_agents_md;
         }
         if let Some(context_window) = layer.context_window {
             self.context_window = context_window;
@@ -294,6 +301,12 @@ fn load_with_requirement(
         if layer.endpoint.is_some() {
             return Err(ConfigError::Invalid(format!(
                 "{}: `endpoint` can only be set in user config or via --endpoint",
+                path.display()
+            )));
+        }
+        if layer.load_agents_md.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `load_agents_md` can only be set in user config or via --load-agents-md",
                 path.display()
             )));
         }
@@ -753,5 +766,22 @@ deny_paths = ["secrets"]
             assert!(msg.contains(name), "{msg}");
             assert!(msg.contains(&project.display().to_string()), "{msg}");
         }
+    }
+
+    #[test]
+    fn load_agents_md_defaults_true_works_in_user_config_and_is_rejected_in_project() {
+        assert!(AppConfig::default().load_agents_md);
+
+        let dir = TempDir::new("load_agents_md");
+        let user = dir.write("user.toml", "model = \"m\"\nload_agents_md = false\n");
+        let loaded = load_from(Some(&user), None).unwrap();
+        assert!(!loaded.config.load_agents_md);
+
+        let project = dir.write(".capy/config.toml", "load_agents_md = true\n");
+        let err = load_from(Some(&user), Some(&project)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("load_agents_md"), "{msg}");
+        assert!(msg.contains(&project.display().to_string()), "{msg}");
     }
 }
