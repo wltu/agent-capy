@@ -157,6 +157,26 @@ impl TokenTotals {
         self.completion_tokens += u64::from(completion);
         self.model_calls += 1;
     }
+
+    pub fn format_with_price(self, price: Option<crate::config::ModelPrice>) -> String {
+        let call_word = if self.model_calls == 1 {
+            "call"
+        } else {
+            "calls"
+        };
+        match price {
+            Some(p) => {
+                let usd = crate::config::format_usd(
+                    p.cost_usd(self.prompt_tokens, self.completion_tokens),
+                );
+                format!(
+                    "session total: {} in, {} out ({usd}, {} {call_word})",
+                    self.prompt_tokens, self.completion_tokens, self.model_calls
+                )
+            }
+            None => self.to_string(),
+        }
+    }
 }
 
 impl std::fmt::Display for TokenTotals {

@@ -1,5 +1,6 @@
 use crate::agent::{self, ApprovalDecision, TurnOutcome};
 use crate::cli::{self, DIM, RED, RESET};
+use crate::config::ModelPrice;
 use crate::context::ContextManager;
 use crate::message::Message;
 use crate::policy;
@@ -169,6 +170,7 @@ pub async fn run(
     cwd: &Path,
     mut state: ReplState,
     show_reasoning: bool,
+    price: Option<ModelPrice>,
 ) -> anyhow::Result<()> {
     let prompt = CapyPrompt::from_cwd(cwd);
     let specs = rt.registry.specs();
@@ -223,7 +225,8 @@ pub async fn run(
                         );
                     } else {
                         eprintln!(
-                            "{DIM}{usage} · context: ~{} / {} tokens ({}%){RESET}",
+                            "{DIM}{} · context: ~{} / {} tokens ({}%){RESET}",
+                            usage.format_with_price(price),
                             status.estimated_tokens,
                             status.context_window,
                             status.pct_of_window()
@@ -260,7 +263,7 @@ pub async fn run(
                     };
                     let (outcome, render_res) = tokio::join!(
                         agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                        cli::render_events(rx, show_reasoning, prompt_approval),
+                        cli::render_events(rx, show_reasoning, price, prompt_approval),
                     );
                     if let Err(e) = render_res {
                         eprintln!("\n{RED}output error: {e:#}{RESET}");
@@ -281,7 +284,7 @@ pub async fn run(
     if let Some(session) = state.session.as_ref()
         && session.usage().model_calls > 0
     {
-        eprintln!("{DIM}{}{RESET}", session.usage());
+        eprintln!("{DIM}{}{RESET}", session.usage().format_with_price(price));
     }
     Ok(())
 }

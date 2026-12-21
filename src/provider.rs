@@ -106,7 +106,6 @@ pub struct ChatOptions<'a> {
 pub type ChatFuture<'a> = Pin<Box<dyn Future<Output = Result<Reply, ProviderError>> + Send + 'a>>;
 
 pub trait Provider: Send + Sync {
-    #[allow(dead_code)] // used in multi-provider diagnostics & selection in 5.2+
     fn name(&self) -> &str;
     fn model(&self) -> &str;
     fn endpoint_display(&self) -> &str;

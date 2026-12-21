@@ -1,5 +1,3 @@
-#![allow(dead_code)] // wired into main.rs in 5.5
-
 use crate::message::{Message, ToolCall};
 use crate::provider::{
     ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
@@ -15,6 +13,7 @@ use tokio::sync::mpsc;
 
 static NEXT_FALLBACK_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
+#[allow(dead_code)] // public library constant in capy-providers (5.6)
 pub const DEFAULT_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const API_KEY_ENV: &str = "GEMINI_API_KEY";
 const PROVIDER_DISPLAY_NAME: &str = "Gemini";
@@ -65,6 +64,7 @@ impl GeminiProvider {
         }
     }
 
+    #[allow(dead_code)]
     pub fn from_env(
         endpoint: &str,
         model: impl Into<String>,

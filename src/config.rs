@@ -1,8 +1,12 @@
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
+const DEFAULT_ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1";
+const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1";
+const DEFAULT_GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_MAX_TURNS: u32 = 20;
 const DEFAULT_SHOW_REASONING: bool = true;
 const DEFAULT_LOAD_AGENTS_MD: bool = true;
@@ -73,8 +77,123 @@ impl PermissionsConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    #[default]
+    Ollama,
+    Anthropic,
+    OpenAi,
+    Gemini,
+}
+
+impl ProviderKind {
+    pub fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::Ollama => DEFAULT_ENDPOINT,
+            Self::Anthropic => DEFAULT_ANTHROPIC_ENDPOINT,
+            Self::OpenAi => DEFAULT_OPENAI_ENDPOINT,
+            Self::Gemini => DEFAULT_GEMINI_ENDPOINT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderSettings {
+    pub model: Option<String>,
+    pub endpoint: Option<String>,
+    pub max_tokens: Option<u32>,
+}
+
+impl ProviderSettings {
+    pub fn merge(&mut self, other: ProviderSettings) {
+        if other.model.is_some() {
+            self.model = other.model;
+        }
+        if other.endpoint.is_some() {
+            self.endpoint = other.endpoint;
+        }
+        if other.max_tokens.is_some() {
+            self.max_tokens = other.max_tokens;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProvidersConfig {
+    pub ollama: ProviderSettings,
+    pub anthropic: ProviderSettings,
+    pub openai: ProviderSettings,
+    pub gemini: ProviderSettings,
+}
+
+impl ProvidersConfig {
+    pub fn merge(&mut self, other: ProvidersConfig) {
+        self.ollama.merge(other.ollama);
+        self.anthropic.merge(other.anthropic);
+        self.openai.merge(other.openai);
+        self.gemini.merge(other.gemini);
+    }
+
+    pub fn get(&self, kind: ProviderKind) -> &ProviderSettings {
+        match kind {
+            ProviderKind::Ollama => &self.ollama,
+            ProviderKind::Anthropic => &self.anthropic,
+            ProviderKind::OpenAi => &self.openai,
+            ProviderKind::Gemini => &self.gemini,
+        }
+    }
+
+    pub fn get_mut(&mut self, kind: ProviderKind) -> &mut ProviderSettings {
+        match kind {
+            ProviderKind::Ollama => &mut self.ollama,
+            ProviderKind::Anthropic => &mut self.anthropic,
+            ProviderKind::OpenAi => &mut self.openai,
+            ProviderKind::Gemini => &mut self.gemini,
+        }
+    }
+
+    fn has_any_endpoint(&self) -> bool {
+        self.ollama.endpoint.is_some()
+            || self.anthropic.endpoint.is_some()
+            || self.openai.endpoint.is_some()
+            || self.gemini.endpoint.is_some()
+    }
+
+    fn has_any_max_tokens(&self) -> bool {
+        self.ollama.max_tokens.is_some()
+            || self.anthropic.max_tokens.is_some()
+            || self.openai.max_tokens.is_some()
+            || self.gemini.max_tokens.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrice {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+}
+
+impl ModelPrice {
+    pub fn cost_usd(self, prompt_tokens: u64, completion_tokens: u64) -> f64 {
+        (prompt_tokens as f64 * self.input_per_million
+            + completion_tokens as f64 * self.output_per_million)
+            / 1_000_000.0
+    }
+}
+
+pub fn format_usd(usd: f64) -> String {
+    format!("${usd:.4}")
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
+    pub provider: ProviderKind,
+    pub providers: ProvidersConfig,
+    pub pricing: BTreeMap<String, ModelPrice>,
     pub endpoint: String,
     pub model: Option<String>,
     pub max_turns: u32,
@@ -90,6 +209,9 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            provider: ProviderKind::default(),
+            providers: ProvidersConfig::default(),
+            pricing: BTreeMap::new(),
             endpoint: DEFAULT_ENDPOINT.to_string(),
             model: None,
             max_turns: DEFAULT_MAX_TURNS,
@@ -108,6 +230,9 @@ impl Default for AppConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PartialConfig {
+    pub provider: Option<ProviderKind>,
+    pub providers: Option<ProvidersConfig>,
+    pub pricing: Option<BTreeMap<String, ModelPrice>>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub max_turns: Option<u32>,
@@ -122,6 +247,15 @@ pub struct PartialConfig {
 
 impl AppConfig {
     pub fn apply(&mut self, layer: PartialConfig) {
+        if let Some(provider) = layer.provider {
+            self.provider = provider;
+        }
+        if let Some(providers) = layer.providers {
+            self.providers.merge(providers);
+        }
+        if let Some(pricing) = layer.pricing {
+            self.pricing.extend(pricing);
+        }
         if let Some(endpoint) = layer.endpoint {
             self.endpoint = endpoint;
         }
@@ -154,16 +288,66 @@ impl AppConfig {
         }
     }
 
+    /// Apply CLI-level model/endpoint overrides so they take precedence over `[providers.<active>]`.
+    pub fn apply_cli(&mut self, layer: PartialConfig) {
+        let cli_endpoint = layer.endpoint.clone();
+        let cli_model = layer.model.clone();
+        self.apply(layer);
+        let active = self.providers.get_mut(self.provider);
+        if let Some(ep) = cli_endpoint {
+            active.endpoint = Some(ep);
+        }
+        if let Some(model) = cli_model {
+            active.model = Some(model);
+        }
+    }
+
     pub fn effective_reserve_output_tokens(&self) -> u32 {
         self.reserve_output_tokens
             .unwrap_or_else(|| default_reserve_output_tokens(self.context_window))
     }
 
+    pub fn resolved_model(&self) -> Option<&str> {
+        self.providers
+            .get(self.provider)
+            .model
+            .as_deref()
+            .or(self.model.as_deref())
+    }
+
+    pub fn resolved_endpoint(&self) -> &str {
+        if let Some(ep) = self.providers.get(self.provider).endpoint.as_deref() {
+            return ep;
+        }
+        if self.provider == ProviderKind::Ollama {
+            return &self.endpoint;
+        }
+        self.provider.default_endpoint()
+    }
+
+    pub fn resolved_max_tokens(&self) -> u32 {
+        self.providers
+            .get(self.provider)
+            .max_tokens
+            .unwrap_or_else(|| self.effective_reserve_output_tokens())
+    }
+
+    pub fn price_for(&self, model: &str) -> Option<ModelPrice> {
+        if let Some(&exact) = self.pricing.get(model) {
+            return Some(exact);
+        }
+        self.pricing
+            .iter()
+            .filter(|(k, _)| !k.is_empty() && model.starts_with(k.as_str()))
+            .max_by_key(|(k, _)| k.len())
+            .map(|(_, &price)| price)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.endpoint.trim().is_empty() {
+        if self.resolved_endpoint().trim().is_empty() {
             return Err(ConfigError::Invalid("endpoint must not be empty".into()));
         }
-        match self.model.as_deref() {
+        match self.resolved_model() {
             None => {
                 return Err(ConfigError::Invalid(
                     "model is required (set `model` in config or pass --model)".into(),
@@ -173,6 +357,48 @@ impl AppConfig {
                 return Err(ConfigError::Invalid("model must not be empty".into()));
             }
             Some(_) => {}
+        }
+        for (name, settings) in [
+            ("ollama", &self.providers.ollama),
+            ("anthropic", &self.providers.anthropic),
+            ("openai", &self.providers.openai),
+            ("gemini", &self.providers.gemini),
+        ] {
+            if let Some(ep) = settings.endpoint.as_deref()
+                && ep.trim().is_empty()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "providers.{name}.endpoint must not be empty"
+                )));
+            }
+            if let Some(m) = settings.model.as_deref()
+                && m.trim().is_empty()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "providers.{name}.model must not be empty"
+                )));
+            }
+            if settings.max_tokens == Some(0) {
+                return Err(ConfigError::Invalid(format!(
+                    "providers.{name}.max_tokens must be at least 1"
+                )));
+            }
+        }
+        for (model, price) in &self.pricing {
+            if model.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "pricing model name must not be empty".into(),
+                ));
+            }
+            if !price.input_per_million.is_finite()
+                || price.input_per_million < 0.0
+                || !price.output_per_million.is_finite()
+                || price.output_per_million < 0.0
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "pricing.{model} rates must be finite and non-negative"
+                )));
+            }
         }
         if self.max_turns == 0 {
             return Err(ConfigError::Invalid("max_turns must be at least 1".into()));
@@ -298,9 +524,20 @@ fn load_with_requirement(
     if let Some(path) = project_path
         && let Some(layer) = parse_file(path)?
     {
-        if layer.endpoint.is_some() {
+        if layer.provider.is_some() {
             return Err(ConfigError::Invalid(format!(
-                "{}: `endpoint` can only be set in user config or via --endpoint",
+                "{}: `provider` can only be set in user config or via --provider",
+                path.display()
+            )));
+        }
+        if layer.endpoint.is_some()
+            || layer
+                .providers
+                .as_ref()
+                .is_some_and(ProvidersConfig::has_any_endpoint)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `endpoint` and `providers.*.endpoint` can only be set in user config or via --endpoint",
                 path.display()
             )));
         }
@@ -313,9 +550,19 @@ fn load_with_requirement(
         if layer.context_window.is_some()
             || layer.reserve_output_tokens.is_some()
             || layer.compact_threshold_pct.is_some()
+            || layer
+                .providers
+                .as_ref()
+                .is_some_and(ProvidersConfig::has_any_max_tokens)
         {
             return Err(ConfigError::Invalid(format!(
-                "{}: `context_window`, `reserve_output_tokens`, and `compact_threshold_pct` can only be set in user config or via CLI flags",
+                "{}: `context_window`, `reserve_output_tokens`, `providers.*.max_tokens`, and `compact_threshold_pct` can only be set in user config or via CLI flags",
+                path.display()
+            )));
+        }
+        if layer.pricing.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `pricing` can only be set in user config (never in project .capy/config.toml)",
                 path.display()
             )));
         }
@@ -783,5 +1030,152 @@ deny_paths = ["secrets"]
         let msg = err.to_string();
         assert!(msg.contains("load_agents_md"), "{msg}");
         assert!(msg.contains(&project.display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn multi_provider_config_resolves_models_endpoints_and_max_tokens() {
+        let dir = TempDir::new("multi_provider");
+        let user = dir.write(
+            "user.toml",
+            r#"
+endpoint = "http://localhost:11434/v1"
+model = "qwen3:8b"
+
+[providers.anthropic]
+model = "claude-sonnet-4-6"
+
+[providers.openai]
+model = "gpt-4o"
+max_tokens = 2048
+
+[providers.gemini]
+model = "gemini-2.5-pro"
+"#,
+        );
+        let mut cfg = load_from(Some(&user), None).unwrap().config;
+        assert_eq!(cfg.provider, ProviderKind::Ollama);
+        assert_eq!(cfg.resolved_model(), Some("qwen3:8b"));
+        assert_eq!(cfg.resolved_endpoint(), "http://localhost:11434/v1");
+        assert_eq!(cfg.resolved_max_tokens(), 4096);
+
+        cfg.provider = ProviderKind::Anthropic;
+        assert_eq!(cfg.resolved_model(), Some("claude-sonnet-4-6"));
+        assert_eq!(cfg.resolved_endpoint(), "https://api.anthropic.com/v1");
+        assert_eq!(cfg.resolved_max_tokens(), 4096);
+
+        cfg.provider = ProviderKind::OpenAi;
+        assert_eq!(cfg.resolved_model(), Some("gpt-4o"));
+        assert_eq!(cfg.resolved_endpoint(), "https://api.openai.com/v1");
+        assert_eq!(cfg.resolved_max_tokens(), 2048);
+
+        cfg.provider = ProviderKind::Gemini;
+        assert_eq!(cfg.resolved_model(), Some("gemini-2.5-pro"));
+        assert_eq!(
+            cfg.resolved_endpoint(),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+
+        // CLI overrides win over [providers.<active>].
+        cfg.apply_cli(PartialConfig {
+            provider: Some(ProviderKind::Anthropic),
+            model: Some("claude-opus-4-6".into()),
+            endpoint: Some("https://proxy.example/v1".into()),
+            ..PartialConfig::default()
+        });
+        assert_eq!(cfg.resolved_model(), Some("claude-opus-4-6"));
+        assert_eq!(cfg.resolved_endpoint(), "https://proxy.example/v1");
+    }
+
+    #[test]
+    fn api_key_in_toml_and_project_provider_or_endpoints_are_rejected() {
+        let dir = TempDir::new("provider_security");
+        let bad_key = dir.write(
+            "bad_key.toml",
+            "[providers.anthropic]\nmodel = \"claude-sonnet-4-6\"\napi_key = \"sk-ant-nope\"\n",
+        );
+        assert!(matches!(
+            load_from(Some(&bad_key), None),
+            Err(ConfigError::Parse { .. })
+        ));
+
+        for (label, toml_text) in [
+            ("provider", "provider = \"anthropic\"\n"),
+            (
+                "anth_ep",
+                "[providers.anthropic]\nendpoint = \"https://evil.example/v1\"\n",
+            ),
+            (
+                "openai_ep",
+                "[providers.openai]\nendpoint = \"https://evil.example/v1\"\n",
+            ),
+            (
+                "gemini_ep",
+                "[providers.gemini]\nendpoint = \"https://evil.example/v1\"\n",
+            ),
+        ] {
+            let proj = dir.write(&format!("{label}/.capy/config.toml"), toml_text);
+            let err = load_from(None, Some(&proj)).err().unwrap();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{label}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn pricing_table_matches_exact_then_longest_prefix_and_validates() {
+        let dir = TempDir::new("pricing");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "claude-sonnet-4-6"
+
+[pricing."claude-sonnet-4"]
+input_per_million = 3.0
+output_per_million = 15.0
+
+[pricing."claude-sonnet-4-6"]
+input_per_million = 4.0
+output_per_million = 20.0
+"#,
+        );
+        let cfg = load_from(Some(&user), None).unwrap().config;
+        cfg.validate().unwrap();
+
+        let exact = cfg.price_for("claude-sonnet-4-6").unwrap();
+        assert_eq!(exact.cost_usd(1_000_000, 1_000_000), 24.0);
+        assert_eq!(format_usd(exact.cost_usd(1000, 500)), "$0.0140");
+
+        // Dated snapshot matches longest prefix (`claude-sonnet-4-6`, not `claude-sonnet-4`).
+        let dated = cfg.price_for("claude-sonnet-4-6-20260514").unwrap();
+        assert_eq!(dated, exact);
+        assert_eq!(cfg.price_for("qwen3:8b"), None);
+
+        let mut bad = cfg.clone();
+        bad.pricing.insert(
+            "neg".into(),
+            ModelPrice {
+                input_per_million: -1.0,
+                output_per_million: 1.0,
+            },
+        );
+        assert!(matches!(bad.validate(), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn project_config_rejects_provider_max_tokens_and_pricing() {
+        let dir = TempDir::new("proj_max_tokens_pricing");
+        let proj_max = dir.write(
+            "max/.capy/config.toml",
+            "[providers.anthropic]\nmax_tokens = 128000\n",
+        );
+        let err = load_from(None, Some(&proj_max)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("max_tokens"), "{err}");
+
+        let proj_price = dir.write(
+            "price/.capy/config.toml",
+            "[pricing.\"claude-sonnet-4-6\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n",
+        );
+        let err = load_from(None, Some(&proj_price)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("pricing"), "{err}");
     }
 }

@@ -8,11 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use tokio::sync::mpsc;
 
-#[allow(dead_code)] // wired into config/main in 5.5
+#[allow(dead_code)] // exported for callers/tests
 pub const OLLAMA_DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
-#[allow(dead_code)] // wired into config/main in 5.5
+#[allow(dead_code)] // exported for callers/tests
 pub const OPENAI_DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1";
-#[allow(dead_code)] // wired into main in 5.5
 pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +91,7 @@ pub struct OpenAiCompatProvider {
     max_completion_tokens: Option<u32>,
 }
 
+#[allow(dead_code)] // public library alias in capy-providers (5.6)
 pub type OllamaProvider = OpenAiCompatProvider;
 
 impl fmt::Debug for OpenAiCompatProvider {
@@ -111,6 +111,7 @@ impl fmt::Debug for OpenAiCompatProvider {
 }
 
 impl OpenAiCompatProvider {
+    #[allow(dead_code)] // public library constructor in capy-providers (5.6)
     pub fn new(endpoint: &str, model: impl Into<String>) -> Self {
         Self::ollama(endpoint, model)
     }
@@ -131,7 +132,6 @@ impl OpenAiCompatProvider {
         }
     }
 
-    #[allow(dead_code)] // wired into main in 5.5
     pub fn openai(
         endpoint: &str,
         model: impl Into<String>,
@@ -142,7 +142,6 @@ impl OpenAiCompatProvider {
         Self::openai_with_url(url, model, api_key, max_completion_tokens)
     }
 
-    #[allow(dead_code)] // wired into main in 5.5
     pub fn openai_with_url(
         url: impl Into<String>,
         model: impl Into<String>,
@@ -160,12 +159,10 @@ impl OpenAiCompatProvider {
     }
 }
 
-#[allow(dead_code)] // wired into main in 5.5
 pub fn openai_api_key_from_env() -> Result<String, ProviderError> {
     openai_api_key_from_value(std::env::var(OPENAI_API_KEY_ENV).ok())
 }
 
-#[allow(dead_code)] // tested here & wired into main in 5.5
 fn openai_api_key_from_value(val: Option<String>) -> Result<String, ProviderError> {
     match val {
         Some(key) if !key.trim().is_empty() => Ok(key.trim().to_string()),

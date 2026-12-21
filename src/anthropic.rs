@@ -1,5 +1,3 @@
-#![allow(dead_code)] // wired into main.rs in 5.5
-
 use crate::message::{Message, ToolCall};
 use crate::provider::{
     ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
@@ -12,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use tokio::sync::mpsc;
 
+#[allow(dead_code)] // public library constant in capy-providers (5.6)
 pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com/v1";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
@@ -63,6 +62,7 @@ impl AnthropicProvider {
         }
     }
 
+    #[allow(dead_code)]
     pub fn from_env(
         endpoint: &str,
         model: impl Into<String>,

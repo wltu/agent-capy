@@ -26,14 +26,38 @@ enum Command {
     Sessions,
 }
 
-/// capy: a small coding agent that drives a local model
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliProvider {
+    Ollama,
+    Anthropic,
+    #[value(name = "openai")]
+    OpenAi,
+    Gemini,
+}
+
+impl From<CliProvider> for config::ProviderKind {
+    fn from(value: CliProvider) -> Self {
+        match value {
+            CliProvider::Ollama => Self::Ollama,
+            CliProvider::Anthropic => Self::Anthropic,
+            CliProvider::OpenAi => Self::OpenAi,
+            CliProvider::Gemini => Self::Gemini,
+        }
+    }
+}
+
+/// capy: a small coding agent that drives local or cloud models
 #[derive(Parser, Debug)]
 #[command(author, version, args_conflicts_with_subcommands = true)]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// OpenAI-compatible API base URL [default: http://localhost:11434/v1]
+    /// Model provider to use [default: ollama]
+    #[arg(long, value_enum)]
+    provider: Option<CliProvider>,
+
+    /// Provider API base URL (defaults per provider)
     #[arg(short, long)]
     endpoint: Option<String>,
 
@@ -86,6 +110,9 @@ struct Args {
 
 fn cli_overrides(args: &Args) -> config::PartialConfig {
     config::PartialConfig {
+        provider: args.provider.map(Into::into),
+        providers: None,
+        pricing: None,
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
         max_turns: args.max_turns,
@@ -96,6 +123,57 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         reserve_output_tokens: args.reserve_output,
         compact_threshold_pct: None,
         permissions: None,
+    }
+}
+
+fn build_provider(
+    app_config: &config::AppConfig,
+    dry_run: bool,
+) -> anyhow::Result<Box<dyn provider::Provider>> {
+    let model = app_config
+        .resolved_model()
+        .expect("validate() ensures model is set")
+        .to_string();
+    let endpoint = app_config.resolved_endpoint();
+    let max_tokens = app_config.resolved_max_tokens();
+
+    match app_config.provider {
+        config::ProviderKind::Ollama => Ok(Box::new(ollama::OpenAiCompatProvider::ollama(
+            endpoint, model,
+        ))),
+        config::ProviderKind::OpenAi => {
+            let api_key = if dry_run {
+                ollama::openai_api_key_from_env().unwrap_or_default()
+            } else {
+                ollama::openai_api_key_from_env()?
+            };
+            Ok(Box::new(ollama::OpenAiCompatProvider::openai(
+                endpoint,
+                model,
+                api_key,
+                Some(max_tokens),
+            )))
+        }
+        config::ProviderKind::Anthropic => {
+            let api_key = if dry_run {
+                anthropic::api_key_from_env().unwrap_or_default()
+            } else {
+                anthropic::api_key_from_env()?
+            };
+            Ok(Box::new(anthropic::AnthropicProvider::new(
+                endpoint, model, api_key, max_tokens,
+            )))
+        }
+        config::ProviderKind::Gemini => {
+            let api_key = if dry_run {
+                gemini::api_key_from_env().unwrap_or_default()
+            } else {
+                gemini::api_key_from_env()?
+            };
+            Ok(Box::new(gemini::GeminiProvider::new(
+                endpoint, model, api_key, max_tokens,
+            )))
+        }
     }
 }
 
@@ -138,7 +216,7 @@ async fn main() -> anyhow::Result<()> {
 
     let loaded = config::load(&cwd_path, args.config.as_deref())?;
     let mut app_config = loaded.config;
-    app_config.apply(cli_overrides(&args));
+    app_config.apply_cli(cli_overrides(&args));
     app_config.validate()?;
 
     if loaded.project_file.is_some() {
@@ -189,9 +267,8 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     let reserve_output_tokens = app_config.effective_reserve_output_tokens();
-    let model = app_config.model.expect("validate() ensures model is set");
-    let provider: Box<dyn provider::Provider> =
-        Box::new(ollama::OllamaProvider::new(&app_config.endpoint, model));
+    let provider = build_provider(&app_config, args.dry_run)?;
+    let price = app_config.price_for(provider.model());
     let config = agent::Config {
         max_turns: app_config.max_turns,
     };
@@ -277,7 +354,8 @@ async fn main() -> anyhow::Result<()> {
             };
             // Diagnostics go to stderr, so stdout holds only the answer.
             eprintln!(
-                "{DIM}→ {} @ {} · session {}{RESET}",
+                "{DIM}→ [{}] {} @ {} · session {}{RESET}",
+                provider.name(),
                 provider.model(),
                 provider.endpoint_display(),
                 session.short_id()
@@ -303,7 +381,7 @@ async fn main() -> anyhow::Result<()> {
             };
             let (outcome, render_res) = tokio::join!(
                 agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                cli::render_events(rx, show_reasoning, move |preview, allow_session| {
+                cli::render_events(rx, show_reasoning, price, move |preview, allow_session| {
                     if interactive {
                         repl::prompt_approval(preview, allow_session)
                     } else {
@@ -313,7 +391,7 @@ async fn main() -> anyhow::Result<()> {
             );
             render_res?;
             if session.usage().model_calls > 0 {
-                eprintln!("{DIM}{}{RESET}", session.usage());
+                eprintln!("{DIM}{}{RESET}", session.usage().format_with_price(price));
             }
             match outcome {
                 agent::TurnOutcome::Completed(res) => res?,
@@ -345,7 +423,7 @@ async fn main() -> anyhow::Result<()> {
                 session,
                 context,
             };
-            repl::run(rt, &cwd_path, state, show_reasoning).await?;
+            repl::run(rt, &cwd_path, state, show_reasoning, price).await?;
         }
     }
     Ok(())
@@ -484,5 +562,19 @@ mod tests {
 
         let enabled = Args::try_parse_from(["capy", "--load-agents-md=true", "hi"]).unwrap();
         assert_eq!(enabled.load_agents_md, Some(true));
+    }
+
+    #[test]
+    fn provider_flag_parses_all_four_providers() {
+        for (flag, expected) in [
+            ("ollama", CliProvider::Ollama),
+            ("anthropic", CliProvider::Anthropic),
+            ("openai", CliProvider::OpenAi),
+            ("gemini", CliProvider::Gemini),
+        ] {
+            let parsed = Args::try_parse_from(["capy", "--provider", flag, "hi"]).unwrap();
+            assert_eq!(parsed.provider, Some(expected));
+        }
+        assert!(Args::try_parse_from(["capy", "--provider", "unknown", "hi"]).is_err());
     }
 }
