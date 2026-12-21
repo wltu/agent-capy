@@ -297,6 +297,15 @@ fn load_with_requirement(
                 path.display()
             )));
         }
+        if layer.context_window.is_some()
+            || layer.reserve_output_tokens.is_some()
+            || layer.compact_threshold_pct.is_some()
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `context_window`, `reserve_output_tokens`, and `compact_threshold_pct` can only be set in user config or via CLI flags",
+                path.display()
+            )));
+        }
         if let Some(perms) = &layer.permissions
             && (!perms.allow_run.is_empty() || !perms.allow_bash.is_empty())
         {
@@ -726,6 +735,23 @@ deny_paths = ["secrets"]
             };
             assert_eq!(cfg.effective_reserve_output_tokens(), expected_reserve);
             assert!(cfg.validate().is_ok(), "window {window}");
+        }
+    }
+
+    #[test]
+    fn project_config_cannot_set_context_budget_fields() {
+        let dir = TempDir::new("project_ctx");
+        for (name, toml_text) in [
+            ("context_window", "context_window = 131072\n"),
+            ("reserve_output_tokens", "reserve_output_tokens = 2048\n"),
+            ("compact_threshold_pct", "compact_threshold_pct = 90\n"),
+        ] {
+            let project = dir.write(&format!("{name}/.capy/config.toml"), toml_text);
+            let err = load_from(None, Some(&project)).err().unwrap();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{name}: {err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains(name), "{msg}");
+            assert!(msg.contains(&project.display().to_string()), "{msg}");
         }
     }
 }
