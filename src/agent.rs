@@ -1,8 +1,14 @@
+use crate::context::{self, ContextManager};
 use crate::message::Message;
 use crate::ollama;
 use crate::policy;
+use crate::session::{self, SessionEvent, SessionWriter};
 use crate::tools;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+
+const STAGE2_REASONING_EFFORT: &str = "low";
+const STAGE2_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -75,6 +81,15 @@ pub enum AgentEvent {
         #[allow(dead_code)]
         is_error: bool,
     },
+    ContextWarning {
+        estimated_tokens: u32,
+        threshold_tokens: u32,
+        context_window: u32,
+    },
+    Compacted {
+        stage: u8,
+        summary: String,
+    },
     TurnDone,
 }
 
@@ -108,12 +123,25 @@ pub struct Config {
     pub max_turns: u32,
 }
 
+// Shared, immutable services for agent runs.
+#[derive(Clone, Copy)]
+pub struct Runtime<'a> {
+    pub client: &'a reqwest::Client,
+    pub config: &'a Config,
+    pub registry: &'a tools::Registry,
+}
+
+// Mutable per-turn conversation and persistence state.
+pub struct TurnState<'a> {
+    pub policy: &'a mut policy::Policy,
+    pub history: &'a mut Vec<Message>,
+    pub session: Option<&'a mut SessionWriter>,
+    pub context: &'a mut ContextManager,
+}
+
 pub async fn run_cancellable<F>(
-    client: &reqwest::Client,
-    config: &Config,
-    registry: &tools::Registry,
-    policy: &mut policy::Policy,
-    history: &mut Vec<Message>,
+    rt: Runtime<'_>,
+    mut state: TurnState<'_>,
     events: mpsc::Sender<AgentEvent>,
     cancel: F,
 ) -> TurnOutcome
@@ -124,7 +152,7 @@ where
     let outcome = tokio::select! {
         biased;
         _ = cancel => TurnOutcome::Cancelled,
-        res = run_inner(client, config, registry, policy, history, &mut progress, events) => res,
+        res = run_inner(rt, &mut state, &mut progress, events) => res,
     };
     let reason = match &outcome {
         TurnOutcome::Cancelled => TurnEndReason::Cancelled,
@@ -132,21 +160,134 @@ where
         // still repairs dangling messages; a cleanly finished turn is untouched.
         TurnOutcome::Completed(_) => TurnEndReason::Failed,
     };
-    repair_history(history, &mut progress, reason);
+    repair_history_with_session(
+        state.history,
+        &mut progress,
+        reason,
+        state.session.as_deref_mut(),
+    );
     outcome
 }
 
-// Keep conversation history valid after a cancelled, failed, or cut-short turn.
-// Idempotent: calling it again on a repaired or already-valid history changes nothing.
+#[cfg(test)]
 fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reason: TurnEndReason) {
-    // Drop an empty assistant reply (e.g. from "ended without an answer").
+    repair_history_with_session(history, progress, reason, None);
+}
+
+pub struct ResumedRepair {
+    pub warnings: Vec<String>,
+    pub events: Vec<SessionEvent>,
+}
+
+// Keep conversation history valid after a resumed crash.
+// Returns human-readable notices and synthesized events to persist before appending.
+pub fn repair_resumed_history(history: &mut Vec<Message>) -> ResumedRepair {
+    let mut warnings = Vec::new();
+    let mut events = Vec::new();
+
+    if drop_trailing_empty_assistant(history) {
+        warnings.push("dropped incomplete empty assistant message from interrupted turn".into());
+    }
+
+    let missing_ids = missing_trailing_tool_call_ids(history);
+    if !missing_ids.is_empty() {
+        let count = missing_ids.len();
+        for call_id in missing_ids {
+            let content =
+                "Interrupted before completing (previous session ended unexpectedly).".to_string();
+            events.push(SessionEvent::ToolResult {
+                call_id: call_id.clone(),
+                content: content.clone(),
+                is_error: true,
+                ts: session::utc_now_rfc3339(),
+            });
+            history.push(Message::ToolResult { call_id, content });
+        }
+        warnings.push(format!(
+            "synthesized {count} interrupted tool result(s) for unfinished tool calls"
+        ));
+    }
+
+    match history.last() {
+        Some(Message::ToolResult { .. }) => {
+            events.push(SessionEvent::AssistantMessage {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+                ts: session::utc_now_rfc3339(),
+            });
+            history.push(Message::Assistant {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+            });
+            warnings.push("closed interrupted tool turn before resuming".into());
+        }
+        Some(Message::User(_)) => {
+            events.push(SessionEvent::AssistantMessage {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+                ts: session::utc_now_rfc3339(),
+            });
+            history.push(Message::Assistant {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+            });
+            warnings.push("previous prompt was interrupted before a reply".into());
+        }
+        _ => {}
+    }
+
+    ResumedRepair { warnings, events }
+}
+
+fn drop_trailing_empty_assistant(history: &mut Vec<Message>) -> bool {
     if matches!(
         history.last(),
         Some(Message::Assistant { text, tool_calls })
             if tool_calls.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty())
     ) {
         history.pop();
+        true
+    } else {
+        false
     }
+}
+
+fn missing_trailing_tool_call_ids(history: &[Message]) -> Vec<String> {
+    let mut seen_count = 0usize;
+    let mut idx = history.len();
+    while idx > 0 {
+        match &history[idx - 1] {
+            Message::ToolResult { .. } => {
+                seen_count += 1;
+                idx -= 1;
+            }
+            _ => break,
+        }
+    }
+    if let Some(Message::Assistant { tool_calls, .. }) =
+        idx.checked_sub(1).and_then(|i| history.get(i))
+        && !tool_calls.is_empty()
+    {
+        tool_calls
+            .iter()
+            .skip(seen_count)
+            .map(|tc| tc.id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+// Keep conversation history valid after a cancelled, failed, or cut-short turn.
+// Idempotent: calling it again on a repaired or already-valid history changes nothing.
+fn repair_history_with_session(
+    history: &mut Vec<Message>,
+    progress: &mut TurnProgress,
+    reason: TurnEndReason,
+    mut session: Option<&mut SessionWriter>,
+) {
+    // Drop an empty assistant reply (e.g. from "ended without an answer").
+    drop_trailing_empty_assistant(history);
 
     // Count trailing ToolResult messages and find the Assistant message before them.
     let mut seen_count = 0usize;
@@ -199,27 +340,64 @@ fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reaso
     };
 
     for (call_id, content) in missing {
+        let content_str = content.to_string();
+        if let Some(writer) = session.as_deref_mut() {
+            writer.append_or_warn(&SessionEvent::ToolResult {
+                call_id: call_id.clone(),
+                content: content_str.clone(),
+                is_error: true,
+                ts: session::utc_now_rfc3339(),
+            });
+        }
         history.push(Message::ToolResult {
             call_id,
-            content: content.into(),
+            content: content_str,
         });
     }
 
     match (history.last(), reason) {
         (Some(Message::User(_)) | Some(Message::ToolResult { .. }), TurnEndReason::Cancelled) => {
+            if let Some(writer) = session {
+                writer.append_or_warn(&SessionEvent::AssistantMessage {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: Vec::new(),
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
             history.push(Message::Assistant {
                 text: Some("[cancelled]".into()),
                 tool_calls: Vec::new(),
             });
         }
         (Some(Message::ToolResult { .. }), TurnEndReason::Failed) => {
+            if let Some(writer) = session {
+                writer.append_or_warn(&SessionEvent::AssistantMessage {
+                    text: Some("[failed]".into()),
+                    tool_calls: Vec::new(),
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
             history.push(Message::Assistant {
                 text: Some("[failed]".into()),
                 tool_calls: Vec::new(),
             });
         }
         (Some(Message::User(_)), TurnEndReason::Failed) => {
-            history.pop();
+            if let Some(writer) = session {
+                // UserMessage is already flushed to the append-only JSONL file, so close
+                // the turn on disk and in memory to keep transcript replay in sync.
+                writer.append_or_warn(&SessionEvent::AssistantMessage {
+                    text: Some("[failed]".into()),
+                    tool_calls: Vec::new(),
+                    ts: session::utc_now_rfc3339(),
+                });
+                history.push(Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: Vec::new(),
+                });
+            } else {
+                history.pop();
+            }
         }
         _ => {}
     }
@@ -236,39 +414,202 @@ async fn run(
     history: &mut Vec<Message>,
     events: mpsc::Sender<AgentEvent>,
 ) -> Result<(), AgentError> {
-    match run_cancellable(
+    let mut context = ContextManager::default();
+    let rt = Runtime {
         client,
         config,
         registry,
+    };
+    let state = TurnState {
         policy,
         history,
-        events,
-        std::future::pending::<()>(),
-    )
-    .await
-    {
+        session: None,
+        context: &mut context,
+    };
+    match run_cancellable(rt, state, events, std::future::pending::<()>()).await {
         TurnOutcome::Completed(res) => res,
         TurnOutcome::Cancelled => Ok(()),
     }
 }
 
 async fn run_inner(
-    client: &reqwest::Client,
-    config: &Config,
-    registry: &tools::Registry,
-    policy: &mut policy::Policy,
-    history: &mut Vec<Message>,
+    rt: Runtime<'_>,
+    state: &mut TurnState<'_>,
     progress: &mut TurnProgress,
     events: mpsc::Sender<AgentEvent>,
 ) -> TurnOutcome {
-    let Config {
-        url,
-        model,
-        max_turns,
-    } = config;
+    let Runtime {
+        client,
+        config: Config {
+            url,
+            model,
+            max_turns,
+        },
+        registry,
+    } = rt;
+    let TurnState {
+        policy,
+        history,
+        session,
+        context,
+    } = state;
     let specs = registry.specs();
     let mut tools_run = 0;
+    let mut stage2_disabled = false;
+    let mut stage2_use_reasoning_effort = true;
+    let mut min_stage2_middle_tokens: u32 = 150;
     for turn in 1..=*max_turns {
+        let mut status = context.status(history, &specs);
+        if status.over_threshold {
+            let mut report = context.compact_stage1(history);
+            if report.elided_count > 0 {
+                status = context.status(history, &specs);
+            }
+            // Before escalating to a Stage 2 model call, try eliding down to the
+            // single most recent assistant+tool exchange (still keeping fresh outputs verbatim).
+            if status.over_threshold {
+                let extra = context.compact_stage1_keeping(history, 1);
+                report.elided_count += extra.elided_count;
+                report.bytes_freed += extra.bytes_freed;
+                if extra.elided_count > 0 {
+                    status = context.status(history, &specs);
+                }
+            }
+            if report.elided_count > 0 {
+                let freed_tokens = report.bytes_freed.div_ceil(4);
+                let summary = format!(
+                    "elided {} tool output(s) (~{freed_tokens} tokens freed)",
+                    report.elided_count
+                );
+                if !emit(&events, AgentEvent::Compacted { stage: 1, summary }).await {
+                    return TurnOutcome::Completed(Ok(()));
+                }
+            }
+            if status.over_threshold
+                && !stage2_disabled
+                && let Some(plan) =
+                    context::plan_stage2(history, context.stage2_target_tail_tokens())
+            {
+                let middle_tokens =
+                    context::estimate_messages_tokens(&history[plan.middle_range.clone()]);
+                if middle_tokens >= min_stage2_middle_tokens {
+                    let transcript = context::format_for_summary(
+                        &history[plan.middle_range.clone()],
+                        context.stage2_max_summary_input_bytes(),
+                    );
+                    let summary_messages = [
+                        Message::System(context.compact_prompt().to_string()),
+                        Message::User(transcript),
+                    ];
+                    match run_stage2_summary(
+                        client,
+                        url,
+                        model,
+                        &summary_messages,
+                        STAGE2_TIMEOUT,
+                        &mut stage2_use_reasoning_effort,
+                    )
+                    .await
+                    {
+                        Ok(summary_reply) => {
+                            if let Some((prompt_tokens, completion_tokens)) = summary_reply.usage
+                                && let Some(writer) = session.as_deref_mut()
+                            {
+                                writer.append_or_warn(&SessionEvent::Usage {
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    ts: session::utc_now_rfc3339(),
+                                });
+                            }
+                            if let Some(summary_text) =
+                                summary_reply.text.filter(|text| !text.trim().is_empty())
+                            {
+                                let summary_tokens =
+                                    context::estimate_message_tokens(&Message::Assistant {
+                                        text: Some(summary_text.clone()),
+                                        tool_calls: Vec::new(),
+                                    });
+                                if summary_tokens >= middle_tokens {
+                                    min_stage2_middle_tokens = summary_tokens
+                                        .saturating_add(1)
+                                        .max(min_stage2_middle_tokens);
+                                    let _ = emit(
+                                        &events,
+                                        AgentEvent::Compacted {
+                                            stage: 2,
+                                            summary:
+                                                "skipped (summary was not smaller than original)"
+                                                    .into(),
+                                        },
+                                    )
+                                    .await;
+                                } else {
+                                    min_stage2_middle_tokens = 150;
+                                    let before_tokens = status.estimated_tokens;
+                                    let compacted_msgs = plan.middle_range.len();
+                                    let kept_tail =
+                                        context::apply_stage2(history, &plan, &summary_text);
+                                    context.invalidate_anchor();
+                                    if let Some(writer) = session.as_deref_mut() {
+                                        writer.append_or_warn(&SessionEvent::Compaction {
+                                            summary: summary_text,
+                                            kept_tail,
+                                            ts: session::utc_now_rfc3339(),
+                                        });
+                                    }
+                                    status = context.status(history, &specs);
+                                    let summary = format!(
+                                        "summarized {compacted_msgs} messages (~{before_tokens} → ~{} tokens)",
+                                        status.estimated_tokens
+                                    );
+                                    if !emit(&events, AgentEvent::Compacted { stage: 2, summary })
+                                        .await
+                                    {
+                                        return TurnOutcome::Completed(Ok(()));
+                                    }
+                                }
+                            } else {
+                                stage2_disabled = true;
+                                let _ = emit(
+                                    &events,
+                                    AgentEvent::Compacted {
+                                        stage: 2,
+                                        summary: "skipped (empty summary)".into(),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        Err(err) => {
+                            stage2_disabled = true;
+                            let _ = emit(
+                                &events,
+                                AgentEvent::Compacted {
+                                    stage: 2,
+                                    summary: format!("skipped ({err})"),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            if status.over_threshold
+                && !emit(
+                    &events,
+                    AgentEvent::ContextWarning {
+                        estimated_tokens: status.estimated_tokens,
+                        threshold_tokens: status.threshold_tokens,
+                        context_window: status.context_window,
+                    },
+                )
+                .await
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
+        }
+
+        let sent_msg_count = history.len();
         let mut receiver_closed = false;
         // say what already happened: earlier commands' effects remain
         let reply = match ollama::chat_stream(client, url, model, history, &specs, async |event| {
@@ -298,8 +639,16 @@ async fn run_inner(
             return TurnOutcome::Completed(Ok(()));
         }
 
-        if let Some((prompt_tokens, completion_tokens)) = reply.usage
-            && !emit(
+        if let Some((prompt_tokens, completion_tokens)) = reply.usage {
+            context.record_usage_for(&history[..sent_msg_count], &specs, prompt_tokens);
+            if let Some(writer) = session.as_deref_mut() {
+                writer.append_or_warn(&SessionEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
+            if !emit(
                 &events,
                 AgentEvent::Usage {
                     prompt_tokens,
@@ -307,12 +656,22 @@ async fn run_inner(
                 },
             )
             .await
-        {
-            return TurnOutcome::Completed(Ok(()));
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
         }
 
         // Cloned because the loop below still reads `reply`. Pushing after the
         // tool loop would avoid it; one small copy per turn isn't worth the reorder.
+        let has_content = !reply.tool_calls.is_empty()
+            || reply.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        if has_content && let Some(writer) = session.as_deref_mut() {
+            writer.append_or_warn(&SessionEvent::AssistantMessage {
+                text: reply.text.clone(),
+                tool_calls: reply.tool_calls.clone(),
+                ts: session::utc_now_rfc3339(),
+            });
+        }
         history.push(Message::Assistant {
             text: reply.text.clone(),
             tool_calls: reply.tool_calls.clone(),
@@ -419,6 +778,14 @@ async fn run_inner(
             let content = result.unwrap_or_else(|e| format!("error: {e}"));
             // Record in history before emitting so a cancellation right after the tool finishes
             // cannot drop a completed result.
+            if let Some(writer) = session.as_deref_mut() {
+                writer.append_or_warn(&SessionEvent::ToolResult {
+                    call_id: tool_call.id.clone(),
+                    content: content.clone(),
+                    is_error,
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
             history.push(Message::ToolResult {
                 call_id: tool_call.id.clone(),
                 content: content.clone(),
@@ -440,6 +807,55 @@ async fn run_inner(
         }
     }
     TurnOutcome::Completed(Err(AgentError::MaxTurns(*max_turns)))
+}
+
+async fn run_stage2_summary(
+    client: &reqwest::Client,
+    url: &str,
+    model: &str,
+    messages: &[Message],
+    timeout: Duration,
+    use_reasoning_effort: &mut bool,
+) -> Result<ollama::Reply, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let effort = use_reasoning_effort.then_some(STAGE2_REASONING_EFFORT);
+    match tokio::time::timeout_at(
+        deadline,
+        ollama::chat_stream_with_reasoning(client, url, model, messages, &[], effort, async |_| {
+            true
+        }),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(ollama::ProviderError::HttpStatus { status, .. }))
+            if *use_reasoning_effort && status == reqwest::StatusCode::BAD_REQUEST =>
+        {
+            // Non-thinking models and strict OpenAI-compatible servers reject
+            // `reasoning_effort` with HTTP 400; retry once without it and remember.
+            *use_reasoning_effort = false;
+            match tokio::time::timeout_at(
+                deadline,
+                ollama::chat_stream_with_reasoning(
+                    client,
+                    url,
+                    model,
+                    messages,
+                    &[],
+                    None,
+                    async |_| true,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => Ok(reply),
+                Ok(Err(err)) => Err(format!("summarizer error: {err}")),
+                Err(_) => Err(format!("summarizer timed out after {}s", timeout.as_secs())),
+            }
+        }
+        Ok(Err(err)) => Err(format!("summarizer error: {err}")),
+        Err(_) => Err(format!("summarizer timed out after {}s", timeout.as_secs())),
+    }
 }
 
 async fn emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> bool {
@@ -1114,6 +1530,9 @@ mod tests {
                             content,
                             is_error,
                         },
+                        AgentEvent::ContextWarning { .. } | AgentEvent::Compacted { .. } => {
+                            continue;
+                        }
                         AgentEvent::TurnDone => RecordedEvent::TurnDone,
                     };
                     log.push(recorded);
@@ -2228,17 +2647,24 @@ mod tests {
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("explain everything".into())];
         let mut policy = policy::Policy::default();
+        let mut context = ContextManager::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
         let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(
                 run_cancellable(
-                    &client,
-                    &config,
-                    &registry,
-                    &mut policy,
-                    &mut history,
+                    Runtime {
+                        client: &client,
+                        config: &config,
+                        registry: &registry,
+                    },
+                    TurnState {
+                        policy: &mut policy,
+                        history: &mut history,
+                        session: None,
+                        context: &mut context,
+                    },
                     tx,
                     async move {
                         let _ = cancel_rx.await;
@@ -2272,11 +2698,17 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2319,17 +2751,24 @@ mod tests {
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run slow command".into())];
         let mut policy = policy::Policy::default();
+        let mut context = ContextManager::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
         let started = std::time::Instant::now();
         let (outcome, ()) = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
                 tx,
                 async move {
                     let _ = cancel_rx.await;
@@ -2383,11 +2822,17 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2437,16 +2882,23 @@ mod tests {
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run three".into())];
         let mut policy = policy::Policy::default();
+        let mut context = ContextManager::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
         let (outcome, ()) = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
                 tx,
                 async move {
                     let _ = cancel_rx.await;
@@ -2515,11 +2967,17 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2549,15 +3007,22 @@ mod tests {
             Message::User("fail this".into()),
         ];
         let mut policy = policy::Policy::default();
+        let mut context = ContextManager::default();
 
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2571,11 +3036,17 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2614,15 +3085,22 @@ mod tests {
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run it".into())];
         let mut policy = policy::Policy::default();
+        let mut context = ContextManager::default();
 
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
             run_cancellable(
-                &client,
-                &config,
-                &registry,
-                &mut policy,
-                &mut history,
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
                 tx,
                 std::future::pending::<()>(),
             ),
@@ -2917,5 +3395,611 @@ mod tests {
         assert_eq!(answer, "done");
         assert_eq!(prompts, vec!["echo hi", "echo different"]);
         assert_eq!(seen.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn session_writer_logs_full_tool_turn_in_order() {
+        let mut r1 = tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]);
+        r1["usage"] = json!({ "prompt_tokens": 100, "completion_tokens": 25 });
+        let mut r2 = text_reply("all good");
+        r2["usage"] = json!({ "prompt_tokens": 250, "completion_tokens": 10 });
+        let (url, _) = fake_ollama(vec![(200, r1.to_string()), (200, r2.to_string())]).await;
+
+        let tmp = std::env::temp_dir().join(format!("capy_agent_session_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut writer = SessionWriter::create_in(&tmp, std::path::Path::new("."), "fake").unwrap();
+
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("read Cargo.toml".into())];
+        let mut context = ContextManager::default();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "read Cargo.toml".into(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable(
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: Some(&mut writer),
+                    context: &mut context,
+                },
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+
+        let raw = std::fs::read_to_string(writer.path()).unwrap();
+        let events: Vec<SessionEvent> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| match e {
+                SessionEvent::SessionStarted { .. } => "started",
+                SessionEvent::SessionResumed { .. } => "resumed",
+                SessionEvent::UserMessage { .. } => "user",
+                SessionEvent::AssistantMessage { .. } => "assistant",
+                SessionEvent::ToolResult { .. } => "tool",
+                SessionEvent::Usage { .. } => "usage",
+                SessionEvent::Compaction { .. } => "compaction",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "started",
+                "user",
+                "usage",
+                "assistant",
+                "tool",
+                "usage",
+                "assistant"
+            ]
+        );
+        assert_eq!(writer.usage().prompt_tokens, 350);
+        assert_eq!(writer.usage().completion_tokens, 35);
+        assert_eq!(writer.usage().model_calls, 2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn repair_history_with_session_closes_failed_user_on_disk_and_in_memory() {
+        let dir = crate::testutil::TempDir::new("failed_user");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "fail me".into(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("fail me".into()),
+        ];
+        let mut progress = TurnProgress::default();
+        repair_history_with_session(
+            &mut history,
+            &mut progress,
+            TurnEndReason::Failed,
+            Some(&mut writer),
+        );
+
+        assert_eq!(
+            history.last(),
+            Some(&Message::Assistant {
+                text: Some("[failed]".into()),
+                tool_calls: vec![],
+            })
+        );
+        let raw = std::fs::read_to_string(writer.path()).unwrap();
+        let events: Vec<SessionEvent> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(matches!(
+            events.last(),
+            Some(SessionEvent::AssistantMessage {
+                text: Some(t),
+                tool_calls,
+                ..
+            }) if t == "[failed]" && tool_calls.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn context_warning_emits_when_bulky_tool_output_crosses_threshold() {
+        let mut r1 = tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]);
+        r1["usage"] = json!({ "prompt_tokens": 200, "completion_tokens": 20 });
+        let mut r2 = text_reply("read it");
+        r2["usage"] = json!({ "prompt_tokens": 500, "completion_tokens": 10 });
+        let (url, _) = fake_ollama(vec![(200, r1.to_string()), (200, r2.to_string())]).await;
+
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("read Cargo.toml".into())];
+        let mut context = ContextManager::new(crate::context::ContextBudget {
+            context_window: 1024,
+            reserve_output_tokens: 256,
+            compact_threshold_pct: 50, // threshold = 384 tokens
+        });
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, warnings) = tokio::join!(
+            run_cancellable(
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move {
+                let mut warnings = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ContextWarning {
+                        estimated_tokens,
+                        threshold_tokens,
+                        context_window,
+                    } = ev
+                    {
+                        warnings.push((estimated_tokens, threshold_tokens, context_window));
+                    }
+                }
+                warnings
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            warnings
+                .iter()
+                .any(|&(est, thresh, win)| est >= thresh && thresh == 384 && win == 1024),
+            "expected ContextWarning, got {warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_compaction_elides_old_tool_result_while_preserving_jsonl() {
+        let tmp = std::env::temp_dir().join(format!("capy_stage1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let project = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let big_content = (0..120)
+            .map(|i| format!("line {i}: {}", "x".repeat(40)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(project.join("a.txt"), &big_content).unwrap();
+        std::fs::write(project.join("b.txt"), &big_content).unwrap();
+        std::fs::write(project.join("c.txt"), &big_content).unwrap();
+
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "read_file", json!({ "path": "a.txt" }))]).to_string(),
+            ),
+            (
+                200,
+                tool_reply(&[("c2", "read_file", json!({ "path": "b.txt" }))]).to_string(),
+            ),
+            (
+                200,
+                tool_reply(&[("c3", "read_file", json!({ "path": "c.txt" }))]).to_string(),
+            ),
+            (200, text_reply("all three read").to_string()),
+        ])
+        .await;
+
+        let mut registry = tools::Registry::new();
+        registry.register(tools::ReadFileTool::boxed(
+            tools::PathGuard::default_for(&project).unwrap(),
+        ));
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 6,
+        };
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("read all".into()),
+        ];
+        // Tight window so after 3 bulky reads (~4500 tokens), turn 4 triggers Stage 1.
+        let mut context = ContextManager::new(crate::context::ContextBudget {
+            context_window: 4096,
+            reserve_output_tokens: 1024,
+            compact_threshold_pct: 70, // threshold = 2150 tokens
+        });
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, compacted_stages) = tokio::join!(
+            run_cancellable(
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: Some(&mut writer),
+                    context: &mut context,
+                },
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move {
+                let mut stages = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::Compacted { stage, summary } = ev {
+                        stages.push((stage, summary));
+                    }
+                }
+                stages
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            compacted_stages.iter().any(|(stage, _)| *stage == 1),
+            "expected Stage 1 compaction, got {compacted_stages:?}"
+        );
+
+        // Request 4 (index 3) should have turn 1's output elided and turn 3's output verbatim.
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4);
+        let req4_msgs = messages(&requests, 3);
+        let c1_msg = req4_msgs
+            .iter()
+            .find(|m| m["tool_call_id"] == "c1")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            c1_msg.starts_with("[output of read_file (a.txt) elided:"),
+            "{c1_msg}"
+        );
+        let c3_msg = req4_msgs
+            .iter()
+            .find(|m| m["tool_call_id"] == "c3")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(c3_msg.contains("line 0:"), "recent c3 should stay verbatim");
+
+        // JSONL transcript on disk must retain the full un-elided c1 output.
+        let raw_jsonl = std::fs::read_to_string(writer.path()).unwrap();
+        assert!(
+            raw_jsonl.contains("line 119:"),
+            "JSONL transcript should preserve full raw tool output"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stage2_compaction_summarizes_tool_lessly_persists_checkpoint_and_replays() {
+        let tmp = std::env::temp_dir().join(format!("capy_stage2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let project = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let mut summary_reply = text_reply("Summary: edited src/parse.rs line 25.");
+        summary_reply["usage"] = json!({ "prompt_tokens": 180, "completion_tokens": 25 });
+        let mut final_reply = text_reply("continuing after compaction");
+        final_reply["usage"] = json!({ "prompt_tokens": 300, "completion_tokens": 15 });
+
+        let (url, seen) = fake_ollama(vec![
+            (200, summary_reply.to_string()),
+            (200, final_reply.to_string()),
+        ])
+        .await;
+
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+
+        // Pre-populate 3 turns of prose (so Stage 1 has no bulky ToolResults to elide)
+        // that push past a tight 1024-token window.
+        let filler = "detailed architecture discussion ".repeat(40);
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("fix parse_duration in src/parse.rs".into()),
+            Message::Assistant {
+                text: Some(format!("turn 1: {filler}")),
+                tool_calls: vec![],
+            },
+            Message::User(format!("turn 2: {filler}")),
+            Message::Assistant {
+                text: Some(format!("turn 2 reply: {filler}")),
+                tool_calls: vec![],
+            },
+            Message::User("now check what we changed".into()),
+        ];
+        for msg in &history[1..] {
+            match msg {
+                Message::User(text) => writer
+                    .append(&SessionEvent::UserMessage {
+                        text: text.clone(),
+                        ts: session::utc_now_rfc3339(),
+                    })
+                    .unwrap(),
+                Message::Assistant { text, tool_calls } => writer
+                    .append(&SessionEvent::AssistantMessage {
+                        text: text.clone(),
+                        tool_calls: tool_calls.clone(),
+                        ts: session::utc_now_rfc3339(),
+                    })
+                    .unwrap(),
+                _ => {}
+            }
+        }
+
+        let mut context = ContextManager::new(crate::context::ContextBudget {
+            context_window: 1024,
+            reserve_output_tokens: 256,
+            compact_threshold_pct: 60, // threshold = 460 tokens
+        });
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, (text_out, compacted_stages)) = tokio::join!(
+            run_cancellable(
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: Some(&mut writer),
+                    context: &mut context,
+                },
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move {
+                let mut text = String::new();
+                let mut stages = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        AgentEvent::Compacted { stage, summary } => stages.push((stage, summary)),
+                        _ => {}
+                    }
+                }
+                (text, stages)
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert_eq!(text_out, "continuing after compaction");
+        assert!(
+            compacted_stages.iter().any(|(stage, _)| *stage == 2),
+            "expected Stage 2 compaction, got {compacted_stages:?}"
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        // Request 0 is the tool-less summarizer call with low reasoning effort.
+        assert!(
+            requests[0].get("tools").is_none(),
+            "summarizer call must not pass tools: {}",
+            requests[0]
+        );
+        assert_eq!(requests[0]["reasoning_effort"], "low");
+        // Normal turns do not set reasoning_effort.
+        assert!(requests[1].get("reasoning_effort").is_none());
+        // Request 1 is the compacted conversation preserving original task + summary + latest user turn.
+        let req1_msgs = messages(&requests, 1);
+        assert_eq!(
+            req1_msgs[1]["content"],
+            "fix parse_duration in src/parse.rs"
+        );
+        assert!(
+            req1_msgs[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("edited src/parse.rs line 25."),
+            "{req1_msgs:#?}"
+        );
+        assert_eq!(req1_msgs[3]["content"], "now check what we changed");
+
+        // Summarizer usage (180+25) + real turn usage (300+15) both counted in TokenTotals.
+        assert_eq!(writer.usage().prompt_tokens, 480);
+        assert_eq!(writer.usage().completion_tokens, 40);
+        assert_eq!(writer.usage().model_calls, 2);
+
+        // Reloading the JSONL transcript reproduces the exact compacted history.
+        let loaded = session::load_session(writer.path()).unwrap();
+        assert_eq!(loaded.messages, history[1..]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stage2_loop_guard_never_summarizes_twice_on_same_turn() {
+        // Return a huge summary that is STILL over threshold; agent must still make
+        // only 1 summarizer call + 1 normal model call and emit ContextWarning.
+        let huge_summary = "still very long summary ".repeat(150);
+        let (url, seen) = fake_ollama(vec![
+            (200, text_reply(&huge_summary).to_string()),
+            (200, text_reply("final answer").to_string()),
+        ])
+        .await;
+
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 3,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let filler = "long message ".repeat(100);
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("orig".into()),
+            Message::Assistant {
+                text: Some(filler.clone()),
+                tool_calls: vec![],
+            },
+            Message::User("latest".into()),
+        ];
+        let mut context = ContextManager::new(crate::context::ContextBudget {
+            context_window: 1024,
+            reserve_output_tokens: 256,
+            compact_threshold_pct: 50,
+        });
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, warned) = tokio::join!(
+            run_cancellable(
+                Runtime {
+                    client: &client,
+                    config: &config,
+                    registry: &registry,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut context,
+                },
+                tx,
+                std::future::pending::<()>(),
+            ),
+            async move {
+                let mut warned = false;
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, AgentEvent::ContextWarning { .. }) {
+                        warned = true;
+                    }
+                }
+                warned
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            warned,
+            "expected ContextWarning after still-over-threshold Stage 2"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stage2_summary_times_out_cleanly() {
+        let (url, _) = crate::testutil::fake_ollama_stream_hold(
+            vec![b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"}}]}\n\n".to_vec()],
+            Duration::from_secs(5),
+            vec![],
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let msgs = [
+            Message::System("summarize".into()),
+            Message::User("transcript".into()),
+        ];
+
+        let mut use_reasoning = true;
+        let err = run_stage2_summary(
+            &client,
+            &url,
+            "fake",
+            &msgs,
+            Duration::from_millis(50),
+            &mut use_reasoning,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stage2_summary_falls_back_without_reasoning_effort_on_http_400() {
+        let (url, seen) = fake_ollama(vec![
+            (
+                400,
+                r#"{"error":{"message":"model does not support thinking"}}"#.into(),
+            ),
+            (200, text_reply("compact summary").to_string()),
+        ])
+        .await;
+        let client = reqwest::Client::new();
+        let msgs = [
+            Message::System("summarize".into()),
+            Message::User("transcript".into()),
+        ];
+
+        let mut use_reasoning = true;
+        let reply = run_stage2_summary(
+            &client,
+            &url,
+            "llama3.1",
+            &msgs,
+            Duration::from_secs(5),
+            &mut use_reasoning,
+        )
+        .await
+        .expect("should fall back cleanly on HTTP 400");
+        assert_eq!(reply.text.as_deref(), Some("compact summary"));
+        assert!(
+            !use_reasoning,
+            "should remember not to send reasoning_effort again"
+        );
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["reasoning_effort"], "low");
+        assert!(requests[1].get("reasoning_effort").is_none());
     }
 }

@@ -1,8 +1,9 @@
 use crate::agent::{self, ApprovalDecision, TurnOutcome};
 use crate::cli::{self, DIM, RED, RESET};
+use crate::context::ContextManager;
 use crate::message::Message;
 use crate::policy;
-use crate::tools;
+use crate::session::{self, SessionEvent, SessionWriter};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use reedline::{Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal};
@@ -63,6 +64,7 @@ enum ReplInput<'a> {
     Empty,
     Exit,
     Clear,
+    Usage,
     Task(&'a str),
 }
 
@@ -72,6 +74,7 @@ fn classify_input(line: &str) -> ReplInput<'_> {
         "" => ReplInput::Empty,
         "/exit" | "/quit" => ReplInput::Exit,
         "/clear" => ReplInput::Clear,
+        "/usage" => ReplInput::Usage,
         other => ReplInput::Task(other),
     }
 }
@@ -153,26 +156,40 @@ pub fn prompt_approval(preview: &str, allow_session: bool) -> ApprovalDecision {
     decision
 }
 
+pub struct ReplState {
+    pub policy: policy::Policy,
+    pub system_prompt: String,
+    pub history: Vec<Message>,
+    pub session: Option<SessionWriter>,
+    pub context: ContextManager,
+}
+
 pub async fn run(
-    client: &reqwest::Client,
-    config: &agent::Config,
-    registry: &tools::Registry,
-    mut policy: policy::Policy,
+    rt: agent::Runtime<'_>,
     cwd: &Path,
-    system_prompt: String,
+    mut state: ReplState,
     show_reasoning: bool,
 ) -> anyhow::Result<()> {
     let prompt = CapyPrompt::from_cwd(cwd);
+    let specs = rt.registry.specs();
 
-    eprintln!(
-        "{DIM}→ {} @ {} ({}) · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
-        config.model,
-        config.url,
-        cwd.display()
-    );
+    match &state.session {
+        Some(session) => eprintln!(
+            "{DIM}→ {} @ {} ({}) · session {} · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
+            rt.config.model,
+            rt.config.url,
+            cwd.display(),
+            session.short_id()
+        ),
+        None => eprintln!(
+            "{DIM}→ {} @ {} ({}) · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
+            rt.config.model,
+            rt.config.url,
+            cwd.display(),
+        ),
+    }
 
     let mut line_editor = Reedline::create();
-    let mut history = vec![Message::System(system_prompt.clone())];
 
     loop {
         match line_editor.read_line(&prompt) {
@@ -185,22 +202,64 @@ pub async fn run(
                 ReplInput::Empty => continue,
                 ReplInput::Exit => break,
                 ReplInput::Clear => {
-                    history = vec![Message::System(system_prompt.clone())];
+                    state.history = vec![Message::System(state.system_prompt.clone())];
+                    state.context.invalidate_anchor();
+                    state.session = None;
                     eprintln!("{DIM}history cleared{RESET}");
                 }
+                ReplInput::Usage => {
+                    let usage = state
+                        .session
+                        .as_ref()
+                        .map(SessionWriter::usage)
+                        .unwrap_or_default();
+                    let status = state.context.status(&state.history, &specs);
+                    if usage.model_calls == 0 {
+                        eprintln!(
+                            "{DIM}no model calls yet · context: ~{} / {} tokens ({}%){RESET}",
+                            status.estimated_tokens,
+                            status.context_window,
+                            status.pct_of_window()
+                        );
+                    } else {
+                        eprintln!(
+                            "{DIM}{usage} · context: ~{} / {} tokens ({}%){RESET}",
+                            status.estimated_tokens,
+                            status.context_window,
+                            status.pct_of_window()
+                        );
+                    }
+                }
                 ReplInput::Task(task) => {
-                    history.push(Message::User(task.to_string()));
+                    if state.session.is_none() {
+                        match SessionWriter::create(cwd, &rt.config.model) {
+                            Ok(new_session) => {
+                                eprintln!("{DIM}→ session {}{RESET}", new_session.short_id());
+                                state.session = Some(new_session);
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "{DIM}warning: couldn't start session file: {err}{RESET}"
+                                );
+                            }
+                        }
+                    }
+                    state.history.push(Message::User(task.to_string()));
+                    if let Some(session) = state.session.as_mut() {
+                        session.append_or_warn(&SessionEvent::UserMessage {
+                            text: task.to_string(),
+                            ts: session::utc_now_rfc3339(),
+                        });
+                    }
                     let (tx, rx) = mpsc::channel(64);
+                    let turn_state = agent::TurnState {
+                        policy: &mut state.policy,
+                        history: &mut state.history,
+                        session: state.session.as_mut(),
+                        context: &mut state.context,
+                    };
                     let (outcome, render_res) = tokio::join!(
-                        agent::run_cancellable(
-                            client,
-                            config,
-                            registry,
-                            &mut policy,
-                            &mut history,
-                            tx,
-                            tokio::signal::ctrl_c(),
-                        ),
+                        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
                         cli::render_events(rx, show_reasoning, prompt_approval),
                     );
                     if let Err(e) = render_res {
@@ -218,6 +277,11 @@ pub async fn run(
             Ok(_) => continue,
             Err(e) => return Err(e.into()),
         }
+    }
+    if let Some(session) = state.session.as_ref()
+        && session.usage().model_calls > 0
+    {
+        eprintln!("{DIM}{}{RESET}", session.usage());
     }
     Ok(())
 }
@@ -246,6 +310,7 @@ mod tests {
         assert_eq!(classify_input("/exit"), ReplInput::Exit);
         assert_eq!(classify_input(" /quit "), ReplInput::Exit);
         assert_eq!(classify_input("/clear"), ReplInput::Clear);
+        assert_eq!(classify_input("/usage"), ReplInput::Usage);
         assert_eq!(
             classify_input("  read Cargo.toml  "),
             ReplInput::Task("read Cargo.toml")

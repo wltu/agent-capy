@@ -1,23 +1,34 @@
 mod agent;
 mod cli;
 mod config;
+mod context;
 mod message;
 mod ollama;
 mod policy;
 mod prompts;
 mod repl;
+mod session;
 mod tools;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use cli::{DIM, RESET};
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+enum Command {
+    /// List saved sessions for the current project
+    Sessions,
+}
 
 /// capy: a small coding agent that drives a local model
 #[derive(Parser, Debug)]
-#[command(author, version)]
+#[command(author, version, args_conflicts_with_subcommands = true)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// OpenAI-compatible API base URL [default: http://localhost:11434/v1]
     #[arg(short, long)]
     endpoint: Option<String>,
@@ -38,9 +49,29 @@ struct Args {
     #[arg(long, action = clap::ArgAction::Set)]
     show_reasoning: Option<bool>,
 
+    /// Load project AGENTS.md into the system prompt (pass --load-agents-md=false to skip) [default: true]
+    #[arg(long, action = clap::ArgAction::Set)]
+    load_agents_md: Option<bool>,
+
+    /// Model context window in tokens [default: 32768]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1024..))]
+    context_window: Option<u32>,
+
+    /// Output tokens reserved inside the context window [default: min(4096, context_window / 4)]
+    #[arg(long)]
+    reserve_output: Option<u32>,
+
     /// Path to a user config TOML file (replaces ~/.config/capy/config.toml)
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Resume the most recent saved session for this project
+    #[arg(short = 'c', long, conflicts_with = "resume")]
+    r#continue: bool,
+
+    /// Resume a specific saved session by full ID or unique prefix
+    #[arg(long, value_name = "ID", conflicts_with = "continue")]
+    resume: Option<String>,
 
     #[arg(long, requires = "task")]
     dry_run: bool,
@@ -56,14 +87,50 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         max_turns: args.max_turns,
         timeout_secs: args.timeout,
         show_reasoning: args.show_reasoning,
+        load_agents_md: args.load_agents_md,
+        context_window: args.context_window,
+        reserve_output_tokens: args.reserve_output,
+        compact_threshold_pct: None,
         permissions: None,
     }
+}
+
+fn print_sessions(cwd: &Path) -> anyhow::Result<()> {
+    let sessions = session::list(cwd)?;
+    if sessions.is_empty() {
+        println!("No saved sessions for this project.");
+        return Ok(());
+    }
+    for s in sessions {
+        let ts = s
+            .updated_at
+            .as_deref()
+            .or(s.started_at.as_deref())
+            .unwrap_or("-");
+        let model = s.model.as_deref().unwrap_or("-");
+        let prompt = s.first_prompt.as_deref().unwrap_or("(empty)");
+        let turn_word = if s.turns == 1 { "turn" } else { "turns" };
+        println!(
+            "{}  {}  {:>2} {:<5}  {}  {}",
+            session::short_id_str(&s.id),
+            ts,
+            s.turns,
+            turn_word,
+            model,
+            prompt
+        );
+    }
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    if matches!(args.command, Some(Command::Sessions)) {
+        return print_sessions(&cwd_path);
+    }
 
     let loaded = config::load(&cwd_path, args.config.as_deref())?;
     let mut app_config = loaded.config;
@@ -107,11 +174,17 @@ async fn main() -> anyhow::Result<()> {
         guard.clone(),
         loaded_prompts.tool("write_file", timeout_secs),
     ));
+    let loaded_agents = if app_config.load_agents_md {
+        prompts::load_agents_md(&guard)
+    } else {
+        None
+    };
     registry.register(tools::EditFileTool::boxed_with_description(
         guard,
         loaded_prompts.tool("edit_file", timeout_secs),
     ));
 
+    let reserve_output_tokens = app_config.effective_reserve_output_tokens();
     let model = app_config.model.expect("validate() ensures model is set");
     let config = agent::Config {
         url: format!(
@@ -123,36 +196,109 @@ async fn main() -> anyhow::Result<()> {
     };
     let show_reasoning = app_config.show_reasoning;
 
-    let system_prompt = loaded_prompts.system(&cwd_path.display().to_string());
+    if let Some(ref agents) = loaded_agents {
+        let note = if agents.truncated { ", truncated" } else { "" };
+        eprintln!(
+            "{DIM}→ project instructions: AGENTS.md ({} bytes{note}){RESET}",
+            agents.total_bytes
+        );
+    }
+    let system_prompt = loaded_prompts.system_with_agents(
+        &cwd_path.display().to_string(),
+        loaded_agents.as_ref().map(|a| a.text.as_str()),
+    );
     let client = reqwest::Client::new();
+
+    let resumed = if args.r#continue {
+        let path = session::find_latest(&cwd_path)?;
+        Some(session::load_session(&path)?)
+    } else if let Some(prefix) = args.resume.as_deref() {
+        let path = session::resolve_id(&cwd_path, prefix)?;
+        Some(session::load_session(&path)?)
+    } else {
+        None
+    };
+
+    if let Some(ref loaded_session) = resumed {
+        let msg_count = loaded_session.messages.len();
+        eprintln!(
+            "{DIM}→ resumed session {} ({msg_count} messages){RESET}",
+            session::short_id_str(&loaded_session.id)
+        );
+        if loaded_session.usage.model_calls > 0 {
+            eprintln!("{DIM}→ prior {}{RESET}", loaded_session.usage);
+        }
+        for warning in &loaded_session.warnings {
+            eprintln!("{DIM}warning: {warning}{RESET}");
+        }
+        if let Some(prev_model) = loaded_session.model.as_deref()
+            && prev_model != config.model
+        {
+            eprintln!(
+                "{DIM}→ note: session last used `{prev_model}`, now using `{}`{RESET}",
+                config.model
+            );
+        }
+    }
+
+    let mut messages = vec![message::Message::System(system_prompt.clone())];
+    if let Some(ref loaded_session) = resumed {
+        messages.extend(loaded_session.messages.iter().cloned());
+    }
+
+    let mut context = context::ContextManager::new(context::ContextBudget {
+        context_window: app_config.context_window,
+        reserve_output_tokens,
+        compact_threshold_pct: app_config.compact_threshold_pct,
+    })
+    .with_compact_prompt(loaded_prompts.compact().to_string());
 
     match args.task {
         Some(task) => {
-            // Diagnostics go to stderr, so stdout holds only the answer.
-            eprintln!("{DIM}→ {} @ {}{RESET}", config.model, config.url);
-            let mut messages = vec![
-                message::Message::System(system_prompt),
-                message::Message::User(task),
-            ];
+            messages.push(message::Message::User(task.clone()));
             if args.dry_run {
-                let payload = ollama::build_request(&config.model, &messages, &registry.specs());
+                // Diagnostics go to stderr, so stdout holds only the payload.
+                eprintln!("{DIM}→ {} @ {}{RESET}", config.model, config.url);
+                let specs = registry.specs();
+                let payload = ollama::build_request(&config.model, &messages, &specs);
                 println!("{}", serde_json::to_string_pretty(&payload)?);
                 return Ok(());
             }
 
+            let mut session = match resumed.as_ref() {
+                Some(loaded_session) => {
+                    session::SessionWriter::open_append(loaded_session, &config.model)?
+                }
+                None => session::SessionWriter::create(&cwd_path, &config.model)?,
+            };
+            // Diagnostics go to stderr, so stdout holds only the answer.
+            eprintln!(
+                "{DIM}→ {} @ {} · session {}{RESET}",
+                config.model,
+                config.url,
+                session.short_id()
+            );
+            session.append_or_warn(&session::SessionEvent::UserMessage {
+                text: task,
+                ts: session::utc_now_rfc3339(),
+            });
+
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             let interactive = std::io::stdin().is_terminal();
             let mut policy = policy::Policy::from_config(&app_config.permissions);
+            let rt = agent::Runtime {
+                client: &client,
+                config: &config,
+                registry: &registry,
+            };
+            let turn_state = agent::TurnState {
+                policy: &mut policy,
+                history: &mut messages,
+                session: Some(&mut session),
+                context: &mut context,
+            };
             let (outcome, render_res) = tokio::join!(
-                agent::run_cancellable(
-                    &client,
-                    &config,
-                    &registry,
-                    &mut policy,
-                    &mut messages,
-                    tx,
-                    tokio::signal::ctrl_c(),
-                ),
+                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
                 cli::render_events(rx, show_reasoning, move |preview, allow_session| {
                     if interactive {
                         repl::prompt_approval(preview, allow_session)
@@ -162,6 +308,9 @@ async fn main() -> anyhow::Result<()> {
                 }),
             );
             render_res?;
+            if session.usage().model_calls > 0 {
+                eprintln!("{DIM}{}{RESET}", session.usage());
+            }
             match outcome {
                 agent::TurnOutcome::Completed(res) => res?,
                 agent::TurnOutcome::Cancelled => {
@@ -174,17 +323,25 @@ async fn main() -> anyhow::Result<()> {
             if !std::io::stdin().is_terminal() {
                 anyhow::bail!("pass a task argument when stdin is not a terminal");
             }
-            let policy = policy::Policy::from_config(&app_config.permissions);
-            repl::run(
-                &client,
-                &config,
-                &registry,
-                policy,
-                &cwd_path,
+            let session = resumed
+                .as_ref()
+                .map(|loaded_session| {
+                    session::SessionWriter::open_append(loaded_session, &config.model)
+                })
+                .transpose()?;
+            let rt = agent::Runtime {
+                client: &client,
+                config: &config,
+                registry: &registry,
+            };
+            let state = repl::ReplState {
+                policy: policy::Policy::from_config(&app_config.permissions),
                 system_prompt,
-                show_reasoning,
-            )
-            .await?;
+                history: messages,
+                session,
+                context,
+            };
+            repl::run(rt, &cwd_path, state, show_reasoning).await?;
         }
     }
     Ok(())
@@ -217,7 +374,7 @@ mod tests {
             max_turns: 15,
             timeout_secs: 60,
             show_reasoning: false,
-            permissions: config::PermissionsConfig::default(),
+            ..config::AppConfig::default()
         };
 
         let args = Args::try_parse_from(["capy", "--model", "cli-model", "--timeout", "90", "hi"])
@@ -269,5 +426,59 @@ mod tests {
 
         assert!(Args::try_parse_from(["capy", "--dry-run", "hi"]).is_ok());
         assert!(Args::try_parse_from(["capy", "--dry-run"]).is_err());
+    }
+
+    #[test]
+    fn sessions_subcommand_and_resume_flags_parse_and_reject_conflicts() {
+        let sessions = Args::try_parse_from(["capy", "sessions"]).unwrap();
+        assert_eq!(sessions.command, Some(Command::Sessions));
+
+        let cont = Args::try_parse_from(["capy", "--continue"]).unwrap();
+        assert!(cont.r#continue);
+        assert_eq!(cont.task, None);
+
+        let cont_task = Args::try_parse_from(["capy", "-c", "follow up"]).unwrap();
+        assert!(cont_task.r#continue);
+        assert_eq!(cont_task.task.as_deref(), Some("follow up"));
+
+        let resume = Args::try_parse_from(["capy", "--resume", "019b"]).unwrap();
+        assert_eq!(resume.resume.as_deref(), Some("019b"));
+        assert!(!resume.r#continue);
+
+        let resume_task = Args::try_parse_from(["capy", "--resume", "019b", "next"]).unwrap();
+        assert_eq!(resume_task.resume.as_deref(), Some("019b"));
+        assert_eq!(resume_task.task.as_deref(), Some("next"));
+
+        assert!(Args::try_parse_from(["capy", "--continue", "--resume", "019b"]).is_err());
+        assert!(Args::try_parse_from(["capy", "sessions", "--continue"]).is_err());
+    }
+
+    #[test]
+    fn context_window_and_reserve_output_flags_parse_and_validate() {
+        let ok = Args::try_parse_from([
+            "capy",
+            "--context-window",
+            "8192",
+            "--reserve-output",
+            "1024",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(ok.context_window, Some(8192));
+        assert_eq!(ok.reserve_output, Some(1024));
+
+        assert!(Args::try_parse_from(["capy", "--context-window", "512", "hi"]).is_err());
+    }
+
+    #[test]
+    fn load_agents_md_flag_defaults_none_and_accepts_bool() {
+        let default_args = Args::try_parse_from(["capy", "hi"]).unwrap();
+        assert_eq!(default_args.load_agents_md, None);
+
+        let disabled = Args::try_parse_from(["capy", "--load-agents-md=false", "hi"]).unwrap();
+        assert_eq!(disabled.load_agents_md, Some(false));
+
+        let enabled = Args::try_parse_from(["capy", "--load-agents-md=true", "hi"]).unwrap();
+        assert_eq!(enabled.load_agents_md, Some(true));
     }
 }

@@ -22,6 +22,8 @@ reedline = "0.53.0"
 crossterm = "0.29.0"
 toml = "1.2.3"
 directories = "6.0.0"
+uuid = { version = "1.29.3", features = ["v7"] }
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

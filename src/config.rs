@@ -5,6 +5,18 @@ use std::path::{Path, PathBuf};
 const DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
 const DEFAULT_MAX_TURNS: u32 = 20;
 const DEFAULT_SHOW_REASONING: bool = true;
+const DEFAULT_LOAD_AGENTS_MD: bool = true;
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
+pub const DEFAULT_RESERVE_OUTPUT_TOKENS: u32 = 4_096;
+pub const DEFAULT_COMPACT_THRESHOLD_PCT: u8 = 80;
+const MIN_CONTEXT_WINDOW: u32 = 1_024;
+const MIN_USABLE_INPUT_TOKENS: u32 = 256;
+const MIN_COMPACT_THRESHOLD_PCT: u8 = 10;
+const MAX_COMPACT_THRESHOLD_PCT: u8 = 95;
+
+fn default_reserve_output_tokens(context_window: u32) -> u32 {
+    DEFAULT_RESERVE_OUTPUT_TOKENS.min(context_window / 4)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -68,6 +80,10 @@ pub struct AppConfig {
     pub max_turns: u32,
     pub timeout_secs: u64,
     pub show_reasoning: bool,
+    pub load_agents_md: bool,
+    pub context_window: u32,
+    pub reserve_output_tokens: Option<u32>,
+    pub compact_threshold_pct: u8,
     pub permissions: PermissionsConfig,
 }
 
@@ -79,6 +95,10 @@ impl Default for AppConfig {
             max_turns: DEFAULT_MAX_TURNS,
             timeout_secs: crate::tools::DEFAULT_TIMEOUT.as_secs(),
             show_reasoning: DEFAULT_SHOW_REASONING,
+            load_agents_md: DEFAULT_LOAD_AGENTS_MD,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            reserve_output_tokens: None,
+            compact_threshold_pct: DEFAULT_COMPACT_THRESHOLD_PCT,
             permissions: PermissionsConfig::default(),
         }
     }
@@ -93,6 +113,10 @@ pub struct PartialConfig {
     pub max_turns: Option<u32>,
     pub timeout_secs: Option<u64>,
     pub show_reasoning: Option<bool>,
+    pub load_agents_md: Option<bool>,
+    pub context_window: Option<u32>,
+    pub reserve_output_tokens: Option<u32>,
+    pub compact_threshold_pct: Option<u8>,
     pub permissions: Option<PermissionsConfig>,
 }
 
@@ -113,9 +137,26 @@ impl AppConfig {
         if let Some(show_reasoning) = layer.show_reasoning {
             self.show_reasoning = show_reasoning;
         }
+        if let Some(load_agents_md) = layer.load_agents_md {
+            self.load_agents_md = load_agents_md;
+        }
+        if let Some(context_window) = layer.context_window {
+            self.context_window = context_window;
+        }
+        if let Some(reserve_output_tokens) = layer.reserve_output_tokens {
+            self.reserve_output_tokens = Some(reserve_output_tokens);
+        }
+        if let Some(compact_threshold_pct) = layer.compact_threshold_pct {
+            self.compact_threshold_pct = compact_threshold_pct;
+        }
         if let Some(permissions) = layer.permissions {
             self.permissions.merge(permissions);
         }
+    }
+
+    pub fn effective_reserve_output_tokens(&self) -> u32 {
+        self.reserve_output_tokens
+            .unwrap_or_else(|| default_reserve_output_tokens(self.context_window))
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -140,6 +181,25 @@ impl AppConfig {
             return Err(ConfigError::Invalid(
                 "timeout_secs must be at least 1".into(),
             ));
+        }
+        if self.context_window < MIN_CONTEXT_WINDOW {
+            return Err(ConfigError::Invalid(format!(
+                "context_window must be at least {MIN_CONTEXT_WINDOW}"
+            )));
+        }
+        let reserve = self.effective_reserve_output_tokens();
+        if self.context_window.saturating_sub(reserve) < MIN_USABLE_INPUT_TOKENS {
+            return Err(ConfigError::Invalid(format!(
+                "reserve_output_tokens ({reserve}) must leave at least {MIN_USABLE_INPUT_TOKENS} usable input tokens in context_window ({})",
+                self.context_window
+            )));
+        }
+        if !(MIN_COMPACT_THRESHOLD_PCT..=MAX_COMPACT_THRESHOLD_PCT)
+            .contains(&self.compact_threshold_pct)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "compact_threshold_pct must be between {MIN_COMPACT_THRESHOLD_PCT} and {MAX_COMPACT_THRESHOLD_PCT}"
+            )));
         }
         for (field, rules) in [
             ("permissions.allow_run", &self.permissions.allow_run),
@@ -244,6 +304,21 @@ fn load_with_requirement(
                 path.display()
             )));
         }
+        if layer.load_agents_md.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `load_agents_md` can only be set in user config or via --load-agents-md",
+                path.display()
+            )));
+        }
+        if layer.context_window.is_some()
+            || layer.reserve_output_tokens.is_some()
+            || layer.compact_threshold_pct.is_some()
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `context_window`, `reserve_output_tokens`, and `compact_threshold_pct` can only be set in user config or via CLI flags",
+                path.display()
+            )));
+        }
         if let Some(perms) = &layer.permissions
             && (!perms.allow_run.is_empty() || !perms.allow_bash.is_empty())
         {
@@ -304,44 +379,7 @@ fn span_to_line_col(src: &str, byte_offset: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct TempDir {
-        root: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let root =
-                std::env::temp_dir().join(format!("capy_cfg_{name}_{}_{id}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            Self { root }
-        }
-
-        fn write(&self, rel: &str, contents: &str) -> PathBuf {
-            let p = self.root.join(rel);
-            if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(&p, contents).unwrap();
-            p
-        }
-
-        fn mkdir(&self, rel: &str) -> PathBuf {
-            let p = self.root.join(rel);
-            std::fs::create_dir_all(&p).unwrap();
-            p
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
+    use crate::testutil::TempDir;
 
     #[test]
     fn missing_files_use_defaults() {
@@ -631,5 +669,119 @@ deny_paths = ["secrets"]
         assert_eq!(span_to_line_col(src, 0), (1, 1));
         assert_eq!(span_to_line_col(src, src.find('b').unwrap()), (2, 1));
         assert_eq!(span_to_line_col(src, 999), (3, 1));
+    }
+
+    #[test]
+    fn context_budget_fields_merge_and_validate() {
+        let dir = TempDir::new("ctx_budget");
+        let user = dir.write(
+            "user.toml",
+            "model = \"m\"\ncontext_window = 16384\nreserve_output_tokens = 2048\ncompact_threshold_pct = 75\n",
+        );
+        let loaded = load_from(Some(&user), None).unwrap();
+        assert_eq!(loaded.config.context_window, 16_384);
+        assert_eq!(loaded.config.reserve_output_tokens, Some(2_048));
+        assert_eq!(loaded.config.effective_reserve_output_tokens(), 2_048);
+        assert_eq!(loaded.config.compact_threshold_pct, 75);
+        assert!(loaded.config.validate().is_ok());
+
+        let valid = loaded.config;
+        for (needle, bad) in [
+            (
+                "context_window",
+                AppConfig {
+                    context_window: 512,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "reserve_output_tokens",
+                AppConfig {
+                    context_window: 4096,
+                    reserve_output_tokens: Some(4096),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "reserve_output_tokens",
+                AppConfig {
+                    context_window: 1024,
+                    reserve_output_tokens: Some(1000),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "compact_threshold_pct",
+                AppConfig {
+                    compact_threshold_pct: 5,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "compact_threshold_pct",
+                AppConfig {
+                    compact_threshold_pct: 100,
+                    ..valid
+                },
+            ),
+        ] {
+            let err = bad.validate().unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{needle}: {err:?}");
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
+        }
+    }
+
+    #[test]
+    fn unset_reserve_output_tokens_scales_with_small_context_window() {
+        for (window, expected_reserve) in [
+            (32_768, 4_096),
+            (16_384, 4_096),
+            (8_192, 2_048),
+            (4_096, 1_024),
+            (1_024, 256),
+        ] {
+            let cfg = AppConfig {
+                model: Some("m".into()),
+                context_window: window,
+                reserve_output_tokens: None,
+                ..AppConfig::default()
+            };
+            assert_eq!(cfg.effective_reserve_output_tokens(), expected_reserve);
+            assert!(cfg.validate().is_ok(), "window {window}");
+        }
+    }
+
+    #[test]
+    fn project_config_cannot_set_context_budget_fields() {
+        let dir = TempDir::new("project_ctx");
+        for (name, toml_text) in [
+            ("context_window", "context_window = 131072\n"),
+            ("reserve_output_tokens", "reserve_output_tokens = 2048\n"),
+            ("compact_threshold_pct", "compact_threshold_pct = 90\n"),
+        ] {
+            let project = dir.write(&format!("{name}/.capy/config.toml"), toml_text);
+            let err = load_from(None, Some(&project)).err().unwrap();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{name}: {err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains(name), "{msg}");
+            assert!(msg.contains(&project.display().to_string()), "{msg}");
+        }
+    }
+
+    #[test]
+    fn load_agents_md_defaults_true_works_in_user_config_and_is_rejected_in_project() {
+        assert!(AppConfig::default().load_agents_md);
+
+        let dir = TempDir::new("load_agents_md");
+        let user = dir.write("user.toml", "model = \"m\"\nload_agents_md = false\n");
+        let loaded = load_from(Some(&user), None).unwrap();
+        assert!(!loaded.config.load_agents_md);
+
+        let project = dir.write(".capy/config.toml", "load_agents_md = true\n");
+        let err = load_from(Some(&user), Some(&project)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("load_agents_md"), "{msg}");
+        assert!(msg.contains(&project.display().to_string()), "{msg}");
     }
 }

@@ -77,22 +77,36 @@ pub enum StreamEvent {
     ToolCallStarted { id: String, name: String },
 }
 
-pub fn build_request(model: &str, messages: &[Message], tools: &[ToolSpec]) -> PostData {
+pub fn build_request<'a>(
+    model: &'a str,
+    messages: &'a [Message],
+    tools: &'a [ToolSpec],
+) -> PostData<'a> {
+    build_request_with_reasoning(model, messages, tools, None)
+}
+
+pub fn build_request_with_reasoning<'a>(
+    model: &'a str,
+    messages: &'a [Message],
+    tools: &'a [ToolSpec],
+    reasoning_effort: Option<&'a str>,
+) -> PostData<'a> {
     PostData {
-        model: model.into(),
+        model,
         messages: messages.iter().map(to_wire).collect(),
         tools: tools.iter().map(WireTool::from).collect(),
         stream: true,
         stream_options: StreamOptions {
             include_usage: true,
         },
+        reasoning_effort,
     }
 }
 
 async fn send_request(
     client: &reqwest::Client,
     url: &str,
-    payload: &PostData,
+    payload: &PostData<'_>,
 ) -> Result<reqwest::Response, ProviderError> {
     let response = client
         .post(url)
@@ -194,9 +208,21 @@ pub async fn chat_stream(
     model: &str,
     messages: &[Message],
     tools: &[ToolSpec],
+    on_event: impl AsyncFnMut(StreamEvent) -> bool,
+) -> Result<Reply, ProviderError> {
+    chat_stream_with_reasoning(client, url, model, messages, tools, None, on_event).await
+}
+
+pub async fn chat_stream_with_reasoning(
+    client: &reqwest::Client,
+    url: &str,
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    reasoning_effort: Option<&str>,
     mut on_event: impl AsyncFnMut(StreamEvent) -> bool,
 ) -> Result<Reply, ProviderError> {
-    let payload = build_request(model, messages, tools);
+    let payload = build_request_with_reasoning(model, messages, tools, reasoning_effort);
     let mut response = send_request(client, url, &payload).await?;
 
     let mut buf = Vec::new();
@@ -353,14 +379,14 @@ fn status_hint(status: reqwest::StatusCode) -> &'static str {
 }
 
 #[derive(Debug, Serialize)]
-struct WireRequestMessage {
+struct WireRequestMessage<'a> {
     role: &'static str, // "system" | "user" | "assistant" | "tool"
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<WireToolCall>>,
+    tool_calls: Option<Vec<WireToolCall<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<String>, // only for role "tool"
+    tool_call_id: Option<&'a str>, // only for role "tool"
 }
 
 #[derive(Debug, Serialize)]
@@ -369,13 +395,15 @@ struct StreamOptions {
 }
 
 #[derive(Debug, Serialize)]
-pub struct PostData {
-    model: String,
-    messages: Vec<WireRequestMessage>,
+pub struct PostData<'a> {
+    model: &'a str,
+    messages: Vec<WireRequestMessage<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    tools: Vec<WireTool>,
+    tools: Vec<WireTool<'a>>,
     stream: bool,
     stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -420,32 +448,30 @@ struct Usage {
 }
 
 #[derive(Debug, Serialize)]
-struct WireToolCall {
-    id: String,
+struct WireToolCall<'a> {
+    id: &'a str,
     #[serde(rename = "type")]
     kind: &'static str,
-    function: WireFunction,
+    function: WireFunction<'a>,
 }
 
 #[derive(Debug, Serialize)]
-struct WireFunction {
-    name: String,
-    arguments: String,
+struct WireFunction<'a> {
+    name: &'a str,
+    arguments: &'a str,
 }
 
-// Owned wire structs copy every message on each request. A borrowed
-// WireRequestMessage<'a> would remove the clones; worth it once histories get long (Phase 4).
-fn to_wire(m: &Message) -> WireRequestMessage {
+fn to_wire(m: &Message) -> WireRequestMessage<'_> {
     match m {
         Message::System(text) => WireRequestMessage {
             role: "system",
-            content: Some(text.clone()),
+            content: Some(text.as_str()),
             tool_calls: None,
             tool_call_id: None,
         },
         Message::User(text) => WireRequestMessage {
             role: "user",
-            content: Some(text.clone()),
+            content: Some(text.as_str()),
             tool_calls: None,
             tool_call_id: None,
         },
@@ -453,17 +479,17 @@ fn to_wire(m: &Message) -> WireRequestMessage {
             role: "assistant",
             // strict servers reject an assistant message with neither content nor tool_calls
             content: text
-                .clone()
-                .or_else(|| tool_calls.is_empty().then(String::new)),
+                .as_deref()
+                .or_else(|| tool_calls.is_empty().then_some("")),
             tool_calls: (!tool_calls.is_empty()).then(|| {
                 tool_calls
                     .iter()
                     .map(|c| WireToolCall {
-                        id: c.id.clone(),
+                        id: c.id.as_str(),
                         kind: "function",
                         function: WireFunction {
-                            name: c.name.clone(),
-                            arguments: c.arguments.clone(),
+                            name: c.name.as_str(),
+                            arguments: c.arguments.as_str(),
                         },
                     })
                     .collect()
@@ -472,25 +498,25 @@ fn to_wire(m: &Message) -> WireRequestMessage {
         },
         Message::ToolResult { call_id, content } => WireRequestMessage {
             role: "tool",
-            content: Some(content.clone()),
+            content: Some(content.as_str()),
             tool_calls: None,
-            tool_call_id: Some(call_id.clone()),
+            tool_call_id: Some(call_id.as_str()),
         },
     }
 }
 
 #[derive(Debug, Serialize)]
-struct WireTool {
+struct WireTool<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
-    function: ToolSpec,
+    function: &'a ToolSpec,
 }
 
-impl From<&ToolSpec> for WireTool {
-    fn from(t: &ToolSpec) -> Self {
+impl<'a> From<&'a ToolSpec> for WireTool<'a> {
+    fn from(t: &'a ToolSpec) -> Self {
         WireTool {
             kind: "function",
-            function: t.clone(),
+            function: t,
         }
     }
 }
@@ -590,8 +616,13 @@ mod tests {
     fn empty_tools_are_omitted() {
         let v = serde_json::to_value(build_request("test", &[], &[])).unwrap();
         assert!(v.get("tools").is_none());
+        assert!(v.get("reasoning_effort").is_none());
         assert_eq!(v["stream"], true);
         assert_eq!(v["stream_options"]["include_usage"], true);
+
+        let low = serde_json::to_value(build_request_with_reasoning("test", &[], &[], Some("low")))
+            .unwrap();
+        assert_eq!(low["reasoning_effort"], "low");
     }
 
     #[tokio::test]
