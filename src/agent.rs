@@ -452,6 +452,7 @@ async fn run_inner(
     let specs = registry.specs();
     let mut tools_run = 0;
     let mut stage2_disabled = false;
+    let mut min_stage2_middle_tokens: u32 = 150;
     for turn in 1..=*max_turns {
         let mut status = context.status(history, &specs);
         if status.over_threshold {
@@ -484,73 +485,107 @@ async fn run_inner(
                 && let Some(plan) =
                     context::plan_stage2(history, context.stage2_target_tail_tokens())
             {
-                let transcript = context::format_for_summary(
-                    &history[plan.middle_range.clone()],
-                    context.stage2_max_summary_input_bytes(),
-                );
-                let summary_messages = [
-                    Message::System(context.compact_prompt().to_string()),
-                    Message::User(transcript),
-                ];
-                match ollama::chat_stream(client, url, model, &summary_messages, &[], async |_| {
-                    true
-                })
-                .await
-                {
-                    Ok(summary_reply) => {
-                        if let Some((prompt_tokens, completion_tokens)) = summary_reply.usage
-                            && let Some(writer) = session.as_deref_mut()
-                        {
-                            writer.append_or_warn(&SessionEvent::Usage {
-                                prompt_tokens,
-                                completion_tokens,
-                                ts: session::utc_now_rfc3339(),
-                            });
-                        }
-                        if let Some(summary_text) =
-                            summary_reply.text.filter(|text| !text.trim().is_empty())
-                        {
-                            let before_tokens = status.estimated_tokens;
-                            let compacted_msgs = plan.middle_range.len();
-                            let kept_tail = context::apply_stage2(history, &plan, &summary_text);
-                            context.invalidate_anchor();
-                            if let Some(writer) = session.as_deref_mut() {
-                                writer.append_or_warn(&SessionEvent::Compaction {
-                                    summary: summary_text,
-                                    kept_tail,
+                let middle_tokens =
+                    context::estimate_messages_tokens(&history[plan.middle_range.clone()]);
+                if middle_tokens >= min_stage2_middle_tokens {
+                    let transcript = context::format_for_summary(
+                        &history[plan.middle_range.clone()],
+                        context.stage2_max_summary_input_bytes(),
+                    );
+                    let summary_messages = [
+                        Message::System(context.compact_prompt().to_string()),
+                        Message::User(transcript),
+                    ];
+                    match ollama::chat_stream(
+                        client,
+                        url,
+                        model,
+                        &summary_messages,
+                        &[],
+                        async |_| true,
+                    )
+                    .await
+                    {
+                        Ok(summary_reply) => {
+                            if let Some((prompt_tokens, completion_tokens)) = summary_reply.usage
+                                && let Some(writer) = session.as_deref_mut()
+                            {
+                                writer.append_or_warn(&SessionEvent::Usage {
+                                    prompt_tokens,
+                                    completion_tokens,
                                     ts: session::utc_now_rfc3339(),
                                 });
                             }
-                            status = context.status(history, &specs);
-                            let summary = format!(
-                                "summarized {compacted_msgs} messages (~{before_tokens} → ~{} tokens)",
-                                status.estimated_tokens
-                            );
-                            if !emit(&events, AgentEvent::Compacted { stage: 2, summary }).await {
-                                return TurnOutcome::Completed(Ok(()));
+                            if let Some(summary_text) =
+                                summary_reply.text.filter(|text| !text.trim().is_empty())
+                            {
+                                let summary_tokens =
+                                    context::estimate_message_tokens(&Message::Assistant {
+                                        text: Some(summary_text.clone()),
+                                        tool_calls: Vec::new(),
+                                    });
+                                if summary_tokens >= middle_tokens {
+                                    min_stage2_middle_tokens = summary_tokens
+                                        .saturating_add(1)
+                                        .max(min_stage2_middle_tokens);
+                                    let _ = emit(
+                                        &events,
+                                        AgentEvent::Compacted {
+                                            stage: 2,
+                                            summary:
+                                                "skipped (summary was not smaller than original)"
+                                                    .into(),
+                                        },
+                                    )
+                                    .await;
+                                } else {
+                                    min_stage2_middle_tokens = 150;
+                                    let before_tokens = status.estimated_tokens;
+                                    let compacted_msgs = plan.middle_range.len();
+                                    let kept_tail =
+                                        context::apply_stage2(history, &plan, &summary_text);
+                                    context.invalidate_anchor();
+                                    if let Some(writer) = session.as_deref_mut() {
+                                        writer.append_or_warn(&SessionEvent::Compaction {
+                                            summary: summary_text,
+                                            kept_tail,
+                                            ts: session::utc_now_rfc3339(),
+                                        });
+                                    }
+                                    status = context.status(history, &specs);
+                                    let summary = format!(
+                                        "summarized {compacted_msgs} messages (~{before_tokens} → ~{} tokens)",
+                                        status.estimated_tokens
+                                    );
+                                    if !emit(&events, AgentEvent::Compacted { stage: 2, summary })
+                                        .await
+                                    {
+                                        return TurnOutcome::Completed(Ok(()));
+                                    }
+                                }
+                            } else {
+                                stage2_disabled = true;
+                                let _ = emit(
+                                    &events,
+                                    AgentEvent::Compacted {
+                                        stage: 2,
+                                        summary: "skipped (empty summary)".into(),
+                                    },
+                                )
+                                .await;
                             }
-                        } else {
+                        }
+                        Err(err) => {
                             stage2_disabled = true;
                             let _ = emit(
                                 &events,
                                 AgentEvent::Compacted {
                                     stage: 2,
-                                    summary: "skipped (empty summary)".into(),
+                                    summary: format!("skipped (summarizer error: {err})"),
                                 },
                             )
                             .await;
                         }
-                    }
-                    Err(err) => {
-                        stage2_disabled = true;
-                        let _ = emit(
-                            &events,
-                            AgentEvent::Compacted {
-                                stage: 2,
-                                summary: format!("skipped (summarizer error: {err})"),
-                            },
-                        )
-                        .await;
                     }
                 }
             }
@@ -600,7 +635,7 @@ async fn run_inner(
         }
 
         if let Some((prompt_tokens, completion_tokens)) = reply.usage {
-            context.record_usage(sent_msg_count, prompt_tokens);
+            context.record_usage_for(&history[..sent_msg_count], &specs, prompt_tokens);
             if let Some(writer) = session.as_deref_mut() {
                 writer.append_or_warn(&SessionEvent::Usage {
                     prompt_tokens,

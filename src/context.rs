@@ -74,6 +74,9 @@ struct TokenAnchor {
 pub struct ContextManager {
     budget: ContextBudget,
     anchor: Option<TokenAnchor>,
+    /// Observed difference between the provider's true `prompt_tokens` and our
+    /// raw char-based estimate on the first turn (chat template + tool-schema framing).
+    calibrated_overhead: u32,
     compact_prompt: String,
 }
 
@@ -88,6 +91,7 @@ impl ContextManager {
         Self {
             budget,
             anchor: None,
+            calibrated_overhead: 0,
             compact_prompt: prompts::default_compact_prompt().to_string(),
         }
     }
@@ -117,6 +121,22 @@ impl ContextManager {
         });
     }
 
+    /// Anchors future estimates on the provider's reported `prompt_tokens` and
+    /// calibrates fixed template/tool-schema overhead for post-compaction estimates.
+    pub fn record_usage_for(
+        &mut self,
+        sent_history: &[Message],
+        tools: &[ToolSpec],
+        prompt_tokens: u32,
+    ) {
+        if self.anchor.is_none() {
+            let raw =
+                estimate_messages_tokens(sent_history).saturating_add(estimate_tools_tokens(tools));
+            self.calibrated_overhead = prompt_tokens.saturating_sub(raw);
+        }
+        self.record_usage(sent_history.len(), prompt_tokens);
+    }
+
     pub fn invalidate_anchor(&mut self) {
         self.anchor = None;
     }
@@ -129,7 +149,9 @@ impl ContextManager {
                 .prompt_tokens
                 .saturating_add(estimate_messages_tokens(&history[anchor.msg_count..]));
         }
-        estimate_messages_tokens(history).saturating_add(estimate_tools_tokens(tools))
+        estimate_messages_tokens(history)
+            .saturating_add(estimate_tools_tokens(tools))
+            .saturating_add(self.calibrated_overhead)
     }
 
     pub fn status(&self, history: &[Message], tools: &[ToolSpec]) -> ContextStatus {
@@ -996,6 +1018,21 @@ mod tests {
         assert_no_orphaned_tool_calls(&history);
         assert_eq!(history[1], Message::User("turn 1".into()));
         assert_eq!(history[3], Message::User(CONTINUE_BRIDGE.into()));
+    }
+
+    #[test]
+    fn record_usage_for_calibrates_unanchored_overhead_after_invalidation() {
+        let mut ctx = ContextManager::default();
+        let history = vec![Message::System("sys".into()), Message::User("hi".into())];
+        let tools = vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file.".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let raw_before = ctx.estimate_tokens(&history, &tools);
+        ctx.record_usage_for(&history, &tools, raw_before + 800);
+        ctx.invalidate_anchor();
+        assert_eq!(ctx.estimate_tokens(&history, &tools), raw_before + 800);
     }
 
     #[test]
