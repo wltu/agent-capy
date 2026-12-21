@@ -12,6 +12,8 @@ rust-version = "1.99" # the toolchain this is tested on; lower it after checking
 capy-core = { path = "crates/capy-core" }
 capy-tools = { path = "crates/capy-tools" }
 capy-providers = { path = "crates/capy-providers" }
+capy-mcp = { path = "crates/capy-mcp" }
+rmcp = { version = "3.16.0", default-features = false }
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.7", features = ["derive"] }
