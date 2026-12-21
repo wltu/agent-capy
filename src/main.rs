@@ -235,7 +235,7 @@ async fn main() -> anyhow::Result<()> {
             && prev_model != config.model
         {
             eprintln!(
-                "{DIM}→ note: session originally used `{prev_model}`, now using `{}`{RESET}",
+                "{DIM}→ note: session last used `{prev_model}`, now using `{}`{RESET}",
                 config.model
             );
         }
@@ -265,14 +265,10 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            let mut session = match resumed {
-                Some(loaded_session) => session::SessionWriter::open_append(
-                    loaded_session.path,
-                    loaded_session.id,
-                    loaded_session.usage,
-                    loaded_session.truncate_to,
-                    &loaded_session.repair_events,
-                )?,
+            let mut session = match resumed.as_ref() {
+                Some(loaded_session) => {
+                    session::SessionWriter::open_append(loaded_session, &config.model)?
+                }
                 None => session::SessionWriter::create(&cwd_path, &config.model)?,
             };
             // Diagnostics go to stderr, so stdout holds only the answer.
@@ -328,14 +324,9 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("pass a task argument when stdin is not a terminal");
             }
             let session = resumed
+                .as_ref()
                 .map(|loaded_session| {
-                    session::SessionWriter::open_append(
-                        loaded_session.path,
-                        loaded_session.id,
-                        loaded_session.usage,
-                        loaded_session.truncate_to,
-                        &loaded_session.repair_events,
-                    )
+                    session::SessionWriter::open_append(loaded_session, &config.model)
                 })
                 .transpose()?;
             let rt = agent::Runtime {

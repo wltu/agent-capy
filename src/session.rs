@@ -49,6 +49,10 @@ pub enum SessionEvent {
         model: String,
         ts: String,
     },
+    SessionResumed {
+        model: String,
+        ts: String,
+    },
     UserMessage {
         text: String,
         ts: String,
@@ -292,6 +296,10 @@ enum SummaryEvent {
         model: String,
         ts: String,
     },
+    SessionResumed {
+        model: String,
+        ts: String,
+    },
     UserMessage {
         text: String,
         ts: String,
@@ -412,6 +420,12 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
             id = started_id;
             model = Some(started_model);
         }
+        SessionEvent::SessionResumed {
+            model: resumed_model,
+            ..
+        } => {
+            model = Some(resumed_model);
+        }
         SessionEvent::UserMessage { text, .. } => {
             messages.push(Message::User(text));
         }
@@ -507,6 +521,10 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
             }
             summary.updated_at = Some(ts);
         }
+        SummaryEvent::SessionResumed { model, ts } => {
+            summary.model = Some(model);
+            summary.updated_at = Some(ts);
+        }
         SummaryEvent::UserMessage { text, ts } => {
             summary.turns += 1;
             if summary.first_prompt.is_none() {
@@ -560,19 +578,14 @@ impl SessionWriter {
         Self::create_in(&base_dir, project_root, model)
     }
 
-    pub fn open_append(
-        path: PathBuf,
-        id: String,
-        usage: TokenTotals,
-        truncate_to: Option<u64>,
-        repair_events: &[SessionEvent],
-    ) -> Result<Self, SessionError> {
+    pub fn open_append(loaded: &LoadedSession, model: &str) -> Result<Self, SessionError> {
+        let path = &loaded.path;
         // Trim any half-written corrupt trailing line from a prior crash so newly
         // appended events never turn a crash tail into mid-file corruption.
-        if let Some(valid_end) = truncate_to {
+        if let Some(valid_end) = loaded.truncate_to {
             let trunc_file = OpenOptions::new()
                 .write(true)
-                .open(&path)
+                .open(path)
                 .map_err(|source| SessionError::Io {
                     path: path.clone(),
                     source,
@@ -588,7 +601,7 @@ impl SessionWriter {
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
-            .open(&path)
+            .open(path)
             .map_err(|source| SessionError::Io {
                 path: path.clone(),
                 source,
@@ -626,15 +639,19 @@ impl SessionWriter {
         }
 
         let mut session = Self {
-            id,
-            path,
+            id: loaded.id.clone(),
+            path: path.clone(),
             writer: BufWriter::new(file),
-            usage,
+            usage: loaded.usage,
             warned_write_err: false,
         };
-        for event in repair_events {
+        for event in &loaded.repair_events {
             session.append(event)?;
         }
+        session.append(&SessionEvent::SessionResumed {
+            model: model.to_string(),
+            ts: utc_now_rfc3339(),
+        })?;
         Ok(session)
     }
 
@@ -1045,14 +1062,7 @@ mod tests {
         assert_eq!(loaded.usage.prompt_tokens, 100);
         assert_eq!(loaded.usage.completion_tokens, 20);
         assert_eq!(loaded.usage.model_calls, 1);
-        let mut resumed = SessionWriter::open_append(
-            path.clone(),
-            id,
-            loaded.usage,
-            loaded.truncate_to,
-            &loaded.repair_events,
-        )
-        .unwrap();
+        let mut resumed = SessionWriter::open_append(&loaded, "fake").unwrap();
         resumed
             .append(&SessionEvent::UserMessage {
                 text: "thanks".into(),
@@ -1087,7 +1097,6 @@ mod tests {
 
         let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
         let path = writer.path().to_path_buf();
-        let id = writer.id().to_string();
         writer
             .append(&SessionEvent::UserMessage {
                 text: "hello".into(),
@@ -1121,14 +1130,7 @@ mod tests {
         );
 
         // open_append must clean the tail so new events land cleanly and reload without error.
-        let mut resumed = SessionWriter::open_append(
-            path.clone(),
-            id,
-            loaded.usage,
-            loaded.truncate_to,
-            &loaded.repair_events,
-        )
-        .unwrap();
+        let mut resumed = SessionWriter::open_append(&loaded, "fake").unwrap();
         resumed
             .append(&SessionEvent::UserMessage {
                 text: "after crash".into(),
@@ -1157,7 +1159,6 @@ mod tests {
 
         let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
         let path = writer.path().to_path_buf();
-        let id = writer.id().to_string();
         writer
             .append(&SessionEvent::UserMessage {
                 text: "hi".into(),
@@ -1177,9 +1178,8 @@ mod tests {
         assert_eq!(bytes.pop(), Some(b'\n'));
         fs::write(&path, bytes).unwrap();
 
-        let mut resumed =
-            SessionWriter::open_append(path.clone(), id, TokenTotals::default(), None, &[])
-                .unwrap();
+        let loaded = load_session(&path).unwrap();
+        let mut resumed = SessionWriter::open_append(&loaded, "fake").unwrap();
         resumed
             .append(&SessionEvent::UserMessage {
                 text: "second".into(),
@@ -1298,14 +1298,7 @@ mod tests {
 
         // Persisting the repairs via open_append and adding a follow-up turn must keep
         // a SECOND resume clean with zero orphaned tool calls and zero warnings.
-        let mut resumed = SessionWriter::open_append(
-            loaded.path,
-            loaded.id,
-            loaded.usage,
-            loaded.truncate_to,
-            &loaded.repair_events,
-        )
-        .unwrap();
+        let mut resumed = SessionWriter::open_append(&loaded, "fake").unwrap();
         resumed
             .append(&SessionEvent::UserMessage {
                 text: "try again".into(),
@@ -1373,14 +1366,7 @@ mod tests {
             loaded2.warnings
         );
         assert_eq!(loaded2.repair_events.len(), 1);
-        let mut resumed2 = SessionWriter::open_append(
-            loaded2.path,
-            loaded2.id,
-            loaded2.usage,
-            loaded2.truncate_to,
-            &loaded2.repair_events,
-        )
-        .unwrap();
+        let mut resumed2 = SessionWriter::open_append(&loaded2, "fake").unwrap();
         resumed2
             .append(&SessionEvent::UserMessage {
                 text: "retry".into(),
@@ -1455,7 +1441,6 @@ mod tests {
         let project = dir.mkdir("repo");
         let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
         let path = writer.path().to_path_buf();
-        let id = writer.id().to_string();
         writer
             .append(&SessionEvent::Usage {
                 prompt_tokens: 1000,
@@ -1470,14 +1455,7 @@ mod tests {
         assert_eq!(loaded.usage.completion_tokens, 150);
         assert_eq!(loaded.usage.model_calls, 1);
 
-        let mut resumed = SessionWriter::open_append(
-            path.clone(),
-            id,
-            loaded.usage,
-            loaded.truncate_to,
-            &loaded.repair_events,
-        )
-        .unwrap();
+        let mut resumed = SessionWriter::open_append(&loaded, "fake").unwrap();
         resumed
             .append(&SessionEvent::Usage {
                 prompt_tokens: 2500,
@@ -1561,5 +1539,46 @@ mod tests {
         let b = Uuid::now_v7().to_string();
         assert_ne!(short_id_str(&a), short_id_str(&b));
         assert_eq!(short_id_str(&a).len(), 18);
+    }
+
+    #[test]
+    fn open_append_logs_session_resumed_and_updates_summary_model() {
+        let dir = TempDir::new("resumed_event");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "model-a").unwrap();
+        let path = writer.path().to_path_buf();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "hello".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionEvent::AssistantMessage {
+                text: Some("hi".into()),
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        drop(writer);
+
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("model-a"));
+
+        let resumed = SessionWriter::open_append(&loaded, "model-b").unwrap();
+        drop(resumed);
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"type\":\"session_resumed\""), "{raw}");
+
+        let reloaded = load_session(&path).unwrap();
+        assert_eq!(reloaded.model.as_deref(), Some("model-b"));
+        assert_eq!(reloaded.messages.len(), 2);
+
+        let listed = list_in(&data_dir, &project).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].model.as_deref(), Some("model-b"));
     }
 }

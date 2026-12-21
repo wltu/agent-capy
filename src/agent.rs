@@ -3403,6 +3403,7 @@ mod tests {
             .iter()
             .map(|e| match e {
                 SessionEvent::SessionStarted { .. } => "started",
+                SessionEvent::SessionResumed { .. } => "resumed",
                 SessionEvent::UserMessage { .. } => "user",
                 SessionEvent::AssistantMessage { .. } => "assistant",
                 SessionEvent::ToolResult { .. } => "tool",
