@@ -82,6 +82,15 @@ pub fn build_request<'a>(
     messages: &'a [Message],
     tools: &'a [ToolSpec],
 ) -> PostData<'a> {
+    build_request_with_reasoning(model, messages, tools, None)
+}
+
+pub fn build_request_with_reasoning<'a>(
+    model: &'a str,
+    messages: &'a [Message],
+    tools: &'a [ToolSpec],
+    reasoning_effort: Option<&'a str>,
+) -> PostData<'a> {
     PostData {
         model,
         messages: messages.iter().map(to_wire).collect(),
@@ -90,6 +99,7 @@ pub fn build_request<'a>(
         stream_options: StreamOptions {
             include_usage: true,
         },
+        reasoning_effort,
     }
 }
 
@@ -198,9 +208,21 @@ pub async fn chat_stream(
     model: &str,
     messages: &[Message],
     tools: &[ToolSpec],
+    on_event: impl AsyncFnMut(StreamEvent) -> bool,
+) -> Result<Reply, ProviderError> {
+    chat_stream_with_reasoning(client, url, model, messages, tools, None, on_event).await
+}
+
+pub async fn chat_stream_with_reasoning(
+    client: &reqwest::Client,
+    url: &str,
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    reasoning_effort: Option<&str>,
     mut on_event: impl AsyncFnMut(StreamEvent) -> bool,
 ) -> Result<Reply, ProviderError> {
-    let payload = build_request(model, messages, tools);
+    let payload = build_request_with_reasoning(model, messages, tools, reasoning_effort);
     let mut response = send_request(client, url, &payload).await?;
 
     let mut buf = Vec::new();
@@ -380,6 +402,8 @@ pub struct PostData<'a> {
     tools: Vec<WireTool<'a>>,
     stream: bool,
     stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -592,8 +616,13 @@ mod tests {
     fn empty_tools_are_omitted() {
         let v = serde_json::to_value(build_request("test", &[], &[])).unwrap();
         assert!(v.get("tools").is_none());
+        assert!(v.get("reasoning_effort").is_none());
         assert_eq!(v["stream"], true);
         assert_eq!(v["stream_options"]["include_usage"], true);
+
+        let low = serde_json::to_value(build_request_with_reasoning("test", &[], &[], Some("low")))
+            .unwrap();
+        assert_eq!(low["reasoning_effort"], "low");
     }
 
     #[tokio::test]

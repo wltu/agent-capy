@@ -4,7 +4,11 @@ use crate::ollama;
 use crate::policy;
 use crate::session::{self, SessionEvent, SessionWriter};
 use crate::tools;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+
+const STAGE2_REASONING_EFFORT: &str = "low";
+const STAGE2_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -452,6 +456,7 @@ async fn run_inner(
     let specs = registry.specs();
     let mut tools_run = 0;
     let mut stage2_disabled = false;
+    let mut stage2_use_reasoning_effort = true;
     let mut min_stage2_middle_tokens: u32 = 150;
     for turn in 1..=*max_turns {
         let mut status = context.status(history, &specs);
@@ -496,13 +501,13 @@ async fn run_inner(
                         Message::System(context.compact_prompt().to_string()),
                         Message::User(transcript),
                     ];
-                    match ollama::chat_stream(
+                    match run_stage2_summary(
                         client,
                         url,
                         model,
                         &summary_messages,
-                        &[],
-                        async |_| true,
+                        STAGE2_TIMEOUT,
+                        &mut stage2_use_reasoning_effort,
                     )
                     .await
                     {
@@ -581,7 +586,7 @@ async fn run_inner(
                                 &events,
                                 AgentEvent::Compacted {
                                     stage: 2,
-                                    summary: format!("skipped (summarizer error: {err})"),
+                                    summary: format!("skipped ({err})"),
                                 },
                             )
                             .await;
@@ -802,6 +807,55 @@ async fn run_inner(
         }
     }
     TurnOutcome::Completed(Err(AgentError::MaxTurns(*max_turns)))
+}
+
+async fn run_stage2_summary(
+    client: &reqwest::Client,
+    url: &str,
+    model: &str,
+    messages: &[Message],
+    timeout: Duration,
+    use_reasoning_effort: &mut bool,
+) -> Result<ollama::Reply, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let effort = use_reasoning_effort.then_some(STAGE2_REASONING_EFFORT);
+    match tokio::time::timeout_at(
+        deadline,
+        ollama::chat_stream_with_reasoning(client, url, model, messages, &[], effort, async |_| {
+            true
+        }),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(ollama::ProviderError::HttpStatus { status, .. }))
+            if *use_reasoning_effort && status == reqwest::StatusCode::BAD_REQUEST =>
+        {
+            // Non-thinking models and strict OpenAI-compatible servers reject
+            // `reasoning_effort` with HTTP 400; retry once without it and remember.
+            *use_reasoning_effort = false;
+            match tokio::time::timeout_at(
+                deadline,
+                ollama::chat_stream_with_reasoning(
+                    client,
+                    url,
+                    model,
+                    messages,
+                    &[],
+                    None,
+                    async |_| true,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => Ok(reply),
+                Ok(Err(err)) => Err(format!("summarizer error: {err}")),
+                Err(_) => Err(format!("summarizer timed out after {}s", timeout.as_secs())),
+            }
+        }
+        Ok(Err(err)) => Err(format!("summarizer error: {err}")),
+        Err(_) => Err(format!("summarizer timed out after {}s", timeout.as_secs())),
+    }
 }
 
 async fn emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> bool {
@@ -3775,12 +3829,15 @@ mod tests {
 
         let requests = seen.lock().unwrap().clone();
         assert_eq!(requests.len(), 2);
-        // Request 0 is the tool-less summarizer call.
+        // Request 0 is the tool-less summarizer call with low reasoning effort.
         assert!(
             requests[0].get("tools").is_none(),
             "summarizer call must not pass tools: {}",
             requests[0]
         );
+        assert_eq!(requests[0]["reasoning_effort"], "low");
+        // Normal turns do not set reasoning_effort.
+        assert!(requests[1].get("reasoning_effort").is_none());
         // Request 1 is the compacted conversation preserving original task + summary + latest user turn.
         let req1_msgs = messages(&requests, 1);
         assert_eq!(
@@ -3876,5 +3933,73 @@ mod tests {
             "expected ContextWarning after still-over-threshold Stage 2"
         );
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stage2_summary_times_out_cleanly() {
+        let (url, _) = crate::testutil::fake_ollama_stream_hold(
+            vec![b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"}}]}\n\n".to_vec()],
+            Duration::from_secs(5),
+            vec![],
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let msgs = [
+            Message::System("summarize".into()),
+            Message::User("transcript".into()),
+        ];
+
+        let mut use_reasoning = true;
+        let err = run_stage2_summary(
+            &client,
+            &url,
+            "fake",
+            &msgs,
+            Duration::from_millis(50),
+            &mut use_reasoning,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stage2_summary_falls_back_without_reasoning_effort_on_http_400() {
+        let (url, seen) = fake_ollama(vec![
+            (
+                400,
+                r#"{"error":{"message":"model does not support thinking"}}"#.into(),
+            ),
+            (200, text_reply("compact summary").to_string()),
+        ])
+        .await;
+        let client = reqwest::Client::new();
+        let msgs = [
+            Message::System("summarize".into()),
+            Message::User("transcript".into()),
+        ];
+
+        let mut use_reasoning = true;
+        let reply = run_stage2_summary(
+            &client,
+            &url,
+            "llama3.1",
+            &msgs,
+            Duration::from_secs(5),
+            &mut use_reasoning,
+        )
+        .await
+        .expect("should fall back cleanly on HTTP 400");
+        assert_eq!(reply.text.as_deref(), Some("compact summary"));
+        assert!(
+            !use_reasoning,
+            "should remember not to send reasoning_effort again"
+        );
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["reasoning_effort"], "low");
+        assert!(requests[1].get("reasoning_effort").is_none());
     }
 }
