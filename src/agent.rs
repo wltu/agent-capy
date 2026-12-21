@@ -829,7 +829,7 @@ async fn run_stage2_summary(
     {
         Ok(Ok(reply)) => Ok(reply),
         Ok(Err(ollama::ProviderError::HttpStatus { status, .. }))
-            if *use_reasoning_effort && status == reqwest::StatusCode::BAD_REQUEST =>
+            if *use_reasoning_effort && status == 400 =>
         {
             // Non-thinking models and strict OpenAI-compatible servers reject
             // `reasoning_effort` with HTTP 400; retry once without it and remember.

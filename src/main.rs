@@ -6,6 +6,7 @@ mod message;
 mod ollama;
 mod policy;
 mod prompts;
+mod provider;
 mod repl;
 mod session;
 mod tools;

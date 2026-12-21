@@ -1,80 +1,72 @@
 use crate::message::{Message, ToolCall};
+pub use crate::provider::{
+    ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
+};
 use crate::tools::ToolSpec;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StreamProgress {
-    pub text_bytes: usize,
-    pub reasoning_bytes: usize,
-    pub tool_calls: usize,
+const PROVIDER_DISPLAY_NAME: &str = "Ollama";
+const UNREACHABLE_HINT: &str = " Is `ollama serve` running?";
+
+#[allow(dead_code)] // wired into main/agent/repl in 5.1c
+pub struct OllamaProvider {
+    client: reqwest::Client,
+    url: String,
+    model: String,
 }
 
-impl std::fmt::Display for StreamProgress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.tool_calls == 0 {
-            write!(
-                f,
-                "{} bytes of text, {} bytes of reasoning",
-                self.text_bytes, self.reasoning_bytes
-            )
-        } else {
-            write!(
-                f,
-                "{} bytes of text, {} bytes of reasoning, {} tool call(s)",
-                self.text_bytes, self.reasoning_bytes, self.tool_calls
-            )
+#[allow(dead_code)] // wired into main/agent/repl in 5.1c
+impl OllamaProvider {
+    pub fn new(endpoint: &str, model: impl Into<String>) -> Self {
+        let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+        Self::with_url(url, model)
+    }
+
+    pub fn with_url(url: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            url: url.into(),
+            model: model.into(),
         }
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum ProviderError {
-    #[error("couldn't reach Ollama at {url}. Is `ollama serve` running?")]
-    Unreachable {
-        url: String,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("model call failed ({status}): {snippet}{hint}")]
-    HttpStatus {
-        status: reqwest::StatusCode,
-        snippet: String,
-        hint: &'static str,
-    },
-    #[error("stream error reading Ollama's response after {progress}")]
-    StreamRead {
-        progress: StreamProgress,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("invalid UTF-8 in SSE stream after {progress}")]
-    InvalidUtf8 {
-        progress: StreamProgress,
-        #[source]
-        source: std::str::Utf8Error,
-    },
-    #[error("Ollama sent an SSE chunk capy can't parse (after {progress}): {snippet}")]
-    ParseChunk {
-        progress: StreamProgress,
-        snippet: String,
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("stream ended unexpectedly before completion (received {progress})")]
-    StreamDropped { progress: StreamProgress },
-}
+impl Provider for OllamaProvider {
+    fn name(&self) -> &str {
+        "ollama"
+    }
 
-pub struct Reply {
-    pub text: Option<String>,
-    pub tool_calls: Vec<ToolCall>,
-    pub usage: Option<(u32, u32)>, // (prompt, completion); a small struct is nicer later
-}
+    fn model(&self) -> &str {
+        &self.model
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StreamEvent {
-    Text(String),
-    Reasoning(String),
-    ToolCallStarted { id: String, name: String },
+    fn endpoint_display(&self) -> &str {
+        &self.url
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        messages: &'a [Message],
+        tools: &'a [ToolSpec],
+        options: ChatOptions<'a>,
+        sink: Option<mpsc::Sender<StreamEvent>>,
+    ) -> ChatFuture<'a> {
+        Box::pin(chat_stream_to_sink(
+            &self.client,
+            &self.url,
+            &self.model,
+            messages,
+            tools,
+            options.reasoning_effort,
+            sink,
+        ))
+    }
+
+    fn dry_run_request(&self, messages: &[Message], tools: &[ToolSpec]) -> serde_json::Value {
+        let payload = build_request(&self.model, messages, tools);
+        serde_json::to_value(payload).expect("PostData serialization should not fail")
+    }
 }
 
 pub fn build_request<'a>(
@@ -114,14 +106,16 @@ async fn send_request(
         .send()
         .await
         .map_err(|source| ProviderError::Unreachable {
+            provider: PROVIDER_DISPLAY_NAME,
             url: url.to_string(),
-            source,
+            hint: UNREACHABLE_HINT,
+            source: Box::new(source),
         })?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         return Err(ProviderError::HttpStatus {
-            status,
+            status: status.as_u16(),
             snippet: snippet(&body),
             hint: status_hint(status),
         });
@@ -165,10 +159,34 @@ struct PartialToolCall {
     announced: bool,
 }
 
+trait EventSink {
+    fn emit(&mut self, event: StreamEvent) -> impl std::future::Future<Output = bool>;
+}
+
+impl EventSink for Option<mpsc::Sender<StreamEvent>> {
+    async fn emit(&mut self, event: StreamEvent) -> bool {
+        match self {
+            Some(tx) => tx.send(event).await.is_ok(),
+            None => true,
+        }
+    }
+}
+
+struct ClosureSink<F>(F);
+
+impl<F> EventSink for ClosureSink<F>
+where
+    F: AsyncFnMut(StreamEvent) -> bool,
+{
+    async fn emit(&mut self, event: StreamEvent) -> bool {
+        (self.0)(event).await
+    }
+}
+
 async fn handle_tool_call(
     call: StreamToolCall,
     tool_calls: &mut std::collections::BTreeMap<usize, PartialToolCall>,
-    on_event: &mut impl AsyncFnMut(StreamEvent) -> bool,
+    sink: &mut impl EventSink,
 ) -> bool {
     let entry = tool_calls.entry(call.index).or_default();
     if let Some(id) = call.id
@@ -190,11 +208,12 @@ async fn handle_tool_call(
     }
     if !entry.announced && !entry.name.is_empty() {
         entry.announced = true;
-        if !on_event(StreamEvent::ToolCallStarted {
-            id: entry.id.clone(),
-            name: entry.name.clone(),
-        })
-        .await
+        if !sink
+            .emit(StreamEvent::ToolCallStarted {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+            })
+            .await
         {
             return true;
         }
@@ -220,7 +239,40 @@ pub async fn chat_stream_with_reasoning(
     messages: &[Message],
     tools: &[ToolSpec],
     reasoning_effort: Option<&str>,
-    mut on_event: impl AsyncFnMut(StreamEvent) -> bool,
+    on_event: impl AsyncFnMut(StreamEvent) -> bool,
+) -> Result<Reply, ProviderError> {
+    chat_stream_inner(
+        client,
+        url,
+        model,
+        messages,
+        tools,
+        reasoning_effort,
+        ClosureSink(on_event),
+    )
+    .await
+}
+
+async fn chat_stream_to_sink(
+    client: &reqwest::Client,
+    url: &str,
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    reasoning_effort: Option<&str>,
+    sink: Option<mpsc::Sender<StreamEvent>>,
+) -> Result<Reply, ProviderError> {
+    chat_stream_inner(client, url, model, messages, tools, reasoning_effort, sink).await
+}
+
+async fn chat_stream_inner(
+    client: &reqwest::Client,
+    url: &str,
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    reasoning_effort: Option<&str>,
+    mut sink: impl EventSink,
 ) -> Result<Reply, ProviderError> {
     let payload = build_request_with_reasoning(model, messages, tools, reasoning_effort);
     let mut response = send_request(client, url, &payload).await?;
@@ -241,12 +293,13 @@ pub async fn chat_stream_with_reasoning(
             .chunk()
             .await
             .map_err(|source| ProviderError::StreamRead {
+                provider: PROVIDER_DISPLAY_NAME,
                 progress: StreamProgress {
                     text_bytes: text.len(),
                     reasoning_bytes,
                     tool_calls: tool_calls.len(),
                 },
-                source,
+                source: Box::new(source),
             })?
     {
         buf.extend_from_slice(&bytes);
@@ -266,6 +319,7 @@ pub async fn chat_stream_with_reasoning(
             }
             let parsed: StreamChunk =
                 serde_json::from_str(&data).map_err(|source| ProviderError::ParseChunk {
+                    provider: PROVIDER_DISPLAY_NAME,
                     progress: StreamProgress {
                         text_bytes: text.len(),
                         reasoning_bytes,
@@ -285,7 +339,7 @@ pub async fn chat_stream_with_reasoning(
                     && !reason.is_empty()
                 {
                     reasoning_bytes += reason.len();
-                    if !on_event(StreamEvent::Reasoning(reason)).await {
+                    if !sink.emit(StreamEvent::Reasoning(reason)).await {
                         stopped_early = true;
                         break 'outer;
                     }
@@ -294,13 +348,13 @@ pub async fn chat_stream_with_reasoning(
                     && !content.is_empty()
                 {
                     text.push_str(&content);
-                    if !on_event(StreamEvent::Text(content)).await {
+                    if !sink.emit(StreamEvent::Text(content)).await {
                         stopped_early = true;
                         break 'outer;
                     }
                 }
                 for call in choice.delta.tool_calls.unwrap_or_default() {
-                    if handle_tool_call(call, &mut tool_calls, &mut on_event).await {
+                    if handle_tool_call(call, &mut tool_calls, &mut sink).await {
                         stopped_early = true;
                         break 'outer;
                     }
@@ -778,7 +832,7 @@ mod tests {
             .unwrap();
             let msg = format!("{err}");
             assert!(
-                matches!(err, ProviderError::HttpStatus { status: s, .. } if s.as_u16() == status),
+                matches!(err, ProviderError::HttpStatus { status: s, .. } if s == status),
                 "{err:?}"
             );
             assert!(msg.contains(&status.to_string()), "{msg}");
@@ -1313,5 +1367,68 @@ mod tests {
             1
         );
         assert_eq!(reply.tool_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ollama_provider_works_behind_dyn_provider() {
+        let raw = include_str!("../fixtures/stream_plain.txt");
+        let (url, seen_reqs) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![raw.as_bytes().to_vec()],
+        )])
+        .await;
+
+        let normalized = OllamaProvider::new("http://localhost:11434/v1/", "qwen3:8b");
+        assert_eq!(
+            normalized.endpoint_display(),
+            "http://localhost:11434/v1/chat/completions"
+        );
+
+        let concrete = OllamaProvider::with_url(url.clone(), "fake-model");
+        let provider: &dyn Provider = &concrete;
+        assert_eq!(provider.name(), "ollama");
+        assert_eq!(provider.model(), "fake-model");
+        assert_eq!(provider.endpoint_display(), url);
+
+        let dry = provider.dry_run_request(&[Message::User("hi".into())], &[]);
+        assert_eq!(dry["model"], "fake-model");
+        assert_eq!(dry["messages"][0]["content"], "hi");
+
+        let msgs = [Message::User("hi".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+        let (reply, events) = tokio::join!(
+            provider.chat_stream(
+                &msgs,
+                &[],
+                ChatOptions {
+                    reasoning_effort: Some("low"),
+                },
+                Some(tx),
+            ),
+            async move {
+                let mut out = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    out.push(ev);
+                }
+                out
+            }
+        );
+        let reply = reply.unwrap();
+        assert!(reply.text.as_deref().is_some_and(|t| !t.is_empty()));
+        assert!(!events.is_empty());
+        assert_eq!(seen_reqs.lock().unwrap()[0]["reasoning_effort"], "low");
+
+        // None sink succeeds without emitting events (used by Stage 2 compaction).
+        let silent = provider
+            .chat_stream(
+                &[Message::User("hi".into())],
+                &[],
+                ChatOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(silent.text, reply.text);
     }
 }
