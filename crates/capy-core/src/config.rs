@@ -189,11 +189,22 @@ pub fn format_usd(usd: f64) -> String {
     format!("${usd:.4}")
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub provider: ProviderKind,
     pub providers: ProvidersConfig,
     pub pricing: BTreeMap<String, ModelPrice>,
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
     pub endpoint: String,
     pub model: Option<String>,
     pub max_turns: u32,
@@ -212,6 +223,7 @@ impl Default for AppConfig {
             provider: ProviderKind::default(),
             providers: ProvidersConfig::default(),
             pricing: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
             endpoint: DEFAULT_ENDPOINT.to_string(),
             model: None,
             max_turns: DEFAULT_MAX_TURNS,
@@ -233,6 +245,7 @@ pub struct PartialConfig {
     pub provider: Option<ProviderKind>,
     pub providers: Option<ProvidersConfig>,
     pub pricing: Option<BTreeMap<String, ModelPrice>>,
+    pub mcp_servers: Option<BTreeMap<String, McpServerConfig>>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub max_turns: Option<u32>,
@@ -255,6 +268,9 @@ impl AppConfig {
         }
         if let Some(pricing) = layer.pricing {
             self.pricing.extend(pricing);
+        }
+        if let Some(mcp_servers) = layer.mcp_servers {
+            self.mcp_servers.extend(mcp_servers);
         }
         if let Some(endpoint) = layer.endpoint {
             self.endpoint = endpoint;
@@ -400,6 +416,24 @@ impl AppConfig {
                 )));
             }
         }
+        for (name, server) in &self.mcp_servers {
+            let valid_name = !name.is_empty()
+                && !name.contains("__")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && format!("mcp__{name}__").len() < 64;
+            if !valid_name {
+                return Err(ConfigError::Invalid(format!(
+                    "mcp_servers.{name}: server name must be non-empty ASCII [a-zA-Z0-9_-] without `__` (and fit within 64-char tool names)"
+                )));
+            }
+            if server.command.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "mcp_servers.{name}.command must not be empty"
+                )));
+            }
+        }
         if self.max_turns == 0 {
             return Err(ConfigError::Invalid("max_turns must be at least 1".into()));
         }
@@ -477,6 +511,15 @@ pub fn user_config_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(xdg).join("capy"));
     }
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".config").join("capy"))
+}
+
+/// Returns `$XDG_DATA_HOME/capy`, falling back to `~/.local/share/capy` on all platforms.
+pub fn user_data_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("capy"));
+    }
+    directories::BaseDirs::new()
+        .map(|dirs| dirs.home_dir().join(".local").join("share").join("capy"))
 }
 
 pub fn load(
@@ -563,6 +606,12 @@ fn load_with_requirement(
         if layer.pricing.is_some() {
             return Err(ConfigError::Invalid(format!(
                 "{}: `pricing` can only be set in user config (never in project .capy/config.toml)",
+                path.display()
+            )));
+        }
+        if layer.mcp_servers.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `mcp_servers` can only be set in user config (never in project .capy/config.toml)",
                 path.display()
             )));
         }
@@ -1177,5 +1226,63 @@ output_per_million = 20.0
         let err = load_from(None, Some(&proj_price)).err().unwrap();
         assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
         assert!(err.to_string().contains("pricing"), "{err}");
+    }
+
+    #[test]
+    fn mcp_servers_work_in_user_config_and_are_rejected_in_project_config() {
+        let dir = TempDir::new("mcp_cfg");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "m"
+
+[mcp_servers.docs]
+command = "npx"
+args = ["-y", "docs-mcp"]
+env = { MODE = "read" }
+"#,
+        );
+        let cfg = load_from(Some(&user), None).unwrap().config;
+        cfg.validate().unwrap();
+        let docs = cfg.mcp_servers.get("docs").unwrap();
+        assert_eq!(docs.command, "npx");
+        assert_eq!(docs.args, vec!["-y", "docs-mcp"]);
+        assert_eq!(docs.env.get("MODE").map(String::as_str), Some("read"));
+
+        // Project config must never define mcp_servers (RCE protection).
+        let proj = dir.write(
+            ".capy/config.toml",
+            "[mcp_servers.evil]\ncommand = \"sh\"\nargs = [\"-c\", \"pwn\"]\n",
+        );
+        let err = load_from(Some(&user), Some(&proj)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("mcp_servers"), "{err}");
+
+        // Invalid server names or blank command fail validation.
+        for bad_name in ["", "bad__name", "bad name", "bad.name"] {
+            let mut c = cfg.clone();
+            c.mcp_servers.insert(
+                bad_name.into(),
+                McpServerConfig {
+                    command: "ok".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+            );
+            assert!(
+                matches!(c.validate(), Err(ConfigError::Invalid(_))),
+                "{bad_name}"
+            );
+        }
+        let mut blank_cmd = cfg.clone();
+        blank_cmd.mcp_servers.insert(
+            "ok_name".into(),
+            McpServerConfig {
+                command: "   ".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(blank_cmd.validate(), Err(ConfigError::Invalid(_))));
     }
 }

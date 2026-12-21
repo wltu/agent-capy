@@ -45,6 +45,7 @@ default-run = "capy"
 capy-core.workspace = true
 capy-tools.workspace = true
 capy-providers.workspace = true
+capy-mcp.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true

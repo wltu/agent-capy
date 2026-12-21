@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "capy-core",
+ "capy-mcp",
  "capy-providers",
  "capy-tools",
  "clap",

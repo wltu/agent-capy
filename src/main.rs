@@ -103,6 +103,7 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         provider: args.provider.map(Into::into),
         providers: None,
         pricing: None,
+        mcp_servers: None,
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
         max_turns: args.max_turns,
@@ -256,6 +257,42 @@ async fn main() -> anyhow::Result<()> {
         loaded_prompts.tool("edit_file", timeout_secs),
     ));
 
+    let mcp_manager = if !app_config.mcp_servers.is_empty() {
+        let log_dir = config::user_data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("capy"))
+            .join("logs");
+        let existing_names = registry.names();
+        let report = capy_mcp::McpManager::connect_all(
+            &app_config.mcp_servers,
+            &log_dir,
+            Duration::from_secs(15),
+            timeout,
+            &existing_names,
+        )
+        .await;
+        for srv in &report.connected {
+            let word = if srv.tool_count == 1 { "tool" } else { "tools" };
+            eprintln!(
+                "{DIM}→ mcp: connected `{}` ({} {word}){RESET}",
+                srv.name, srv.tool_count
+            );
+        }
+        for warn in &report.warnings {
+            eprintln!(
+                "{DIM}⚠ MCP server `{}`: {} (log: {}){RESET}",
+                warn.server,
+                warn.message,
+                warn.log_path.display()
+            );
+        }
+        for mcp_tool in report.tools {
+            registry.register(mcp_tool);
+        }
+        Some(report.manager)
+    } else {
+        None
+    };
+
     let reserve_output_tokens = app_config.effective_reserve_output_tokens();
     let provider = build_provider(&app_config, args.dry_run)?;
     let price = app_config.price_for(provider.model());
@@ -320,103 +357,127 @@ async fn main() -> anyhow::Result<()> {
     })
     .with_compact_prompt(loaded_prompts.compact().to_string());
 
-    match args.task {
-        Some(task) => {
-            messages.push(message::Message::User(task.clone()));
-            if args.dry_run {
-                // Diagnostics go to stderr, so stdout holds only the payload.
-                eprintln!(
-                    "{DIM}→ {} @ {}{RESET}",
-                    provider.model(),
-                    provider.endpoint_display()
-                );
-                let specs = registry.specs();
-                let payload = provider.dry_run_request(&messages, &specs);
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-                return Ok(());
-            }
+    // Run inside an async block so `?` never bypasses `mcp_manager.shutdown_all()`.
+    let run_result: anyhow::Result<Option<i32>> = async {
+        match args.task {
+            Some(task) => {
+                messages.push(message::Message::User(task.clone()));
+                if args.dry_run {
+                    // Diagnostics go to stderr, so stdout holds only the payload.
+                    eprintln!(
+                        "{DIM}→ {} @ {}{RESET}",
+                        provider.model(),
+                        provider.endpoint_display()
+                    );
+                    let specs = registry.specs();
+                    let payload = provider.dry_run_request(&messages, &specs);
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    Ok(None)
+                } else {
+                    let mut session = match resumed.as_ref() {
+                        Some(loaded_session) => {
+                            session::SessionWriter::open_append(loaded_session, provider.model())?
+                        }
+                        None => session::SessionWriter::create(&cwd_path, provider.model())?,
+                    };
+                    // Diagnostics go to stderr, so stdout holds only the answer.
+                    eprintln!(
+                        "{DIM}→ [{}] {} @ {} · session {}{RESET}",
+                        provider.name(),
+                        provider.model(),
+                        provider.endpoint_display(),
+                        session.short_id()
+                    );
+                    session.append_or_warn(&session::SessionEvent::UserMessage {
+                        text: task,
+                        ts: session::utc_now_rfc3339(),
+                    });
 
-            let mut session = match resumed.as_ref() {
-                Some(loaded_session) => {
-                    session::SessionWriter::open_append(loaded_session, provider.model())?
-                }
-                None => session::SessionWriter::create(&cwd_path, provider.model())?,
-            };
-            // Diagnostics go to stderr, so stdout holds only the answer.
-            eprintln!(
-                "{DIM}→ [{}] {} @ {} · session {}{RESET}",
-                provider.name(),
-                provider.model(),
-                provider.endpoint_display(),
-                session.short_id()
-            );
-            session.append_or_warn(&session::SessionEvent::UserMessage {
-                text: task,
-                ts: session::utc_now_rfc3339(),
-            });
-
-            let (tx, rx) = tokio::sync::mpsc::channel(64);
-            let interactive = std::io::stdin().is_terminal();
-            let mut policy = policy::Policy::from_config(&app_config.permissions);
-            let rt = agent::Runtime {
-                provider: &*provider,
-                config: &config,
-                registry: &registry,
-            };
-            let turn_state = agent::TurnState {
-                policy: &mut policy,
-                history: &mut messages,
-                session: Some(&mut session),
-                context: &mut context,
-            };
-            let (outcome, render_res) = tokio::join!(
-                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                cli::render_events(rx, show_reasoning, price, move |preview, allow_session| {
-                    if interactive {
-                        repl::prompt_approval(preview, allow_session)
-                    } else {
-                        cli::prompt_approval(preview, allow_session)
+                    let (tx, rx) = tokio::sync::mpsc::channel(64);
+                    let interactive = std::io::stdin().is_terminal();
+                    let mut policy = policy::Policy::from_config(&app_config.permissions);
+                    let rt = agent::Runtime {
+                        provider: &*provider,
+                        config: &config,
+                        registry: &registry,
+                    };
+                    let turn_state = agent::TurnState {
+                        policy: &mut policy,
+                        history: &mut messages,
+                        session: Some(&mut session),
+                        context: &mut context,
+                    };
+                    let (outcome, render_res) = tokio::join!(
+                        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                        cli::render_events(
+                            rx,
+                            show_reasoning,
+                            price,
+                            move |preview, allow_session| {
+                                if interactive {
+                                    repl::prompt_approval(preview, allow_session)
+                                } else {
+                                    cli::prompt_approval(preview, allow_session)
+                                }
+                            },
+                        ),
+                    );
+                    render_res?;
+                    if session.usage().model_calls > 0 {
+                        eprintln!("{DIM}{}{RESET}", session.usage().format_with_price(price));
                     }
-                }),
-            );
-            render_res?;
-            if session.usage().model_calls > 0 {
-                eprintln!("{DIM}{}{RESET}", session.usage().format_with_price(price));
-            }
-            match outcome {
-                agent::TurnOutcome::Completed(res) => res?,
-                agent::TurnOutcome::Cancelled => {
-                    eprintln!("\n{DIM}[cancelled]{RESET}");
-                    std::process::exit(130);
+                    match outcome {
+                        agent::TurnOutcome::Completed(res) => {
+                            res.map(|()| None).map_err(Into::into)
+                        }
+                        agent::TurnOutcome::Cancelled => {
+                            eprintln!("\n{DIM}[cancelled]{RESET}");
+                            Ok(Some(130))
+                        }
+                    }
                 }
             }
-        }
-        None => {
-            if !std::io::stdin().is_terminal() {
-                anyhow::bail!("pass a task argument when stdin is not a terminal");
+            None => {
+                if !std::io::stdin().is_terminal() {
+                    Err(anyhow::anyhow!(
+                        "pass a task argument when stdin is not a terminal"
+                    ))
+                } else {
+                    let session = resumed
+                        .as_ref()
+                        .map(|loaded_session| {
+                            session::SessionWriter::open_append(loaded_session, provider.model())
+                        })
+                        .transpose()?;
+                    let rt = agent::Runtime {
+                        provider: &*provider,
+                        config: &config,
+                        registry: &registry,
+                    };
+                    let state = repl::ReplState {
+                        policy: policy::Policy::from_config(&app_config.permissions),
+                        system_prompt,
+                        history: messages,
+                        session,
+                        context,
+                    };
+                    repl::run(rt, &cwd_path, state, show_reasoning, price)
+                        .await
+                        .map(|()| None)
+                }
             }
-            let session = resumed
-                .as_ref()
-                .map(|loaded_session| {
-                    session::SessionWriter::open_append(loaded_session, provider.model())
-                })
-                .transpose()?;
-            let rt = agent::Runtime {
-                provider: &*provider,
-                config: &config,
-                registry: &registry,
-            };
-            let state = repl::ReplState {
-                policy: policy::Policy::from_config(&app_config.permissions),
-                system_prompt,
-                history: messages,
-                session,
-                context,
-            };
-            repl::run(rt, &cwd_path, state, show_reasoning, price).await?;
         }
     }
-    Ok(())
+    .await;
+
+    if let Some(manager) = mcp_manager {
+        manager.shutdown_all().await;
+    }
+
+    match run_result? {
+        Some(code) => std::process::exit(code),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
