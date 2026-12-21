@@ -187,12 +187,9 @@ async fn main() -> anyhow::Result<()> {
 
     let reserve_output_tokens = app_config.effective_reserve_output_tokens();
     let model = app_config.model.expect("validate() ensures model is set");
+    let provider: Box<dyn provider::Provider> =
+        Box::new(ollama::OllamaProvider::new(&app_config.endpoint, model));
     let config = agent::Config {
-        url: format!(
-            "{}/chat/completions",
-            app_config.endpoint.trim_end_matches('/')
-        ),
-        model,
         max_turns: app_config.max_turns,
     };
     let show_reasoning = app_config.show_reasoning;
@@ -208,7 +205,6 @@ async fn main() -> anyhow::Result<()> {
         &cwd_path.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
     );
-    let client = reqwest::Client::new();
 
     let resumed = if args.r#continue {
         let path = session::find_latest(&cwd_path)?;
@@ -233,11 +229,11 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("{DIM}warning: {warning}{RESET}");
         }
         if let Some(prev_model) = loaded_session.model.as_deref()
-            && prev_model != config.model
+            && prev_model != provider.model()
         {
             eprintln!(
                 "{DIM}→ note: session last used `{prev_model}`, now using `{}`{RESET}",
-                config.model
+                provider.model()
             );
         }
     }
@@ -259,24 +255,28 @@ async fn main() -> anyhow::Result<()> {
             messages.push(message::Message::User(task.clone()));
             if args.dry_run {
                 // Diagnostics go to stderr, so stdout holds only the payload.
-                eprintln!("{DIM}→ {} @ {}{RESET}", config.model, config.url);
+                eprintln!(
+                    "{DIM}→ {} @ {}{RESET}",
+                    provider.model(),
+                    provider.endpoint_display()
+                );
                 let specs = registry.specs();
-                let payload = ollama::build_request(&config.model, &messages, &specs);
+                let payload = provider.dry_run_request(&messages, &specs);
                 println!("{}", serde_json::to_string_pretty(&payload)?);
                 return Ok(());
             }
 
             let mut session = match resumed.as_ref() {
                 Some(loaded_session) => {
-                    session::SessionWriter::open_append(loaded_session, &config.model)?
+                    session::SessionWriter::open_append(loaded_session, provider.model())?
                 }
-                None => session::SessionWriter::create(&cwd_path, &config.model)?,
+                None => session::SessionWriter::create(&cwd_path, provider.model())?,
             };
             // Diagnostics go to stderr, so stdout holds only the answer.
             eprintln!(
                 "{DIM}→ {} @ {} · session {}{RESET}",
-                config.model,
-                config.url,
+                provider.model(),
+                provider.endpoint_display(),
                 session.short_id()
             );
             session.append_or_warn(&session::SessionEvent::UserMessage {
@@ -288,7 +288,7 @@ async fn main() -> anyhow::Result<()> {
             let interactive = std::io::stdin().is_terminal();
             let mut policy = policy::Policy::from_config(&app_config.permissions);
             let rt = agent::Runtime {
-                client: &client,
+                provider: &*provider,
                 config: &config,
                 registry: &registry,
             };
@@ -327,11 +327,11 @@ async fn main() -> anyhow::Result<()> {
             let session = resumed
                 .as_ref()
                 .map(|loaded_session| {
-                    session::SessionWriter::open_append(loaded_session, &config.model)
+                    session::SessionWriter::open_append(loaded_session, provider.model())
                 })
                 .transpose()?;
             let rt = agent::Runtime {
-                client: &client,
+                provider: &*provider,
                 config: &config,
                 registry: &registry,
             };

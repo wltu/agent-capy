@@ -176,15 +176,15 @@ pub async fn run(
     match &state.session {
         Some(session) => eprintln!(
             "{DIM}→ {} @ {} ({}) · session {} · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
-            rt.config.model,
-            rt.config.url,
+            rt.provider.model(),
+            rt.provider.endpoint_display(),
             cwd.display(),
             session.short_id()
         ),
         None => eprintln!(
             "{DIM}→ {} @ {} ({}) · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
-            rt.config.model,
-            rt.config.url,
+            rt.provider.model(),
+            rt.provider.endpoint_display(),
             cwd.display(),
         ),
     }
@@ -232,7 +232,7 @@ pub async fn run(
                 }
                 ReplInput::Task(task) => {
                     if state.session.is_none() {
-                        match SessionWriter::create(cwd, &rt.config.model) {
+                        match SessionWriter::create(cwd, rt.provider.model()) {
                             Ok(new_session) => {
                                 eprintln!("{DIM}→ session {}{RESET}", new_session.short_id());
                                 state.session = Some(new_session);

@@ -1,7 +1,7 @@
 use crate::context::{self, ContextManager};
 use crate::message::Message;
-use crate::ollama;
 use crate::policy;
+use crate::provider::{self, ChatOptions, Provider, StreamEvent};
 use crate::session::{self, SessionEvent, SessionWriter};
 use crate::tools;
 use std::time::Duration;
@@ -17,7 +17,7 @@ pub enum AgentError {
         turn: u32,
         tools_run: usize,
         #[source]
-        source: ollama::ProviderError,
+        source: provider::ProviderError,
     },
     #[error(
         "the model ended without an answer (any reasoning it gave is shown above). \
@@ -118,15 +118,13 @@ pub enum TurnOutcome {
 
 // Settings for one run, fixed before it starts.
 pub struct Config {
-    pub url: String, // full chat completions URL
-    pub model: String,
     pub max_turns: u32,
 }
 
 // Shared, immutable services for agent runs.
 #[derive(Clone, Copy)]
 pub struct Runtime<'a> {
-    pub client: &'a reqwest::Client,
+    pub provider: &'a dyn Provider,
     pub config: &'a Config,
     pub registry: &'a tools::Registry,
 }
@@ -407,7 +405,7 @@ fn repair_history_with_session(
 
 #[cfg(test)]
 async fn run(
-    client: &reqwest::Client,
+    provider: &dyn Provider,
     config: &Config,
     registry: &tools::Registry,
     policy: &mut policy::Policy,
@@ -416,7 +414,7 @@ async fn run(
 ) -> Result<(), AgentError> {
     let mut context = ContextManager::default();
     let rt = Runtime {
-        client,
+        provider,
         config,
         registry,
     };
@@ -439,12 +437,8 @@ async fn run_inner(
     events: mpsc::Sender<AgentEvent>,
 ) -> TurnOutcome {
     let Runtime {
-        client,
-        config: Config {
-            url,
-            model,
-            max_turns,
-        },
+        provider,
+        config: Config { max_turns },
         registry,
     } = rt;
     let TurnState {
@@ -502,9 +496,7 @@ async fn run_inner(
                         Message::User(transcript),
                     ];
                     match run_stage2_summary(
-                        client,
-                        url,
-                        model,
+                        provider,
                         &summary_messages,
                         STAGE2_TIMEOUT,
                         &mut stage2_use_reasoning_effort,
@@ -610,24 +602,16 @@ async fn run_inner(
         }
 
         let sent_msg_count = history.len();
-        let mut receiver_closed = false;
+        let (stx, srx) = mpsc::channel(64);
         // say what already happened: earlier commands' effects remain
-        let reply = match ollama::chat_stream(client, url, model, history, &specs, async |event| {
-            let agent_event = match event {
-                ollama::StreamEvent::Text(s) => AgentEvent::TextDelta(s),
-                ollama::StreamEvent::Reasoning(s) => AgentEvent::ReasoningDelta(s),
-                ollama::StreamEvent::ToolCallStarted { id, name } => {
-                    AgentEvent::ToolCallStarted { id, name }
-                }
-            };
-            let ok = emit(&events, agent_event).await;
-            if !ok {
-                receiver_closed = true;
-            }
-            ok
-        })
-        .await
-        .map_err(|source| AgentError::Provider {
+        let (reply_res, receiver_closed) = tokio::join!(
+            provider.chat_stream(history, &specs, ChatOptions::default(), Some(stx)),
+            forward_stream(srx, &events),
+        );
+        if receiver_closed {
+            return TurnOutcome::Completed(Ok(()));
+        }
+        let reply = match reply_res.map_err(|source| AgentError::Provider {
             turn,
             tools_run,
             source,
@@ -635,9 +619,6 @@ async fn run_inner(
             Ok(reply) => reply,
             Err(e) => return TurnOutcome::Completed(Err(e)),
         };
-        if receiver_closed {
-            return TurnOutcome::Completed(Ok(()));
-        }
 
         if let Some((prompt_tokens, completion_tokens)) = reply.usage {
             context.record_usage_for(&history[..sent_msg_count], &specs, prompt_tokens);
@@ -809,26 +790,46 @@ async fn run_inner(
     TurnOutcome::Completed(Err(AgentError::MaxTurns(*max_turns)))
 }
 
+async fn forward_stream(
+    mut rx: mpsc::Receiver<StreamEvent>,
+    events: &mpsc::Sender<AgentEvent>,
+) -> bool {
+    while let Some(event) = rx.recv().await {
+        let agent_event = match event {
+            StreamEvent::Text(s) => AgentEvent::TextDelta(s),
+            StreamEvent::Reasoning(s) => AgentEvent::ReasoningDelta(s),
+            StreamEvent::ToolCallStarted { id, name } => AgentEvent::ToolCallStarted { id, name },
+        };
+        if !emit(events, agent_event).await {
+            return true;
+        }
+    }
+    false
+}
+
 async fn run_stage2_summary(
-    client: &reqwest::Client,
-    url: &str,
-    model: &str,
+    provider: &dyn Provider,
     messages: &[Message],
     timeout: Duration,
     use_reasoning_effort: &mut bool,
-) -> Result<ollama::Reply, String> {
+) -> Result<provider::Reply, String> {
     let deadline = tokio::time::Instant::now() + timeout;
     let effort = use_reasoning_effort.then_some(STAGE2_REASONING_EFFORT);
     match tokio::time::timeout_at(
         deadline,
-        ollama::chat_stream_with_reasoning(client, url, model, messages, &[], effort, async |_| {
-            true
-        }),
+        provider.chat_stream(
+            messages,
+            &[],
+            ChatOptions {
+                reasoning_effort: effort,
+            },
+            None,
+        ),
     )
     .await
     {
         Ok(Ok(reply)) => Ok(reply),
-        Ok(Err(ollama::ProviderError::HttpStatus { status, .. }))
+        Ok(Err(provider::ProviderError::HttpStatus { status, .. }))
             if *use_reasoning_effort && status == 400 =>
         {
             // Non-thinking models and strict OpenAI-compatible servers reject
@@ -836,15 +837,7 @@ async fn run_stage2_summary(
             *use_reasoning_effort = false;
             match tokio::time::timeout_at(
                 deadline,
-                ollama::chat_stream_with_reasoning(
-                    client,
-                    url,
-                    model,
-                    messages,
-                    &[],
-                    None,
-                    async |_| true,
-                ),
+                provider.chat_stream(messages, &[], ChatOptions::default(), None),
             )
             .await
             {
@@ -981,17 +974,13 @@ mod tests {
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
     ) -> Result<String, AgentError> {
-        let config = Config {
-            url: url.into(),
-            model: "fake".into(),
-            max_turns,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns };
         let mut history = vec![Message::User("task".into())];
         let mut policy = policy::Policy::default();
-        let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(64);
         let (res, answer) = tokio::join!(
-            run(&client, &config, registry, &mut policy, &mut history, tx,),
+            run(&provider, &config, registry, &mut policy, &mut history, tx,),
             async move {
                 let mut text = String::new();
                 while let Some(event) = rx.recv().await {
@@ -1473,19 +1462,15 @@ mod tests {
         max_turns: u32,
         approve: impl Fn(&str) -> bool,
     ) -> (Result<(), AgentError>, Vec<RecordedEvent>, Vec<Value>) {
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let mut history = vec![Message::User("task".into())];
         let mut policy = policy::Policy::default();
-        let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(256);
 
         let (res, events) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx,),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let mut log = Vec::new();
                 while let Some(event) = rx.recv().await {
@@ -1726,19 +1711,15 @@ mod tests {
             (200, text_reply("ok").to_string()),
         ])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 10,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 10 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(64);
 
         let mut history = vec![Message::User("task".into())];
         let mut policy = policy::Policy::default();
         let (res, text) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx,),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let mut answer = String::new();
                 while let Some(event) = rx.recv().await {
@@ -1782,19 +1763,15 @@ mod tests {
             (200, text_reply("should not reach").to_string()),
         ])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 10,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 10 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(64);
 
         let mut history = vec![Message::User("task".into())];
         let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx,),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 // Close receiver right after ToolCallArguments (after Assistant was pushed),
                 // before ApprovalNeeded.
@@ -1865,19 +1842,15 @@ mod tests {
             vec![raw.as_bytes().to_vec()],
         )])
         .await;
-        let config = Config {
-            url,
-            model: "qwen3.8-27b".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "qwen3.8-27b");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(256);
 
         let mut history = vec![Message::User("say hi in three words".into())];
         let mut policy = policy::Policy::default();
         let (res, events) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx,),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let mut log = Vec::new();
                 while let Some(ev) = rx.recv().await {
@@ -1925,19 +1898,15 @@ mod tests {
             vec![raw.as_bytes().to_vec()],
         )])
         .await;
-        let config = Config {
-            url,
-            model: "qwen3.8-27b".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "qwen3.8-27b");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(16);
 
         let mut history = vec![Message::User("say hi".into())];
         let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx,),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let first = rx.recv().await;
                 assert!(matches!(first, Some(AgentEvent::ReasoningDelta(_))));
@@ -1957,19 +1926,15 @@ mod tests {
             vec![sse.as_bytes().to_vec()],
         )])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(16);
 
         let mut history = vec![Message::User("say hi".into())];
         let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx,),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx,),
             async move { while rx.recv().await.is_some() {} }
         );
         let msg = err_chain(&res.unwrap_err());
@@ -2235,19 +2200,15 @@ mod tests {
             vec![bash_call.into_bytes()],
         )])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(16);
 
         let mut history = vec![Message::User("touch".into())];
         let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx,),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let first = rx.recv().await;
                 assert!(matches!(
@@ -2583,20 +2544,16 @@ mod tests {
             (200, text_reply("edition 2024").to_string()),
         ])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let mut history = vec![Message::User("read Cargo.toml".into())];
         let mut policy = policy::Policy::default();
 
         // Turn 1
         let (tx, mut rx) = mpsc::channel(32);
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx,),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx,),
             async move { while rx.recv().await.is_some() {} }
         );
         res.unwrap();
@@ -2605,7 +2562,7 @@ mod tests {
         history.push(Message::User("what edition does it use?".into()));
         let (tx, mut rx) = mpsc::channel(32);
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx,),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx,),
             async move { while rx.recv().await.is_some() {} }
         );
         res.unwrap();
@@ -2638,13 +2595,9 @@ mod tests {
             vec![(200, "text/event-stream", vec![follow_up])],
         )
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let mut history = vec![Message::User("explain everything".into())];
         let mut policy = policy::Policy::default();
         let mut context = ContextManager::default();
@@ -2655,7 +2608,7 @@ mod tests {
             tokio::join!(
                 run_cancellable(
                     Runtime {
-                        client: &client,
+                        provider: &provider,
                         config: &config,
                         registry: &registry,
                     },
@@ -2699,7 +2652,7 @@ mod tests {
         let outcome = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -2742,13 +2695,9 @@ mod tests {
             (200, text_reply("ok after cancel").to_string()),
         ])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let mut history = vec![Message::User("run slow command".into())];
         let mut policy = policy::Policy::default();
         let mut context = ContextManager::default();
@@ -2759,7 +2708,7 @@ mod tests {
         let (outcome, ()) = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -2823,7 +2772,7 @@ mod tests {
         let outcome = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -2873,13 +2822,9 @@ mod tests {
             (200, text_reply("recovered").to_string()),
         ])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let mut history = vec![Message::User("run three".into())];
         let mut policy = policy::Policy::default();
         let mut context = ContextManager::default();
@@ -2889,7 +2834,7 @@ mod tests {
         let (outcome, ()) = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -2968,7 +2913,7 @@ mod tests {
         let outcome = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -2995,13 +2940,9 @@ mod tests {
             (200, text_reply("recovered").to_string()),
         ])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let mut history = vec![
             Message::System("sys".into()),
             Message::User("fail this".into()),
@@ -3013,7 +2954,7 @@ mod tests {
         let outcome = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -3037,7 +2978,7 @@ mod tests {
         let outcome = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -3076,13 +3017,9 @@ mod tests {
             .to_string(),
         )])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
-        let client = reqwest::Client::new();
         let mut history = vec![Message::User("run it".into())];
         let mut policy = policy::Policy::default();
         let mut context = ContextManager::default();
@@ -3091,7 +3028,7 @@ mod tests {
         let outcome = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -3153,22 +3090,18 @@ mod tests {
             (200, text_reply("switching approach").to_string()),
         ])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let mut policy = policy::Policy::default().with_override(
             "bash",
             policy::Decision::Deny("shell execution disabled".into()),
         );
-        let client = reqwest::Client::new();
         let mut history = vec![Message::User("run it".into())];
         let (tx, mut rx) = mpsc::channel(32);
 
         let (res, (answer, tool_result_event)) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx),
             async move {
                 let mut text = String::new();
                 let mut tool_ev = None;
@@ -3222,11 +3155,8 @@ mod tests {
             (500, "boom".into()),
         ])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let mut policy = policy::Policy::default().with_override(
             "bash",
             policy::Decision::Deny("shell execution disabled".into()),
@@ -3234,7 +3164,7 @@ mod tests {
         let mut history = vec![Message::User("run it".into())];
         let (tx, mut rx) = mpsc::channel(32);
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx),
             async move {
                 while let Some(ev) = rx.recv().await {
                     assert!(
@@ -3267,20 +3197,16 @@ mod tests {
             (200, text_reply("ok, skipped reading").to_string()),
         ])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let mut policy =
             policy::Policy::default().with_override("read_file", policy::Decision::Ask);
-        let client = reqwest::Client::new();
         let mut history = vec![Message::User("read Cargo.toml".into())];
         let (tx, mut rx) = mpsc::channel(32);
 
         let (res, (answer, prompt_seen)) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx),
             async move {
                 let mut text = String::new();
                 let mut prompt = None;
@@ -3349,20 +3275,16 @@ mod tests {
             (200, text_reply("done").to_string()),
         ])
         .await;
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 10,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 10 };
         let mut registry = tools::Registry::new();
         registry.register(tools::RunTool::boxed(DEFAULT_TIMEOUT));
         let mut policy = policy::Policy::default();
-        let client = reqwest::Client::new();
         let mut history = vec![Message::User("echo twice".into())];
         let (tx, mut rx) = mpsc::channel(32);
 
         let (res, (answer, prompts)) = tokio::join!(
-            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            run(&provider, &config, &registry, &mut policy, &mut history, tx),
             async move {
                 let mut text = String::new();
                 let mut prompts = Vec::new();
@@ -3410,14 +3332,10 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let mut writer = SessionWriter::create_in(&tmp, std::path::Path::new("."), "fake").unwrap();
 
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let mut policy = policy::Policy::default();
-        let client = reqwest::Client::new();
         let mut history = vec![Message::User("read Cargo.toml".into())];
         let mut context = ContextManager::default();
         writer
@@ -3431,7 +3349,7 @@ mod tests {
         let (outcome, ()) = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -3538,14 +3456,10 @@ mod tests {
         r2["usage"] = json!({ "prompt_tokens": 500, "completion_tokens": 10 });
         let (url, _) = fake_ollama(vec![(200, r1.to_string()), (200, r2.to_string())]).await;
 
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let mut policy = policy::Policy::default();
-        let client = reqwest::Client::new();
         let mut history = vec![Message::User("read Cargo.toml".into())];
         let mut context = ContextManager::new(crate::context::ContextBudget {
             context_window: 1024,
@@ -3557,7 +3471,7 @@ mod tests {
         let (outcome, warnings) = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -3633,13 +3547,9 @@ mod tests {
         registry.register(tools::ReadFileTool::boxed(
             tools::PathGuard::default_for(&project).unwrap(),
         ));
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 6,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 6 };
         let mut policy = policy::Policy::default();
-        let client = reqwest::Client::new();
         let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
         let mut history = vec![
             Message::System("sys".into()),
@@ -3656,7 +3566,7 @@ mod tests {
         let (outcome, compacted_stages) = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -3737,14 +3647,10 @@ mod tests {
         ])
         .await;
 
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 5,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 5 };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let mut policy = policy::Policy::default();
-        let client = reqwest::Client::new();
         let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
 
         // Pre-populate 3 turns of prose (so Stage 1 has no bulky ToolResults to elide)
@@ -3793,7 +3699,7 @@ mod tests {
         let (outcome, (text_out, compacted_stages)) = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -3875,14 +3781,10 @@ mod tests {
         ])
         .await;
 
-        let config = Config {
-            url,
-            model: "fake".into(),
-            max_turns: 3,
-        };
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
+        let config = Config { max_turns: 3 };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let mut policy = policy::Policy::default();
-        let client = reqwest::Client::new();
         let filler = "long message ".repeat(100);
         let mut history = vec![
             Message::System("sys".into()),
@@ -3903,7 +3805,7 @@ mod tests {
         let (outcome, warned) = tokio::join!(
             run_cancellable(
                 Runtime {
-                    client: &client,
+                    provider: &provider,
                     config: &config,
                     registry: &registry,
                 },
@@ -3943,7 +3845,7 @@ mod tests {
             vec![],
         )
         .await;
-        let client = reqwest::Client::new();
+        let provider = crate::ollama::OllamaProvider::with_url(url, "fake");
         let msgs = [
             Message::System("summarize".into()),
             Message::User("transcript".into()),
@@ -3951,9 +3853,7 @@ mod tests {
 
         let mut use_reasoning = true;
         let err = run_stage2_summary(
-            &client,
-            &url,
-            "fake",
+            &provider,
             &msgs,
             Duration::from_millis(50),
             &mut use_reasoning,
@@ -3974,23 +3874,17 @@ mod tests {
             (200, text_reply("compact summary").to_string()),
         ])
         .await;
-        let client = reqwest::Client::new();
+        let provider = crate::ollama::OllamaProvider::with_url(url, "llama3.1");
         let msgs = [
             Message::System("summarize".into()),
             Message::User("transcript".into()),
         ];
 
         let mut use_reasoning = true;
-        let reply = run_stage2_summary(
-            &client,
-            &url,
-            "llama3.1",
-            &msgs,
-            Duration::from_secs(5),
-            &mut use_reasoning,
-        )
-        .await
-        .expect("should fall back cleanly on HTTP 400");
+        let reply =
+            run_stage2_summary(&provider, &msgs, Duration::from_secs(5), &mut use_reasoning)
+                .await
+                .expect("should fall back cleanly on HTTP 400");
         assert_eq!(reply.text.as_deref(), Some("compact summary"));
         assert!(
             !use_reasoning,
@@ -4001,5 +3895,149 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0]["reasoning_effort"], "low");
         assert!(requests[1].get("reasoning_effort").is_none());
+    }
+
+    // In-memory Provider with zero HTTP or Ollama wire types, proving agent.rs
+    // runs against any `dyn Provider` implementation.
+    struct FakeProvider {
+        turns: std::sync::Mutex<std::collections::VecDeque<(Vec<StreamEvent>, provider::Reply)>>,
+        seen_messages: std::sync::Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl FakeProvider {
+        fn new(turns: Vec<(Vec<StreamEvent>, provider::Reply)>) -> Self {
+            Self {
+                turns: std::sync::Mutex::new(turns.into()),
+                seen_messages: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Provider for FakeProvider {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        fn model(&self) -> &str {
+            "fake-in-memory"
+        }
+
+        fn endpoint_display(&self) -> &str {
+            "memory://fake"
+        }
+
+        fn chat_stream<'a>(
+            &'a self,
+            messages: &'a [Message],
+            _tools: &'a [tools::ToolSpec],
+            _options: ChatOptions<'a>,
+            sink: Option<mpsc::Sender<StreamEvent>>,
+        ) -> provider::ChatFuture<'a> {
+            self.seen_messages.lock().unwrap().push(messages.to_vec());
+            let next = self
+                .turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("FakeProvider ran out of scripted turns");
+            Box::pin(async move {
+                let (events, reply) = next;
+                if let Some(tx) = sink {
+                    for ev in events {
+                        if tx.send(ev).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(reply)
+            })
+        }
+
+        fn dry_run_request(
+            &self,
+            _messages: &[Message],
+            _tools: &[tools::ToolSpec],
+        ) -> serde_json::Value {
+            json!({ "provider": "fake" })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_provider_needs_only_the_trait() {
+        let provider = FakeProvider::new(vec![
+            (
+                vec![
+                    StreamEvent::Reasoning("thinking".into()),
+                    StreamEvent::ToolCallStarted {
+                        id: "c1".into(),
+                        name: "echo".into(),
+                    },
+                ],
+                provider::Reply {
+                    text: None,
+                    tool_calls: vec![crate::message::ToolCall {
+                        id: "c1".into(),
+                        name: "echo".into(),
+                        arguments: r#"{"input":"hello from fake"}"#.into(),
+                    }],
+                    usage: Some((10, 5)),
+                },
+            ),
+            (
+                vec![
+                    StreamEvent::Text("echoed: ".into()),
+                    StreamEvent::Text("hello from fake".into()),
+                ],
+                provider::Reply {
+                    text: Some("echoed: hello from fake".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some((20, 8)),
+                },
+            ),
+        ]);
+
+        let mut registry = tools::Registry::new();
+        registry.register(EchoTool::boxed());
+        let mut policy = policy::Policy::default().with_override("echo", policy::Decision::Allow);
+        let config = Config { max_turns: 5 };
+        let mut history = vec![Message::User("say hello".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let (res, (text, reasoning, usage_events, saw_done)) = tokio::join!(
+            run(&provider, &config, &registry, &mut policy, &mut history, tx),
+            async move {
+                let mut text = String::new();
+                let mut reasoning = String::new();
+                let mut usages = Vec::new();
+                let mut saw_done = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        AgentEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+                        AgentEvent::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                        } => usages.push((prompt_tokens, completion_tokens)),
+                        AgentEvent::TurnDone => saw_done = true,
+                        _ => {}
+                    }
+                }
+                (text, reasoning, usages, saw_done)
+            }
+        );
+
+        res.unwrap();
+        assert_eq!(text, "echoed: hello from fake");
+        assert_eq!(reasoning, "thinking");
+        assert_eq!(usage_events, vec![(10, 5), (20, 8)]);
+        assert!(saw_done);
+
+        let seen = provider.seen_messages.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(matches!(
+            seen[1].last(),
+            Some(Message::ToolResult { call_id, content })
+                if call_id == "c1" && content == "hello from fake"
+        ));
     }
 }

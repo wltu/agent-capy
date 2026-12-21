@@ -1,5 +1,5 @@
 use crate::message::{Message, ToolCall};
-pub use crate::provider::{
+use crate::provider::{
     ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
 };
 use crate::tools::ToolSpec;
@@ -9,14 +9,12 @@ use tokio::sync::mpsc;
 const PROVIDER_DISPLAY_NAME: &str = "Ollama";
 const UNREACHABLE_HINT: &str = " Is `ollama serve` running?";
 
-#[allow(dead_code)] // wired into main/agent/repl in 5.1c
 pub struct OllamaProvider {
     client: reqwest::Client,
     url: String,
     model: String,
 }
 
-#[allow(dead_code)] // wired into main/agent/repl in 5.1c
 impl OllamaProvider {
     pub fn new(endpoint: &str, model: impl Into<String>) -> Self {
         let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
@@ -172,8 +170,10 @@ impl EventSink for Option<mpsc::Sender<StreamEvent>> {
     }
 }
 
+#[cfg(test)]
 struct ClosureSink<F>(F);
 
+#[cfg(test)]
 impl<F> EventSink for ClosureSink<F>
 where
     F: AsyncFnMut(StreamEvent) -> bool,
@@ -221,7 +221,8 @@ async fn handle_tool_call(
     false
 }
 
-pub async fn chat_stream(
+#[cfg(test)]
+async fn chat_stream(
     client: &reqwest::Client,
     url: &str,
     model: &str,
@@ -232,7 +233,8 @@ pub async fn chat_stream(
     chat_stream_with_reasoning(client, url, model, messages, tools, None, on_event).await
 }
 
-pub async fn chat_stream_with_reasoning(
+#[cfg(test)]
+async fn chat_stream_with_reasoning(
     client: &reqwest::Client,
     url: &str,
     model: &str,
