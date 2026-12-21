@@ -215,7 +215,7 @@ impl Default for AppConfig {
             endpoint: DEFAULT_ENDPOINT.to_string(),
             model: None,
             max_turns: DEFAULT_MAX_TURNS,
-            timeout_secs: crate::tools::DEFAULT_TIMEOUT.as_secs(),
+            timeout_secs: crate::tool::limits::DEFAULT_TIMEOUT.as_secs(),
             show_reasoning: DEFAULT_SHOW_REASONING,
             load_agents_md: DEFAULT_LOAD_AGENTS_MD,
             context_window: DEFAULT_CONTEXT_WINDOW,

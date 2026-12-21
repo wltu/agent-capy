@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5,12 +7,12 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-pub(crate) struct TempDir {
-    pub(crate) root: PathBuf,
+pub struct TempDir {
+    pub root: PathBuf,
 }
 
 impl TempDir {
-    pub(crate) fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("capy_{name}_{}_{id}", std::process::id()));
@@ -20,7 +22,7 @@ impl TempDir {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn write(&self, rel: &str, contents: &str) -> PathBuf {
+    pub fn write(&self, rel: &str, contents: &str) -> PathBuf {
         let p = self.root.join(rel);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -29,7 +31,7 @@ impl TempDir {
         p
     }
 
-    pub(crate) fn mkdir(&self, rel: &str) -> PathBuf {
+    pub fn mkdir(&self, rel: &str) -> PathBuf {
         let p = self.root.join(rel);
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -42,12 +44,12 @@ impl Drop for TempDir {
     }
 }
 
-pub(crate) type Seen = Arc<Mutex<Vec<Value>>>;
+pub type Seen = Arc<Mutex<Vec<Value>>>;
 
 // A fake Ollama: answers each request with the next canned (status, body)
 // (the last one repeats forever) and records every request body it received.
 // 200 JSON `{ choices: [{ message: ... }] }` replies are converted to SSE automatically.
-pub(crate) async fn fake_ollama(replies: Vec<(u16, String)>) -> (String, Seen) {
+pub async fn fake_ollama(replies: Vec<(u16, String)>) -> (String, Seen) {
     let stream_replies = replies
         .into_iter()
         .map(|(status, body)| {
@@ -121,9 +123,7 @@ fn json_reply_to_sse(body: &str) -> Option<String> {
 // A streaming fake Ollama: answers each request with `(status, content_type, chunks)`,
 // writing and flushing each chunk separately so tests can split lines/UTF-8 across
 // TCP writes or close the socket early to simulate a dropped connection.
-pub(crate) async fn fake_ollama_stream(
-    replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
-) -> (String, Seen) {
+pub async fn fake_ollama_stream(replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>) -> (String, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
     let seen: Seen = Arc::default();
@@ -164,17 +164,17 @@ async fn write_response(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CapturedRequest {
-    pub(crate) target: String,
-    pub(crate) headers: std::collections::BTreeMap<String, String>,
-    pub(crate) body: Value,
+pub struct CapturedRequest {
+    pub target: String,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub body: Value,
 }
 
-pub(crate) type CapturedRequests = Arc<Mutex<Vec<CapturedRequest>>>;
+pub type CapturedRequests = Arc<Mutex<Vec<CapturedRequest>>>;
 
 // A streaming fake HTTP server returning `(base_url, captured_requests)` so provider
 // tests can verify exact URL paths, auth headers, and JSON payloads.
-pub(crate) async fn fake_http_stream(
+pub async fn fake_http_stream(
     replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
 ) -> (String, CapturedRequests) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -242,7 +242,7 @@ async fn read_json(sock: &mut TcpStream) -> Value {
 
 // A streaming fake Ollama that sends the first reply's chunks, holds the socket open
 // until the client disconnects (or `hold` elapses), and serves subsequent replies normally.
-pub(crate) async fn fake_ollama_stream_hold(
+pub async fn fake_ollama_stream_hold(
     first_chunks: Vec<Vec<u8>>,
     hold: std::time::Duration,
     follow_up: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
@@ -272,11 +272,11 @@ pub(crate) async fn fake_ollama_stream_hold(
     (url, seen)
 }
 
-pub(crate) fn text_reply(text: &str) -> Value {
+pub fn text_reply(text: &str) -> Value {
     json!({ "choices": [{ "message": { "role": "assistant", "content": text } }] })
 }
 
-pub(crate) fn tool_reply(calls: &[(&str, &str, Value)]) -> Value {
+pub fn tool_reply(calls: &[(&str, &str, Value)]) -> Value {
     let calls: Vec<Value> = calls
         .iter()
         .map(|(id, name, args)| {

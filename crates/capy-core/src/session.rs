@@ -1,5 +1,6 @@
 use crate::agent;
-use crate::cli::{DIM, RESET};
+const DIM: &str = "\x1b[2m";
+const RESET: &str = "\x1b[0m";
 use crate::message::{Message, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -781,7 +782,6 @@ impl SessionWriter {
         &self.id
     }
 
-    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }

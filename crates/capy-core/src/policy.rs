@@ -1,6 +1,5 @@
 use crate::config::PermissionsConfig;
 use serde_json::Value;
-#[cfg(test)]
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,7 +16,6 @@ pub struct Policy {
     rules: PermissionsConfig,
     session_run: HashSet<Vec<String>>,
     session_bash: HashSet<String>,
-    #[cfg(test)]
     overrides: HashMap<String, Decision>,
 }
 
@@ -29,7 +27,6 @@ impl Policy {
         }
     }
 
-    #[cfg(test)]
     pub fn with_override(mut self, tool: impl Into<String>, decision: Decision) -> Self {
         self.overrides.insert(tool.into(), decision);
         self
@@ -65,7 +62,6 @@ impl Policy {
     }
 
     pub fn decide(&self, tool: &str, input: &Value) -> Decision {
-        #[cfg(test)]
         if let Some(decision) = self.overrides.get(tool) {
             return decision.clone();
         }

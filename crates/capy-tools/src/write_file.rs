@@ -12,7 +12,7 @@ impl WriteFileTool {
     pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
         Self::boxed_with_description(
             guard,
-            crate::prompts::render_default_tool("write_file", super::DEFAULT_TIMEOUT.as_secs()),
+            capy_core::prompts::render_default_tool("write_file", super::DEFAULT_TIMEOUT.as_secs()),
         )
     }
 
@@ -80,7 +80,7 @@ fn write_file_in(guard: &PathGuard, path: &str, content: &str) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::tests::TempTree;
+    use crate::tests::TempTree;
     use serde_json::json;
     use std::fs;
 

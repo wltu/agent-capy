@@ -1,9 +1,9 @@
-use crate::message::{Message, ToolCall};
-use crate::provider::{
+use crate::sse::SseParser;
+use capy_core::message::{Message, ToolCall};
+use capy_core::provider::{
     ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
 };
-use crate::sse::SseParser;
-use crate::tools::ToolSpec;
+use capy_core::tool::ToolSpec;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -752,7 +752,7 @@ mod tests {
 
     #[tokio::test]
     async fn streams_plain_fixture_across_tiny_chunks_and_sends_auth_headers() {
-        let raw = include_str!("../fixtures/anthropic_stream_plain.txt");
+        let raw = include_str!("../../../fixtures/anthropic_stream_plain.txt");
         let chunks: Vec<Vec<u8>> = raw.as_bytes().chunks(7).map(|c| c.to_vec()).collect();
         let (base_url, captured) =
             crate::testutil::fake_http_stream(vec![(200, "text/event-stream", chunks)]).await;
@@ -797,7 +797,7 @@ mod tests {
 
     #[tokio::test]
     async fn streams_tool_call_fixture_with_thinking_sparse_index_and_cumulative_usage() {
-        let raw = include_str!("../fixtures/anthropic_stream_tool_call.txt");
+        let raw = include_str!("../../../fixtures/anthropic_stream_tool_call.txt");
         let chunks: Vec<Vec<u8>> = raw.as_bytes().chunks(11).map(|c| c.to_vec()).collect();
         let (base_url, _) =
             crate::testutil::fake_http_stream(vec![(200, "text/event-stream", chunks)]).await;
@@ -947,8 +947,8 @@ mod tests {
 
     #[tokio::test]
     async fn anthropic_provider_runs_full_agent_tool_loop() {
-        let turn1 = include_str!("../fixtures/anthropic_stream_tool_call.txt");
-        let turn2 = include_str!("../fixtures/anthropic_stream_plain.txt");
+        let turn1 = include_str!("../../../fixtures/anthropic_stream_tool_call.txt");
+        let turn2 = include_str!("../../../fixtures/anthropic_stream_plain.txt");
         let (base_url, captured) = crate::testutil::fake_http_stream(vec![
             (200, "text/event-stream", vec![turn1.as_bytes().to_vec()]),
             (200, "text/event-stream", vec![turn2.as_bytes().to_vec()]),
@@ -956,23 +956,23 @@ mod tests {
         .await;
 
         let provider = AnthropicProvider::new(&base_url, "claude-sonnet-4-6", "sk-ant-loop", 4096);
-        let mut registry = crate::tools::Registry::new();
-        registry.register(crate::tools::ReadFileTool::boxed(
-            crate::tools::PathGuard::default_for(".").unwrap(),
+        let mut registry = capy_core::tool::Registry::new();
+        registry.register(capy_tools::ReadFileTool::boxed(
+            capy_tools::PathGuard::default_for(".").unwrap(),
         ));
-        let mut policy = crate::policy::Policy::default();
-        let mut context = crate::context::ContextManager::default();
+        let mut policy = capy_core::policy::Policy::default();
+        let mut context = capy_core::context::ContextManager::default();
         let mut history = vec![
             Message::System("You are capy.".into()),
             Message::User("Read Cargo.toml".into()),
         ];
-        let cfg = crate::agent::Config { max_turns: 5 };
-        let rt = crate::agent::Runtime {
+        let cfg = capy_core::agent::Config { max_turns: 5 };
+        let rt = capy_core::agent::Runtime {
             provider: &provider,
             config: &cfg,
             registry: &registry,
         };
-        let state = crate::agent::TurnState {
+        let state = capy_core::agent::TurnState {
             policy: &mut policy,
             history: &mut history,
             session: None,
@@ -980,11 +980,11 @@ mod tests {
         };
         let (tx, mut rx) = mpsc::channel(64);
         let (outcome, streamed) = tokio::join!(
-            crate::agent::run_cancellable(rt, state, tx, std::future::pending::<()>()),
+            capy_core::agent::run_cancellable(rt, state, tx, std::future::pending::<()>()),
             async move {
                 let mut text = String::new();
                 while let Some(ev) = rx.recv().await {
-                    if let crate::agent::AgentEvent::TextDelta(s) = ev {
+                    if let capy_core::agent::AgentEvent::TextDelta(s) = ev {
                         text.push_str(&s);
                     }
                 }
@@ -994,7 +994,7 @@ mod tests {
 
         assert!(matches!(
             outcome,
-            crate::agent::TurnOutcome::Completed(Ok(()))
+            capy_core::agent::TurnOutcome::Completed(Ok(()))
         ));
         assert!(streamed.contains("Hello from Claude!"), "{streamed}");
 

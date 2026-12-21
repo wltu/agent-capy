@@ -130,7 +130,7 @@ pub(super) fn unified_diff(rel_path: &str, old: &str, new: &str, is_new: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::tests::TempTree;
+    use crate::tests::TempTree;
 
     fn tmp_entries(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)
@@ -204,9 +204,6 @@ mod tests {
         let wide = unified_diff("min.js", "", &long_line, true);
         let added = wide.lines().last().unwrap();
         assert!(added.ends_with('…'), "{wide}");
-        assert!(
-            added.len() <= crate::tools::MAX_LINE_BYTES + "…".len(),
-            "{wide}"
-        );
+        assert!(added.len() <= crate::MAX_LINE_BYTES + "…".len(), "{wide}");
     }
 }

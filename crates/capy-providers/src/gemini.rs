@@ -1,9 +1,9 @@
-use crate::message::{Message, ToolCall};
-use crate::provider::{
+use crate::sse::SseParser;
+use capy_core::message::{Message, ToolCall};
+use capy_core::provider::{
     ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
 };
-use crate::sse::SseParser;
-use crate::tools::ToolSpec;
+use capy_core::tool::ToolSpec;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -759,7 +759,7 @@ mod tests {
 
     #[tokio::test]
     async fn streams_plain_fixture_and_sends_header_auth_never_in_url() {
-        let raw = include_str!("../fixtures/gemini_stream_plain.txt");
+        let raw = include_str!("../../../fixtures/gemini_stream_plain.txt");
         let chunks: Vec<Vec<u8>> = raw.as_bytes().chunks(7).map(|c| c.to_vec()).collect();
         let (base_url, captured) =
             crate::testutil::fake_http_stream(vec![(200, "text/event-stream", chunks)]).await;
@@ -804,8 +804,8 @@ mod tests {
 
     #[tokio::test]
     async fn streams_thinking_tool_call_and_round_trips_thought_signature_in_agent_loop() {
-        let turn1 = include_str!("../fixtures/gemini_stream_tool_call.txt");
-        let turn2 = include_str!("../fixtures/gemini_stream_plain.txt");
+        let turn1 = include_str!("../../../fixtures/gemini_stream_tool_call.txt");
+        let turn2 = include_str!("../../../fixtures/gemini_stream_plain.txt");
         let (base_url, captured) = crate::testutil::fake_http_stream(vec![
             (200, "text/event-stream", vec![turn1.as_bytes().to_vec()]),
             (200, "text/event-stream", vec![turn2.as_bytes().to_vec()]),
@@ -813,23 +813,23 @@ mod tests {
         .await;
 
         let provider = GeminiProvider::new(&base_url, "gemini-2.5-pro", "AIza-loop", 4096);
-        let mut registry = crate::tools::Registry::new();
-        registry.register(crate::tools::ReadFileTool::boxed(
-            crate::tools::PathGuard::default_for(".").unwrap(),
+        let mut registry = capy_core::tool::Registry::new();
+        registry.register(capy_tools::ReadFileTool::boxed(
+            capy_tools::PathGuard::default_for(".").unwrap(),
         ));
-        let mut policy = crate::policy::Policy::default();
-        let mut context = crate::context::ContextManager::default();
+        let mut policy = capy_core::policy::Policy::default();
+        let mut context = capy_core::context::ContextManager::default();
         let mut history = vec![
             Message::System("You are capy.".into()),
             Message::User("Read Cargo.toml".into()),
         ];
-        let cfg = crate::agent::Config { max_turns: 5 };
-        let rt = crate::agent::Runtime {
+        let cfg = capy_core::agent::Config { max_turns: 5 };
+        let rt = capy_core::agent::Runtime {
             provider: &provider,
             config: &cfg,
             registry: &registry,
         };
-        let state = crate::agent::TurnState {
+        let state = capy_core::agent::TurnState {
             policy: &mut policy,
             history: &mut history,
             session: None,
@@ -837,16 +837,16 @@ mod tests {
         };
         let (tx, mut rx) = mpsc::channel(64);
         let (outcome, (text, reasoning, usages)) = tokio::join!(
-            crate::agent::run_cancellable(rt, state, tx, std::future::pending::<()>()),
+            capy_core::agent::run_cancellable(rt, state, tx, std::future::pending::<()>()),
             async move {
                 let mut text = String::new();
                 let mut reasoning = String::new();
                 let mut usages = Vec::new();
                 while let Some(ev) = rx.recv().await {
                     match ev {
-                        crate::agent::AgentEvent::TextDelta(s) => text.push_str(&s),
-                        crate::agent::AgentEvent::ReasoningDelta(s) => reasoning.push_str(&s),
-                        crate::agent::AgentEvent::Usage {
+                        capy_core::agent::AgentEvent::TextDelta(s) => text.push_str(&s),
+                        capy_core::agent::AgentEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+                        capy_core::agent::AgentEvent::Usage {
                             prompt_tokens,
                             completion_tokens,
                         } => usages.push((prompt_tokens, completion_tokens)),
@@ -859,7 +859,7 @@ mod tests {
 
         assert!(matches!(
             outcome,
-            crate::agent::TurnOutcome::Completed(Ok(()))
+            capy_core::agent::TurnOutcome::Completed(Ok(()))
         ));
         assert!(text.contains("Hello from Gemini!"), "{text}");
         assert_eq!(reasoning, "I should inspect Cargo.toml first.");

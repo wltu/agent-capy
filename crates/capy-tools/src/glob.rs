@@ -16,7 +16,7 @@ impl GlobTool {
     pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
         Self::boxed_with_description(
             guard,
-            crate::prompts::render_default_tool("glob", super::DEFAULT_TIMEOUT.as_secs()),
+            capy_core::prompts::render_default_tool("glob", super::DEFAULT_TIMEOUT.as_secs()),
         )
     }
 
@@ -116,8 +116,8 @@ pub struct GlobArgs {
 #[cfg(test)]
 mod tests {
     use super::MAX_RESULTS;
-    use crate::tools::PathGuard;
-    use crate::tools::tests::{TempTree, glob, model_sees};
+    use crate::PathGuard;
+    use crate::tests::{TempTree, glob, model_sees};
     use serde_json::json;
 
     fn glob_in(
@@ -153,21 +153,21 @@ mod tests {
     #[tokio::test]
     async fn matches_recursively_and_in_subdirectory_with_project_relative_paths() {
         let all_rs = glob().run(json!({ "pattern": "**/*.rs" })).await.unwrap();
-        assert!(all_rs.lines().any(|l| l == "src/main.rs"), "{all_rs}");
-        assert!(all_rs.lines().any(|l| l == "src/tools/glob.rs"), "{all_rs}");
+        assert!(all_rs.lines().any(|l| l == "src/lib.rs"), "{all_rs}");
+        assert!(all_rs.lines().any(|l| l == "src/glob.rs"), "{all_rs}");
         assert!(
             !all_rs.lines().any(|l| l.starts_with("./")),
             "paths must not start with ./: {all_rs}"
         );
 
         let sub_rs = glob()
-            .run(json!({ "pattern": "*.rs", "path": "src/tools" }))
+            .run(json!({ "pattern": "*.rs", "path": "src" }))
             .await
             .unwrap();
-        assert!(sub_rs.lines().any(|l| l == "src/tools/glob.rs"), "{sub_rs}");
+        assert!(sub_rs.lines().any(|l| l == "src/glob.rs"), "{sub_rs}");
         assert!(
-            !sub_rs.lines().any(|l| l == "src/main.rs"),
-            "should only search under src/tools: {sub_rs}"
+            !sub_rs.lines().any(|l| l == "Cargo.toml"),
+            "should only search under src: {sub_rs}"
         );
     }
 
@@ -227,10 +227,10 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let link = format!("target/capy_glob_link_{}", std::process::id());
-            std::os::unix::fs::symlink("/etc", &link).unwrap();
-            let out = model_sees(&*glob(), json!({ "pattern": "*", "path": link })).await;
-            std::fs::remove_file(&link).ok();
+            let tree = TempTree::new("glob_escape");
+            let tool = crate::GlobTool::boxed(crate::PathGuard::default_for(&tree.root).unwrap());
+            std::os::unix::fs::symlink("/etc", tree.root.join("escape")).unwrap();
+            let out = model_sees(&*tool, json!({ "pattern": "*", "path": "escape" })).await;
             assert!(out.contains("outside the project"), "{out}");
         }
 

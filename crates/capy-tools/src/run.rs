@@ -9,11 +9,10 @@ pub struct RunTool {
 }
 
 impl RunTool {
-    #[cfg(test)]
     pub fn boxed(timeout: Duration) -> Box<dyn Tool> {
         Self::boxed_with_description(
             timeout,
-            crate::prompts::render_default_tool("run", timeout.as_secs()),
+            capy_core::prompts::render_default_tool("run", timeout.as_secs()),
         )
     }
 
@@ -75,8 +74,8 @@ fn quote_arg(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::DEFAULT_TIMEOUT;
-    use crate::tools::tests::model_sees;
+    use crate::DEFAULT_TIMEOUT;
+    use crate::tests::model_sees;
     use serde_json::json;
 
     fn run_tool() -> Box<dyn Tool> {

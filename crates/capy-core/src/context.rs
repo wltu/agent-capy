@@ -3,7 +3,7 @@ use crate::config::{
 };
 use crate::message::Message;
 use crate::prompts;
-use crate::tools::ToolSpec;
+use crate::tool::ToolSpec;
 use std::collections::HashMap;
 use std::ops::Range;
 

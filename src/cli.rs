@@ -1,5 +1,5 @@
-use crate::agent::{AgentEvent, ApprovalDecision};
-use crate::config::{ModelPrice, format_usd};
+use capy_core::agent::{AgentEvent, ApprovalDecision};
+use capy_core::config::{ModelPrice, format_usd};
 use std::io::{self, IsTerminal, Write};
 use tokio::sync::mpsc;
 
@@ -825,7 +825,7 @@ mod tests {
             format!("{DIM}tokens: 1000 in, 200 out ($0.0060){RESET}\n")
         );
 
-        let totals = crate::session::TokenTotals {
+        let totals = capy_core::session::TokenTotals {
             prompt_tokens: 1_000,
             completion_tokens: 200,
             model_calls: 2,

@@ -1,19 +1,9 @@
-mod agent;
-mod anthropic;
 mod cli;
-mod config;
-mod context;
-mod gemini;
-mod message;
-mod ollama;
-mod policy;
-mod prompts;
-mod provider;
 mod repl;
-mod session;
-mod sse;
-mod tools;
 
+use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
+use capy_providers::{anthropic, gemini, ollama};
+use capy_tools as tools;
 use clap::{Parser, Subcommand};
 use cli::{DIM, RESET};
 use std::io::IsTerminal;
@@ -231,7 +221,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
-    let mut registry = tools::Registry::new();
+    let mut registry = tool::Registry::new();
     registry.register(tools::ReadFileTool::boxed_with_description(
         guard.clone(),
         loaded_prompts.tool("read_file", timeout_secs),
@@ -257,7 +247,7 @@ async fn main() -> anyhow::Result<()> {
         loaded_prompts.tool("write_file", timeout_secs),
     ));
     let loaded_agents = if app_config.load_agents_md {
-        prompts::load_agents_md(&guard)
+        tools::load_agents_md(&guard)
     } else {
         None
     };
@@ -428,9 +418,6 @@ async fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod testutil;
 
 #[cfg(test)]
 mod tests {

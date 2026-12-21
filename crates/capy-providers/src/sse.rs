@@ -1,4 +1,4 @@
-use crate::provider::{ProviderError, StreamProgress};
+use capy_core::provider::{ProviderError, StreamProgress};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {

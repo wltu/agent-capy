@@ -9,11 +9,10 @@ pub struct ReadFileTool {
 }
 
 impl ReadFileTool {
-    #[cfg(test)]
     pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
         Self::boxed_with_description(
             guard,
-            crate::prompts::render_default_tool("read_file", super::DEFAULT_TIMEOUT.as_secs()),
+            capy_core::prompts::render_default_tool("read_file", super::DEFAULT_TIMEOUT.as_secs()),
         )
     }
 
@@ -152,7 +151,7 @@ async fn read_file(
 
 #[cfg(test)]
 mod tests {
-    use crate::tools::tests::{model_sees, read};
+    use crate::tests::{model_sees, read};
     use serde_json::json;
 
     // Pins what the model sees: the schema derived from ReadFileArgs, flattened.
@@ -198,19 +197,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn symlink_out_of_the_project_is_refused() {
-        let link = format!("target/capy_link_{}", std::process::id());
-        std::os::unix::fs::symlink("/etc/hosts", &link).unwrap();
-        let out = model_sees(&*read(), json!({ "path": link })).await;
-        std::fs::remove_file(&link).ok();
+        let tree = crate::tests::TempTree::new("rf_link");
+        let tool = crate::ReadFileTool::boxed(crate::PathGuard::default_for(&tree.root).unwrap());
+        std::os::unix::fs::symlink("/etc/hosts", tree.root.join("escape")).unwrap();
+        let out = model_sees(&*tool, json!({ "path": "escape" })).await;
         assert!(out.contains("outside the project"), "{out}");
     }
 
     #[tokio::test]
     async fn non_utf8_file_is_err() {
-        let path = format!("target/capy_bin_{}.bin", std::process::id());
-        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
-        let out = model_sees(&*read(), json!({ "path": path })).await;
-        std::fs::remove_file(&path).ok();
+        let tree = crate::tests::TempTree::new("rf_bin");
+        tree.write("bin.bin", [0xff, 0xfe, 0x00]);
+        let tool = crate::ReadFileTool::boxed(crate::PathGuard::default_for(&tree.root).unwrap());
+        let out = model_sees(&*tool, json!({ "path": "bin.bin" })).await;
         assert!(out.contains("not UTF-8"), "{out}");
     }
 
@@ -218,13 +217,14 @@ mod tests {
     // limit you pick, one of them puts the cut inside a 2-byte "é".
     #[tokio::test]
     async fn large_file_is_truncated_without_panic() {
+        let tree = crate::tests::TempTree::new("rf_trunc");
+        let tool = crate::ReadFileTool::boxed(crate::PathGuard::default_for(&tree.root).unwrap());
         for (name, prefix) in [("even", ""), ("odd", "a")] {
-            // inside the project (cargo runs tests from the crate root); pid avoids clashes
-            let path = format!("target/capy_trunc_{}_{name}.txt", std::process::id());
+            let path = format!("trunc_{name}.txt");
             let body = format!("{prefix}{}", "é".repeat(500_000)); // ~1 MB
-            std::fs::write(&path, &body).unwrap();
+            tree.write(&path, &body);
 
-            let out = read().run(json!({ "path": path })).await.unwrap();
+            let out = tool.run(json!({ "path": path })).await.unwrap();
 
             assert!(
                 out.len() < body.len(),
@@ -236,7 +236,6 @@ mod tests {
                 "{name}: {}",
                 &out[out.len() - 80..]
             );
-            std::fs::remove_file(&path).ok();
         }
     }
 }
@@ -245,7 +244,7 @@ mod tests {
 #[cfg(test)]
 mod offset_limit {
     use super::read_file;
-    use crate::tools::tests::read;
+    use crate::tests::read;
     use serde_json::json;
 
     // The `offset=N` a notice tells the model to call with next, if any.
@@ -297,7 +296,10 @@ mod offset_limit {
 
         // A file with exactly `text`, for byte-exact cases.
         fn raw(name: &str, text: &str) -> Self {
+            let dir = "../../target";
+            let _ = std::fs::create_dir_all(dir);
             let path = format!("target/capy_lines_{name}_{}.txt", std::process::id());
+            let _ = std::fs::create_dir_all("target");
             std::fs::write(&path, text).unwrap();
             Lines(path)
         }

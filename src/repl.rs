@@ -1,10 +1,10 @@
-use crate::agent::{self, ApprovalDecision, TurnOutcome};
 use crate::cli::{self, DIM, RED, RESET};
-use crate::config::ModelPrice;
-use crate::context::ContextManager;
-use crate::message::Message;
-use crate::policy;
-use crate::session::{self, SessionEvent, SessionWriter};
+use capy_core::agent::{self, ApprovalDecision, TurnOutcome};
+use capy_core::config::ModelPrice;
+use capy_core::context::ContextManager;
+use capy_core::message::Message;
+use capy_core::policy;
+use capy_core::session::{self, SessionEvent, SessionWriter};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use reedline::{Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal};

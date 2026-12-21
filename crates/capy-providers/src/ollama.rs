@@ -1,9 +1,9 @@
-use crate::message::{Message, ToolCall};
-use crate::provider::{
+use crate::sse::SseParser;
+use capy_core::message::{Message, ToolCall};
+use capy_core::provider::{
     ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
 };
-use crate::sse::SseParser;
-use crate::tools::ToolSpec;
+use capy_core::tool::ToolSpec;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use tokio::sync::mpsc;
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn request_includes_tools_in_ollama_shape() {
-        let raw = include_str!("../fixtures/request_tools.json");
+        let raw = include_str!("../../../fixtures/request_tools.json");
         let fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
         let sent = &fixture["tools"];
 
@@ -800,7 +800,7 @@ mod tests {
 
     #[tokio::test]
     async fn chat_stream_replays_plain_fixture() {
-        let raw = include_str!("../fixtures/stream_plain.txt");
+        let raw = include_str!("../../../fixtures/stream_plain.txt");
         let (url, seen) = crate::testutil::fake_ollama_stream(vec![(
             200,
             "text/event-stream",
@@ -1046,7 +1046,7 @@ mod tests {
 
     #[tokio::test]
     async fn chat_stream_stops_cleanly_when_sink_returns_false() {
-        let raw = include_str!("../fixtures/stream_plain.txt");
+        let raw = include_str!("../../../fixtures/stream_plain.txt");
         let (url, _) = crate::testutil::fake_ollama_stream(vec![(
             200,
             "text/event-stream",
@@ -1102,9 +1102,9 @@ mod tests {
 
     #[tokio::test]
     async fn chat_stream_replays_whole_and_fragmented_tool_call_fixtures_identically() {
-        let whole_raw = include_str!("../fixtures/stream_tool_call.txt");
-        let frag_raw = include_str!("../fixtures/stream_tool_call_fragmented.txt");
-        let json_raw = include_str!("../fixtures/chat_tool_call.json");
+        let whole_raw = include_str!("../../../fixtures/stream_tool_call.txt");
+        let frag_raw = include_str!("../../../fixtures/stream_tool_call_fragmented.txt");
+        let json_raw = include_str!("../../../fixtures/chat_tool_call.json");
 
         let (whole_url, _) = crate::testutil::fake_ollama_stream(vec![(
             200,
@@ -1286,7 +1286,7 @@ mod tests {
 
     #[tokio::test]
     async fn chat_stream_replays_two_calls_fixture_in_index_order() {
-        let raw = include_str!("../fixtures/stream_two_calls.txt");
+        let raw = include_str!("../../../fixtures/stream_two_calls.txt");
         let (url, _) = crate::testutil::fake_ollama_stream(vec![(
             200,
             "text/event-stream",
@@ -1463,7 +1463,7 @@ mod tests {
 
     #[tokio::test]
     async fn chat_stream_stops_cleanly_when_sink_returns_false_on_tool_call() {
-        let raw = include_str!("../fixtures/stream_two_calls.txt");
+        let raw = include_str!("../../../fixtures/stream_two_calls.txt");
         let (url, _) = crate::testutil::fake_ollama_stream(vec![(
             200,
             "text/event-stream",
@@ -1498,7 +1498,7 @@ mod tests {
 
     #[tokio::test]
     async fn ollama_provider_works_behind_dyn_provider() {
-        let raw = include_str!("../fixtures/stream_plain.txt");
+        let raw = include_str!("../../../fixtures/stream_plain.txt");
         let (url, seen_reqs) = crate::testutil::fake_ollama_stream(vec![(
             200,
             "text/event-stream",
@@ -1600,7 +1600,7 @@ mod tests {
 
     #[tokio::test]
     async fn openai_sends_bearer_auth_and_ollama_omits_it() {
-        let raw = include_str!("../fixtures/stream_plain.txt");
+        let raw = include_str!("../../../fixtures/stream_plain.txt");
         let (base_url, captured) = crate::testutil::fake_http_stream(vec![
             (200, "text/event-stream", vec![raw.as_bytes().to_vec()]),
             (200, "text/event-stream", vec![raw.as_bytes().to_vec()]),

@@ -13,7 +13,7 @@ impl EditFileTool {
     pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
         Self::boxed_with_description(
             guard,
-            crate::prompts::render_default_tool("edit_file", super::DEFAULT_TIMEOUT.as_secs()),
+            capy_core::prompts::render_default_tool("edit_file", super::DEFAULT_TIMEOUT.as_secs()),
         )
     }
 
@@ -270,7 +270,7 @@ fn edit_file_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::tests::TempTree;
+    use crate::tests::TempTree;
     use serde_json::json;
     use std::fs;
 

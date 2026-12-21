@@ -3,7 +3,6 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const HEAD_BYTES: usize = 4_000;
 const TAIL_BYTES: usize = 6_000;
 

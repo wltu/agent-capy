@@ -1,5 +1,5 @@
 use crate::message::{Message, ToolCall};
-use crate::tools::ToolSpec;
+use crate::tool::ToolSpec;
 use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::mpsc;

@@ -7,24 +7,16 @@ name = "agent-capy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "capy-core",
+ "capy-providers",
+ "capy-tools",
  "clap",
  "crossterm",
- "directories",
- "globset",
- "ignore",
- "libc",
  "reedline",
- "regex",
- "reqwest",
  "schemars",
  "serde",
  "serde_json",
- "similar",
- "thiserror",
- "time",
  "tokio",
- "toml",
- "uuid",
 ]
 
 [[package]]
@@ -157,6 +149,49 @@ name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+
+[[package]]
+name = "capy-core"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "capy-providers"
+version = "0.1.0"
+dependencies = [
+ "capy-core",
+ "capy-tools",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "capy-tools"
+version = "0.1.0"
+dependencies = [
+ "capy-core",
+ "globset",
+ "ignore",
+ "libc",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "similar",
+ "tokio",
+]
 
 [[package]]
 name = "cc"

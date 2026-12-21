@@ -47,7 +47,6 @@ impl PathGuard {
         Ok(Self { root, deny_set })
     }
 
-    #[cfg(test)]
     pub fn default_for(root: impl AsRef<Path>) -> Result<Self, ToolError> {
         let patterns: Vec<String> = DEFAULT_DENY_PATTERNS
             .iter()
@@ -270,8 +269,8 @@ fn is_missing_or_not_dir(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::tests::TempTree;
-    use crate::tools::{EditFileTool, GlobTool, GrepTool, ReadFileTool, WriteFileTool};
+    use crate::tests::TempTree;
+    use crate::{EditFileTool, GlobTool, GrepTool, ReadFileTool, WriteFileTool};
     use serde_json::json;
 
     #[test]

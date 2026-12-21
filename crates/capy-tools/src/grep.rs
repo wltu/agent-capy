@@ -20,7 +20,7 @@ impl GrepTool {
     pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
         Self::boxed_with_description(
             guard,
-            crate::prompts::render_default_tool("grep", super::DEFAULT_TIMEOUT.as_secs()),
+            capy_core::prompts::render_default_tool("grep", super::DEFAULT_TIMEOUT.as_secs()),
         )
     }
 
@@ -193,7 +193,7 @@ pub struct GrepArgs {
 #[cfg(test)]
 mod tests {
     use super::{MAX_FILE_BYTES, MAX_MATCHES};
-    use crate::tools::{MAX_LINE_BYTES, PathGuard};
+    use crate::{MAX_LINE_BYTES, PathGuard};
 
     fn grep_in(
         root: &std::path::Path,
@@ -204,7 +204,7 @@ mod tests {
         let guard = PathGuard::default_for(root)?;
         super::grep_in(&guard, start, pattern, glob_pat)
     }
-    use crate::tools::tests::{TempTree, grep, model_sees, read};
+    use crate::tests::{TempTree, grep, model_sees, read};
     use serde_json::json;
 
     #[test]
@@ -235,17 +235,17 @@ mod tests {
     #[tokio::test]
     async fn finds_matches_with_one_based_line_numbers_matching_read_file() {
         let out = grep()
-            .run(json!({ "pattern": r"fn\s+prompt_approval\b", "path": "src/cli.rs" }))
+            .run(json!({ "pattern": r"pub fn walk_files\b|fn walk_files\b", "path": "src/lib.rs" }))
             .await
             .unwrap();
-        let line = out.lines().next().expect("expected match in src/cli.rs");
+        let line = out.lines().next().expect("expected match in src/lib.rs");
         let (path, rest) = line.split_once(':').unwrap();
         let (num, text) = rest.split_once(':').unwrap();
-        assert_eq!(path, "src/cli.rs");
+        assert_eq!(path, "src/lib.rs");
         let line_num: u64 = num.parse().unwrap();
 
         let from_read = read()
-            .run(json!({ "path": "src/cli.rs", "offset": line_num, "limit": 1 }))
+            .run(json!({ "path": "src/lib.rs", "offset": line_num, "limit": 1 }))
             .await
             .unwrap();
         assert_eq!(
@@ -257,10 +257,10 @@ mod tests {
     #[tokio::test]
     async fn regex_features_work_and_invalid_or_blank_pattern_is_err() {
         let out = grep()
-            .run(json!({ "pattern": r"(?i)PROMPT_APPROVAL", "path": "src/cli.rs" }))
+            .run(json!({ "pattern": r"(?i)WALK_FILES", "path": "src/lib.rs" }))
             .await
             .unwrap();
-        assert!(out.contains("fn prompt_approval"), "{out}");
+        assert!(out.contains("fn walk_files"), "{out}");
 
         let invalid = grep()
             .run(json!({ "pattern": "[unclosed" }))
@@ -275,16 +275,16 @@ mod tests {
     #[tokio::test]
     async fn works_for_single_file_and_subdirectory() {
         let single = grep()
-            .run(json!({ "pattern": "pub struct GrepTool", "path": "src/tools/grep.rs" }))
+            .run(json!({ "pattern": "pub struct GrepTool", "path": "src/grep.rs" }))
             .await
             .unwrap();
-        assert!(single.starts_with("src/tools/grep.rs:"), "{single}");
+        assert!(single.starts_with("src/grep.rs:"), "{single}");
 
         let dir = grep()
-            .run(json!({ "pattern": "pub struct GlobTool", "path": "src/tools" }))
+            .run(json!({ "pattern": "pub struct GlobTool", "path": "src" }))
             .await
             .unwrap();
-        assert!(dir.starts_with("src/tools/glob.rs:"), "{dir}");
+        assert!(dir.starts_with("src/glob.rs:"), "{dir}");
     }
 
     #[test]
@@ -402,10 +402,10 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let link = format!("target/capy_grep_link_{}", std::process::id());
-            std::os::unix::fs::symlink("/etc/hosts", &link).unwrap();
-            let out = model_sees(&*grep(), json!({ "pattern": "localhost", "path": link })).await;
-            std::fs::remove_file(&link).ok();
+            let tree2 = TempTree::new("grep_escape");
+            let tool = crate::GrepTool::boxed(crate::PathGuard::default_for(&tree2.root).unwrap());
+            std::os::unix::fs::symlink("/etc/hosts", tree2.root.join("escape")).unwrap();
+            let out = model_sees(&*tool, json!({ "pattern": "localhost", "path": "escape" })).await;
             assert!(out.contains("outside the project"), "{out}");
         }
     }

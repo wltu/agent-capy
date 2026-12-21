@@ -9,11 +9,10 @@ pub struct BashTool {
 }
 
 impl BashTool {
-    #[cfg(test)]
     pub fn boxed(timeout: Duration) -> Box<dyn Tool> {
         Self::boxed_with_description(
             timeout,
-            crate::prompts::render_default_tool("bash", timeout.as_secs()),
+            capy_core::prompts::render_default_tool("bash", timeout.as_secs()),
         )
     }
 
@@ -58,7 +57,7 @@ async fn run_command(cmd: &str, timeout: Duration) -> Result<String, ToolError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::tests::{bash, model_sees};
+    use crate::tests::{bash, model_sees};
     use serde_json::json;
 
     #[test]
