@@ -1,0 +1,1 @@
+Read a UTF-8 text file from the project and return its contents. Paths are relative to the project root. Each line starts with its line number and a tab, which are not part of the file. Output stops at {limit_kb} KB or `limit` lines; when it's cut, it ends with the file's line count and the offset to continue from.

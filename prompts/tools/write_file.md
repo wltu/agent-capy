@@ -1,0 +1,1 @@
+Create a new UTF-8 text file or overwrite an existing UTF-8 file in the project. Paths are relative to the project root, and missing parent directories are created automatically. The user approves a unified diff before anything is written. Prefer `edit_file` for targeted changes to existing files.

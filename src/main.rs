@@ -1,31 +1,46 @@
 mod agent;
 mod cli;
+mod config;
 mod message;
 mod ollama;
+mod policy;
+mod prompts;
 mod repl;
 mod tools;
 
 use clap::Parser;
 use cli::{DIM, RESET};
 use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::time::Duration;
 
 /// capy: a small coding agent that drives a local model
 #[derive(Parser, Debug)]
 #[command(author, version)]
 struct Args {
-    #[arg(short, long, default_value = "http://localhost:11434/v1")]
-    endpoint: String,
+    /// OpenAI-compatible API base URL [default: http://localhost:11434/v1]
+    #[arg(short, long)]
+    endpoint: Option<String>,
 
-    #[arg(short, long, default_value = "qwen3.8-27b")]
-    model: String,
+    /// Model name (required here or in config)
+    #[arg(short, long)]
+    model: Option<String>,
 
-    /// Model calls before capy gives up on the task
-    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
-    max_turns: u32,
+    /// Model calls before capy gives up on the task [default: 20]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    max_turns: Option<u32>,
 
-    /// Show dimmed model reasoning on stderr (pass --show-reasoning=false to hide)
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    show_reasoning: bool,
+    /// Command timeout in seconds [default: 30]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: Option<u64>,
+
+    /// Show dimmed model reasoning on stderr (pass --show-reasoning=false to hide) [default: true]
+    #[arg(long, action = clap::ArgAction::Set)]
+    show_reasoning: Option<bool>,
+
+    /// Path to a user config TOML file (replaces ~/.config/capy/config.toml)
+    #[arg(long)]
+    config: Option<PathBuf>,
 
     #[arg(long, requires = "task")]
     dry_run: bool,
@@ -34,29 +49,81 @@ struct Args {
     task: Option<String>,
 }
 
-// Loaded at compile time; edit prompts/system.md and rebuild.
-const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
+fn cli_overrides(args: &Args) -> config::PartialConfig {
+    config::PartialConfig {
+        endpoint: args.endpoint.clone(),
+        model: args.model.clone(),
+        max_turns: args.max_turns,
+        timeout_secs: args.timeout,
+        show_reasoning: args.show_reasoning,
+        permissions: None,
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut registry = tools::Registry::new();
-    registry.register(tools::ReadFileTool::boxed());
-    registry.register(tools::BashTool::boxed(tools::DEFAULT_TIMEOUT));
-    registry.register(tools::GlobTool::boxed());
-    registry.register(tools::GrepTool::boxed());
-    registry.register(tools::WriteFileTool::boxed());
-    registry.register(tools::EditFileTool::boxed());
-
     let args = Args::parse();
+    let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
+    let loaded = config::load(&cwd_path, args.config.as_deref())?;
+    let mut app_config = loaded.config;
+    app_config.apply(cli_overrides(&args));
+    app_config.validate()?;
+
+    if loaded.project_file.is_some() {
+        eprintln!("{DIM}→ config: .capy/config.toml{RESET}");
+    }
+
+    let timeout = Duration::from_secs(app_config.timeout_secs);
+    let timeout_secs = app_config.timeout_secs;
+    let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+    for path in loaded_prompts.overrides() {
+        eprintln!("{DIM}→ prompt override: {}{RESET}", path.display());
+    }
+
+    let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
+    let mut registry = tools::Registry::new();
+    registry.register(tools::ReadFileTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("read_file", timeout_secs),
+    ));
+    registry.register(tools::RunTool::boxed_with_description(
+        timeout,
+        loaded_prompts.tool("run", timeout_secs),
+    ));
+    registry.register(tools::BashTool::boxed_with_description(
+        timeout,
+        loaded_prompts.tool("bash", timeout_secs),
+    ));
+    registry.register(tools::GlobTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("glob", timeout_secs),
+    ));
+    registry.register(tools::GrepTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("grep", timeout_secs),
+    ));
+    registry.register(tools::WriteFileTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("write_file", timeout_secs),
+    ));
+    registry.register(tools::EditFileTool::boxed_with_description(
+        guard,
+        loaded_prompts.tool("edit_file", timeout_secs),
+    ));
+
+    let model = app_config.model.expect("validate() ensures model is set");
     let config = agent::Config {
-        url: format!("{}/chat/completions", args.endpoint.trim_end_matches('/')),
-        model: args.model,
-        max_turns: args.max_turns,
+        url: format!(
+            "{}/chat/completions",
+            app_config.endpoint.trim_end_matches('/')
+        ),
+        model,
+        max_turns: app_config.max_turns,
     };
+    let show_reasoning = app_config.show_reasoning;
 
-    let cwd_path = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let system_prompt = SYSTEM_PROMPT.replace("{cwd}", &cwd_path.display().to_string());
+    let system_prompt = loaded_prompts.system(&cwd_path.display().to_string());
     let client = reqwest::Client::new();
 
     match args.task {
@@ -75,20 +142,22 @@ async fn main() -> anyhow::Result<()> {
 
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             let interactive = std::io::stdin().is_terminal();
+            let mut policy = policy::Policy::from_config(&app_config.permissions);
             let (outcome, render_res) = tokio::join!(
                 agent::run_cancellable(
                     &client,
                     &config,
                     &registry,
+                    &mut policy,
                     &mut messages,
                     tx,
                     tokio::signal::ctrl_c(),
                 ),
-                cli::render_events(rx, args.show_reasoning, move |preview| {
+                cli::render_events(rx, show_reasoning, move |preview, allow_session| {
                     if interactive {
-                        repl::prompt_approval(preview)
+                        repl::prompt_approval(preview, allow_session)
                     } else {
-                        cli::prompt_approval(preview)
+                        cli::prompt_approval(preview, allow_session)
                     }
                 }),
             );
@@ -105,13 +174,15 @@ async fn main() -> anyhow::Result<()> {
             if !std::io::stdin().is_terminal() {
                 anyhow::bail!("pass a task argument when stdin is not a terminal");
             }
+            let policy = policy::Policy::from_config(&app_config.permissions);
             repl::run(
                 &client,
                 &config,
                 &registry,
+                policy,
                 &cwd_path,
                 system_prompt,
-                args.show_reasoning,
+                show_reasoning,
             )
             .await?;
         }
@@ -127,12 +198,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn show_reasoning_flag_defaults_true_and_accepts_false() {
+    fn show_reasoning_flag_defaults_none_and_accepts_bool() {
         let default_args = Args::try_parse_from(["capy", "say hi"]).unwrap();
-        assert!(default_args.show_reasoning);
+        assert_eq!(default_args.show_reasoning, None);
 
         let hidden = Args::try_parse_from(["capy", "--show-reasoning=false", "say hi"]).unwrap();
-        assert!(!hidden.show_reasoning);
+        assert_eq!(hidden.show_reasoning, Some(false));
+
+        let shown = Args::try_parse_from(["capy", "--show-reasoning=true", "say hi"]).unwrap();
+        assert_eq!(shown.show_reasoning, Some(true));
+    }
+
+    #[test]
+    fn cli_overrides_win_without_clobbering_unset_fields() {
+        let mut cfg = config::AppConfig {
+            endpoint: "http://repo.local/v1".into(),
+            model: Some("repo-model".into()),
+            max_turns: 15,
+            timeout_secs: 60,
+            show_reasoning: false,
+            permissions: config::PermissionsConfig::default(),
+        };
+
+        let args = Args::try_parse_from(["capy", "--model", "cli-model", "--timeout", "90", "hi"])
+            .unwrap();
+        cfg.apply(cli_overrides(&args));
+
+        assert_eq!(cfg.model.as_deref(), Some("cli-model"));
+        assert_eq!(cfg.timeout_secs, 90);
+        assert_eq!(cfg.endpoint, "http://repo.local/v1");
+        assert_eq!(cfg.max_turns, 15);
+        assert!(!cfg.show_reasoning);
+
+        let all_other = Args::try_parse_from([
+            "capy",
+            "--endpoint",
+            "http://cli.local/v1",
+            "--max-turns",
+            "7",
+            "--show-reasoning=true",
+            "hi",
+        ])
+        .unwrap();
+        cfg.apply(cli_overrides(&all_other));
+
+        assert_eq!(cfg.endpoint, "http://cli.local/v1");
+        assert_eq!(cfg.max_turns, 7);
+        assert!(cfg.show_reasoning);
+        assert_eq!(cfg.model.as_deref(), Some("cli-model"));
+        assert_eq!(cfg.timeout_secs, 90);
+    }
+
+    #[test]
+    fn timeout_max_turns_and_config_flags_parse_and_validate() {
+        assert!(Args::try_parse_from(["capy", "--timeout", "0", "hi"]).is_err());
+        assert!(Args::try_parse_from(["capy", "--max-turns", "0", "hi"]).is_err());
+
+        let args = Args::try_parse_from(["capy", "--config", "custom.toml", "hi"]).unwrap();
+        assert_eq!(args.config, Some(PathBuf::from("custom.toml")));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use crate::agent::{self, ApprovalDecision, TurnOutcome};
 use crate::cli::{self, DIM, RED, RESET};
 use crate::message::Message;
+use crate::policy;
 use crate::tools;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -84,7 +85,7 @@ impl Drop for RawModeGuard {
     }
 }
 
-fn key_to_decision(key: KeyEvent) -> Option<ApprovalDecision> {
+fn key_to_decision(key: KeyEvent, allow_session: bool) -> Option<ApprovalDecision> {
     if key.kind != KeyEventKind::Press {
         return None;
     }
@@ -100,6 +101,7 @@ fn key_to_decision(key: KeyEvent) -> Option<ApprovalDecision> {
     }
     match key.code {
         KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::Approve),
+        KeyCode::Char('a' | 'A') if allow_session => Some(ApprovalDecision::ApproveSession),
         KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => Some(ApprovalDecision::Decline),
         _ => None,
     }
@@ -107,8 +109,9 @@ fn key_to_decision(key: KeyEvent) -> Option<ApprovalDecision> {
 
 // Single-keypress approval prompt in raw mode so Ctrl-C cancels immediately
 // instead of blocking inside std::io::stdin().read_line() after SIGINT is installed.
-pub fn prompt_approval(preview: &str) -> ApprovalDecision {
-    eprint!("{}\nApprove? [y/N] ", cli::format_preview(preview));
+pub fn prompt_approval(preview: &str, allow_session: bool) -> ApprovalDecision {
+    let suffix = if allow_session { "[y/N/a]" } else { "[y/N]" };
+    eprint!("{}\nApprove? {suffix} ", cli::format_preview(preview));
     let _ = io::stderr().flush();
 
     if let Err(e) = enable_raw_mode() {
@@ -127,7 +130,7 @@ pub fn prompt_approval(preview: &str) -> ApprovalDecision {
     let decision = loop {
         match event::read() {
             Ok(Event::Key(key)) => {
-                if let Some(d) = key_to_decision(key) {
+                if let Some(d) = key_to_decision(key, allow_session) {
                     break d;
                 }
             }
@@ -143,6 +146,7 @@ pub fn prompt_approval(preview: &str) -> ApprovalDecision {
 
     match decision {
         ApprovalDecision::Approve => eprintln!("yes"),
+        ApprovalDecision::ApproveSession => eprintln!("always"),
         ApprovalDecision::Decline => eprintln!("no"),
         ApprovalDecision::Cancel => eprintln!("^C"),
     }
@@ -153,6 +157,7 @@ pub async fn run(
     client: &reqwest::Client,
     config: &agent::Config,
     registry: &tools::Registry,
+    mut policy: policy::Policy,
     cwd: &Path,
     system_prompt: String,
     show_reasoning: bool,
@@ -191,6 +196,7 @@ pub async fn run(
                             client,
                             config,
                             registry,
+                            &mut policy,
                             &mut history,
                             tx,
                             tokio::signal::ctrl_c(),
@@ -203,7 +209,9 @@ pub async fn run(
                     match outcome {
                         TurnOutcome::Completed(Ok(())) => {}
                         TurnOutcome::Cancelled => eprintln!("\n{DIM}[cancelled]{RESET}"),
-                        TurnOutcome::Completed(Err(e)) => eprintln!("\n{RED}error: {e:#}{RESET}"),
+                        TurnOutcome::Completed(Err(e)) => {
+                            eprintln!("\n{RED}error: {:#}{RESET}", anyhow::Error::from(e));
+                        }
                     }
                 }
             },
@@ -251,45 +259,57 @@ mod tests {
             |code| KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Release);
 
         assert_eq!(
-            key_to_decision(press(KeyCode::Char('y'), KeyModifiers::NONE)),
+            key_to_decision(press(KeyCode::Char('y'), KeyModifiers::NONE), true),
             Some(ApprovalDecision::Approve)
         );
         assert_eq!(
-            key_to_decision(press(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+            key_to_decision(press(KeyCode::Char('Y'), KeyModifiers::SHIFT), false),
             Some(ApprovalDecision::Approve)
         );
         assert_eq!(
-            key_to_decision(press(KeyCode::Char('n'), KeyModifiers::NONE)),
+            key_to_decision(press(KeyCode::Char('a'), KeyModifiers::NONE), true),
+            Some(ApprovalDecision::ApproveSession)
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('A'), KeyModifiers::SHIFT), true),
+            Some(ApprovalDecision::ApproveSession)
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('a'), KeyModifiers::NONE), false),
+            None
+        );
+        assert_eq!(
+            key_to_decision(press(KeyCode::Char('n'), KeyModifiers::NONE), true),
             Some(ApprovalDecision::Decline)
         );
         assert_eq!(
-            key_to_decision(press(KeyCode::Enter, KeyModifiers::NONE)),
+            key_to_decision(press(KeyCode::Enter, KeyModifiers::NONE), true),
             Some(ApprovalDecision::Decline)
         );
         assert_eq!(
-            key_to_decision(press(KeyCode::Esc, KeyModifiers::NONE)),
+            key_to_decision(press(KeyCode::Esc, KeyModifiers::NONE), true),
             Some(ApprovalDecision::Decline)
         );
         assert_eq!(
-            key_to_decision(press(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            key_to_decision(press(KeyCode::Char('c'), KeyModifiers::CONTROL), true),
             Some(ApprovalDecision::Cancel)
         );
         assert_eq!(
-            key_to_decision(press(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            key_to_decision(press(KeyCode::Char('d'), KeyModifiers::CONTROL), true),
             Some(ApprovalDecision::Decline)
         );
         assert_eq!(
-            key_to_decision(press(KeyCode::Char('x'), KeyModifiers::NONE)),
+            key_to_decision(press(KeyCode::Char('x'), KeyModifiers::NONE), true),
             None
         );
         assert_eq!(
-            key_to_decision(press(KeyCode::Char('y'), KeyModifiers::ALT)),
+            key_to_decision(press(KeyCode::Char('y'), KeyModifiers::ALT), true),
             None
         );
         assert_eq!(
-            key_to_decision(press(KeyCode::Char('y'), KeyModifiers::SUPER)),
+            key_to_decision(press(KeyCode::Char('y'), KeyModifiers::SUPER), true),
             None
         );
-        assert_eq!(key_to_decision(release(KeyCode::Char('y'))), None);
+        assert_eq!(key_to_decision(release(KeyCode::Char('y')), true), None);
     }
 }

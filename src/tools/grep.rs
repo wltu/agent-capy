@@ -1,8 +1,6 @@
 use super::{
-    MAX_LINE_BYTES, READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project,
-    truncate_line, walk_files,
+    PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, truncate_line, walk_files,
 };
-use anyhow::Context;
 use globset::GlobMatcher;
 use regex::Regex;
 use schemars::JsonSchema;
@@ -10,27 +8,27 @@ use serde::Deserialize;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-const MAX_MATCHES: usize = 100;
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_MATCHES: usize = 100;
+pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-pub struct GrepTool;
+pub struct GrepTool {
+    guard: PathGuard,
+}
 
 impl GrepTool {
-    pub fn boxed() -> Box<dyn Tool> {
-        Box::new(Typed::new(
-            "grep",
-            format!(
-                "Search file contents in the project using a Rust regular expression. \
-                 Returns matching lines as `path:line:text` with 1-based line numbers \
-                 matching `read_file` (sorted deterministically). `path` can be a file or \
-                 a directory (default `.`). Respects `.gitignore`, skips `.git/`, binary \
-                 files, and files over {} MB. Stops at {MAX_MATCHES} matches or {} KB \
-                 (truncating lines over {MAX_LINE_BYTES} bytes).",
-                MAX_FILE_BYTES / (1024 * 1024),
-                READ_LIMIT / 1000,
-            ),
-            GrepTool,
-        ))
+    #[cfg(test)]
+    pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
+        Self::boxed_with_description(
+            guard,
+            crate::prompts::render_default_tool("grep", super::DEFAULT_TIMEOUT.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        guard: PathGuard,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new("grep", description, GrepTool { guard }))
     }
 }
 
@@ -38,44 +36,51 @@ impl TypedTool for GrepTool {
     type Input = GrepArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
+        let guard = self.guard.clone();
         Box::pin(async move {
-            anyhow::ensure!(
-                !input.pattern.trim().is_empty(),
-                "grep needs a non-empty pattern"
-            );
+            if input.pattern.trim().is_empty() {
+                return Err(ToolError::InvalidInput(
+                    "grep needs a non-empty pattern".into(),
+                ));
+            }
 
             let raw_path = input.path.as_deref().unwrap_or(".");
-            let (start, root) = resolve_in_project(raw_path).await?;
-            anyhow::ensure!(
-                start.is_file() || start.is_dir(),
-                "{raw_path} is not a file or directory"
-            );
+            let start = guard.resolve_existing(raw_path)?;
+            if !(start.is_file() || start.is_dir()) {
+                return Err(ToolError::InvalidInput(format!(
+                    "{raw_path} is not a file or directory"
+                )));
+            }
 
             let pattern = input.pattern;
             let glob = input.glob;
-            tokio::task::spawn_blocking(move || grep_in(&root, &start, &pattern, glob.as_deref()))
+            tokio::task::spawn_blocking(move || grep_in(&guard, &start, &pattern, glob.as_deref()))
                 .await?
         })
     }
 
-    // Reading never asks for approval.
-    fn preview(&self, _: &Self::Input) -> anyhow::Result<Option<String>> {
-        Ok(None)
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
+        Ok(format!("grep {}", input.pattern))
     }
 }
 
 fn grep_in(
-    root: &Path,
+    guard: &PathGuard,
     start: &Path,
     pattern: &str,
     glob_pat: Option<&str>,
-) -> anyhow::Result<String> {
-    anyhow::ensure!(!pattern.trim().is_empty(), "grep needs a non-empty pattern");
+) -> Result<String, ToolError> {
+    let root = guard.root();
+    if pattern.trim().is_empty() {
+        return Err(ToolError::InvalidInput(
+            "grep needs a non-empty pattern".into(),
+        ));
+    }
 
-    let regex =
-        Regex::new(pattern).with_context(|| format!("invalid regex pattern `{pattern}`"))?;
+    let regex = Regex::new(pattern)
+        .map_err(|e| ToolError::InvalidInput(format!("invalid regex pattern `{pattern}`: {e}")))?;
     let glob_filter = glob_pat
-        .map(|pat| -> anyhow::Result<(GlobMatcher, bool)> {
+        .map(|pat| -> Result<(GlobMatcher, bool), ToolError> {
             Ok((super::glob::compile_glob(pat)?, !pat.contains('/')))
         })
         .transpose()?;
@@ -88,14 +93,14 @@ fn grep_in(
                 .strip_prefix(root)
                 .unwrap_or(start)
                 .to_str()
-                .context("path is not valid UTF-8")?;
+                .ok_or_else(|| ToolError::NotUtf8(start.display().to_string()))?;
             let text = read_searchable(start, rel_str)?;
             search_text(&regex, rel_str, &text, &mut out, &mut count).is_break()
         } else {
             false
         }
     } else {
-        walk_files(start)
+        walk_files(start, guard)
             .filter(|p| matches_glob(glob_filter.as_ref(), root, p))
             .try_for_each(|p| {
                 let Some(rel_str) = p.strip_prefix(root).unwrap_or(&p).to_str() else {
@@ -131,18 +136,24 @@ fn matches_glob(filter: Option<&(GlobMatcher, bool)>, base: &Path, path: &Path) 
     }
 }
 
-fn read_searchable(path: &Path, display: &str) -> anyhow::Result<String> {
-    let meta = std::fs::metadata(path).with_context(|| format!("can't read {display}"))?;
-    anyhow::ensure!(
-        meta.len() <= MAX_FILE_BYTES,
-        "{display} is {} bytes, over grep's {} MB limit; use bash to search it",
-        meta.len(),
-        MAX_FILE_BYTES / (1024 * 1024),
-    );
-    let bytes = std::fs::read(path).with_context(|| format!("can't read {display}"))?;
+fn read_searchable(path: &Path, display: &str) -> Result<String, ToolError> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| ToolError::io(format!("can't read {display}"), e))?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(ToolError::TooLarge {
+            path: display.to_string(),
+            size: meta.len(),
+            limit_mb: MAX_FILE_BYTES / (1024 * 1024),
+            hint: "; use bash to search it",
+        });
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| ToolError::io(format!("can't read {display}"), e))?;
     // Skip binary files (NUL bytes or invalid UTF-8).
-    anyhow::ensure!(!bytes.contains(&0), "{display} is a binary file");
-    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{display} is not UTF-8 text"))
+    if bytes.contains(&0) {
+        return Err(ToolError::BinaryFile(display.to_string()));
+    }
+    String::from_utf8(bytes).map_err(|_| ToolError::NotUtf8(display.to_string()))
 }
 
 fn search_text(
@@ -181,7 +192,18 @@ pub struct GrepArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_MATCHES, grep_in};
+    use super::{MAX_FILE_BYTES, MAX_MATCHES};
+    use crate::tools::{MAX_LINE_BYTES, PathGuard};
+
+    fn grep_in(
+        root: &std::path::Path,
+        start: &std::path::Path,
+        pattern: &str,
+        glob_pat: Option<&str>,
+    ) -> Result<String, super::ToolError> {
+        let guard = PathGuard::default_for(root)?;
+        super::grep_in(&guard, start, pattern, glob_pat)
+    }
     use crate::tools::tests::{TempTree, grep, model_sees, read};
     use serde_json::json;
 
@@ -244,10 +266,10 @@ mod tests {
             .run(json!({ "pattern": "[unclosed" }))
             .await
             .unwrap_err();
-        assert!(format!("{invalid:#}").contains("[unclosed"), "{invalid:#}");
+        assert!(invalid.to_string().contains("[unclosed"), "{invalid}");
 
         let blank = grep().run(json!({ "pattern": "   " })).await.unwrap_err();
-        assert!(format!("{blank:#}").contains("non-empty"), "{blank:#}");
+        assert!(blank.to_string().contains("non-empty"), "{blank}");
     }
 
     #[tokio::test]
@@ -289,13 +311,10 @@ mod tests {
         assert!(!sub_glob.contains("readme.md"), "{sub_glob}");
 
         let bad_glob = grep_in(&tree.root, &tree.root, "needle", Some("[bad")).unwrap_err();
-        assert!(format!("{bad_glob:#}").contains("[bad"), "{bad_glob:#}");
+        assert!(bad_glob.to_string().contains("[bad"), "{bad_glob}");
 
         let empty_glob = grep_in(&tree.root, &tree.root, "needle", Some("")).unwrap_err();
-        assert!(
-            format!("{empty_glob:#}").contains("non-empty"),
-            "{empty_glob:#}"
-        );
+        assert!(empty_glob.to_string().contains("non-empty"), "{empty_glob}");
     }
 
     #[test]
@@ -325,8 +344,16 @@ mod tests {
             ("bad_utf8.bin", "UTF-8"),
         ] {
             let err = grep_in(&tree.root, &tree.root.join(file), "needle", None).unwrap_err();
-            assert!(format!("{err:#}").contains(expected), "{file}: {err:#}");
+            assert!(err.to_string().contains(expected), "{file}: {err}");
         }
+        assert!(matches!(
+            grep_in(&tree.root, &tree.root.join("nul.bin"), "needle", None).unwrap_err(),
+            super::ToolError::BinaryFile(_)
+        ));
+        assert!(matches!(
+            grep_in(&tree.root, &tree.root.join("bad_utf8.bin"), "needle", None).unwrap_err(),
+            super::ToolError::NotUtf8(_)
+        ));
     }
 
     #[test]

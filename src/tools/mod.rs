@@ -1,18 +1,25 @@
 mod bash;
 mod edit_file;
+mod exec;
 mod file_ops;
 mod glob;
 mod grep;
+mod path_guard;
 mod read_file;
+mod run;
 mod write_file;
 
-use anyhow::Context;
-pub use bash::{BashTool, DEFAULT_TIMEOUT};
+pub use bash::BashTool;
 pub use edit_file::EditFileTool;
+pub use exec::DEFAULT_TIMEOUT;
 pub use glob::GlobTool;
+pub(crate) use glob::MAX_RESULTS as GLOB_MAX_RESULTS;
 pub use grep::GrepTool;
+pub(crate) use grep::{MAX_FILE_BYTES as GREP_MAX_FILE_BYTES, MAX_MATCHES as GREP_MAX_MATCHES};
 use ignore::WalkBuilder;
+pub use path_guard::PathGuard;
 pub use read_file::ReadFileTool;
+pub use run::RunTool;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -23,9 +30,70 @@ use std::path::{Path, PathBuf};
 pub use write_file::WriteFileTool;
 
 // Fixed cap (~5k tokens worst case); size from the model's context in Phase 4.
-const READ_LIMIT: usize = 10_000;
-const MAX_LINE_BYTES: usize = 250;
+pub(crate) const READ_LIMIT: usize = 10_000;
+pub(crate) const MAX_LINE_BYTES: usize = 250;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ToolError {
+    #[error("{0}")]
+    InvalidInput(String),
+    #[error("{expected}: {source}")]
+    InvalidArgs {
+        expected: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("{path} is outside the project; only paths under {} can be accessed", root.display())]
+    OutsideProject { path: String, root: PathBuf },
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0} is not UTF-8 text")]
+    NotUtf8(String),
+    #[error("{0} is a binary file")]
+    BinaryFile(String),
+    #[error("{path} is {size} bytes, over {limit_mb} MB limit{hint}")]
+    TooLarge {
+        path: String,
+        size: u64,
+        limit_mb: u64,
+        hint: &'static str,
+    },
+    #[error("{0}")]
+    EditFailed(String),
+    #[error(
+        "command timed out and was killed after {0:?}. It may have partly run \
+         (check for changes it made); its output is not shown. Try a faster command, \
+         limit its work (e.g. one test, `head`), or run it in the background."
+    )]
+    Timeout(std::time::Duration),
+    #[error("denied by policy: {0}")]
+    Denied(String),
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    TaskFailed(#[from] tokio::task::JoinError),
+}
+
+impl ToolError {
+    pub(super) fn io(context: impl Into<String>, source: std::io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+
+    pub(super) fn outside_project(path: impl Into<String>, root: &Path) -> Self {
+        Self::OutsideProject {
+            path: path.into(),
+            root: root.to_path_buf(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolSpec {
@@ -59,7 +127,7 @@ impl<T: TypedTool> Typed<T> {
 pub trait TypedTool {
     type Input: DeserializeOwned + JsonSchema;
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a>;
-    fn preview(&self, input: &Self::Input) -> anyhow::Result<Option<String>>;
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError>;
 }
 
 pub trait Tool: Send + Sync {
@@ -67,9 +135,9 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn spec(&self) -> ToolSpec;
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a>;
-    /// What the user is asked to approve, or None to run without asking.
+    /// Concise description of the action shown when asking the user to approve.
     /// An Err here means the input is unusable (nothing to ask about).
-    fn preview(&self, input: &Value) -> anyhow::Result<Option<String>>;
+    fn preview(&self, input: &Value) -> Result<String, ToolError>;
 }
 
 impl<T> Tool for Typed<T>
@@ -93,7 +161,7 @@ where
         })
     }
 
-    fn preview(&self, input: &Value) -> anyhow::Result<Option<String>> {
+    fn preview(&self, input: &Value) -> Result<String, ToolError> {
         let input: T::Input = parse_args(&self.spec, input)?;
         self.inner.preview(&input)
     }
@@ -123,7 +191,7 @@ fn flat_schema<T: JsonSchema>() -> Value {
 }
 
 pub type ToolFuture<'a> =
-    std::pin::Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
 
 pub struct Registry {
     tools: Vec<Box<dyn Tool>>,
@@ -173,14 +241,20 @@ fn bad_args(spec: &ToolSpec, got: impl fmt::Display) -> String {
 }
 
 /// The model's raw arguments string as JSON, for `tool`.
-pub fn parse_input(tool: &dyn Tool, raw: &str) -> anyhow::Result<Value> {
-    serde_json::from_str(raw).with_context(|| bad_args(&tool.spec(), raw))
+pub fn parse_input(tool: &dyn Tool, raw: &str) -> Result<Value, ToolError> {
+    serde_json::from_str(raw).map_err(|source| ToolError::InvalidArgs {
+        expected: bad_args(&tool.spec(), raw),
+        source,
+    })
 }
 
 // The input as a tool's args struct. On a mismatch the model gets the tool, its
 // schema and what it sent, so it can correct itself on the next turn.
-fn parse_args<T: DeserializeOwned>(spec: &ToolSpec, input: &Value) -> anyhow::Result<T> {
-    T::deserialize(input).with_context(|| bad_args(spec, input))
+fn parse_args<T: DeserializeOwned>(spec: &ToolSpec, input: &Value) -> Result<T, ToolError> {
+    T::deserialize(input).map_err(|source| ToolError::InvalidArgs {
+        expected: bad_args(spec, input),
+        source,
+    })
 }
 
 // Cuts `contents` to READ_LIMIT and says so, with the full size in bytes.
@@ -206,23 +280,8 @@ fn truncate_line(line: &str) -> Cow<'_, str> {
     }
 }
 
-async fn resolve_in_project(path: &str) -> anyhow::Result<(PathBuf, PathBuf)> {
-    // canonicalize resolves `..` and symlinks, so the prefix check can't be dodged
-    let full = tokio::fs::canonicalize(path)
-        .await
-        .with_context(|| format!("can't open {path}"))?;
-    let root = tokio::fs::canonicalize(std::env::current_dir()?).await?;
-    if !full.starts_with(&root) {
-        anyhow::bail!(
-            "{path} is outside the project; only paths under {} can be accessed",
-            root.display()
-        );
-    }
-    Ok((full, root))
-}
-
-// Regular files under `start`, respecting `.gitignore`, skipping `.git/` and symlinks.
-fn walk_files(start: &Path) -> impl Iterator<Item = PathBuf> {
+// Regular files under `start`, respecting `.gitignore`, skipping `.git/`, denied paths, and symlinks.
+fn walk_files<'a>(start: &Path, guard: &'a PathGuard) -> impl Iterator<Item = PathBuf> + 'a {
     WalkBuilder::new(start)
         .hidden(false)
         .follow_links(false)
@@ -232,6 +291,7 @@ fn walk_files(start: &Path) -> impl Iterator<Item = PathBuf> {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
         .map(ignore::DirEntry::into_path)
+        .filter(move |p| !guard.is_denied(p))
 }
 
 // Tests of the Tool contract across tools, and helpers the tool files' tests share.
@@ -276,12 +336,16 @@ mod tests {
         }
     }
 
-    // What the model would see from running `tool`: Ok text as-is, Err as its message chain.
+    // What the model would see from running `tool`: Ok text as-is, Err as its Display message.
     pub(super) async fn model_sees(tool: &dyn Tool, input: Value) -> String {
         match tool.run(input).await {
             Ok(text) => text,
-            Err(e) => format!("{e:#}"),
+            Err(e) => e.to_string(),
         }
+    }
+
+    pub(super) fn run_cmd() -> Box<dyn Tool> {
+        RunTool::boxed(DEFAULT_TIMEOUT)
     }
 
     pub(super) fn bash() -> Box<dyn Tool> {
@@ -289,29 +353,30 @@ mod tests {
     }
 
     pub(super) fn read() -> Box<dyn Tool> {
-        ReadFileTool::boxed()
+        ReadFileTool::boxed(PathGuard::default_for(".").unwrap())
     }
 
     pub(super) fn glob() -> Box<dyn Tool> {
-        GlobTool::boxed()
+        GlobTool::boxed(PathGuard::default_for(".").unwrap())
     }
 
     pub(super) fn grep() -> Box<dyn Tool> {
-        GrepTool::boxed()
+        GrepTool::boxed(PathGuard::default_for(".").unwrap())
     }
 
     pub(super) fn write_file() -> Box<dyn Tool> {
-        WriteFileTool::boxed()
+        WriteFileTool::boxed(PathGuard::default_for(".").unwrap())
     }
 
     pub(super) fn edit_file() -> Box<dyn Tool> {
-        EditFileTool::boxed()
+        EditFileTool::boxed(PathGuard::default_for(".").unwrap())
     }
 
     #[test]
     fn specs_are_valid_object_schemas() {
         for spec in [
             read().spec(),
+            run_cmd().spec(),
             bash().spec(),
             glob().spec(),
             grep().spec(),
@@ -334,29 +399,36 @@ mod tests {
     #[test]
     fn approval_preview_contract() {
         let read = read().preview(&json!({ "path": "Cargo.toml" }));
-        assert_eq!(read.unwrap(), None);
+        assert_eq!(read.unwrap(), "read Cargo.toml");
         let glob = glob().preview(&json!({ "pattern": "*.rs" }));
-        assert_eq!(glob.unwrap(), None);
+        assert_eq!(glob.unwrap(), "glob *.rs");
         let grep = grep().preview(&json!({ "pattern": "fn main" }));
-        assert_eq!(grep.unwrap(), None);
+        assert_eq!(grep.unwrap(), "grep fn main");
+        let run_preview = run_cmd().preview(&json!({ "program": "cargo", "args": ["test"] }));
+        assert_eq!(run_preview.unwrap(), "cargo test");
         let cmd = bash().preview(&json!({ "command": "ls -la" }));
-        assert_eq!(cmd.unwrap().as_deref(), Some("ls -la"));
+        assert_eq!(cmd.unwrap(), "ls -la");
         let write = write_file().preview(&json!({
             "path": "target/capy_preview_contract_test.txt",
             "content": "hello\n"
         }));
-        assert!(write.unwrap().is_some());
+        assert!(!write.unwrap().is_empty());
         let edit = edit_file().preview(&json!({
             "path": "Cargo.toml",
             "old_string": "name = \"agent-capy\"",
             "new_string": "name = \"capy\""
         }));
-        assert!(edit.unwrap().is_some());
+        assert!(!edit.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn bad_arguments_are_err() {
-        let err = format!("{:#}", parse_input(&*read(), "{oops").unwrap_err());
+        let raw_err = parse_input(&*read(), "{oops").unwrap_err();
+        assert!(
+            matches!(raw_err, ToolError::InvalidArgs { .. }),
+            "{raw_err:?}"
+        );
+        let err = raw_err.to_string();
         assert!(err.contains("read_file") && err.contains("path"), "{err}");
         for input in [json!({}), json!({ "path": 7 })] {
             let err = model_sees(&*read(), input).await;
@@ -364,14 +436,17 @@ mod tests {
         }
         // bash's args are checked in preview, before the user is asked
         for input in [json!({}), json!({ "command": 7 })] {
-            let err = format!("{:#}", bash().preview(&input).unwrap_err());
-            assert!(err.contains("bash") && err.contains("command"), "{err}");
+            let err = bash().preview(&input).unwrap_err();
+            assert!(matches!(err, ToolError::InvalidArgs { .. }), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("bash") && msg.contains("command"), "{msg}");
         }
     }
 
     fn registry_with_tools() -> Registry {
         let mut registry = Registry::new();
         registry.register(read());
+        registry.register(run_cmd());
         registry.register(bash());
         registry.register(glob());
         registry.register(grep());
@@ -387,6 +462,7 @@ mod tests {
         let registry = registry_with_tools();
         let expected = [
             "read_file",
+            "run",
             "bash",
             "glob",
             "grep",
@@ -412,44 +488,5 @@ mod tests {
     fn registering_a_name_twice_panics() {
         let mut registry = registry_with_tools();
         registry.register(bash());
-    }
-
-    #[tokio::test]
-    async fn resolve_in_project_accepts_dot_subdirs_and_normalized_paths() {
-        let (dot, root) = resolve_in_project(".").await.unwrap();
-        assert_eq!(dot, root);
-
-        let (tools_dir, root) = resolve_in_project("src/tools").await.unwrap();
-        assert_eq!(
-            tools_dir.strip_prefix(&root).unwrap(),
-            std::path::Path::new("src/tools")
-        );
-
-        let (cargo, root) = resolve_in_project("src/../Cargo.toml").await.unwrap();
-        assert_eq!(cargo, root.join("Cargo.toml"));
-    }
-
-    #[tokio::test]
-    async fn resolve_in_project_refuses_outside_and_missing_paths() {
-        for outside in ["..", "/etc", "src/../../"] {
-            let err = format!("{:#}", resolve_in_project(outside).await.unwrap_err());
-            assert!(err.contains("outside the project"), "{outside}: {err}");
-        }
-
-        let err = format!(
-            "{:#}",
-            resolve_in_project("no_such_path_xyz").await.unwrap_err()
-        );
-        assert!(err.contains("no_such_path_xyz"), "{err}");
-
-        #[cfg(unix)]
-        {
-            let link = format!("target/capy_resolve_link_{}", std::process::id());
-            std::os::unix::fs::symlink("/etc", &link).unwrap();
-            let res = resolve_in_project(&link).await;
-            std::fs::remove_file(&link).ok();
-            let err = format!("{:#}", res.unwrap_err());
-            assert!(err.contains("outside the project"), "{err}");
-        }
     }
 }

@@ -1,0 +1,1 @@
+Find files in the project matching a glob pattern. Paths are returned relative to the project root (sorted deterministically, one per line). `*` does not match `/` — use `**` to search subdirectories (e.g. `**/*.rs`). The pattern is matched relative to `path` (default `.`). Respects `.gitignore`, skips `.git/`, and stops at {max_results} files or {limit_kb} KB.

@@ -1,29 +1,30 @@
-use super::{READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project, walk_files};
-use anyhow::Context;
+use super::{PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, walk_files};
 use globset::{GlobBuilder, GlobMatcher};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
 
 // Max glob results
-const MAX_RESULTS: usize = 200;
+pub(crate) const MAX_RESULTS: usize = 200;
 
-pub struct GlobTool;
+pub struct GlobTool {
+    guard: PathGuard,
+}
 
 impl GlobTool {
-    pub fn boxed() -> Box<dyn Tool> {
-        Box::new(Typed::new(
-            "glob",
-            format!(
-                "Find files in the project matching a glob pattern. Paths are returned relative \
-                 to the project root (sorted deterministically, one per line). `*` does not match \
-                 `/` — use `**` to search subdirectories (e.g. `**/*.rs`). The pattern is matched \
-                 relative to `path` (default `.`). Respects `.gitignore`, skips `.git/`, and stops \
-                 at {MAX_RESULTS} files or {} KB.",
-                READ_LIMIT / 1000,
-            ),
-            GlobTool,
-        ))
+    #[cfg(test)]
+    pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
+        Self::boxed_with_description(
+            guard,
+            crate::prompts::render_default_tool("glob", super::DEFAULT_TIMEOUT.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        guard: PathGuard,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new("glob", description, GlobTool { guard }))
     }
 }
 
@@ -31,45 +32,53 @@ impl TypedTool for GlobTool {
     type Input = GlobArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
+        let guard = self.guard.clone();
         Box::pin(async move {
             let raw_path = input.path.as_deref().unwrap_or(".");
-            let (start, root) = resolve_in_project(raw_path).await?;
-            anyhow::ensure!(start.is_dir(), "{raw_path} is not a directory");
+            let start = guard.resolve_existing(raw_path)?;
+            if !start.is_dir() {
+                return Err(ToolError::InvalidInput(format!(
+                    "{raw_path} is not a directory"
+                )));
+            }
 
             let pattern = input.pattern;
-            tokio::task::spawn_blocking(move || glob_in(&root, &start, &pattern)).await?
+            tokio::task::spawn_blocking(move || glob_in(&guard, &start, &pattern)).await?
         })
     }
 
-    // Reading never asks for approval.
-    fn preview(&self, _: &Self::Input) -> anyhow::Result<Option<String>> {
-        Ok(None)
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
+        Ok(format!("glob {}", input.pattern))
     }
 }
 
-pub(super) fn compile_glob(pattern: &str) -> anyhow::Result<GlobMatcher> {
-    anyhow::ensure!(!pattern.trim().is_empty(), "glob needs a non-empty pattern");
+pub(super) fn compile_glob(pattern: &str) -> Result<GlobMatcher, ToolError> {
+    if pattern.trim().is_empty() {
+        return Err(ToolError::InvalidInput(
+            "glob needs a non-empty pattern".into(),
+        ));
+    }
     Ok(GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
-        .with_context(|| format!("invalid glob pattern `{pattern}`"))?
+        .map_err(|e| ToolError::InvalidInput(format!("invalid glob pattern `{pattern}`: {e}")))?
         .compile_matcher())
 }
 
-fn glob_in(root: &Path, start: &Path, pattern: &str) -> anyhow::Result<String> {
+fn glob_in(guard: &PathGuard, start: &Path, pattern: &str) -> Result<String, ToolError> {
     let matcher = compile_glob(pattern)?;
 
     let mut matches = String::new();
     let mut count = 0;
     let mut truncated = false;
 
-    for path in walk_files(start) {
+    for path in walk_files(start, guard) {
         let match_path = path.strip_prefix(start).unwrap_or(&path);
         if !matcher.is_match(match_path) {
             continue;
         }
 
-        let rel_path = path.strip_prefix(root).unwrap_or(&path);
+        let rel_path = path.strip_prefix(guard.root()).unwrap_or(&path);
         let Some(rel_str) = rel_path.to_str() else {
             continue;
         };
@@ -106,9 +115,19 @@ pub struct GlobArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_RESULTS, glob_in};
+    use super::MAX_RESULTS;
+    use crate::tools::PathGuard;
     use crate::tools::tests::{TempTree, glob, model_sees};
     use serde_json::json;
+
+    fn glob_in(
+        root: &std::path::Path,
+        start: &std::path::Path,
+        pattern: &str,
+    ) -> Result<String, super::ToolError> {
+        let guard = PathGuard::default_for(root)?;
+        super::glob_in(&guard, start, pattern)
+    }
 
     #[test]
     fn the_model_sees_a_flat_schema_from_the_args_struct() {
@@ -225,11 +244,11 @@ mod tests {
             .run(json!({ "pattern": "[unclosed" }))
             .await
             .unwrap_err();
-        let msg = format!("{err:#}");
+        let msg = err.to_string();
         assert!(msg.contains("[unclosed"), "{msg}");
 
         let blank = glob().run(json!({ "pattern": "   " })).await.unwrap_err();
-        assert!(format!("{blank:#}").contains("non-empty"), "{blank:#}");
+        assert!(blank.to_string().contains("non-empty"), "{blank}");
 
         let empty = model_sees(&*glob(), json!({ "pattern": "**/*.nonexistent_ext" })).await;
         assert!(!empty.starts_with("error:"), "{empty}");

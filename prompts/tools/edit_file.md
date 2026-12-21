@@ -1,0 +1,1 @@
+Replace one exact occurrence of `old_string` with `new_string` in an existing UTF-8 project file. `old_string` must match verbatim (including indentation and line endings) and uniquely — if it appears more than once, include more surrounding lines. Do not include the `N\t` line-number prefixes shown by `read_file`. The user approves a unified diff before any change is written.

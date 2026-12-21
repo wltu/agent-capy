@@ -1,23 +1,27 @@
 use super::{
-    MAX_FILE_BYTES, READ_LIMIT, Tool, ToolFuture, Typed, TypedTool, resolve_in_project, truncate,
+    MAX_FILE_BYTES, PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, truncate,
 };
-use anyhow::Context;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-pub struct ReadFileTool;
+pub struct ReadFileTool {
+    guard: PathGuard,
+}
 
 impl ReadFileTool {
-    pub fn boxed() -> Box<dyn Tool> {
-        Box::new(Typed::new(
-            "read_file",
-            "Read a UTF-8 text file from the project and return its contents. \
-                          Paths are relative to the project root. Each line starts with its \
-                          line number and a tab, which are not part of the file. Output stops \
-                          at 10 KB or `limit` lines; when it's cut, it ends with the file's line \
-                          count and the offset to continue from.",
-            ReadFileTool,
-        ))
+    #[cfg(test)]
+    pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
+        Self::boxed_with_description(
+            guard,
+            crate::prompts::render_default_tool("read_file", super::DEFAULT_TIMEOUT.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        guard: PathGuard,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new("read_file", description, ReadFileTool { guard }))
     }
 }
 
@@ -25,12 +29,12 @@ impl TypedTool for ReadFileTool {
     type Input = ReadFileArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
-        Box::pin(async move { read_file(&input.path, input.offset, input.limit).await })
+        let guard = self.guard.clone();
+        Box::pin(async move { read_file_in(&guard, &input.path, input.offset, input.limit).await })
     }
 
-    // Reading never asks for approval.
-    fn preview(&self, _: &Self::Input) -> anyhow::Result<Option<String>> {
-        Ok(None)
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
+        Ok(format!("read {}", input.path))
     }
 }
 
@@ -59,38 +63,51 @@ pub struct ReadFileArgs {
 //   first line not shown whole.
 // - Past the end is an error that gives the exact line count, which is free
 //   because the whole file is in memory.
-async fn read_file(path: &str, offset: Option<u64>, limit: Option<u64>) -> anyhow::Result<String> {
-    let (full, _) = resolve_in_project(path).await?;
+async fn read_file_in(
+    guard: &PathGuard,
+    path: &str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> Result<String, ToolError> {
+    let full = guard.resolve_existing(path)?;
 
     // read_file slices lines in memory, so check the size before loading anything
     let size = tokio::fs::metadata(&full)
         .await
-        .with_context(|| format!("failed to read file {path}"))?
+        .map_err(|e| ToolError::io(format!("failed to read file {path}"), e))?
         .len();
-    anyhow::ensure!(
-        size <= MAX_FILE_BYTES,
-        "{path} is {size} bytes, over read_file's {} MB limit; use bash (head, tail, grep) to look inside it",
-        MAX_FILE_BYTES / (1024 * 1024)
-    );
+    if size > MAX_FILE_BYTES {
+        return Err(ToolError::TooLarge {
+            path: path.to_string(),
+            size,
+            limit_mb: MAX_FILE_BYTES / (1024 * 1024),
+            hint: "; use bash (head, tail, grep) to look inside it",
+        });
+    }
     let bytes = tokio::fs::read(&full)
         .await
-        .with_context(|| format!("failed to read file {path}"))?;
+        .map_err(|e| ToolError::io(format!("failed to read file {path}"), e))?;
     let total = bytes.len() as u64;
-    let text = String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{path} is not UTF-8 text"))?;
+    let text = String::from_utf8(bytes).map_err(|_| ToolError::NotUtf8(path.to_string()))?;
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let n = lines.len() as u64;
 
     let start = offset.unwrap_or(1);
-    anyhow::ensure!(
-        start >= 1,
-        "offset must be 1 or more: lines are numbered from 1"
-    );
-    if let Some(l) = limit {
-        anyhow::ensure!(l >= 1, "limit must be 1 or more");
+    if start < 1 {
+        return Err(ToolError::InvalidInput(
+            "offset must be 1 or more: lines are numbered from 1".into(),
+        ));
+    }
+    if let Some(l) = limit
+        && l < 1
+    {
+        return Err(ToolError::InvalidInput("limit must be 1 or more".into()));
     }
     // an empty file read from line 1 is fine; any other start past the last line isn't
     if start > n && !(start == 1 && n == 0) {
-        anyhow::bail!("offset {start} is past the end of {path}, which has {n} lines");
+        return Err(ToolError::InvalidInput(format!(
+            "offset {start} is past the end of {path}, which has {n} lines"
+        )));
     }
     let end = limit.map_or(n, |l| (start - 1).saturating_add(l).min(n));
 
@@ -121,6 +138,16 @@ async fn read_file(path: &str, offset: Option<u64>, limit: Option<u64>) -> anyho
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+async fn read_file(
+    path: &str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> Result<String, ToolError> {
+    let guard = PathGuard::default_for(".")?;
+    read_file_in(&guard, path, offset, limit).await
 }
 
 #[cfg(test)]
@@ -156,7 +183,7 @@ mod tests {
     async fn missing_file_is_err_naming_the_path() {
         let err = read().run(json!({ "path": "nope.txt" })).await.unwrap_err();
         // The model needs to know which path failed, not just "os error 2".
-        assert!(format!("{err:#}").contains("nope.txt"), "{err:#}");
+        assert!(err.to_string().contains("nope.txt"), "{err}");
     }
 
     #[tokio::test]
@@ -358,7 +385,7 @@ mod offset_limit {
         let f = Lines::new("past", 2000);
         let err = match read_file(&f.0, Some(5000), None).await {
             Ok(out) => panic!("expected an error, got: {}", head(&out)),
-            Err(e) => format!("{e:#}"),
+            Err(e) => e.to_string(),
         };
         assert!(err.contains("5000") && err.contains("2000"), "{err}");
     }
@@ -373,7 +400,7 @@ mod offset_limit {
             // either treat 0 as the first line...
             Ok(out) => assert!(out.starts_with(&shown(1)), "{}", head(&out)),
             // ...or say offsets are 1-based. Both are fine; choose one.
-            Err(e) => assert!(format!("{e:#}").contains("offset"), "{e:#}"),
+            Err(e) => assert!(e.to_string().contains("offset"), "{e}"),
         }
     }
 
@@ -558,7 +585,7 @@ mod offset_limit {
         let f = Lines::new("one_past", 2000);
         let err = match read_file(&f.0, Some(2001), None).await {
             Ok(out) => panic!("expected an error, got: {:?}", head(&out)),
-            Err(e) => format!("{e:#}"),
+            Err(e) => e.to_string(),
         };
         assert!(err.contains("2001") && err.contains("2000"), "{err}");
     }
@@ -576,7 +603,10 @@ mod offset_limit {
             .unwrap();
         let err = match read_file(&f.0, None, None).await {
             Ok(out) => panic!("expected an error, got {} bytes", out.len()),
-            Err(e) => format!("{e:#}"),
+            Err(e) => {
+                assert!(matches!(e, super::ToolError::TooLarge { .. }), "{e:?}");
+                e.to_string()
+            }
         };
         assert!(err.contains("MB limit") && err.contains("bash"), "{err}");
     }
@@ -585,7 +615,8 @@ mod offset_limit {
     async fn limit_zero_is_err_and_huge_limit_does_not_overflow() {
         let f = Lines::new("limit_edge", 10);
         let err = read_file(&f.0, Some(1), Some(0)).await.unwrap_err();
-        assert!(format!("{err:#}").contains("limit"), "{err:#}");
+        assert!(matches!(err, super::ToolError::InvalidInput(_)), "{err:?}");
+        assert!(err.to_string().contains("limit"), "{err}");
 
         let out = read_file(&f.0, Some(9), Some(u64::MAX)).await.unwrap();
         assert_eq!(out, shown(9) + &shown(10));

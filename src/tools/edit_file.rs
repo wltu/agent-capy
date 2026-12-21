@@ -1,26 +1,27 @@
-use super::file_ops::{
-    project_root, read_existing_utf8, rel_display, resolve_write_path_in, unified_diff,
-    write_atomic,
-};
-use super::{Tool, ToolFuture, Typed, TypedTool, truncate_line};
+use super::file_ops::{read_existing_utf8, unified_diff, write_atomic};
+use super::{PathGuard, Tool, ToolError, ToolFuture, Typed, TypedTool, truncate_line};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use similar::TextDiff;
-use std::path::Path;
 
-pub struct EditFileTool;
+pub struct EditFileTool {
+    guard: PathGuard,
+}
 
 impl EditFileTool {
-    pub fn boxed() -> Box<dyn Tool> {
-        Box::new(Typed::new(
-            "edit_file",
-            "Replace one exact occurrence of `old_string` with `new_string` in an existing UTF-8 \
-             project file. `old_string` must match verbatim (including indentation and line endings) \
-             and uniquely — if it appears more than once, include more surrounding lines. Do not \
-             include the `N\\t` line-number prefixes shown by `read_file`. The user approves a \
-             unified diff before any change is written.",
-            EditFileTool,
-        ))
+    #[cfg(test)]
+    pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
+        Self::boxed_with_description(
+            guard,
+            crate::prompts::render_default_tool("edit_file", super::DEFAULT_TIMEOUT.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        guard: PathGuard,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new("edit_file", description, EditFileTool { guard }))
     }
 }
 
@@ -28,18 +29,22 @@ impl TypedTool for EditFileTool {
     type Input = EditFileArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
+        let guard = self.guard.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let root = project_root()?;
-                edit_file_in(&root, &input.path, &input.old_string, &input.new_string)
+                edit_file_in(&guard, &input.path, &input.old_string, &input.new_string)
             })
             .await?
         })
     }
 
-    fn preview(&self, input: &Self::Input) -> anyhow::Result<Option<String>> {
-        let root = project_root()?;
-        preview_edit_in(&root, &input.path, &input.old_string, &input.new_string).map(Some)
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
+        preview_edit_in(
+            &self.guard,
+            &input.path,
+            &input.old_string,
+            &input.new_string,
+        )
     }
 }
 
@@ -144,7 +149,7 @@ fn closest_lines(original: &str, old_string: &str) -> Option<String> {
     Some(snippet)
 }
 
-fn zero_match_error(path_label: &str, original: &str, old_string: &str) -> anyhow::Error {
+fn zero_match_error(path_label: &str, original: &str, old_string: &str) -> ToolError {
     let mut msg = format!("old_string matched 0 places in {path_label}");
     if has_read_file_line_prefixes(old_string) {
         msg.push_str(
@@ -159,7 +164,7 @@ fn zero_match_error(path_label: &str, original: &str, old_string: &str) -> anyho
     if let Some(snippet) = closest_lines(original, old_string) {
         msg.push_str(&format!("\nclosest lines in {path_label}:\n{snippet}"));
     }
-    anyhow::anyhow!(msg)
+    ToolError::EditFailed(msg)
 }
 
 fn plan_edit(
@@ -167,12 +172,15 @@ fn plan_edit(
     original: &str,
     old_string: &str,
     new_string: &str,
-) -> anyhow::Result<EditPlan> {
-    anyhow::ensure!(!old_string.is_empty(), "old_string must not be empty");
-    anyhow::ensure!(
-        old_string != new_string,
-        "old_string and new_string are identical; nothing to change"
-    );
+) -> Result<EditPlan, ToolError> {
+    if old_string.is_empty() {
+        return Err(ToolError::EditFailed("old_string must not be empty".into()));
+    }
+    if old_string == new_string {
+        return Err(ToolError::EditFailed(
+            "old_string and new_string are identical; nothing to change".into(),
+        ));
+    }
 
     let matches = find_all_matches(original, old_string);
     match matches.as_slice() {
@@ -207,43 +215,46 @@ fn plan_edit(
             if many.len() > MAX_LISTED_MATCHES {
                 lines.push_str(", ...");
             }
-            anyhow::bail!(
+            Err(ToolError::EditFailed(format!(
                 "old_string matched {} places in {path_label} (lines {lines}); include more surrounding lines so it matches once",
                 many.len()
-            );
+            )))
         }
     }
 }
 
 fn read_target_for_edit(
-    root: &Path,
+    guard: &PathGuard,
     path: &str,
-) -> anyhow::Result<(std::path::PathBuf, String, String)> {
-    let target = resolve_write_path_in(root, path)?;
-    let rel = rel_display(root, &target, path);
+) -> Result<(std::path::PathBuf, String, String), ToolError> {
+    let target = guard.resolve_existing(path)?;
+    if target.is_dir() {
+        return Err(ToolError::InvalidInput(format!("{path} is a directory")));
+    }
+    let rel = guard.rel_display(&target, path);
     let original = read_existing_utf8(&target, &rel)?
-        .ok_or_else(|| anyhow::anyhow!("{path} does not exist"))?;
+        .ok_or_else(|| ToolError::NotFound(format!("{path} does not exist")))?;
     Ok((target, rel, original))
 }
 
 fn preview_edit_in(
-    root: &Path,
+    guard: &PathGuard,
     path: &str,
     old_string: &str,
     new_string: &str,
-) -> anyhow::Result<String> {
-    let (_, rel, original) = read_target_for_edit(root, path)?;
+) -> Result<String, ToolError> {
+    let (_, rel, original) = read_target_for_edit(guard, path)?;
     let plan = plan_edit(&rel, &original, old_string, new_string)?;
     Ok(unified_diff(&rel, &original, &plan.updated, false))
 }
 
 fn edit_file_in(
-    root: &Path,
+    guard: &PathGuard,
     path: &str,
     old_string: &str,
     new_string: &str,
-) -> anyhow::Result<String> {
-    let (target, rel, original) = read_target_for_edit(root, path)?;
+) -> Result<String, ToolError> {
+    let (target, rel, original) = read_target_for_edit(guard, path)?;
     let plan = plan_edit(&rel, &original, old_string, new_string)?;
     write_atomic(&target, plan.updated.as_bytes())?;
     Ok(format!(
@@ -263,10 +274,32 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
+    fn preview_edit_in(
+        root: &std::path::Path,
+        path: &str,
+        old_string: &str,
+        new_string: &str,
+    ) -> Result<String, ToolError> {
+        let guard = PathGuard::default_for(root)?;
+        super::preview_edit_in(&guard, path, old_string, new_string)
+    }
+
+    fn edit_file_in(
+        root: &std::path::Path,
+        path: &str,
+        old_string: &str,
+        new_string: &str,
+    ) -> Result<String, ToolError> {
+        let guard = PathGuard::default_for(root)?;
+        super::edit_file_in(&guard, path, old_string, new_string)
+    }
+
     #[test]
     fn the_model_sees_a_flat_schema_from_the_args_struct() {
         assert_eq!(
-            EditFileTool::boxed().spec().parameters,
+            EditFileTool::boxed(PathGuard::default_for(".").unwrap())
+                .spec()
+                .parameters,
             json!({
                 "type": "object",
                 "properties": {

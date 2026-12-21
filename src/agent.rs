@@ -1,12 +1,44 @@
 use crate::message::Message;
 use crate::ollama;
+use crate::policy;
 use crate::tools;
-use anyhow::Context;
 use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error("{}", provider_error_header(*.turn, *.tools_run))]
+    Provider {
+        turn: u32,
+        tools_run: usize,
+        #[source]
+        source: ollama::ProviderError,
+    },
+    #[error(
+        "the model ended without an answer (any reasoning it gave is shown above). \
+         Try rephrasing the task, or another --model."
+    )]
+    EmptyReply,
+    #[error(
+        "stopped after {0} turns without a final answer. \
+         Rerun with a higher --max-turns, or give capy a smaller task."
+    )]
+    MaxTurns(u32),
+}
+
+fn provider_error_header(turn: u32, tools_run: usize) -> String {
+    match tools_run {
+        0 => format!("model call failed on turn {turn}"),
+        n => format!(
+            "model call failed on turn {turn}; {n} tool call(s) already ran \
+             and their effects remain"
+        ),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Approve,
+    ApproveSession,
     Decline,
     Cancel,
 }
@@ -31,6 +63,7 @@ pub enum AgentEvent {
         #[allow(dead_code)]
         tool: String,
         preview: String,
+        allow_session: bool,
         respond: oneshot::Sender<ApprovalDecision>,
     },
     ToolResult {
@@ -64,7 +97,7 @@ struct TurnProgress {
 
 #[derive(Debug)]
 pub enum TurnOutcome {
-    Completed(anyhow::Result<()>),
+    Completed(Result<(), AgentError>),
     Cancelled,
 }
 
@@ -79,6 +112,7 @@ pub async fn run_cancellable<F>(
     client: &reqwest::Client,
     config: &Config,
     registry: &tools::Registry,
+    policy: &mut policy::Policy,
     history: &mut Vec<Message>,
     events: mpsc::Sender<AgentEvent>,
     cancel: F,
@@ -90,7 +124,7 @@ where
     let outcome = tokio::select! {
         biased;
         _ = cancel => TurnOutcome::Cancelled,
-        res = run_inner(client, config, registry, history, &mut progress, events) => res,
+        res = run_inner(client, config, registry, policy, history, &mut progress, events) => res,
     };
     let reason = match &outcome {
         TurnOutcome::Cancelled => TurnEndReason::Cancelled,
@@ -198,13 +232,15 @@ async fn run(
     client: &reqwest::Client,
     config: &Config,
     registry: &tools::Registry,
+    policy: &mut policy::Policy,
     history: &mut Vec<Message>,
     events: mpsc::Sender<AgentEvent>,
-) -> anyhow::Result<()> {
+) -> Result<(), AgentError> {
     match run_cancellable(
         client,
         config,
         registry,
+        policy,
         history,
         events,
         std::future::pending::<()>(),
@@ -220,6 +256,7 @@ async fn run_inner(
     client: &reqwest::Client,
     config: &Config,
     registry: &tools::Registry,
+    policy: &mut policy::Policy,
     history: &mut Vec<Message>,
     progress: &mut TurnProgress,
     events: mpsc::Sender<AgentEvent>,
@@ -249,12 +286,10 @@ async fn run_inner(
             ok
         })
         .await
-        .with_context(|| match tools_run {
-            0 => format!("model call failed on turn {turn}"),
-            n => format!(
-                "model call failed on turn {turn}; {n} tool call(s) already ran \
-                 and their effects remain"
-            ),
+        .map_err(|source| AgentError::Provider {
+            turn,
+            tools_run,
+            source,
         }) {
             Ok(reply) => reply,
             Err(e) => return TurnOutcome::Completed(Err(e)),
@@ -289,10 +324,7 @@ async fn run_inner(
                     let _ = emit(&events, AgentEvent::TurnDone).await;
                     Ok(())
                 }
-                _ => Err(anyhow::anyhow!(
-                    "the model ended without an answer (any reasoning it gave is shown above). \
-                     Try rephrasing the task, or another --model."
-                )),
+                _ => Err(AgentError::EmptyReply),
             });
         }
 
@@ -324,7 +356,7 @@ async fn run_inner(
             }
             // Every failure here is a result the model sees, never an end to the run.
             let result = match registry.get(&tool_call.name) {
-                None => Err(anyhow::anyhow!(
+                None => Err(format!(
                     "unknown tool {}: available tools {}",
                     tool_call.name,
                     registry.names().join(", "),
@@ -336,26 +368,41 @@ async fn run_inner(
                         Cancelled,
                     }
                     // `?` in here leaves this block, not `run_inner`
-                    let outcome: anyhow::Result<ToolStep> = async {
+                    let outcome: Result<ToolStep, tools::ToolError> = async {
                         let input = tools::parse_input(tool, &tool_call.arguments)?;
-                        if let Some(text) = tool.preview(&input)? {
-                            progress.active = Some((call_idx, ToolPhase::AwaitingApproval));
-                            match request_approval(&events, tool.name(), &text).await {
-                                None => Ok(ToolStep::ReceiverClosed),
-                                Some(ApprovalDecision::Approve) => {
-                                    progress.active = Some((call_idx, ToolPhase::Running));
-                                    tools_run += 1;
-                                    tool.run(input).await.map(ToolStep::Output)
-                                }
-                                Some(ApprovalDecision::Decline) => {
-                                    Ok(ToolStep::Output(declined(tool.name(), &text)))
-                                }
-                                Some(ApprovalDecision::Cancel) => Ok(ToolStep::Cancelled),
+                        match policy.decide(tool.name(), &input) {
+                            policy::Decision::Deny(reason) => Err(tools::ToolError::Denied(reason)),
+                            policy::Decision::Allow => {
+                                progress.active = Some((call_idx, ToolPhase::Running));
+                                tools_run += 1;
+                                tool.run(input).await.map(ToolStep::Output)
                             }
-                        } else {
-                            progress.active = Some((call_idx, ToolPhase::Running));
-                            tools_run += 1;
-                            tool.run(input).await.map(ToolStep::Output)
+                            policy::Decision::Ask => {
+                                let text = tool.preview(&input)?;
+                                let allow_session =
+                                    policy.can_allow_for_session(tool.name(), &input);
+                                progress.active = Some((call_idx, ToolPhase::AwaitingApproval));
+                                match request_approval(&events, tool.name(), &text, allow_session)
+                                    .await
+                                {
+                                    None => Ok(ToolStep::ReceiverClosed),
+                                    Some(ApprovalDecision::Approve) => {
+                                        progress.active = Some((call_idx, ToolPhase::Running));
+                                        tools_run += 1;
+                                        tool.run(input).await.map(ToolStep::Output)
+                                    }
+                                    Some(ApprovalDecision::ApproveSession) => {
+                                        policy.allow_for_session(tool.name(), &input);
+                                        progress.active = Some((call_idx, ToolPhase::Running));
+                                        tools_run += 1;
+                                        tool.run(input).await.map(ToolStep::Output)
+                                    }
+                                    Some(ApprovalDecision::Decline) => {
+                                        Ok(ToolStep::Output(declined(tool.name(), &text)))
+                                    }
+                                    Some(ApprovalDecision::Cancel) => Ok(ToolStep::Cancelled),
+                                }
+                            }
                         }
                     }
                     .await;
@@ -363,13 +410,13 @@ async fn run_inner(
                         Ok(ToolStep::ReceiverClosed) => return TurnOutcome::Completed(Ok(())),
                         Ok(ToolStep::Cancelled) => return TurnOutcome::Cancelled,
                         Ok(ToolStep::Output(output)) => Ok(output),
-                        Err(e) => Err(e),
+                        Err(e) => Err(e.to_string()),
                     }
                 }
             };
 
             let is_error = result.is_err();
-            let content = result.unwrap_or_else(|e| format!("error: {e:#}"));
+            let content = result.unwrap_or_else(|e| format!("error: {e}"));
             // Record in history before emitting so a cancellation right after the tool finishes
             // cannot drop a completed result.
             history.push(Message::ToolResult {
@@ -392,10 +439,7 @@ async fn run_inner(
             }
         }
     }
-    TurnOutcome::Completed(Err(anyhow::anyhow!(
-        "stopped after {max_turns} turns without a final answer. \
-         Rerun with a higher --max-turns, or give capy a smaller task."
-    )))
+    TurnOutcome::Completed(Err(AgentError::MaxTurns(*max_turns)))
 }
 
 async fn emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> bool {
@@ -408,6 +452,7 @@ async fn request_approval(
     tx: &mpsc::Sender<AgentEvent>,
     tool: &str,
     preview: &str,
+    allow_session: bool,
 ) -> Option<ApprovalDecision> {
     let (respond, rx) = oneshot::channel();
     if !emit(
@@ -415,6 +460,7 @@ async fn request_approval(
         AgentEvent::ApprovalNeeded {
             tool: tool.to_string(),
             preview: preview.to_string(),
+            allow_session,
             respond,
         },
     )
@@ -463,8 +509,8 @@ mod tests {
             Box::pin(async move { Ok(input.input) })
         }
 
-        fn preview(&self, _: &Self::Input) -> anyhow::Result<Option<String>> {
-            Ok(None)
+        fn preview(&self, input: &Self::Input) -> Result<String, tools::ToolError> {
+            Ok(format!("echo {}", input.input))
         }
     }
 
@@ -477,7 +523,7 @@ mod tests {
     async fn run_with(
         replies: Vec<Value>,
         approve: impl Fn(&str) -> bool,
-    ) -> (anyhow::Result<String>, Vec<Value>) {
+    ) -> (Result<String, AgentError>, Vec<Value>) {
         run_with_turns(replies, &default_registry(DEFAULT_TIMEOUT), approve, 10).await
     }
 
@@ -486,7 +532,7 @@ mod tests {
         registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
-    ) -> (anyhow::Result<String>, Vec<Value>) {
+    ) -> (Result<String, AgentError>, Vec<Value>) {
         let replies = replies.iter().map(|v| (200, v.to_string())).collect();
         run_raw(replies, registry, approve, max_turns).await
     }
@@ -497,7 +543,7 @@ mod tests {
         registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
-    ) -> (anyhow::Result<String>, Vec<Value>) {
+    ) -> (Result<String, AgentError>, Vec<Value>) {
         let (url, seen) = fake_ollama(replies).await;
         let out = run_at(&url, registry, approve, max_turns).await;
         let requests = seen.lock().unwrap().clone();
@@ -506,7 +552,9 @@ mod tests {
 
     fn default_registry(timeout: Duration) -> tools::Registry {
         let mut registry = tools::Registry::new();
-        registry.register(tools::ReadFileTool::boxed());
+        registry.register(tools::ReadFileTool::boxed(
+            tools::PathGuard::default_for(".").unwrap(),
+        ));
         registry.register(tools::BashTool::boxed(timeout));
         registry
     }
@@ -516,17 +564,18 @@ mod tests {
         registry: &tools::Registry,
         approve: impl Fn(&str) -> bool,
         max_turns: u32,
-    ) -> anyhow::Result<String> {
+    ) -> Result<String, AgentError> {
         let config = Config {
             url: url.into(),
             model: "fake".into(),
             max_turns,
         };
         let mut history = vec![Message::User("task".into())];
+        let mut policy = policy::Policy::default();
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(64);
         let (res, answer) = tokio::join!(
-            run(&client, &config, registry, &mut history, tx),
+            run(&client, &config, registry, &mut policy, &mut history, tx,),
             async move {
                 let mut text = String::new();
                 while let Some(event) = rx.recv().await {
@@ -551,9 +600,20 @@ mod tests {
         res.map(|()| answer)
     }
 
-    // The full error chain, as main would print it.
-    fn err_text(out: anyhow::Result<String>) -> String {
-        format!("{:#}", out.expect_err("expected the run to fail"))
+    // The full error chain, as main and repl print it.
+    fn err_chain(err: &dyn std::error::Error) -> String {
+        let mut msg = err.to_string();
+        let mut src = err.source();
+        while let Some(cause) = src {
+            msg.push_str(": ");
+            msg.push_str(&cause.to_string());
+            src = cause.source();
+        }
+        msg
+    }
+
+    fn err_text(out: Result<String, AgentError>) -> String {
+        err_chain(&out.expect_err("expected the run to fail"))
     }
 
     // The `messages` array of request `i`.
@@ -571,6 +631,7 @@ mod tests {
     #[tokio::test]
     async fn empty_reply_is_an_error_without_looping() {
         let (out, requests) = run_with(vec![text_reply("  ")], |_| true).await;
+        assert!(matches!(out, Err(AgentError::EmptyReply)), "{out:?}");
         let msg = err_text(out);
         assert!(msg.contains("without an answer"), "{msg}");
         assert_eq!(
@@ -723,6 +784,17 @@ mod tests {
             10,
         )
         .await;
+        assert!(
+            matches!(
+                out,
+                Err(AgentError::Provider {
+                    turn: 2,
+                    tools_run: 1,
+                    ..
+                })
+            ),
+            "{out:?}"
+        );
         let msg = err_text(out);
         assert!(
             msg.contains("turn 2") && msg.contains("1 tool call"),
@@ -828,7 +900,9 @@ mod tests {
             3,
         )
         .await;
-        let msg = format!("{:#}", out.expect_err("expected an error after 3 turns"));
+        let err = out.expect_err("expected an error after 3 turns");
+        assert!(matches!(err, AgentError::MaxTurns(3)), "{err:?}");
+        let msg = err.to_string();
         assert!(msg.contains('3') && msg.contains("--max-turns"), "{msg}");
         assert_eq!(requests.len(), 3);
     }
@@ -982,7 +1056,7 @@ mod tests {
         seen: crate::testutil::Seen,
         max_turns: u32,
         approve: impl Fn(&str) -> bool,
-    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+    ) -> (Result<(), AgentError>, Vec<RecordedEvent>, Vec<Value>) {
         let config = Config {
             url,
             model: "fake".into(),
@@ -990,11 +1064,12 @@ mod tests {
         };
         let registry = default_registry(DEFAULT_TIMEOUT);
         let mut history = vec![Message::User("task".into())];
+        let mut policy = policy::Policy::default();
         let client = reqwest::Client::new();
         let (tx, mut rx) = mpsc::channel(256);
 
         let (res, events) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let mut log = Vec::new();
                 while let Some(event) = rx.recv().await {
@@ -1018,6 +1093,7 @@ mod tests {
                             tool,
                             preview,
                             respond,
+                            ..
                         } => {
                             let decision = if approve(&preview) {
                                 ApprovalDecision::Approve
@@ -1053,7 +1129,7 @@ mod tests {
         replies: Vec<(u16, String)>,
         max_turns: u32,
         approve: impl Fn(&str) -> bool,
-    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+    ) -> (Result<(), AgentError>, Vec<RecordedEvent>, Vec<Value>) {
         let (url, seen) = fake_ollama(replies).await;
         collect_run(url, seen, max_turns, approve).await
     }
@@ -1241,8 +1317,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(64);
 
         let mut history = vec![Message::User("task".into())];
+        let mut policy = policy::Policy::default();
         let (res, text) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let mut answer = String::new();
                 while let Some(event) = rx.recv().await {
@@ -1296,8 +1373,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(64);
 
         let mut history = vec![Message::User("task".into())];
+        let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 // Close receiver right after ToolCallArguments (after Assistant was pushed),
                 // before ApprovalNeeded.
@@ -1339,7 +1417,7 @@ mod tests {
         )
         .await
         .expect("timed out waiting for channel to close on 500 error");
-        let msg = format!("{:#}", result.0.unwrap_err());
+        let msg = err_chain(&result.0.unwrap_err());
         assert!(msg.contains("500"), "{msg}");
 
         let max_turns_result = tokio::time::timeout(
@@ -1355,7 +1433,7 @@ mod tests {
         )
         .await
         .expect("timed out waiting for channel to close on max_turns");
-        let msg = format!("{:#}", max_turns_result.0.unwrap_err());
+        let msg = err_chain(&max_turns_result.0.unwrap_err());
         assert!(msg.contains("--max-turns"), "{msg}");
     }
 
@@ -1378,8 +1456,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(256);
 
         let mut history = vec![Message::User("say hi in three words".into())];
+        let mut policy = policy::Policy::default();
         let (res, events) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let mut log = Vec::new();
                 while let Some(ev) = rx.recv().await {
@@ -1437,8 +1516,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
 
         let mut history = vec![Message::User("say hi".into())];
+        let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let first = rx.recv().await;
                 assert!(matches!(first, Some(AgentEvent::ReasoningDelta(_))));
@@ -1468,11 +1548,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
 
         let mut history = vec![Message::User("say hi".into())];
+        let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move { while rx.recv().await.is_some() {} }
         );
-        let msg = format!("{:#}", res.unwrap_err());
+        let msg = err_chain(&res.unwrap_err());
         assert!(msg.contains("turn 1"), "{msg}");
         assert!(msg.contains("2 bytes of text"), "{msg}");
     }
@@ -1480,7 +1561,7 @@ mod tests {
     async fn run_stream_collecting(
         replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
         approve: impl Fn(&str) -> bool,
-    ) -> (anyhow::Result<()>, Vec<RecordedEvent>, Vec<Value>) {
+    ) -> (Result<(), AgentError>, Vec<RecordedEvent>, Vec<Value>) {
         let (url, seen) = crate::testutil::fake_ollama_stream(replies).await;
         collect_run(url, seen, 5, approve).await
     }
@@ -1745,8 +1826,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
 
         let mut history = vec![Message::User("touch".into())];
+        let mut policy = policy::Policy::default();
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move {
                 let first = rx.recv().await;
                 assert!(matches!(
@@ -2090,11 +2172,12 @@ mod tests {
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("read Cargo.toml".into())];
+        let mut policy = policy::Policy::default();
 
         // Turn 1
         let (tx, mut rx) = mpsc::channel(32);
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move { while rx.recv().await.is_some() {} }
         );
         res.unwrap();
@@ -2103,7 +2186,7 @@ mod tests {
         history.push(Message::User("what edition does it use?".into()));
         let (tx, mut rx) = mpsc::channel(32);
         let (res, ()) = tokio::join!(
-            run(&client, &config, &registry, &mut history, tx),
+            run(&client, &config, &registry, &mut policy, &mut history, tx,),
             async move { while rx.recv().await.is_some() {} }
         );
         res.unwrap();
@@ -2144,14 +2227,23 @@ mod tests {
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("explain everything".into())];
+        let mut policy = policy::Policy::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
         let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(
-                run_cancellable(&client, &config, &registry, &mut history, tx, async move {
-                    let _ = cancel_rx.await;
-                }),
+                run_cancellable(
+                    &client,
+                    &config,
+                    &registry,
+                    &mut policy,
+                    &mut history,
+                    tx,
+                    async move {
+                        let _ = cancel_rx.await;
+                    },
+                ),
                 async move {
                     let mut cancel_tx = Some(cancel_tx);
                     while let Some(ev) = rx.recv().await {
@@ -2183,6 +2275,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2225,14 +2318,23 @@ mod tests {
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run slow command".into())];
+        let mut policy = policy::Policy::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
         let started = std::time::Instant::now();
         let (outcome, ()) = tokio::join!(
-            run_cancellable(&client, &config, &registry, &mut history, tx, async move {
-                let _ = cancel_rx.await;
-            }),
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut policy,
+                &mut history,
+                tx,
+                async move {
+                    let _ = cancel_rx.await;
+                },
+            ),
             async move {
                 while let Some(ev) = rx.recv().await {
                     if let AgentEvent::ApprovalNeeded { respond, .. } = ev {
@@ -2284,6 +2386,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2333,13 +2436,22 @@ mod tests {
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run three".into())];
+        let mut policy = policy::Policy::default();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, mut rx) = mpsc::channel(32);
         let (outcome, ()) = tokio::join!(
-            run_cancellable(&client, &config, &registry, &mut history, tx, async move {
-                let _ = cancel_rx.await;
-            }),
+            run_cancellable(
+                &client,
+                &config,
+                &registry,
+                &mut policy,
+                &mut history,
+                tx,
+                async move {
+                    let _ = cancel_rx.await;
+                },
+            ),
             async move {
                 let mut approvals = 0;
                 let mut _held_respond = None;
@@ -2406,6 +2518,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2435,6 +2548,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("fail this".into()),
         ];
+        let mut policy = policy::Policy::default();
 
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
@@ -2442,6 +2556,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2459,6 +2574,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2497,6 +2613,7 @@ mod tests {
         let registry = default_registry(DEFAULT_TIMEOUT);
         let client = reqwest::Client::new();
         let mut history = vec![Message::User("run it".into())];
+        let mut policy = policy::Policy::default();
 
         let (tx, mut rx) = mpsc::channel(32);
         let outcome = tokio::join!(
@@ -2504,6 +2621,7 @@ mod tests {
                 &client,
                 &config,
                 &registry,
+                &mut policy,
                 &mut history,
                 tx,
                 std::future::pending::<()>(),
@@ -2538,5 +2656,266 @@ mod tests {
             ]
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn denied_tool_never_asks_never_runs_and_is_not_counted() {
+        let marker = format!("target/capy_denied_policy_{}", std::process::id());
+        std::fs::remove_file(&marker).ok();
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[(
+                    "c1",
+                    "bash",
+                    json!({ "command": format!("touch {marker}") }),
+                )])
+                .to_string(),
+            ),
+            (200, text_reply("switching approach").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy = policy::Policy::default().with_override(
+            "bash",
+            policy::Decision::Deny("shell execution disabled".into()),
+        );
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("run it".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let (res, (answer, tool_result_event)) = tokio::join!(
+            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            async move {
+                let mut text = String::new();
+                let mut tool_ev = None;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::ApprovalNeeded { .. } => {
+                            panic!("denied tool must never request approval");
+                        }
+                        AgentEvent::ToolResult {
+                            content, is_error, ..
+                        } => {
+                            tool_ev = Some((content, is_error));
+                        }
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        _ => {}
+                    }
+                }
+                (text, tool_ev)
+            }
+        );
+
+        res.unwrap();
+        assert_eq!(answer, "switching approach");
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "denied tool must not execute"
+        );
+        std::fs::remove_file(&marker).ok();
+
+        let (content, is_error) = tool_result_event.expect("expected ToolResult event");
+        assert!(is_error, "policy denial must set is_error");
+        assert!(
+            content.starts_with("error: denied by policy: shell execution disabled"),
+            "{content}"
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "run must continue after denial");
+        let tool_msg = messages(&requests, 1)
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result sent to model");
+        assert_eq!(tool_msg["content"], content);
+
+        // Also confirm a denied call does not increment tools_run on a later provider failure.
+        let (url, _) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "bash", json!({ "command": "echo nope" }))]).to_string(),
+            ),
+            (500, "boom".into()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let mut policy = policy::Policy::default().with_override(
+            "bash",
+            policy::Decision::Deny("shell execution disabled".into()),
+        );
+        let mut history = vec![Message::User("run it".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+        let (res, ()) = tokio::join!(
+            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            async move {
+                while let Some(ev) = rx.recv().await {
+                    assert!(
+                        !matches!(ev, AgentEvent::ApprovalNeeded { .. }),
+                        "denied tool must never request approval"
+                    );
+                }
+            }
+        );
+        assert!(
+            matches!(
+                res,
+                Err(AgentError::Provider {
+                    turn: 2,
+                    tools_run: 0,
+                    ..
+                })
+            ),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_tool_set_to_ask_prompts_and_honors_decline() {
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "read_file", json!({ "path": "Cargo.toml" }))]).to_string(),
+            ),
+            (200, text_reply("ok, skipped reading").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 5,
+        };
+        let registry = default_registry(DEFAULT_TIMEOUT);
+        let mut policy =
+            policy::Policy::default().with_override("read_file", policy::Decision::Ask);
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("read Cargo.toml".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let (res, (answer, prompt_seen)) = tokio::join!(
+            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            async move {
+                let mut text = String::new();
+                let mut prompt = None;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::ApprovalNeeded {
+                            tool,
+                            preview,
+                            allow_session,
+                            respond,
+                        } => {
+                            assert!(!allow_session, "read_file should not offer session always");
+                            prompt = Some((tool, preview));
+                            let _ = respond.send(ApprovalDecision::Decline);
+                        }
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        _ => {}
+                    }
+                }
+                (text, prompt)
+            }
+        );
+
+        res.unwrap();
+        assert_eq!(answer, "ok, skipped reading");
+        assert_eq!(
+            prompt_seen,
+            Some(("read_file".into(), "read Cargo.toml".into()))
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        let tool_msg = messages(&requests, 1)
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result sent to model")["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            tool_msg.starts_with("The user declined this read_file call: read Cargo.toml"),
+            "{tool_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn approve_session_allows_identical_run_without_reprompting() {
+        let (url, seen) = fake_ollama(vec![
+            (
+                200,
+                tool_reply(&[("c1", "run", json!({ "program": "echo", "args": ["hi"] }))])
+                    .to_string(),
+            ),
+            (
+                200,
+                tool_reply(&[("c2", "run", json!({ "program": "echo", "args": ["hi"] }))])
+                    .to_string(),
+            ),
+            (
+                200,
+                tool_reply(&[(
+                    "c3",
+                    "run",
+                    json!({ "program": "echo", "args": ["different"] }),
+                )])
+                .to_string(),
+            ),
+            (200, text_reply("done").to_string()),
+        ])
+        .await;
+        let config = Config {
+            url,
+            model: "fake".into(),
+            max_turns: 10,
+        };
+        let mut registry = tools::Registry::new();
+        registry.register(tools::RunTool::boxed(DEFAULT_TIMEOUT));
+        let mut policy = policy::Policy::default();
+        let client = reqwest::Client::new();
+        let mut history = vec![Message::User("echo twice".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let (res, (answer, prompts)) = tokio::join!(
+            run(&client, &config, &registry, &mut policy, &mut history, tx),
+            async move {
+                let mut text = String::new();
+                let mut prompts = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::ApprovalNeeded {
+                            preview,
+                            allow_session,
+                            respond,
+                            ..
+                        } => {
+                            assert!(allow_session, "run should offer session always");
+                            let decision = if prompts.is_empty() {
+                                ApprovalDecision::ApproveSession
+                            } else {
+                                ApprovalDecision::Decline
+                            };
+                            prompts.push(preview);
+                            let _ = respond.send(decision);
+                        }
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        _ => {}
+                    }
+                }
+                (text, prompts)
+            }
+        );
+
+        res.unwrap();
+        assert_eq!(answer, "done");
+        assert_eq!(prompts, vec!["echo hi", "echo different"]);
+        assert_eq!(seen.lock().unwrap().len(), 4);
     }
 }

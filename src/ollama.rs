@@ -1,7 +1,68 @@
 use crate::message::{Message, ToolCall};
 use crate::tools::ToolSpec;
-use anyhow::Context;
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamProgress {
+    pub text_bytes: usize,
+    pub reasoning_bytes: usize,
+    pub tool_calls: usize,
+}
+
+impl std::fmt::Display for StreamProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.tool_calls == 0 {
+            write!(
+                f,
+                "{} bytes of text, {} bytes of reasoning",
+                self.text_bytes, self.reasoning_bytes
+            )
+        } else {
+            write!(
+                f,
+                "{} bytes of text, {} bytes of reasoning, {} tool call(s)",
+                self.text_bytes, self.reasoning_bytes, self.tool_calls
+            )
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error("couldn't reach Ollama at {url}. Is `ollama serve` running?")]
+    Unreachable {
+        url: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("model call failed ({status}): {snippet}{hint}")]
+    HttpStatus {
+        status: reqwest::StatusCode,
+        snippet: String,
+        hint: &'static str,
+    },
+    #[error("stream error reading Ollama's response after {progress}")]
+    StreamRead {
+        progress: StreamProgress,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("invalid UTF-8 in SSE stream after {progress}")]
+    InvalidUtf8 {
+        progress: StreamProgress,
+        #[source]
+        source: std::str::Utf8Error,
+    },
+    #[error("Ollama sent an SSE chunk capy can't parse (after {progress}): {snippet}")]
+    ParseChunk {
+        progress: StreamProgress,
+        snippet: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("stream ended unexpectedly before completion (received {progress})")]
+    StreamDropped { progress: StreamProgress },
+}
 
 pub struct Reply {
     pub text: Option<String>,
@@ -32,21 +93,24 @@ async fn send_request(
     client: &reqwest::Client,
     url: &str,
     payload: &PostData,
-) -> anyhow::Result<reqwest::Response> {
+) -> Result<reqwest::Response, ProviderError> {
     let response = client
         .post(url)
         .json(payload)
         .send()
         .await
-        .with_context(|| format!("couldn't reach Ollama at {url}. Is `ollama serve` running?"))?;
+        .map_err(|source| ProviderError::Unreachable {
+            url: url.to_string(),
+            source,
+        })?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        anyhow::bail!(
-            "model call failed ({status}): {}{}",
-            snippet(&body),
-            status_hint(status)
-        );
+        return Err(ProviderError::HttpStatus {
+            status,
+            snippet: snippet(&body),
+            hint: status_hint(status),
+        });
     }
     Ok(response)
 }
@@ -55,19 +119,15 @@ async fn send_request(
 fn next_sse_event(
     buf: &mut Vec<u8>,
     event_data: &mut String,
-    progress: (usize, usize, usize),
-) -> anyhow::Result<Option<String>> {
+    progress: StreamProgress,
+) -> Result<Option<String>, ProviderError> {
     while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
         let mut raw: Vec<u8> = buf.drain(..=nl).collect();
         while raw.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
             raw.pop();
         }
-        let line = std::str::from_utf8(&raw).with_context(|| {
-            format!(
-                "invalid UTF-8 in SSE stream after {}",
-                progress_summary(progress.0, progress.1, progress.2)
-            )
-        })?;
+        let line = std::str::from_utf8(&raw)
+            .map_err(|source| ProviderError::InvalidUtf8 { progress, source })?;
         if line.is_empty() {
             if !event_data.is_empty() {
                 return Ok(Some(std::mem::take(event_data)));
@@ -81,16 +141,6 @@ fn next_sse_event(
         }
     }
     Ok(None)
-}
-
-fn progress_summary(text_bytes: usize, reasoning_bytes: usize, tool_calls: usize) -> String {
-    if tool_calls == 0 {
-        format!("{text_bytes} bytes of text, {reasoning_bytes} bytes of reasoning")
-    } else {
-        format!(
-            "{text_bytes} bytes of text, {reasoning_bytes} bytes of reasoning, {tool_calls} tool call(s)"
-        )
-    }
 }
 
 #[derive(Default)]
@@ -145,7 +195,7 @@ pub async fn chat_stream(
     messages: &[Message],
     tools: &[ToolSpec],
     mut on_event: impl AsyncFnMut(StreamEvent) -> bool,
-) -> anyhow::Result<Reply> {
+) -> Result<Reply, ProviderError> {
     let payload = build_request(model, messages, tools);
     let mut response = send_request(client, url, &payload).await?;
 
@@ -160,30 +210,44 @@ pub async fn chat_stream(
     let mut saw_finish_reason = false;
     let mut stopped_early = false;
 
-    'outer: while let Some(bytes) = response.chunk().await.with_context(|| {
-        format!(
-            "stream error reading Ollama's response after {}",
-            progress_summary(text.len(), reasoning_bytes, tool_calls.len())
-        )
-    })? {
+    'outer: while let Some(bytes) =
+        response
+            .chunk()
+            .await
+            .map_err(|source| ProviderError::StreamRead {
+                progress: StreamProgress {
+                    text_bytes: text.len(),
+                    reasoning_bytes,
+                    tool_calls: tool_calls.len(),
+                },
+                source,
+            })?
+    {
         buf.extend_from_slice(&bytes);
 
         while let Some(data) = next_sse_event(
             &mut buf,
             &mut event_data,
-            (text.len(), reasoning_bytes, tool_calls.len()),
+            StreamProgress {
+                text_bytes: text.len(),
+                reasoning_bytes,
+                tool_calls: tool_calls.len(),
+            },
         )? {
             if data.trim() == "[DONE]" {
                 saw_done = true;
                 break 'outer;
             }
-            let parsed: StreamChunk = serde_json::from_str(&data).with_context(|| {
-                format!(
-                    "Ollama sent an SSE chunk capy can't parse (after {}): {}",
-                    progress_summary(text.len(), reasoning_bytes, tool_calls.len()),
-                    snippet(&data)
-                )
-            })?;
+            let parsed: StreamChunk =
+                serde_json::from_str(&data).map_err(|source| ProviderError::ParseChunk {
+                    progress: StreamProgress {
+                        text_bytes: text.len(),
+                        reasoning_bytes,
+                        tool_calls: tool_calls.len(),
+                    },
+                    snippet: snippet(&data),
+                    source,
+                })?;
             if let Some(u) = parsed.usage {
                 usage = Some(u);
             }
@@ -229,10 +293,13 @@ pub async fn chat_stream(
     }
 
     if !stopped_early && !(saw_done || saw_finish_reason) {
-        anyhow::bail!(
-            "stream ended unexpectedly before completion (received {})",
-            progress_summary(text.len(), reasoning_bytes, tool_calls.len())
-        );
+        return Err(ProviderError::StreamDropped {
+            progress: StreamProgress {
+                text_bytes: text.len(),
+                reasoning_bytes,
+                tool_calls: tool_calls.len(),
+            },
+        });
     }
 
     let tool_calls = tool_calls
@@ -678,7 +745,11 @@ mod tests {
             .await
             .err()
             .unwrap();
-            let msg = format!("{err:#}");
+            let msg = format!("{err}");
+            assert!(
+                matches!(err, ProviderError::HttpStatus { status: s, .. } if s.as_u16() == status),
+                "{err:?}"
+            );
             assert!(msg.contains(&status.to_string()), "{msg}");
             assert!(msg.contains("error"), "{msg}");
             assert!(msg.contains(hint), "{msg}");
@@ -707,7 +778,21 @@ mod tests {
         .await
         .err()
         .unwrap();
-        let msg = format!("{err:#}");
+        let msg = format!("{err}");
+        assert!(
+            matches!(
+                err,
+                ProviderError::ParseChunk {
+                    progress: StreamProgress {
+                        text_bytes: 2,
+                        reasoning_bytes: 0,
+                        tool_calls: 0
+                    },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
         assert!(msg.contains("not-valid-json"), "{msg}");
         assert!(msg.contains("2 bytes of text"), "{msg}");
     }
@@ -736,7 +821,20 @@ mod tests {
         .await
         .err()
         .unwrap();
-        let msg = format!("{err:#}");
+        let msg = format!("{err}");
+        assert!(
+            matches!(
+                err,
+                ProviderError::StreamDropped {
+                    progress: StreamProgress {
+                        text_bytes: 5,
+                        reasoning_bytes: 3,
+                        tool_calls: 0
+                    }
+                }
+            ),
+            "{err:?}"
+        );
         assert!(msg.contains("ended unexpectedly"), "{msg}");
         assert!(msg.contains("5 bytes of text"), "{msg}");
         assert!(msg.contains("3 bytes of reasoning"), "{msg}");
@@ -929,7 +1027,7 @@ mod tests {
         .await
         .err()
         .unwrap();
-        assert!(format!("{err:#}").contains("1 tool call(s)"), "{err:#}");
+        assert!(err.to_string().contains("1 tool call(s)"), "{err}");
         assert_eq!(
             events,
             vec![StreamEvent::ToolCallStarted {

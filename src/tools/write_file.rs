@@ -1,23 +1,29 @@
-use super::file_ops::{
-    project_root, read_existing_utf8, rel_display, resolve_write_path_in, unified_diff,
-    write_atomic,
-};
-use super::{Tool, ToolFuture, Typed, TypedTool};
+use super::file_ops::{read_existing_utf8, unified_diff, write_atomic};
+use super::{PathGuard, Tool, ToolError, ToolFuture, Typed, TypedTool};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use std::path::Path;
 
-pub struct WriteFileTool;
+pub struct WriteFileTool {
+    guard: PathGuard,
+}
 
 impl WriteFileTool {
-    pub fn boxed() -> Box<dyn Tool> {
+    #[cfg(test)]
+    pub fn boxed(guard: PathGuard) -> Box<dyn Tool> {
+        Self::boxed_with_description(
+            guard,
+            crate::prompts::render_default_tool("write_file", super::DEFAULT_TIMEOUT.as_secs()),
+        )
+    }
+
+    pub fn boxed_with_description(
+        guard: PathGuard,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
         Box::new(Typed::new(
             "write_file",
-            "Create a new UTF-8 text file or overwrite an existing UTF-8 file in the project. \
-             Paths are relative to the project root, and missing parent directories are created \
-             automatically. The user approves a unified diff before anything is written. Prefer \
-             `edit_file` for targeted changes to existing files.",
-            WriteFileTool,
+            description,
+            WriteFileTool { guard },
         ))
     }
 }
@@ -26,18 +32,15 @@ impl TypedTool for WriteFileTool {
     type Input = WriteFileArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
+        let guard = self.guard.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let root = project_root()?;
-                write_file_in(&root, &input.path, &input.content)
-            })
-            .await?
+            tokio::task::spawn_blocking(move || write_file_in(&guard, &input.path, &input.content))
+                .await?
         })
     }
 
-    fn preview(&self, input: &Self::Input) -> anyhow::Result<Option<String>> {
-        let root = project_root()?;
-        preview_write_in(&root, &input.path, &input.content).map(Some)
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
+        preview_write_in(&self.guard, &input.path, &input.content)
     }
 }
 
@@ -49,25 +52,25 @@ pub struct WriteFileArgs {
     content: String,
 }
 
-fn preview_write_in(root: &Path, path: &str, content: &str) -> anyhow::Result<String> {
-    let target = resolve_write_path_in(root, path)?;
+fn preview_write_in(guard: &PathGuard, path: &str, content: &str) -> Result<String, ToolError> {
+    let target = guard.resolve_write(path)?;
     let existing = read_existing_utf8(&target, path)?;
     let is_new = existing.is_none();
     let old = existing.unwrap_or_default();
     Ok(unified_diff(
-        &rel_display(root, &target, path),
+        &guard.rel_display(&target, path),
         &old,
         content,
         is_new,
     ))
 }
 
-fn write_file_in(root: &Path, path: &str, content: &str) -> anyhow::Result<String> {
-    let target = resolve_write_path_in(root, path)?;
+fn write_file_in(guard: &PathGuard, path: &str, content: &str) -> Result<String, ToolError> {
+    let target = guard.resolve_write(path)?;
     read_existing_utf8(&target, path)?;
     write_atomic(&target, content.as_bytes())?;
     let lines = content.split_inclusive('\n').count();
-    let rel = rel_display(root, &target, path);
+    let rel = guard.rel_display(&target, path);
     Ok(format!(
         "wrote {rel} ({} bytes, {lines} lines)",
         content.len()
@@ -81,10 +84,30 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
+    fn preview_write_in(
+        root: &std::path::Path,
+        path: &str,
+        content: &str,
+    ) -> Result<String, ToolError> {
+        let guard = PathGuard::default_for(root)?;
+        super::preview_write_in(&guard, path, content)
+    }
+
+    fn write_file_in(
+        root: &std::path::Path,
+        path: &str,
+        content: &str,
+    ) -> Result<String, ToolError> {
+        let guard = PathGuard::default_for(root)?;
+        super::write_file_in(&guard, path, content)
+    }
+
     #[test]
     fn the_model_sees_a_flat_schema_from_the_args_struct() {
         assert_eq!(
-            WriteFileTool::boxed().spec().parameters,
+            WriteFileTool::boxed(PathGuard::default_for(".").unwrap())
+                .spec()
+                .parameters,
             json!({
                 "type": "object",
                 "properties": {
