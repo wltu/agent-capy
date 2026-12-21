@@ -53,6 +53,10 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1024..))]
     context_window: Option<u32>,
 
+    /// Output tokens reserved inside the context window [default: min(4096, context_window / 4)]
+    #[arg(long)]
+    reserve_output: Option<u32>,
+
     /// Path to a user config TOML file (replaces ~/.config/capy/config.toml)
     #[arg(long)]
     config: Option<PathBuf>,
@@ -80,7 +84,7 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         timeout_secs: args.timeout,
         show_reasoning: args.show_reasoning,
         context_window: args.context_window,
-        reserve_output_tokens: None,
+        reserve_output_tokens: args.reserve_output,
         compact_threshold_pct: None,
         permissions: None,
     }
@@ -171,6 +175,7 @@ async fn main() -> anyhow::Result<()> {
         loaded_prompts.tool("edit_file", timeout_secs),
     ));
 
+    let reserve_output_tokens = app_config.effective_reserve_output_tokens();
     let model = app_config.model.expect("validate() ensures model is set");
     let config = agent::Config {
         url: format!(
@@ -234,7 +239,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut context = context::ContextManager::new(context::ContextBudget {
         context_window: app_config.context_window,
-        reserve_output_tokens: app_config.reserve_output_tokens,
+        reserve_output_tokens,
         compact_threshold_pct: app_config.compact_threshold_pct,
     })
     .with_compact_prompt(loaded_prompts.compact().to_string());
@@ -449,9 +454,18 @@ mod tests {
     }
 
     #[test]
-    fn context_window_flag_parses_and_enforces_minimum() {
-        let ok = Args::try_parse_from(["capy", "--context-window", "8192", "hi"]).unwrap();
+    fn context_window_and_reserve_output_flags_parse_and_validate() {
+        let ok = Args::try_parse_from([
+            "capy",
+            "--context-window",
+            "8192",
+            "--reserve-output",
+            "1024",
+            "hi",
+        ])
+        .unwrap();
         assert_eq!(ok.context_window, Some(8192));
+        assert_eq!(ok.reserve_output, Some(1024));
 
         assert!(Args::try_parse_from(["capy", "--context-window", "512", "hi"]).is_err());
     }

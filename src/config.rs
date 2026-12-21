@@ -9,8 +9,13 @@ pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
 pub const DEFAULT_RESERVE_OUTPUT_TOKENS: u32 = 4_096;
 pub const DEFAULT_COMPACT_THRESHOLD_PCT: u8 = 80;
 const MIN_CONTEXT_WINDOW: u32 = 1_024;
+const MIN_USABLE_INPUT_TOKENS: u32 = 256;
 const MIN_COMPACT_THRESHOLD_PCT: u8 = 10;
 const MAX_COMPACT_THRESHOLD_PCT: u8 = 95;
+
+fn default_reserve_output_tokens(context_window: u32) -> u32 {
+    DEFAULT_RESERVE_OUTPUT_TOKENS.min(context_window / 4)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -75,7 +80,7 @@ pub struct AppConfig {
     pub timeout_secs: u64,
     pub show_reasoning: bool,
     pub context_window: u32,
-    pub reserve_output_tokens: u32,
+    pub reserve_output_tokens: Option<u32>,
     pub compact_threshold_pct: u8,
     pub permissions: PermissionsConfig,
 }
@@ -89,7 +94,7 @@ impl Default for AppConfig {
             timeout_secs: crate::tools::DEFAULT_TIMEOUT.as_secs(),
             show_reasoning: DEFAULT_SHOW_REASONING,
             context_window: DEFAULT_CONTEXT_WINDOW,
-            reserve_output_tokens: DEFAULT_RESERVE_OUTPUT_TOKENS,
+            reserve_output_tokens: None,
             compact_threshold_pct: DEFAULT_COMPACT_THRESHOLD_PCT,
             permissions: PermissionsConfig::default(),
         }
@@ -132,7 +137,7 @@ impl AppConfig {
             self.context_window = context_window;
         }
         if let Some(reserve_output_tokens) = layer.reserve_output_tokens {
-            self.reserve_output_tokens = reserve_output_tokens;
+            self.reserve_output_tokens = Some(reserve_output_tokens);
         }
         if let Some(compact_threshold_pct) = layer.compact_threshold_pct {
             self.compact_threshold_pct = compact_threshold_pct;
@@ -140,6 +145,11 @@ impl AppConfig {
         if let Some(permissions) = layer.permissions {
             self.permissions.merge(permissions);
         }
+    }
+
+    pub fn effective_reserve_output_tokens(&self) -> u32 {
+        self.reserve_output_tokens
+            .unwrap_or_else(|| default_reserve_output_tokens(self.context_window))
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -170,10 +180,11 @@ impl AppConfig {
                 "context_window must be at least {MIN_CONTEXT_WINDOW}"
             )));
         }
-        if self.reserve_output_tokens >= self.context_window {
+        let reserve = self.effective_reserve_output_tokens();
+        if self.context_window.saturating_sub(reserve) < MIN_USABLE_INPUT_TOKENS {
             return Err(ConfigError::Invalid(format!(
-                "reserve_output_tokens ({}) must be smaller than context_window ({})",
-                self.reserve_output_tokens, self.context_window
+                "reserve_output_tokens ({reserve}) must leave at least {MIN_USABLE_INPUT_TOKENS} usable input tokens in context_window ({})",
+                self.context_window
             )));
         }
         if !(MIN_COMPACT_THRESHOLD_PCT..=MAX_COMPACT_THRESHOLD_PCT)
@@ -647,7 +658,8 @@ deny_paths = ["secrets"]
         );
         let loaded = load_from(Some(&user), None).unwrap();
         assert_eq!(loaded.config.context_window, 16_384);
-        assert_eq!(loaded.config.reserve_output_tokens, 2_048);
+        assert_eq!(loaded.config.reserve_output_tokens, Some(2_048));
+        assert_eq!(loaded.config.effective_reserve_output_tokens(), 2_048);
         assert_eq!(loaded.config.compact_threshold_pct, 75);
         assert!(loaded.config.validate().is_ok());
 
@@ -664,7 +676,15 @@ deny_paths = ["secrets"]
                 "reserve_output_tokens",
                 AppConfig {
                     context_window: 4096,
-                    reserve_output_tokens: 4096,
+                    reserve_output_tokens: Some(4096),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "reserve_output_tokens",
+                AppConfig {
+                    context_window: 1024,
+                    reserve_output_tokens: Some(1000),
                     ..valid.clone()
                 },
             ),
@@ -686,6 +706,26 @@ deny_paths = ["secrets"]
             let err = bad.validate().unwrap_err();
             assert!(matches!(err, ConfigError::Invalid(_)), "{needle}: {err:?}");
             assert!(err.to_string().contains(needle), "{needle}: {err}");
+        }
+    }
+
+    #[test]
+    fn unset_reserve_output_tokens_scales_with_small_context_window() {
+        for (window, expected_reserve) in [
+            (32_768, 4_096),
+            (16_384, 4_096),
+            (8_192, 2_048),
+            (4_096, 1_024),
+            (1_024, 256),
+        ] {
+            let cfg = AppConfig {
+                model: Some("m".into()),
+                context_window: window,
+                reserve_output_tokens: None,
+                ..AppConfig::default()
+            };
+            assert_eq!(cfg.effective_reserve_output_tokens(), expected_reserve);
+            assert!(cfg.validate().is_ok(), "window {window}");
         }
     }
 }
