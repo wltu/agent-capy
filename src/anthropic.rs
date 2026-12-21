@@ -339,6 +339,7 @@ impl AnthropicProvider {
                 } else {
                     call.arguments
                 },
+                opaque_metadata: None,
             })
             .collect();
 
@@ -656,11 +657,13 @@ mod tests {
                         id: "toolu_1".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"a.rs"}"#.into(),
+                        opaque_metadata: None,
                     },
                     ToolCall {
                         id: "toolu_2".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"b.rs"}"#.into(),
+                        opaque_metadata: None,
                     },
                 ],
             },
@@ -713,6 +716,7 @@ mod tests {
                     id: "c1".into(),
                     name: "echo".into(),
                     arguments: "{oops".into(), // malformed JSON falls back to {}
+                    opaque_metadata: None,
                 }],
             },
             Message::ToolResult {

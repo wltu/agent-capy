@@ -552,6 +552,7 @@ mod tests {
             id: id.into(),
             name: "read_file".into(),
             arguments: r#"{"path":"a"}"#.into(),
+            opaque_metadata: None,
         }
     }
 
@@ -710,11 +711,13 @@ mod tests {
                         id: "c1".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"src/agent.rs"}"#.into(),
+                        opaque_metadata: None,
                     },
                     ToolCall {
                         id: "c2".into(),
                         name: "edit_file".into(),
                         arguments: r#"{"path":"src/agent.rs"}"#.into(),
+                        opaque_metadata: None,
                     },
                 ],
             },
@@ -736,11 +739,13 @@ mod tests {
                         id: "c3".into(),
                         name: "run".into(),
                         arguments: r#"{"program":"cargo","args":["test"]}"#.into(),
+                        opaque_metadata: None,
                     },
                     ToolCall {
                         id: "c4".into(),
                         name: "grep".into(),
                         arguments: "{not json".into(),
+                        opaque_metadata: None,
                     },
                 ],
             },

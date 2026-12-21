@@ -3,6 +3,7 @@ mod anthropic;
 mod cli;
 mod config;
 mod context;
+mod gemini;
 mod message;
 mod ollama;
 mod policy;

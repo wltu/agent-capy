@@ -524,6 +524,7 @@ impl OpenAiCompatProvider {
                 id: call.id,
                 name: call.name,
                 arguments: call.arguments,
+                opaque_metadata: None,
             })
             .collect();
 
@@ -729,6 +730,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "read_file".into(),
                 arguments: r#"{"path":"Cargo.toml"}"#.into(),
+                opaque_metadata: None,
             }],
         };
         let v = serde_json::to_value(to_wire(&m)).unwrap();
@@ -1141,6 +1143,7 @@ mod tests {
                 id: "pw7VQHoUpKq6uK62JAL75tLE9SXmdD6T".into(),
                 name: "read_file".into(),
                 arguments: r#"{"path":"Cargo.toml"}"#.into(),
+                opaque_metadata: None,
             }]
         );
         assert!(
@@ -1278,6 +1281,7 @@ mod tests {
                 id: "call_exact_1".into(),
                 name: "read_file".into(),
                 arguments: r#"{"path":"Cargo.toml"}"#.into(),
+                opaque_metadata: None,
             }]
         );
         assert_eq!(stream_reply.usage, Some((100, 25)));
@@ -1318,11 +1322,13 @@ mod tests {
                     id: "ozTheFDxbua019WMwBA7lVRlS1iM8Csf".into(),
                     name: "read_file".into(),
                     arguments: r#"{"path":"Cargo.toml"}"#.into(),
+                    opaque_metadata: None,
                 },
                 ToolCall {
                     id: "MnyZ2RS9oxVadk0GIlKDYTe1uwIKygIM".into(),
                     name: "read_file".into(),
                     arguments: r#"{"path":"README.md"}"#.into(),
+                    opaque_metadata: None,
                 },
             ]
         );
@@ -1389,11 +1395,13 @@ mod tests {
                     id: "c0".into(),
                     name: "glob".into(),
                     arguments: r#"{"pattern":"src/**"}"#.into(),
+                    opaque_metadata: None,
                 },
                 ToolCall {
                     id: "c2".into(),
                     name: "read_file".into(),
                     arguments: r#"{"path":"README.md"}"#.into(),
+                    opaque_metadata: None,
                 },
             ]
         );
@@ -1444,11 +1452,13 @@ mod tests {
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: "{oops".into(),
+                    opaque_metadata: None,
                 },
                 ToolCall {
                     id: "c2".into(),
                     name: String::new(),
                     arguments: "{}".into(),
+                    opaque_metadata: None,
                 },
             ]
         );

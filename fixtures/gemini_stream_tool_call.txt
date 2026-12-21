@@ -1,0 +1,4 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"I should inspect Cargo.toml first."}]}}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":0,"thoughtsTokenCount":14,"totalTokenCount":134}}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Checking Cargo.toml."},{"functionCall":{"id":"gem_call_1","name":"read_file","args":{"path":"Cargo.toml"}},"thoughtSignature":"opaque_sig_v3_xyz"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":22,"thoughtsTokenCount":14,"totalTokenCount":156}}
+

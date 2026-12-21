@@ -2239,6 +2239,7 @@ mod tests {
             id: id.into(),
             name: "bash".into(),
             arguments: r#"{"command":"echo ok"}"#.into(),
+            opaque_metadata: None,
         }
     }
 
@@ -4006,6 +4007,7 @@ mod tests {
                         id: "c1".into(),
                         name: "echo".into(),
                         arguments: r#"{"input":"hello from fake"}"#.into(),
+                        opaque_metadata: None,
                     }],
                     usage: Some((10, 5)),
                 },

@@ -859,6 +859,7 @@ mod tests {
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: r#"{"path":"Cargo.toml"}"#.into(),
+                    opaque_metadata: None,
                 }],
                 ts: utc_now_rfc3339(),
             },
@@ -1005,6 +1006,7 @@ mod tests {
             id: "c1".into(),
             name: "read_file".into(),
             arguments: r#"{"path":"Cargo.toml"}"#.into(),
+            opaque_metadata: None,
         };
         writer
             .append(&SessionEvent::UserMessage {
@@ -1260,11 +1262,13 @@ mod tests {
                         id: "c1".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"a"}"#.into(),
+                        opaque_metadata: None,
                     },
                     ToolCall {
                         id: "c2".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"b"}"#.into(),
+                        opaque_metadata: None,
                     },
                 ],
                 ts: utc_now_rfc3339(),
