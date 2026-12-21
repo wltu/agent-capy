@@ -5,35 +5,179 @@ use crate::provider::{
 use crate::sse::SseParser;
 use crate::tools::ToolSpec;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use tokio::sync::mpsc;
 
-const PROVIDER_DISPLAY_NAME: &str = "Ollama";
-const UNREACHABLE_HINT: &str = " Is `ollama serve` running?";
+#[allow(dead_code)] // wired into config/main in 5.5
+pub const OLLAMA_DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
+#[allow(dead_code)] // wired into config/main in 5.5
+pub const OPENAI_DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1";
+#[allow(dead_code)] // wired into main in 5.5
+pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
 
-pub struct OllamaProvider {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompatDialect {
+    Ollama,
+    OpenAi,
+}
+
+impl CompatDialect {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::OpenAi => "openai",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama",
+            Self::OpenAi => "OpenAI",
+        }
+    }
+
+    fn unreachable_hint(self) -> &'static str {
+        match self {
+            Self::Ollama => " Is `ollama serve` running?",
+            Self::OpenAi => " Check your network connection and API endpoint.",
+        }
+    }
+
+    fn status_hint(self, status: reqwest::StatusCode) -> &'static str {
+        use reqwest::StatusCode;
+        match self {
+            Self::Ollama => match status {
+                StatusCode::NOT_FOUND => {
+                    "\nhint: `ollama list` shows installed models; check --model and --endpoint"
+                }
+                StatusCode::BAD_REQUEST => {
+                    "\nhint: the message above says why. If it's about tools, pick a model that \
+                     supports them; otherwise run with --dry-run to see the request"
+                }
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+                    "\nhint: Ollama is busy; try again shortly"
+                }
+                s if s.is_server_error() => {
+                    "\nhint: check the Ollama server log; the model may not fit in memory, \
+                     so a smaller one may work"
+                }
+                _ => "",
+            },
+            Self::OpenAi => match status {
+                StatusCode::UNAUTHORIZED => {
+                    "\nhint: check that OPENAI_API_KEY is valid and exported"
+                }
+                StatusCode::FORBIDDEN => {
+                    "\nhint: your OPENAI_API_KEY lacks permission for this model or endpoint"
+                }
+                StatusCode::NOT_FOUND => {
+                    "\nhint: check the OpenAI model name (--model) and endpoint"
+                }
+                StatusCode::TOO_MANY_REQUESTS => {
+                    "\nhint: OpenAI rate limit or quota reached; wait briefly or check billing"
+                }
+                s if s.is_server_error() => "\nhint: OpenAI server error; try again shortly",
+                _ => "",
+            },
+        }
+    }
+}
+
+pub struct OpenAiCompatProvider {
+    dialect: CompatDialect,
     client: reqwest::Client,
     url: String,
     model: String,
+    api_key: Option<String>,
+    max_completion_tokens: Option<u32>,
 }
 
-impl OllamaProvider {
+pub type OllamaProvider = OpenAiCompatProvider;
+
+impl fmt::Debug for OpenAiCompatProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("OpenAiCompatProvider");
+        s.field("provider", &self.dialect.id())
+            .field("url", &self.url)
+            .field("model", &self.model);
+        if self.api_key.is_some() {
+            s.field("api_key", &"[REDACTED]");
+        } else {
+            s.field("api_key", &None::<&str>);
+        }
+        s.field("max_completion_tokens", &self.max_completion_tokens)
+            .finish()
+    }
+}
+
+impl OpenAiCompatProvider {
     pub fn new(endpoint: &str, model: impl Into<String>) -> Self {
+        Self::ollama(endpoint, model)
+    }
+
+    pub fn ollama(endpoint: &str, model: impl Into<String>) -> Self {
         let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
         Self::with_url(url, model)
     }
 
     pub fn with_url(url: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
+            dialect: CompatDialect::Ollama,
             client: reqwest::Client::new(),
             url: url.into(),
             model: model.into(),
+            api_key: None,
+            max_completion_tokens: None,
+        }
+    }
+
+    #[allow(dead_code)] // wired into main in 5.5
+    pub fn openai(
+        endpoint: &str,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        max_completion_tokens: Option<u32>,
+    ) -> Self {
+        let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+        Self::openai_with_url(url, model, api_key, max_completion_tokens)
+    }
+
+    #[allow(dead_code)] // wired into main in 5.5
+    pub fn openai_with_url(
+        url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        max_completion_tokens: Option<u32>,
+    ) -> Self {
+        Self {
+            dialect: CompatDialect::OpenAi,
+            client: reqwest::Client::new(),
+            url: url.into(),
+            model: model.into(),
+            api_key: Some(api_key.into()),
+            max_completion_tokens,
         }
     }
 }
 
-impl Provider for OllamaProvider {
+#[allow(dead_code)] // wired into main in 5.5
+pub fn openai_api_key_from_env() -> Result<String, ProviderError> {
+    openai_api_key_from_value(std::env::var(OPENAI_API_KEY_ENV).ok())
+}
+
+#[allow(dead_code)] // tested here & wired into main in 5.5
+fn openai_api_key_from_value(val: Option<String>) -> Result<String, ProviderError> {
+    match val {
+        Some(key) if !key.trim().is_empty() => Ok(key.trim().to_string()),
+        _ => Err(ProviderError::MissingApiKey {
+            env_var: OPENAI_API_KEY_ENV,
+        }),
+    }
+}
+
+impl Provider for OpenAiCompatProvider {
     fn name(&self) -> &str {
-        "ollama"
+        self.dialect.id()
     }
 
     fn model(&self) -> &str {
@@ -51,36 +195,46 @@ impl Provider for OllamaProvider {
         options: ChatOptions<'a>,
         sink: Option<mpsc::Sender<StreamEvent>>,
     ) -> ChatFuture<'a> {
-        Box::pin(chat_stream_to_sink(
-            &self.client,
-            &self.url,
-            &self.model,
-            messages,
-            tools,
-            options.reasoning_effort,
-            sink,
-        ))
+        Box::pin(self.chat_stream_inner(messages, tools, options.reasoning_effort, sink))
     }
 
     fn dry_run_request(&self, messages: &[Message], tools: &[ToolSpec]) -> serde_json::Value {
-        let payload = build_request(&self.model, messages, tools);
+        let payload = build_request_full(
+            &self.model,
+            messages,
+            tools,
+            None,
+            self.max_completion_tokens,
+        );
         serde_json::to_value(payload).expect("PostData serialization should not fail")
     }
 }
 
+#[cfg(test)]
 pub fn build_request<'a>(
     model: &'a str,
     messages: &'a [Message],
     tools: &'a [ToolSpec],
 ) -> PostData<'a> {
-    build_request_with_reasoning(model, messages, tools, None)
+    build_request_full(model, messages, tools, None, None)
 }
 
+#[cfg(test)]
 pub fn build_request_with_reasoning<'a>(
     model: &'a str,
     messages: &'a [Message],
     tools: &'a [ToolSpec],
     reasoning_effort: Option<&'a str>,
+) -> PostData<'a> {
+    build_request_full(model, messages, tools, reasoning_effort, None)
+}
+
+fn build_request_full<'a>(
+    model: &'a str,
+    messages: &'a [Message],
+    tools: &'a [ToolSpec],
+    reasoning_effort: Option<&'a str>,
+    max_completion_tokens: Option<u32>,
 ) -> PostData<'a> {
     PostData {
         model,
@@ -91,23 +245,28 @@ pub fn build_request_with_reasoning<'a>(
             include_usage: true,
         },
         reasoning_effort,
+        max_completion_tokens,
     }
 }
 
 async fn send_request(
+    dialect: CompatDialect,
     client: &reqwest::Client,
     url: &str,
+    api_key: Option<&str>,
     payload: &PostData<'_>,
 ) -> Result<reqwest::Response, ProviderError> {
-    let response = client
-        .post(url)
-        .json(payload)
+    let mut req = client.post(url).json(payload);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    let response = req
         .send()
         .await
         .map_err(|source| ProviderError::Unreachable {
-            provider: PROVIDER_DISPLAY_NAME,
+            provider: dialect.display_name(),
             url: url.to_string(),
-            hint: UNREACHABLE_HINT,
+            hint: dialect.unreachable_hint(),
             source: Box::new(source),
         })?;
     let status = response.status();
@@ -116,7 +275,7 @@ async fn send_request(
         return Err(ProviderError::HttpStatus {
             status: status.as_u16(),
             snippet: snippet(&body),
-            hint: status_hint(status),
+            hint: dialect.status_hint(status),
         });
     }
     Ok(response)
@@ -216,161 +375,164 @@ async fn chat_stream_with_reasoning(
     reasoning_effort: Option<&str>,
     on_event: impl AsyncFnMut(StreamEvent) -> bool,
 ) -> Result<Reply, ProviderError> {
-    chat_stream_inner(
-        client,
-        url,
-        model,
-        messages,
-        tools,
-        reasoning_effort,
-        ClosureSink(on_event),
-    )
-    .await
+    let provider = OpenAiCompatProvider {
+        dialect: CompatDialect::Ollama,
+        client: client.clone(),
+        url: url.to_string(),
+        model: model.to_string(),
+        api_key: None,
+        max_completion_tokens: None,
+    };
+    provider
+        .chat_stream_inner(messages, tools, reasoning_effort, ClosureSink(on_event))
+        .await
 }
 
-async fn chat_stream_to_sink(
-    client: &reqwest::Client,
-    url: &str,
-    model: &str,
-    messages: &[Message],
-    tools: &[ToolSpec],
-    reasoning_effort: Option<&str>,
-    sink: Option<mpsc::Sender<StreamEvent>>,
-) -> Result<Reply, ProviderError> {
-    chat_stream_inner(client, url, model, messages, tools, reasoning_effort, sink).await
-}
+impl OpenAiCompatProvider {
+    async fn chat_stream_inner(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        reasoning_effort: Option<&str>,
+        mut sink: impl EventSink,
+    ) -> Result<Reply, ProviderError> {
+        let dialect = self.dialect;
+        let payload = build_request_full(
+            &self.model,
+            messages,
+            tools,
+            reasoning_effort,
+            self.max_completion_tokens,
+        );
+        let mut response = send_request(
+            dialect,
+            &self.client,
+            &self.url,
+            self.api_key.as_deref(),
+            &payload,
+        )
+        .await?;
 
-async fn chat_stream_inner(
-    client: &reqwest::Client,
-    url: &str,
-    model: &str,
-    messages: &[Message],
-    tools: &[ToolSpec],
-    reasoning_effort: Option<&str>,
-    mut sink: impl EventSink,
-) -> Result<Reply, ProviderError> {
-    let payload = build_request_with_reasoning(model, messages, tools, reasoning_effort);
-    let mut response = send_request(client, url, &payload).await?;
+        let mut parser = SseParser::new();
+        let mut text = String::new();
+        let mut reasoning_bytes = 0usize;
+        let mut tool_calls: std::collections::BTreeMap<usize, PartialToolCall> =
+            std::collections::BTreeMap::new();
+        let mut usage = None;
+        let mut saw_done = false;
+        let mut saw_finish_reason = false;
+        let mut stopped_early = false;
 
-    let mut parser = SseParser::new();
-    let mut text = String::new();
-    let mut reasoning_bytes = 0usize;
-    let mut tool_calls: std::collections::BTreeMap<usize, PartialToolCall> =
-        std::collections::BTreeMap::new();
-    let mut usage = None;
-    let mut saw_done = false;
-    let mut saw_finish_reason = false;
-    let mut stopped_early = false;
-
-    'outer: while let Some(bytes) =
-        response
-            .chunk()
-            .await
-            .map_err(|source| ProviderError::StreamRead {
-                provider: PROVIDER_DISPLAY_NAME,
-                progress: StreamProgress {
-                    text_bytes: text.len(),
-                    reasoning_bytes,
-                    tool_calls: tool_calls.len(),
-                },
-                source: Box::new(source),
-            })?
-    {
-        parser.push_bytes(&bytes);
-
-        while let Some(ev) = parser.next_event(StreamProgress {
-            text_bytes: text.len(),
-            reasoning_bytes,
-            tool_calls: tool_calls.len(),
-        })? {
-            let data = ev.data;
-            if data.trim() == "[DONE]" {
-                saw_done = true;
-                break 'outer;
-            }
-            let parsed: StreamChunk =
-                serde_json::from_str(&data).map_err(|source| ProviderError::ParseChunk {
-                    provider: PROVIDER_DISPLAY_NAME,
+        'outer: while let Some(bytes) =
+            response
+                .chunk()
+                .await
+                .map_err(|source| ProviderError::StreamRead {
+                    provider: dialect.display_name(),
                     progress: StreamProgress {
                         text_bytes: text.len(),
                         reasoning_bytes,
                         tool_calls: tool_calls.len(),
                     },
-                    snippet: snippet(&data),
-                    source,
-                })?;
-            if let Some(u) = parsed.usage {
-                usage = Some(u);
-            }
-            if let Some(choice) = parsed.choices.into_iter().next() {
-                if choice.finish_reason.is_some() {
-                    saw_finish_reason = true;
+                    source: Box::new(source),
+                })?
+        {
+            parser.push_bytes(&bytes);
+
+            while let Some(ev) = parser.next_event(StreamProgress {
+                text_bytes: text.len(),
+                reasoning_bytes,
+                tool_calls: tool_calls.len(),
+            })? {
+                let data = ev.data;
+                if data.trim() == "[DONE]" {
+                    saw_done = true;
+                    break 'outer;
                 }
-                if let Some(reason) = choice.delta.reasoning
-                    && !reason.is_empty()
-                {
-                    reasoning_bytes += reason.len();
-                    if !sink.emit(StreamEvent::Reasoning(reason)).await {
-                        stopped_early = true;
-                        break 'outer;
+                let parsed: StreamChunk =
+                    serde_json::from_str(&data).map_err(|source| ProviderError::ParseChunk {
+                        provider: dialect.display_name(),
+                        progress: StreamProgress {
+                            text_bytes: text.len(),
+                            reasoning_bytes,
+                            tool_calls: tool_calls.len(),
+                        },
+                        snippet: snippet(&data),
+                        source,
+                    })?;
+                if let Some(u) = parsed.usage {
+                    usage = Some(u);
+                }
+                if let Some(choice) = parsed.choices.into_iter().next() {
+                    if choice.finish_reason.is_some() {
+                        saw_finish_reason = true;
                     }
-                }
-                if let Some(content) = choice.delta.content
-                    && !content.is_empty()
-                {
-                    text.push_str(&content);
-                    if !sink.emit(StreamEvent::Text(content)).await {
-                        stopped_early = true;
-                        break 'outer;
+                    if let Some(reason) = choice.delta.reasoning
+                        && !reason.is_empty()
+                    {
+                        reasoning_bytes += reason.len();
+                        if !sink.emit(StreamEvent::Reasoning(reason)).await {
+                            stopped_early = true;
+                            break 'outer;
+                        }
                     }
-                }
-                for call in choice.delta.tool_calls.unwrap_or_default() {
-                    if handle_tool_call(call, &mut tool_calls, &mut sink).await {
-                        stopped_early = true;
-                        break 'outer;
+                    if let Some(content) = choice.delta.content
+                        && !content.is_empty()
+                    {
+                        text.push_str(&content);
+                        if !sink.emit(StreamEvent::Text(content)).await {
+                            stopped_early = true;
+                            break 'outer;
+                        }
+                    }
+                    for call in choice.delta.tool_calls.unwrap_or_default() {
+                        if handle_tool_call(call, &mut tool_calls, &mut sink).await {
+                            stopped_early = true;
+                            break 'outer;
+                        }
                     }
                 }
             }
         }
-    }
 
-    // Ollama terminates `data: [DONE]` with a single newline and no blank line after it.
-    if !saw_done
-        && !stopped_early
-        && let Ok(Some(ev)) = parser.finish(StreamProgress {
-            text_bytes: text.len(),
-            reasoning_bytes,
-            tool_calls: tool_calls.len(),
-        })
-        && ev.data.trim() == "[DONE]"
-    {
-        saw_done = true;
-    }
-
-    if !stopped_early && !(saw_done || saw_finish_reason) {
-        return Err(ProviderError::StreamDropped {
-            progress: StreamProgress {
+        // Ollama terminates `data: [DONE]` with a single newline and no blank line after it.
+        if !saw_done
+            && !stopped_early
+            && let Ok(Some(ev)) = parser.finish(StreamProgress {
                 text_bytes: text.len(),
                 reasoning_bytes,
                 tool_calls: tool_calls.len(),
-            },
-        });
-    }
+            })
+            && ev.data.trim() == "[DONE]"
+        {
+            saw_done = true;
+        }
 
-    let tool_calls = tool_calls
-        .into_values()
-        .map(|call| ToolCall {
-            id: call.id,
-            name: call.name,
-            arguments: call.arguments,
+        if !stopped_early && !(saw_done || saw_finish_reason) {
+            return Err(ProviderError::StreamDropped {
+                progress: StreamProgress {
+                    text_bytes: text.len(),
+                    reasoning_bytes,
+                    tool_calls: tool_calls.len(),
+                },
+            });
+        }
+
+        let tool_calls = tool_calls
+            .into_values()
+            .map(|call| ToolCall {
+                id: call.id,
+                name: call.name,
+                arguments: call.arguments,
+            })
+            .collect();
+
+        Ok(Reply {
+            text: (!text.is_empty()).then_some(text),
+            tool_calls,
+            usage: usage.map(|u| (u.prompt_tokens, u.completion_tokens)),
         })
-        .collect();
-
-    Ok(Reply {
-        text: (!text.is_empty()).then_some(text),
-        tool_calls,
-        usage: usage.map(|u| (u.prompt_tokens, u.completion_tokens)),
-    })
+    }
 }
 
 const SNIPPET_LIMIT: usize = 200;
@@ -383,28 +545,6 @@ fn snippet(body: &str) -> String {
     }
     let cut = body.floor_char_boundary(SNIPPET_LIMIT);
     format!("{}… [first {cut} of {} bytes]", &body[..cut], body.len())
-}
-
-// What to try next, by status. Specific codes come before the range guards.
-fn status_hint(status: reqwest::StatusCode) -> &'static str {
-    use reqwest::StatusCode;
-    match status {
-        StatusCode::NOT_FOUND => {
-            "\nhint: `ollama list` shows installed models; check --model and --endpoint"
-        }
-        StatusCode::BAD_REQUEST => {
-            "\nhint: the message above says why. If it's about tools, pick a model that \
-             supports them; otherwise run with --dry-run to see the request"
-        }
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-            "\nhint: Ollama is busy; try again shortly"
-        }
-        s if s.is_server_error() => {
-            "\nhint: check the Ollama server log; the model may not fit in memory, \
-             so a smaller one may work"
-        }
-        _ => "",
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -433,6 +573,8 @@ pub struct PostData<'a> {
     stream_options: StreamOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1408,5 +1550,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(silent.text, reply.text);
+    }
+
+    #[test]
+    fn openai_debug_redacts_api_key_and_validates_env_value() {
+        let secret = "sk-proj-super-secret-openai-key";
+        let openai =
+            OpenAiCompatProvider::openai(OPENAI_DEFAULT_ENDPOINT, "gpt-4o", secret, Some(4096));
+        let dbg = format!("{openai:?}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(!dbg.contains(secret), "secret leaked: {dbg}");
+        assert_eq!(openai.name(), "openai");
+        assert_eq!(
+            openai.endpoint_display(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+
+        let dry = openai.dry_run_request(&[Message::User("hi".into())], &[]);
+        assert_eq!(dry["max_completion_tokens"], 4096);
+
+        let ollama = OllamaProvider::new(OLLAMA_DEFAULT_ENDPOINT, "qwen3:8b");
+        let ollama_dry = ollama.dry_run_request(&[Message::User("hi".into())], &[]);
+        assert!(ollama_dry.get("max_completion_tokens").is_none());
+
+        assert!(matches!(
+            openai_api_key_from_value(None),
+            Err(ProviderError::MissingApiKey {
+                env_var: "OPENAI_API_KEY"
+            })
+        ));
+        assert!(matches!(
+            openai_api_key_from_value(Some("  ".into())),
+            Err(ProviderError::MissingApiKey {
+                env_var: "OPENAI_API_KEY"
+            })
+        ));
+        assert_eq!(
+            openai_api_key_from_value(Some(" sk-test\n".into())).unwrap(),
+            "sk-test"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_sends_bearer_auth_and_ollama_omits_it() {
+        let raw = include_str!("../fixtures/stream_plain.txt");
+        let (base_url, captured) = crate::testutil::fake_http_stream(vec![
+            (200, "text/event-stream", vec![raw.as_bytes().to_vec()]),
+            (200, "text/event-stream", vec![raw.as_bytes().to_vec()]),
+        ])
+        .await;
+
+        let openai =
+            OpenAiCompatProvider::openai(&base_url, "gpt-4o", "sk-openai-test", Some(2048));
+        let reply = openai
+            .chat_stream(
+                &[Message::User("hi".into())],
+                &[],
+                ChatOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(reply.text.is_some());
+
+        let ollama = OllamaProvider::ollama(&base_url, "qwen3:8b");
+        let _ = ollama
+            .chat_stream(
+                &[Message::User("hi".into())],
+                &[],
+                ChatOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].target, "/chat/completions");
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-openai-test")
+        );
+        assert_eq!(reqs[0].body["max_completion_tokens"], 2048);
+        assert!(!reqs[1].headers.contains_key("authorization"));
+        assert!(reqs[1].body.get("max_completion_tokens").is_none());
     }
 }
