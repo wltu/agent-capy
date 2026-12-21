@@ -68,7 +68,6 @@ pub enum ProviderError {
         #[source]
         source: serde_json::Error,
     },
-    #[allow(dead_code)] // constructed in 5.3+ streaming providers
     #[error("{provider} returned an error mid-stream ({kind}): {message} (after {progress})")]
     StreamApiError {
         provider: &'static str,

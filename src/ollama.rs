@@ -2,6 +2,7 @@ use crate::message::{Message, ToolCall};
 use crate::provider::{
     ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
 };
+use crate::sse::SseParser;
 use crate::tools::ToolSpec;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -119,34 +120,6 @@ async fn send_request(
         });
     }
     Ok(response)
-}
-
-// Buffers raw bytes until `\n` so TCP splits mid-line or mid-UTF-8 char never corrupt decoding.
-fn next_sse_event(
-    buf: &mut Vec<u8>,
-    event_data: &mut String,
-    progress: StreamProgress,
-) -> Result<Option<String>, ProviderError> {
-    while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-        let mut raw: Vec<u8> = buf.drain(..=nl).collect();
-        while raw.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
-            raw.pop();
-        }
-        let line = std::str::from_utf8(&raw)
-            .map_err(|source| ProviderError::InvalidUtf8 { progress, source })?;
-        if line.is_empty() {
-            if !event_data.is_empty() {
-                return Ok(Some(std::mem::take(event_data)));
-            }
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            let payload = rest.strip_prefix(' ').unwrap_or(rest);
-            if !event_data.is_empty() {
-                event_data.push('\n');
-            }
-            event_data.push_str(payload);
-        }
-    }
-    Ok(None)
 }
 
 #[derive(Default)]
@@ -279,8 +252,7 @@ async fn chat_stream_inner(
     let payload = build_request_with_reasoning(model, messages, tools, reasoning_effort);
     let mut response = send_request(client, url, &payload).await?;
 
-    let mut buf = Vec::new();
-    let mut event_data = String::new();
+    let mut parser = SseParser::new();
     let mut text = String::new();
     let mut reasoning_bytes = 0usize;
     let mut tool_calls: std::collections::BTreeMap<usize, PartialToolCall> =
@@ -304,17 +276,14 @@ async fn chat_stream_inner(
                 source: Box::new(source),
             })?
     {
-        buf.extend_from_slice(&bytes);
+        parser.push_bytes(&bytes);
 
-        while let Some(data) = next_sse_event(
-            &mut buf,
-            &mut event_data,
-            StreamProgress {
-                text_bytes: text.len(),
-                reasoning_bytes,
-                tool_calls: tool_calls.len(),
-            },
-        )? {
+        while let Some(ev) = parser.next_event(StreamProgress {
+            text_bytes: text.len(),
+            reasoning_bytes,
+            tool_calls: tool_calls.len(),
+        })? {
+            let data = ev.data;
             if data.trim() == "[DONE]" {
                 saw_done = true;
                 break 'outer;
@@ -368,8 +337,12 @@ async fn chat_stream_inner(
     // Ollama terminates `data: [DONE]` with a single newline and no blank line after it.
     if !saw_done
         && !stopped_early
-        && ((buf.is_empty() && event_data.trim() == "[DONE]")
-            || std::str::from_utf8(&buf).ok().map(str::trim) == Some("data: [DONE]"))
+        && let Ok(Some(ev)) = parser.finish(StreamProgress {
+            text_bytes: text.len(),
+            reasoning_bytes,
+            tool_calls: tool_calls.len(),
+        })
+        && ev.data.trim() == "[DONE]"
     {
         saw_done = true;
     }

@@ -10,6 +10,7 @@ mod prompts;
 mod provider;
 mod repl;
 mod session;
+mod sse;
 mod tools;
 
 use clap::{Parser, Subcommand};

@@ -163,8 +163,40 @@ async fn write_response(
     true
 }
 
-// Reads one HTTP request and returns its JSON body.
-async fn read_json(sock: &mut TcpStream) -> Value {
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedRequest {
+    pub(crate) target: String,
+    pub(crate) headers: std::collections::BTreeMap<String, String>,
+    pub(crate) body: Value,
+}
+
+pub(crate) type CapturedRequests = Arc<Mutex<Vec<CapturedRequest>>>;
+
+// A streaming fake HTTP server returning `(base_url, captured_requests)` so provider
+// tests can verify exact URL paths, auth headers, and JSON payloads.
+pub(crate) async fn fake_http_stream(
+    replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
+) -> (String, CapturedRequests) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let seen: CapturedRequests = Arc::default();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        for i in 0..usize::MAX {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let request = read_http_request(&mut sock).await;
+            log.lock().unwrap().push(request);
+            let (status, content_type, chunks) = &replies[i.min(replies.len() - 1)];
+            let _ = write_response(&mut sock, *status, content_type, chunks).await;
+        }
+    });
+    (base_url, seen)
+}
+
+// Reads one HTTP request and returns its target path, lowercase headers, and JSON body.
+async fn read_http_request(sock: &mut TcpStream) -> CapturedRequest {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -174,16 +206,38 @@ async fn read_json(sock: &mut TcpStream) -> Value {
         let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
             continue;
         };
-        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
-        let len: usize = head
-            .lines()
-            .find_map(|l| l.strip_prefix("content-length:"))
-            .map_or(0, |v| v.trim().parse().unwrap());
-        let body = end + 4;
-        if buf.len() >= body + len {
-            return serde_json::from_slice(&buf[body..body + len]).unwrap();
+        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+        let mut lines = head.lines();
+        let request_line = lines.next().unwrap_or("");
+        let target = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("")
+            .to_string();
+        let mut headers = std::collections::BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let len: usize = headers
+            .get("content-length")
+            .map_or(0, |v| v.parse().unwrap());
+        let body_start = end + 4;
+        if buf.len() >= body_start + len {
+            let body = serde_json::from_slice(&buf[body_start..body_start + len]).unwrap();
+            return CapturedRequest {
+                target,
+                headers,
+                body,
+            };
         }
     }
+}
+
+// Reads one HTTP request and returns its JSON body.
+async fn read_json(sock: &mut TcpStream) -> Value {
+    read_http_request(sock).await.body
 }
 
 // A streaming fake Ollama that sends the first reply's chunks, holds the socket open
