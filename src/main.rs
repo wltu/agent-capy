@@ -1,4 +1,5 @@
 mod agent;
+mod anthropic;
 mod cli;
 mod config;
 mod context;

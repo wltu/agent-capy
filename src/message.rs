@@ -11,6 +11,7 @@ pub enum Message {
     ToolResult {
         call_id: String,
         content: String,
+        is_error: bool,
     },
 }
 

@@ -435,9 +435,16 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
             messages.push(Message::Assistant { text, tool_calls });
         }
         SessionEvent::ToolResult {
-            call_id, content, ..
+            call_id,
+            content,
+            is_error,
+            ..
         } => {
-            messages.push(Message::ToolResult { call_id, content });
+            messages.push(Message::ToolResult {
+                call_id,
+                content,
+                is_error,
+            });
         }
         SessionEvent::Usage {
             prompt_tokens,
@@ -1050,6 +1057,7 @@ mod tests {
                 Message::ToolResult {
                     call_id: "c1".into(),
                     content: "[package]\nname = \"capy\"".into(),
+                    is_error: false,
                 },
                 Message::Assistant {
                     text: Some("It is agent-capy.".into()),
@@ -1279,12 +1287,16 @@ mod tests {
             Message::ToolResult {
                 call_id: "c1".into(),
                 content: "contents of a".into(),
+                is_error: false,
             }
         );
         assert!(matches!(
             &loaded.messages[3],
-            Message::ToolResult { call_id, content }
-                if call_id == "c2" && content.contains("Interrupted")
+            Message::ToolResult {
+                call_id,
+                content,
+                is_error: true,
+            } if call_id == "c2" && content.contains("Interrupted")
         ));
         assert_eq!(
             loaded.messages[4],
@@ -1324,8 +1336,11 @@ mod tests {
         assert_eq!(second_resume.messages.len(), 7);
         assert!(matches!(
             &second_resume.messages[3],
-            Message::ToolResult { call_id, content }
-                if call_id == "c2" && content.contains("Interrupted")
+            Message::ToolResult {
+                call_id,
+                content,
+                is_error: true,
+            } if call_id == "c2" && content.contains("Interrupted")
         ));
         assert_eq!(
             second_resume.messages[4],

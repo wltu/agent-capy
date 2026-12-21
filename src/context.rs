@@ -213,7 +213,10 @@ pub fn elide_old_tool_outputs(history: &mut [Message], keep_recent_groups: usize
     // Pass 2: elide bulky old ToolResult contents in place.
     let mut report = ElideReport::default();
     for msg in &mut history[..protected_start] {
-        if let Message::ToolResult { call_id, content } = msg {
+        if let Message::ToolResult {
+            call_id, content, ..
+        } = msg
+        {
             if content.len() < MIN_ELIDE_BYTES || content.starts_with(ELIDED_PREFIX) {
                 continue;
             }
@@ -411,7 +414,9 @@ pub fn format_for_summary(messages: &[Message], max_bytes: usize) -> String {
                 }
                 out.push('\n');
             }
-            Message::ToolResult { call_id, content } => {
+            Message::ToolResult {
+                call_id, content, ..
+            } => {
                 out.push_str(&format!("TOOL RESULT [{call_id}]:\n{content}\n\n"));
             }
         }
@@ -488,7 +493,9 @@ pub fn estimate_message_tokens(msg: &Message) -> u32 {
                 .max(1)
                 .saturating_add(MESSAGE_OVERHEAD_TOKENS)
         }
-        Message::ToolResult { call_id, content } => estimate_str_tokens(call_id)
+        Message::ToolResult {
+            call_id, content, ..
+        } => estimate_str_tokens(call_id)
             .saturating_add(estimate_str_tokens(content).max(1))
             .saturating_add(MESSAGE_OVERHEAD_TOKENS),
     }
@@ -581,6 +588,7 @@ mod tests {
         history.push(Message::ToolResult {
             call_id: "c1".into(),
             content: "x".repeat(400),
+            is_error: false,
         });
         let after = ctx.estimate_tokens(&history, &tools);
         assert_eq!(after, 2000 + estimate_message_tokens(&history[3]));
@@ -625,10 +633,12 @@ mod tests {
             Message::ToolResult {
                 call_id: "c1".into(),
                 content: "r1".into(),
+                is_error: false,
             },
             Message::ToolResult {
                 call_id: "c2".into(),
                 content: "r2".into(),
+                is_error: false,
             },
             Message::Assistant {
                 text: Some("done 1".into()),
@@ -661,6 +671,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c1".into(),
                 content: "r1".into(),
+                is_error: false,
             },
             Message::Assistant {
                 text: None,
@@ -669,6 +680,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c2".into(),
                 content: "r2".into(),
+                is_error: false,
             },
             Message::Assistant {
                 text: Some("final".into()),
@@ -709,10 +721,12 @@ mod tests {
             Message::ToolResult {
                 call_id: "c1".into(),
                 content: bulky_read.clone(),
+                is_error: false,
             },
             Message::ToolResult {
                 call_id: "c2".into(),
                 content: "edited src/agent.rs (replaced line 25)".into(),
+                is_error: false,
             },
             // Old step 2: bulky run output + malformed JSON args.
             Message::Assistant {
@@ -733,10 +747,12 @@ mod tests {
             Message::ToolResult {
                 call_id: "c3".into(),
                 content: bulky_run.clone(),
+                is_error: false,
             },
             Message::ToolResult {
                 call_id: "c4".into(),
                 content: "m".repeat(500),
+                is_error: false,
             },
             // Protected recent step 1.
             Message::Assistant {
@@ -746,6 +762,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c5".into(),
                 content: recent_bulky.clone(),
+                is_error: false,
             },
             // Protected recent step 2.
             Message::Assistant {
@@ -760,7 +777,9 @@ mod tests {
 
         // c1 elided with tool name, path, lines, and bytes.
         match &history[3] {
-            Message::ToolResult { call_id, content } => {
+            Message::ToolResult {
+                call_id, content, ..
+            } => {
                 assert_eq!(call_id, "c1");
                 assert!(
                     content.starts_with("[output of read_file (src/agent.rs) elided: 100 lines,"),
@@ -780,12 +799,15 @@ mod tests {
             Message::ToolResult {
                 call_id: "c2".into(),
                 content: "edited src/agent.rs (replaced line 25)".into(),
+                is_error: false,
             }
         );
 
         // c3 elided with run program + args.
         match &history[6] {
-            Message::ToolResult { call_id, content } => {
+            Message::ToolResult {
+                call_id, content, ..
+            } => {
                 assert_eq!(call_id, "c3");
                 assert!(
                     content.starts_with("[output of run (cargo test) elided:"),
@@ -797,7 +819,9 @@ mod tests {
 
         // c4 malformed JSON args did not panic and fell back to tool name.
         match &history[7] {
-            Message::ToolResult { call_id, content } => {
+            Message::ToolResult {
+                call_id, content, ..
+            } => {
                 assert_eq!(call_id, "c4");
                 assert!(
                     content.starts_with("[output of grep elided: 1 lines, 500 bytes]"),
@@ -813,6 +837,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c5".into(),
                 content: recent_bulky,
+                is_error: false,
             }
         );
 
@@ -872,6 +897,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c1".into(),
                 content: "file contents".into(),
+                is_error: false,
             },
             Message::Assistant {
                 text: Some("fixed line 25".into()),
@@ -923,6 +949,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c1".into(),
                 content: "output 1".into(),
+                is_error: false,
             },
             Message::Assistant {
                 text: None,
@@ -931,6 +958,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c2".into(),
                 content: "output 2".into(),
+                is_error: false,
             },
         ];
 
@@ -960,6 +988,7 @@ mod tests {
         history.push(Message::ToolResult {
             call_id: "c3".into(),
             content: "output 3 ".repeat(30),
+            is_error: false,
         });
         history.push(Message::Assistant {
             text: None,
@@ -968,6 +997,7 @@ mod tests {
         history.push(Message::ToolResult {
             call_id: "c4".into(),
             content: "output 4 ".repeat(30),
+            is_error: false,
         });
 
         let plan2 = plan_stage2(&history, 50).expect("should compact a second time in tool loop");
@@ -998,6 +1028,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c1".into(),
                 content: "step 1 ".repeat(40),
+                is_error: false,
             },
             Message::Assistant {
                 text: None,
@@ -1006,6 +1037,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c2".into(),
                 content: "step 2 ".repeat(40),
+                is_error: false,
             },
         ];
 

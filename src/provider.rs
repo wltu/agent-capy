@@ -68,8 +68,21 @@ pub enum ProviderError {
         #[source]
         source: serde_json::Error,
     },
+    #[allow(dead_code)] // constructed in 5.3+ streaming providers
+    #[error("{provider} returned an error mid-stream ({kind}): {message} (after {progress})")]
+    StreamApiError {
+        provider: &'static str,
+        kind: String,
+        message: String,
+        progress: StreamProgress,
+    },
     #[error("stream ended unexpectedly before completion (received {progress})")]
     StreamDropped { progress: StreamProgress },
+    #[error(
+        "missing {env_var} environment variable; export {env_var} in your shell \
+         (never put API keys in config.toml)"
+    )]
+    MissingApiKey { env_var: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

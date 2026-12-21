@@ -199,7 +199,11 @@ pub fn repair_resumed_history(history: &mut Vec<Message>) -> ResumedRepair {
                 is_error: true,
                 ts: session::utc_now_rfc3339(),
             });
-            history.push(Message::ToolResult { call_id, content });
+            history.push(Message::ToolResult {
+                call_id,
+                content,
+                is_error: true,
+            });
         }
         warnings.push(format!(
             "synthesized {count} interrupted tool result(s) for unfinished tool calls"
@@ -350,6 +354,7 @@ fn repair_history_with_session(
         history.push(Message::ToolResult {
             call_id,
             content: content_str,
+            is_error: true,
         });
     }
 
@@ -770,6 +775,7 @@ async fn run_inner(
             history.push(Message::ToolResult {
                 call_id: tool_call.id.clone(),
                 content: content.clone(),
+                is_error,
             });
             progress.active = None;
             if !emit(
@@ -1796,6 +1802,7 @@ mod tests {
                 Message::ToolResult {
                     call_id: "c1".into(),
                     content: "Failed before running (awaiting approval).".into(),
+                    is_error: true,
                 },
                 Message::Assistant {
                     text: Some("[failed]".into()),
@@ -2325,6 +2332,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c1".into(),
                 content: "ok".into(),
+                is_error: false,
             },
         ];
         let mut h = with_tool.clone();
@@ -2382,14 +2390,17 @@ mod tests {
                 Message::ToolResult {
                     call_id: "c1".into(),
                     content: "Cancelled by user while running; side effects may remain.".into(),
+                    is_error: true,
                 },
                 Message::ToolResult {
                     call_id: "c2".into(),
                     content: "Not run because the turn was cancelled.".into(),
+                    is_error: true,
                 },
                 Message::ToolResult {
                     call_id: "c3".into(),
                     content: "Not run because the turn was cancelled.".into(),
+                    is_error: true,
                 },
                 Message::Assistant {
                     text: Some("[cancelled]".into()),
@@ -2411,6 +2422,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "c1".into(),
                 content: "real output".into(),
+                is_error: false,
             },
         ];
         let mut p = TurnProgress {
@@ -2423,14 +2435,17 @@ mod tests {
                 Message::ToolResult {
                     call_id: "c1".into(),
                     content: "real output".into(),
+                    is_error: false,
                 },
                 Message::ToolResult {
                     call_id: "c2".into(),
                     content: "Cancelled by user before running (awaiting approval).".into(),
+                    is_error: true,
                 },
                 Message::ToolResult {
                     call_id: "c3".into(),
                     content: "Not run because the turn was cancelled.".into(),
+                    is_error: true,
                 },
                 Message::Assistant {
                     text: Some("[cancelled]".into()),
@@ -2457,14 +2472,17 @@ mod tests {
                 Message::ToolResult {
                     call_id: "c1".into(),
                     content: "Failed while running; side effects may remain.".into(),
+                    is_error: true,
                 },
                 Message::ToolResult {
                     call_id: "c2".into(),
                     content: "Not run because the turn failed.".into(),
+                    is_error: true,
                 },
                 Message::ToolResult {
                     call_id: "c3".into(),
                     content: "Not run because the turn failed.".into(),
+                    is_error: true,
                 },
                 Message::Assistant {
                     text: Some("[failed]".into()),
@@ -2490,6 +2508,7 @@ mod tests {
                 Message::ToolResult {
                     call_id: "c1".into(),
                     content: "Failed before running (awaiting approval).".into(),
+                    is_error: true,
                 },
                 Message::Assistant {
                     text: Some("[failed]".into()),
@@ -2508,6 +2527,7 @@ mod tests {
             Message::ToolResult {
                 call_id: "".into(),
                 content: "first ok".into(),
+                is_error: false,
             },
         ];
         let mut p = TurnProgress {
@@ -2520,10 +2540,12 @@ mod tests {
                 Message::ToolResult {
                     call_id: "".into(),
                     content: "first ok".into(),
+                    is_error: false,
                 },
                 Message::ToolResult {
                     call_id: "".into(),
                     content: "Cancelled by user while running; side effects may remain.".into(),
+                    is_error: true,
                 },
                 Message::Assistant {
                     text: Some("[cancelled]".into()),
@@ -2750,6 +2772,7 @@ mod tests {
                 Message::ToolResult {
                     call_id: "b1".into(),
                     content: "Cancelled by user while running; side effects may remain.".into(),
+                    is_error: true,
                 },
                 Message::Assistant {
                     text: Some("[cancelled]".into()),
@@ -2881,14 +2904,17 @@ mod tests {
                 Message::ToolResult {
                     call_id: id1,
                     content: c1,
+                    ..
                 },
                 Message::ToolResult {
                     call_id: id2,
                     content: c2,
+                    ..
                 },
                 Message::ToolResult {
                     call_id: id3,
                     content: c3,
+                    ..
                 },
                 Message::Assistant {
                     text: Some(stub),
@@ -3063,6 +3089,7 @@ mod tests {
                 Message::ToolResult {
                     call_id: "b1".into(),
                     content: "Cancelled by user before running (awaiting approval).".into(),
+                    is_error: true,
                 },
                 Message::Assistant {
                     text: Some("[cancelled]".into()),
@@ -4036,8 +4063,11 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert!(matches!(
             seen[1].last(),
-            Some(Message::ToolResult { call_id, content })
-                if call_id == "c1" && content == "hello from fake"
+            Some(Message::ToolResult {
+                call_id,
+                content,
+                is_error: false,
+            }) if call_id == "c1" && content == "hello from fake"
         ));
     }
 }

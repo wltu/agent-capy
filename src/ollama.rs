@@ -552,7 +552,9 @@ fn to_wire(m: &Message) -> WireRequestMessage<'_> {
             }),
             tool_call_id: None,
         },
-        Message::ToolResult { call_id, content } => WireRequestMessage {
+        Message::ToolResult {
+            call_id, content, ..
+        } => WireRequestMessage {
             role: "tool",
             content: Some(content.as_str()),
             tool_calls: None,
@@ -587,6 +589,7 @@ mod tests {
         let m = Message::ToolResult {
             call_id: "abc".into(),
             content: "ok".into(),
+            is_error: false,
         };
         assert_eq!(
             serde_json::to_value(to_wire(&m)).unwrap(),
