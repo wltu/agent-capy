@@ -288,6 +288,28 @@ async fn main() -> anyhow::Result<()> {
         loaded_prompts.tool("edit_file", timeout_secs),
     ));
 
+    let reserve_output_tokens = app_config.effective_reserve_output_tokens();
+    let provider = build_provider(&app_config, args.dry_run)?;
+    let price = app_config.price_for(provider.model());
+    let config = agent::Config {
+        max_turns: app_config.max_turns,
+    };
+    let show_reasoning = app_config.show_reasoning;
+
+    if args.task.is_none() && !std::io::stdin().is_terminal() {
+        anyhow::bail!("pass a task argument when stdin is not a terminal");
+    }
+
+    let resumed = if args.r#continue {
+        let path = session::find_latest(&cwd_path)?;
+        Some(session::load_session(&path)?)
+    } else if let Some(prefix) = args.resume.as_deref() {
+        let path = session::resolve_id(&cwd_path, prefix)?;
+        Some(session::load_session(&path)?)
+    } else {
+        None
+    };
+
     #[cfg(feature = "mcp")]
     let mcp_manager = if !app_config.mcp_servers.is_empty() {
         let log_dir = config::user_data_dir()
@@ -333,14 +355,6 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let reserve_output_tokens = app_config.effective_reserve_output_tokens();
-    let provider = build_provider(&app_config, args.dry_run)?;
-    let price = app_config.price_for(provider.model());
-    let config = agent::Config {
-        max_turns: app_config.max_turns,
-    };
-    let show_reasoning = app_config.show_reasoning;
-
     if let Some(ref agents) = loaded_agents {
         let note = if agents.truncated { ", truncated" } else { "" };
         eprintln!(
@@ -352,16 +366,6 @@ async fn main() -> anyhow::Result<()> {
         &cwd_path.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
     );
-
-    let resumed = if args.r#continue {
-        let path = session::find_latest(&cwd_path)?;
-        Some(session::load_session(&path)?)
-    } else if let Some(prefix) = args.resume.as_deref() {
-        let path = session::resolve_id(&cwd_path, prefix)?;
-        Some(session::load_session(&path)?)
-    } else {
-        None
-    };
 
     if let Some(ref loaded_session) = resumed {
         let msg_count = loaded_session.messages.len();
@@ -478,33 +482,27 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             None => {
-                if !std::io::stdin().is_terminal() {
-                    Err(anyhow::anyhow!(
-                        "pass a task argument when stdin is not a terminal"
-                    ))
-                } else {
-                    let session = resumed
-                        .as_ref()
-                        .map(|loaded_session| {
-                            session::SessionWriter::open_append(loaded_session, provider.model())
-                        })
-                        .transpose()?;
-                    let rt = agent::Runtime {
-                        provider: &*provider,
-                        config: &config,
-                        registry: &registry,
-                    };
-                    let state = repl::ReplState {
-                        policy: policy::Policy::from_config(&app_config.permissions),
-                        system_prompt,
-                        history: messages,
-                        session,
-                        context,
-                    };
-                    repl::run(rt, &cwd_path, state, show_reasoning, price)
-                        .await
-                        .map(|()| None)
-                }
+                let session = resumed
+                    .as_ref()
+                    .map(|loaded_session| {
+                        session::SessionWriter::open_append(loaded_session, provider.model())
+                    })
+                    .transpose()?;
+                let rt = agent::Runtime {
+                    provider: &*provider,
+                    config: &config,
+                    registry: &registry,
+                };
+                let state = repl::ReplState {
+                    policy: policy::Policy::from_config(&app_config.permissions),
+                    system_prompt,
+                    history: messages,
+                    session,
+                    context,
+                };
+                repl::run(rt, &cwd_path, state, show_reasoning, price)
+                    .await
+                    .map(|()| None)
             }
         }
     }
