@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = [".", "crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -41,11 +40,17 @@ edition.workspace = true
 rust-version.workspace = true
 default-run = "capy"
 
+[features]
+default = ["anthropic", "gemini", "mcp"]
+anthropic = ["capy-providers/anthropic"]
+gemini = ["capy-providers/gemini"]
+mcp = ["dep:capy-mcp"]
+
 [dependencies]
 capy-core.workspace = true
 capy-tools.workspace = true
-capy-providers.workspace = true
-capy-mcp.workspace = true
+capy-providers = { workspace = true, default-features = false }
+capy-mcp = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true

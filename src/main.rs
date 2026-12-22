@@ -2,7 +2,11 @@ mod cli;
 mod repl;
 
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
-use capy_providers::{anthropic, gemini, ollama};
+#[cfg(feature = "anthropic")]
+use capy_providers::anthropic;
+#[cfg(feature = "gemini")]
+use capy_providers::gemini;
+use capy_providers::ollama;
 use capy_tools as tools;
 use clap::{Parser, Subcommand};
 use cli::{DIM, RESET};
@@ -145,6 +149,7 @@ fn build_provider(
                 Some(max_tokens),
             )))
         }
+        #[cfg(feature = "anthropic")]
         config::ProviderKind::Anthropic => {
             let api_key = if dry_run {
                 anthropic::api_key_from_env().unwrap_or_default()
@@ -155,6 +160,15 @@ fn build_provider(
                 endpoint, model, api_key, max_tokens,
             )))
         }
+        #[cfg(not(feature = "anthropic"))]
+        config::ProviderKind::Anthropic => {
+            let _ = (endpoint, model, max_tokens, dry_run);
+            anyhow::bail!(
+                "this capy binary was built without the `anthropic` feature; \
+                 rebuild with `--features anthropic`"
+            );
+        }
+        #[cfg(feature = "gemini")]
         config::ProviderKind::Gemini => {
             let api_key = if dry_run {
                 gemini::api_key_from_env().unwrap_or_default()
@@ -164,6 +178,14 @@ fn build_provider(
             Ok(Box::new(gemini::GeminiProvider::new(
                 endpoint, model, api_key, max_tokens,
             )))
+        }
+        #[cfg(not(feature = "gemini"))]
+        config::ProviderKind::Gemini => {
+            let _ = (endpoint, model, max_tokens, dry_run);
+            anyhow::bail!(
+                "this capy binary was built without the `gemini` feature; \
+                 rebuild with `--features gemini`"
+            );
         }
     }
 }
@@ -257,6 +279,7 @@ async fn main() -> anyhow::Result<()> {
         loaded_prompts.tool("edit_file", timeout_secs),
     ));
 
+    #[cfg(feature = "mcp")]
     let mcp_manager = if !app_config.mcp_servers.is_empty() {
         let log_dir = config::user_data_dir()
             .unwrap_or_else(|| std::env::temp_dir().join("capy"))
@@ -292,6 +315,14 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+
+    #[cfg(not(feature = "mcp"))]
+    if !app_config.mcp_servers.is_empty() {
+        eprintln!(
+            "{DIM}⚠ this capy binary was built without the `mcp` feature; \
+             ignoring [mcp_servers.*] (rebuild with `--features mcp`){RESET}"
+        );
+    }
 
     let reserve_output_tokens = app_config.effective_reserve_output_tokens();
     let provider = build_provider(&app_config, args.dry_run)?;
@@ -470,6 +501,7 @@ async fn main() -> anyhow::Result<()> {
     }
     .await;
 
+    #[cfg(feature = "mcp")]
     if let Some(manager) = mcp_manager {
         manager.shutdown_all().await;
     }
@@ -624,5 +656,29 @@ mod tests {
             assert_eq!(parsed.provider, Some(expected));
         }
         assert!(Args::try_parse_from(["capy", "--provider", "unknown", "hi"]).is_err());
+    }
+
+    #[cfg(not(feature = "anthropic"))]
+    #[test]
+    fn disabled_anthropic_feature_returns_actionable_error() {
+        let cfg = config::AppConfig {
+            provider: config::ProviderKind::Anthropic,
+            model: Some("claude-sonnet-4-6".into()),
+            ..config::AppConfig::default()
+        };
+        let err = build_provider(&cfg, true).err().unwrap();
+        assert!(err.to_string().contains("--features anthropic"), "{err}");
+    }
+
+    #[cfg(not(feature = "gemini"))]
+    #[test]
+    fn disabled_gemini_feature_returns_actionable_error() {
+        let cfg = config::AppConfig {
+            provider: config::ProviderKind::Gemini,
+            model: Some("gemini-2.5-pro".into()),
+            ..config::AppConfig::default()
+        };
+        let err = build_provider(&cfg, true).err().unwrap();
+        assert!(err.to_string().contains("--features gemini"), "{err}");
     }
 }

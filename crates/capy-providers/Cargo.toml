@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+anthropic = []
+gemini = []
+
 [dependencies]
 capy-core.workspace = true
 reqwest.workspace = true

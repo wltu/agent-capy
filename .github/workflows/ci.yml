@@ -10,13 +10,27 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo clippy --no-default-features --all-targets -- -D warnings
+      - run: cargo test --no-default-features
+      - run: cargo clippy --no-default-features --features anthropic --all-targets -- -D warnings
+      - run: cargo test --no-default-features --features anthropic
+      - run: cargo clippy --no-default-features --features gemini --all-targets -- -D warnings
+      - run: cargo test --no-default-features --features gemini
+      - run: cargo clippy --no-default-features --features mcp --all-targets -- -D warnings
+      - run: cargo test --no-default-features --features mcp
+      - run: cargo clippy --no-default-features --features anthropic,gemini --all-targets -- -D warnings
+      - run: cargo test --no-default-features --features anthropic,gemini
