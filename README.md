@@ -6,7 +6,7 @@ A terminal AI coding agent in Rust, shipped as one binary from a modular Cargo w
 
 ## Status
 
-Phase 5 done. `capy` runs across four providers behind a shared `Provider` trait (**Ollama**, **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini**) with shared SSE streaming and per-turn / cumulative USD cost reporting from config; splits cleanly into a 5-crate Cargo workspace (`capy`, `capy-core`, `capy-tools`, `capy-providers`, `capy-mcp`) with optional feature flags (`anthropic`, `gemini`, `mcp`); exposes seven built-in tools (`read_file`, `run`, `bash`, `glob`, `grep`, `write_file`, `edit_file`) plus user-configured stdio MCP tools (`mcp__<server>__<tool>`) behind a single `Policy` choke point and unified `PathGuard`; loads TOML config, user-level prompt overrides, and fenced `AGENTS.md` project instructions; persists append-only crash-safe JSONL sessions (`capy sessions`, `--continue`, `--resume`) with two-stage context compaction; and runs either as an interactive `reedline` REPL (with Ctrl-C turn cancellation) or in one-shot mode. Gate evaluations: [`evals/gate1.md`](evals/gate1.md) · [`evals/gate2.md`](evals/gate2.md) · [`evals/gate3.md`](evals/gate3.md) · [`evals/gate4.md`](evals/gate4.md) · [`evals/gate5.md`](evals/gate5.md).
+Phase 5 done. `capy` runs across four providers behind a shared `Provider` trait (**Ollama**, **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini**) with shared SSE streaming and per-turn / cumulative USD cost reporting from config; splits cleanly into a 5-crate Cargo workspace (`capy`, `capy-core`, `capy-tools`, `capy-providers`, `capy-mcp`) with optional feature flags (`openai`, `anthropic`, `gemini`, `mcp` — `--no-default-features` is strictly local Ollama only); exposes seven built-in tools (`read_file`, `run`, `bash`, `glob`, `grep`, `write_file`, `edit_file`) plus user-configured stdio MCP tools (`mcp__<server>__<tool>`) behind a single `Policy` choke point and unified `PathGuard`; loads TOML config, user-level prompt overrides, and fenced `AGENTS.md` project instructions; persists append-only crash-safe JSONL sessions (`capy sessions`, `--continue`, `--resume`) with two-stage context compaction; and runs either as an interactive `reedline` REPL (with Ctrl-C turn cancellation) or in one-shot mode. Gate evaluations: [`evals/gate1.md`](evals/gate1.md) · [`evals/gate2.md`](evals/gate2.md) · [`evals/gate3.md`](evals/gate3.md) · [`evals/gate4.md`](evals/gate4.md) · [`evals/gate5.md`](evals/gate5.md).
 
 v1 roadmap:
 
@@ -133,17 +133,18 @@ Unknown keys, TOML syntax errors, and invalid values fail immediately on startup
 - **Root (`agent-capy` / `capy` binary):** CLI argument parsing (`src/main.rs`), terminal rendering (`src/cli.rs`), and interactive REPL (`src/repl.rs`).
 - **`crates/capy-core`:** `Message`, `Provider` and `Tool` traits, `Registry`, `agent` loop, `ContextManager`, `Policy`, `SessionWriter`, `AppConfig`, and `Prompts` (zero `reqwest`, `rmcp`, `clap`, concrete tools, or provider implementations).
 - **`crates/capy-tools`:** 7 built-in tools, `PathGuard`, and `AGENTS.md` loader.
-- **`crates/capy-providers`:** Shared `sse` parser, OpenAI-compatible client (Ollama + OpenAI), feature-gated native `anthropic`, and feature-gated native `gemini`.
+- **`crates/capy-providers`:** Shared `sse` parser, Ollama OpenAI-compatible client (with feature-gated `openai` support), feature-gated native `anthropic`, and feature-gated native `gemini`.
 - **`crates/capy-mcp`:** `rmcp` stdio client, `McpTool` adapter, and `McpManager` lifecycle handler.
 
-Optional Cargo features (`default = ["anthropic", "gemini", "mcp"]`):
+Optional Cargo features (`default = ["openai", "anthropic", "gemini", "mcp"]`):
 
 ```sh
 cargo build                                              # full stack (Ollama, OpenAI, Anthropic, Gemini, MCP)
-cargo build --no-default-features                        # lean OpenAI-compat-only build (Ollama + OpenAI; omits rmcp)
-cargo build --no-default-features --features anthropic   # Ollama + OpenAI + Anthropic
-cargo build --no-default-features --features gemini      # Ollama + OpenAI + Gemini
-cargo build --no-default-features --features mcp         # Ollama + OpenAI + MCP
+cargo build --no-default-features                        # strictly local-only build (Ollama only; omits cloud providers & rmcp)
+cargo build --no-default-features --features openai      # Ollama + OpenAI
+cargo build --no-default-features --features anthropic   # Ollama + Anthropic
+cargo build --no-default-features --features gemini      # Ollama + Gemini
+cargo build --no-default-features --features mcp         # Ollama + MCP
 ```
 
 ### Prompt overrides & `AGENTS.md`

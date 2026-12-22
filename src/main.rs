@@ -136,6 +136,7 @@ fn build_provider(
         config::ProviderKind::Ollama => Ok(Box::new(ollama::OpenAiCompatProvider::ollama(
             endpoint, model,
         ))),
+        #[cfg(feature = "openai")]
         config::ProviderKind::OpenAi => {
             let api_key = if dry_run {
                 ollama::openai_api_key_from_env().unwrap_or_default()
@@ -148,6 +149,14 @@ fn build_provider(
                 api_key,
                 Some(max_tokens),
             )))
+        }
+        #[cfg(not(feature = "openai"))]
+        config::ProviderKind::OpenAi => {
+            let _ = (endpoint, model, max_tokens, dry_run);
+            anyhow::bail!(
+                "this capy binary was built without the `openai` feature; \
+                 rebuild with `--features openai`"
+            );
         }
         #[cfg(feature = "anthropic")]
         config::ProviderKind::Anthropic => {
@@ -656,6 +665,18 @@ mod tests {
             assert_eq!(parsed.provider, Some(expected));
         }
         assert!(Args::try_parse_from(["capy", "--provider", "unknown", "hi"]).is_err());
+    }
+
+    #[cfg(not(feature = "openai"))]
+    #[test]
+    fn disabled_openai_feature_returns_actionable_error() {
+        let cfg = config::AppConfig {
+            provider: config::ProviderKind::OpenAi,
+            model: Some("gpt-4o".into()),
+            ..config::AppConfig::default()
+        };
+        let err = build_provider(&cfg, true).err().unwrap();
+        assert!(err.to_string().contains("--features openai"), "{err}");
     }
 
     #[cfg(not(feature = "anthropic"))]

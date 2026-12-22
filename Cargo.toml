@@ -41,7 +41,8 @@ rust-version.workspace = true
 default-run = "capy"
 
 [features]
-default = ["anthropic", "gemini", "mcp"]
+default = ["openai", "anthropic", "gemini", "mcp"]
+openai = ["capy-providers/openai"]
 anthropic = ["capy-providers/anthropic"]
 gemini = ["capy-providers/gemini"]
 mcp = ["dep:capy-mcp"]

@@ -10,13 +10,16 @@ use tokio::sync::mpsc;
 
 #[allow(dead_code)] // exported for callers/tests
 pub const OLLAMA_DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
+#[cfg(feature = "openai")]
 #[allow(dead_code)] // exported for callers/tests
 pub const OPENAI_DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1";
+#[cfg(feature = "openai")]
 pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompatDialect {
     Ollama,
+    #[cfg(feature = "openai")]
     OpenAi,
 }
 
@@ -24,6 +27,7 @@ impl CompatDialect {
     fn id(self) -> &'static str {
         match self {
             Self::Ollama => "ollama",
+            #[cfg(feature = "openai")]
             Self::OpenAi => "openai",
         }
     }
@@ -31,6 +35,7 @@ impl CompatDialect {
     fn display_name(self) -> &'static str {
         match self {
             Self::Ollama => "Ollama",
+            #[cfg(feature = "openai")]
             Self::OpenAi => "OpenAI",
         }
     }
@@ -38,6 +43,7 @@ impl CompatDialect {
     fn unreachable_hint(self) -> &'static str {
         match self {
             Self::Ollama => " Is `ollama serve` running?",
+            #[cfg(feature = "openai")]
             Self::OpenAi => " Check your network connection and API endpoint.",
         }
     }
@@ -62,6 +68,7 @@ impl CompatDialect {
                 }
                 _ => "",
             },
+            #[cfg(feature = "openai")]
             Self::OpenAi => match status {
                 StatusCode::UNAUTHORIZED => {
                     "\nhint: check that OPENAI_API_KEY is valid and exported"
@@ -132,6 +139,7 @@ impl OpenAiCompatProvider {
         }
     }
 
+    #[cfg(feature = "openai")]
     pub fn openai(
         endpoint: &str,
         model: impl Into<String>,
@@ -142,6 +150,7 @@ impl OpenAiCompatProvider {
         Self::openai_with_url(url, model, api_key, max_completion_tokens)
     }
 
+    #[cfg(feature = "openai")]
     pub fn openai_with_url(
         url: impl Into<String>,
         model: impl Into<String>,
@@ -159,10 +168,12 @@ impl OpenAiCompatProvider {
     }
 }
 
+#[cfg(feature = "openai")]
 pub fn openai_api_key_from_env() -> Result<String, ProviderError> {
     openai_api_key_from_value(std::env::var(OPENAI_API_KEY_ENV).ok())
 }
 
+#[cfg(feature = "openai")]
 fn openai_api_key_from_value(val: Option<String>) -> Result<String, ProviderError> {
     match val {
         Some(key) if !key.trim().is_empty() => Ok(key.trim().to_string()),
@@ -1559,6 +1570,7 @@ mod tests {
         assert_eq!(silent.text, reply.text);
     }
 
+    #[cfg(feature = "openai")]
     #[test]
     fn openai_debug_redacts_api_key_and_validates_env_value() {
         let secret = "sk-proj-super-secret-openai-key";
@@ -1598,6 +1610,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "openai")]
     #[tokio::test]
     async fn openai_sends_bearer_auth_and_ollama_omits_it() {
         let raw = include_str!("../../../fixtures/stream_plain.txt");

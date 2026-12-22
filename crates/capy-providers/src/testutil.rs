@@ -27,6 +27,7 @@ pub(crate) async fn fake_ollama_stream(
     (url, seen)
 }
 
+#[allow(dead_code)] // used when openai, anthropic, or gemini features are enabled
 #[derive(Debug, Clone)]
 pub(crate) struct CapturedRequest {
     pub(crate) target: String,
@@ -34,8 +35,10 @@ pub(crate) struct CapturedRequest {
     pub(crate) body: Value,
 }
 
+#[allow(dead_code)]
 pub(crate) type CapturedRequests = Arc<Mutex<Vec<CapturedRequest>>>;
 
+#[allow(dead_code)]
 pub(crate) async fn fake_http_stream(
     replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>,
 ) -> (String, CapturedRequests) {

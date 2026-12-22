@@ -26,11 +26,13 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --no-default-features --all-targets -- -D warnings
       - run: cargo test --no-default-features
+      - run: cargo clippy --no-default-features --features openai --all-targets -- -D warnings
+      - run: cargo test --no-default-features --features openai
       - run: cargo clippy --no-default-features --features anthropic --all-targets -- -D warnings
       - run: cargo test --no-default-features --features anthropic
       - run: cargo clippy --no-default-features --features gemini --all-targets -- -D warnings
       - run: cargo test --no-default-features --features gemini
       - run: cargo clippy --no-default-features --features mcp --all-targets -- -D warnings
       - run: cargo test --no-default-features --features mcp
-      - run: cargo clippy --no-default-features --features anthropic,gemini --all-targets -- -D warnings
-      - run: cargo test --no-default-features --features anthropic,gemini
+      - run: cargo clippy --no-default-features --features openai,anthropic,gemini --all-targets -- -D warnings
+      - run: cargo test --no-default-features --features openai,anthropic,gemini

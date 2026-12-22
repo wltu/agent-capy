@@ -4,7 +4,7 @@
 
 - Commit: `467dd89` (branch `providers`, branched off Gate 4 `3ccb91a`)
 - Workspace crates: `agent-capy` (`capy` binary), `capy-core`, `capy-tools`, `capy-providers`, `capy-mcp`
-- Feature flags: `default = ["anthropic", "gemini", "mcp"]` (shared OpenAI-compatible client for Ollama + OpenAI always compiled)
+- Feature flags: `default = ["openai", "anthropic", "gemini", "mcp"]` (`--no-default-features` is strictly local Ollama only)
 - Test suite: **299 workspace tests** (`capy` 27, `agent_integration` 45, `crash_resume` 1, `capy-core` 63, `capy-providers` 47, `capy-tools` 110, `capy-mcp` 6 + 1 agent MCP integration)
 - Live cloud API keys in this environment: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` were unset during automated verification (see Part 2 for offline fixture + live CLI verification and the exact commands to record live cloud `tally` runs once keys are exported).
 
@@ -16,7 +16,7 @@
 | 2 | Streaming text, reasoning/thinking, and tool calls work across providers | Pass | Shared byte-buffered `capy_providers::sse::SseParser` drives all 4 providers; fragmented-chunk SSE fixture tests verify text, reasoning/thinking, sparse tool-call indices, zero-arg `{}` defaults, cumulative usage, `ping`/unknown event skipping, mid-stream API errors, dropped streams, and Gemini `thoughtSignature` round-tripping. |
 | 3 | MCP tools configured in TOML show up, ask for permission, and run | Pass | Live `./target/debug/capy --config ... --dry-run` spawned `capy-test-mcp-server` over stdio (`→ mcp: connected 'demo' (4 tools)`) and included `mcp__demo__echo` across all 4 providers; `crates/capy-mcp/tests/stdio_client.rs` and `crates/capy-mcp/tests/agent_mcp.rs` verify `Policy` default `Ask` (`allow_session == false`), decline, approve, `deny_tools`, stderr log redirection, call timeout, startup timeout, broken-server warn-and-continue, and mid-session server crash resilience. |
 | 4 | Paid turns show a cost in dollars from `[pricing.<model>]` in config | Pass | `config::tests::pricing_table_matches_exact_then_longest_prefix_and_validates` pins exact + longest-prefix lookup and rate validation; `cli::tests::usage_prints_usd_only_when_model_price_is_configured` verifies `tokens: 1000 in, 200 out ($0.0060)` and `session total: 1000 in, 200 out ($0.0060, 2 calls)` on stderr when priced and clean omission of `$` when unpriced. |
-| 5 | Workspace builds and passes tests with optional features both on and off | Pass | `cargo clippy --all-targets -- -D warnings` and `cargo test` passed across all 6 combinations: `--workspace` (default), `--no-default-features`, `--features anthropic`, `--features gemini`, `--features mcp`, and `--features anthropic,gemini`. `cargo tree --no-default-features` confirmed `rmcp` is completely absent. |
+| 5 | Workspace builds and passes tests with optional features both on and off | Pass | `cargo clippy --all-targets -- -D warnings` and `cargo test` passed across `--workspace` (default), `--no-default-features` (strictly local Ollama only), `--features openai`, `--features anthropic`, `--features gemini`, `--features mcp`, and `--features openai,anthropic,gemini`. `cargo tree --no-default-features` confirmed `rmcp` is completely absent. |
 
 ## Part 2: Live CLI, MCP, security & stripped-binary verification
 
@@ -30,10 +30,11 @@ Verified directly against compiled `./target/debug/capy` and `./target/debug/cap
    - `[providers.anthropic] endpoint = "https://evil.example/v1"` → rejected (`ConfigError::Invalid`)
    - `[mcp_servers.evil] command = "sh"` → rejected (`ConfigError::Invalid`)
    - `api_key = "..."` in TOML → rejected by `serde(deny_unknown_fields)` (`ConfigError::Parse`)
-3. **Stripped binary (`--no-default-features`) runtime checks:**
+3. **Stripped binary (`--no-default-features`, local-only) runtime checks:**
+   - `--provider openai` → exits non-zero with `"this capy binary was built without the 'openai' feature; rebuild with '--features openai'"`
    - `--provider anthropic` → exits non-zero with `"this capy binary was built without the 'anthropic' feature; rebuild with '--features anthropic'"`
    - `--provider gemini` → exits non-zero with `"this capy binary was built without the 'gemini' feature; rebuild with '--features gemini'"`
-   - `[mcp_servers.demo]` → logs `"⚠ this capy binary was built without the 'mcp' feature; ignoring [mcp_servers.*] (rebuild with '--features mcp')"` on stderr and continues cleanly on Ollama/OpenAI.
+   - `[mcp_servers.demo]` → logs `"⚠ this capy binary was built without the 'mcp' feature; ignoring [mcp_servers.*] (rebuild with '--features mcp')"` on stderr and continues cleanly on Ollama.
 
 ### Live cloud `tally` runs (to fill in once API keys & Ollama are active)
 
