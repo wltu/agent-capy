@@ -164,7 +164,7 @@ impl AnthropicProvider {
                     serde_json::from_str(&ev.data).map_err(|source| ProviderError::ParseChunk {
                         provider: PROVIDER_DISPLAY_NAME,
                         progress,
-                        snippet: snippet(&ev.data),
+                        snippet: crate::snippet(&ev.data),
                         source,
                     })?;
 
@@ -357,16 +357,7 @@ impl AnthropicProvider {
 }
 
 pub fn api_key_from_env() -> Result<String, ProviderError> {
-    api_key_from_value(std::env::var(API_KEY_ENV).ok())
-}
-
-fn api_key_from_value(val: Option<String>) -> Result<String, ProviderError> {
-    match val {
-        Some(key) if !key.trim().is_empty() => Ok(key.trim().to_string()),
-        _ => Err(ProviderError::MissingApiKey {
-            env_var: API_KEY_ENV,
-        }),
-    }
+    crate::api_key_from_value(API_KEY_ENV, std::env::var(API_KEY_ENV).ok())
 }
 
 pub(crate) async fn send_request(
@@ -393,7 +384,7 @@ pub(crate) async fn send_request(
         let body = response.text().await.unwrap_or_default();
         return Err(ProviderError::HttpStatus {
             status: status.as_u16(),
-            snippet: snippet(&body),
+            snippet: crate::snippet(&body),
             hint: status_hint(status.as_u16()),
         });
     }
@@ -547,17 +538,6 @@ pub(crate) fn build_request<'a>(
     }
 }
 
-const SNIPPET_LIMIT: usize = 200;
-
-pub(crate) fn snippet(body: &str) -> String {
-    let body = body.trim();
-    if body.len() <= SNIPPET_LIMIT {
-        return body.to_string();
-    }
-    let cut = body.floor_char_boundary(SNIPPET_LIMIT);
-    format!("{}… [first {cut} of {} bytes]", &body[..cut], body.len())
-}
-
 pub(crate) fn status_hint(status: u16) -> &'static str {
     match status {
         401 => "\nhint: check that ANTHROPIC_API_KEY is valid and exported",
@@ -587,19 +567,19 @@ mod tests {
     #[test]
     fn api_key_validation_rejects_missing_or_blank() {
         assert!(matches!(
-            api_key_from_value(None),
+            crate::api_key_from_value(API_KEY_ENV, None),
             Err(ProviderError::MissingApiKey {
                 env_var: "ANTHROPIC_API_KEY"
             })
         ));
         assert!(matches!(
-            api_key_from_value(Some("   \t ".into())),
+            crate::api_key_from_value(API_KEY_ENV, Some("   \t ".into())),
             Err(ProviderError::MissingApiKey {
                 env_var: "ANTHROPIC_API_KEY"
             })
         ));
         assert_eq!(
-            api_key_from_value(Some("  sk-ant-ok \n".into())).unwrap(),
+            crate::api_key_from_value(API_KEY_ENV, Some("  sk-ant-ok \n".into())).unwrap(),
             "sk-ant-ok"
         );
     }

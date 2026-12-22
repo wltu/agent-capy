@@ -76,16 +76,7 @@ impl GeminiProvider {
 }
 
 pub fn api_key_from_env() -> Result<String, ProviderError> {
-    api_key_from_value(std::env::var(API_KEY_ENV).ok())
-}
-
-fn api_key_from_value(val: Option<String>) -> Result<String, ProviderError> {
-    match val {
-        Some(key) if !key.trim().is_empty() => Ok(key.trim().to_string()),
-        _ => Err(ProviderError::MissingApiKey {
-            env_var: API_KEY_ENV,
-        }),
-    }
+    crate::api_key_from_value(API_KEY_ENV, std::env::var(API_KEY_ENV).ok())
 }
 
 impl Provider for GeminiProvider {
@@ -319,7 +310,7 @@ async fn send_request(
         let body = response.text().await.unwrap_or_default();
         return Err(ProviderError::HttpStatus {
             status: status.as_u16(),
-            snippet: snippet(&body),
+            snippet: crate::snippet(&body),
             hint: status_hint(status.as_u16()),
         });
     }
@@ -350,7 +341,7 @@ async fn process_sse_data(
     let raw: Value = serde_json::from_str(data).map_err(|source| ProviderError::ParseChunk {
         provider: PROVIDER_DISPLAY_NAME,
         progress,
-        snippet: snippet(data),
+        snippet: crate::snippet(data),
         source,
     })?;
 
@@ -571,17 +562,6 @@ async fn chat_stream_inner(
     })
 }
 
-const SNIPPET_LIMIT: usize = 200;
-
-fn snippet(body: &str) -> String {
-    let body = body.trim();
-    if body.len() <= SNIPPET_LIMIT {
-        return body.to_string();
-    }
-    let cut = body.floor_char_boundary(SNIPPET_LIMIT);
-    format!("{}… [first {cut} of {} bytes]", &body[..cut], body.len())
-}
-
 fn status_hint(status: u16) -> &'static str {
     match status {
         400 => "\nhint: check the request payload or tool schemas with --dry-run",
@@ -622,19 +602,19 @@ mod tests {
     #[test]
     fn api_key_validation_rejects_missing_or_blank() {
         assert!(matches!(
-            api_key_from_value(None),
+            crate::api_key_from_value(API_KEY_ENV, None),
             Err(ProviderError::MissingApiKey {
                 env_var: "GEMINI_API_KEY"
             })
         ));
         assert!(matches!(
-            api_key_from_value(Some("  \n".into())),
+            crate::api_key_from_value(API_KEY_ENV, Some("  \n".into())),
             Err(ProviderError::MissingApiKey {
                 env_var: "GEMINI_API_KEY"
             })
         ));
         assert_eq!(
-            api_key_from_value(Some(" AIza-ok ".into())).unwrap(),
+            crate::api_key_from_value(API_KEY_ENV, Some(" AIza-ok ".into())).unwrap(),
             "AIza-ok"
         );
     }

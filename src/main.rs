@@ -7,6 +7,8 @@ use capy_providers::anthropic;
 #[cfg(feature = "gemini")]
 use capy_providers::gemini;
 use capy_providers::ollama;
+#[cfg(feature = "openai")]
+use capy_providers::openai;
 use capy_tools as tools;
 use clap::{Parser, Subcommand};
 use cli::{DIM, RESET};
@@ -133,17 +135,15 @@ fn build_provider(
     let max_tokens = app_config.resolved_max_tokens();
 
     match app_config.provider {
-        config::ProviderKind::Ollama => Ok(Box::new(ollama::OpenAiCompatProvider::ollama(
-            endpoint, model,
-        ))),
+        config::ProviderKind::Ollama => Ok(Box::new(ollama::OllamaProvider::new(endpoint, model))),
         #[cfg(feature = "openai")]
         config::ProviderKind::OpenAi => {
             let api_key = if dry_run {
-                ollama::openai_api_key_from_env().unwrap_or_default()
+                openai::api_key_from_env().unwrap_or_default()
             } else {
-                ollama::openai_api_key_from_env()?
+                openai::api_key_from_env()?
             };
-            Ok(Box::new(ollama::OpenAiCompatProvider::openai(
+            Ok(Box::new(openai::OpenAiProvider::new(
                 endpoint,
                 model,
                 api_key,
