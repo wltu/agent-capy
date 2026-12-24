@@ -44,6 +44,14 @@ pub struct EvalComparison {
     pub current_pass_rate: f64,
     pub baseline_malformed_rate: f64,
     pub current_malformed_rate: f64,
+    pub baseline_strategy: Option<String>,
+    pub current_strategy: Option<String>,
+    pub baseline_resets: u64,
+    pub current_resets: u64,
+    pub baseline_reorient_pct: f64,
+    pub current_reorient_pct: f64,
+    pub baseline_early_wrap_ups: u64,
+    pub current_early_wrap_ups: u64,
     pub regressions: Vec<String>,
 }
 
@@ -239,6 +247,14 @@ pub fn compare_runs(baseline: &LoadedEvalRun, current: &LoadedEvalRun) -> EvalCo
         current_pass_rate: current.summary.overall_pass_rate,
         baseline_malformed_rate: base_mal,
         current_malformed_rate: curr_mal,
+        baseline_strategy: baseline.header.context_strategy.clone(),
+        current_strategy: current.header.context_strategy.clone(),
+        baseline_resets: baseline.summary.total_resets,
+        current_resets: current.summary.total_resets,
+        baseline_reorient_pct: baseline.summary.avg_reorientation_pct,
+        current_reorient_pct: current.summary.avg_reorientation_pct,
+        baseline_early_wrap_ups: baseline.summary.total_early_wrap_ups,
+        current_early_wrap_ups: current.summary.total_early_wrap_ups,
         regressions,
     }
 }
@@ -328,6 +344,25 @@ pub fn format_comparison(cmp: &EvalComparison) -> String {
         "Malformed rate:    {:.1}% -> {:.1}% ({:+.1}%)\n",
         cmp.baseline_malformed_rate, cmp.current_malformed_rate, mal_delta
     ));
+    if cmp.baseline_strategy.is_some()
+        || cmp.current_strategy.is_some()
+        || cmp.baseline_resets > 0
+        || cmp.current_resets > 0
+        || cmp.baseline_early_wrap_ups > 0
+        || cmp.current_early_wrap_ups > 0
+    {
+        let b_strat = cmp.baseline_strategy.as_deref().unwrap_or("default");
+        let c_strat = cmp.current_strategy.as_deref().unwrap_or("default");
+        out.push_str(&format!(
+            "Context strategy:  {b_strat} -> {c_strat} (resets: {} -> {}, reorient: {:.1}% -> {:.1}%, early wrap-ups: {} -> {})\n",
+            cmp.baseline_resets,
+            cmp.current_resets,
+            cmp.baseline_reorient_pct,
+            cmp.current_reorient_pct,
+            cmp.baseline_early_wrap_ups,
+            cmp.current_early_wrap_ups
+        ));
+    }
 
     if cmp.regressions.is_empty() {
         out.push_str("Regressions:       none\n");
@@ -387,6 +422,8 @@ mod tests {
             runs_per_task: runs,
             suite: "evals/suite".into(),
             response_format: false,
+            context_strategy: None,
+            context_window: None,
         }
     }
 
@@ -409,6 +446,9 @@ mod tests {
             avg_wall_ms,
             total_tool_calls: malformed.0,
             malformed: malformed.1,
+            avg_resets: 0.0,
+            avg_reorientation_pct: 0.0,
+            total_early_wrap_ups: 0,
         }
     }
 
@@ -500,6 +540,9 @@ mod tests {
                 response_format: false,
                 total_wall_ms: 21_300,
                 total_cost_usd: None,
+                total_resets: 0,
+                avg_reorientation_pct: 0.0,
+                total_early_wrap_ups: 0,
             },
         };
         let current = LoadedEvalRun {
@@ -519,6 +562,9 @@ mod tests {
                 response_format: false,
                 total_wall_ms: 21_600,
                 total_cost_usd: None,
+                total_resets: 0,
+                avg_reorientation_pct: 0.0,
+                total_early_wrap_ups: 0,
             },
         };
 
