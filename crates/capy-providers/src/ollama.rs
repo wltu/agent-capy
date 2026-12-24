@@ -4,8 +4,6 @@ use capy_core::provider::{ChatFuture, ChatOptions, Provider, StreamEvent};
 use capy_core::tool::ToolSpec;
 use tokio::sync::mpsc;
 
-pub const DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
-
 pub(crate) const PROFILE: CompatProfile = CompatProfile {
     id: "ollama",
     display_name: "Ollama",
@@ -115,6 +113,7 @@ mod tests {
                 &[],
                 ChatOptions {
                     reasoning_effort: Some("low"),
+                    temperature: Some(0.0),
                 },
                 Some(tx),
             ),
@@ -130,6 +129,7 @@ mod tests {
         assert!(reply.text.as_deref().is_some_and(|t| !t.is_empty()));
         assert!(!events.is_empty());
         assert_eq!(seen_reqs.lock().unwrap()[0]["reasoning_effort"], "low");
+        assert_eq!(seen_reqs.lock().unwrap()[0]["temperature"], 0.0);
 
         // None sink succeeds without emitting events (used by Stage 2 compaction).
         let silent = provider
@@ -142,5 +142,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(silent.text, reply.text);
+        assert!(seen_reqs.lock().unwrap()[1].get("temperature").is_none());
     }
 }

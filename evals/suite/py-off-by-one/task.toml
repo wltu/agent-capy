@@ -1,0 +1,12 @@
+name = "py-off-by-one"
+prompt = "Fix the off-by-one pagination bugs in `pager.py` (`paginate(items, page, page_size)` where `page` is 1-based). Make sure exact multiples of `page_size`, empty lists, and full page slices all work properly, and run `python3 -m unittest` to verify."
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+max_turns = 15
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "tests/test_eval_check.py"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/test_eval_check.py"
+dst = "tests/test_eval_check.py"

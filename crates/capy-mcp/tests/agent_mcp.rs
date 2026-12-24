@@ -158,7 +158,10 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
         let mut policy = Policy::default();
         let mut history = vec![Message::User("echo".into())];
         let mut context = ContextManager::default();
-        let cfg = Config { max_turns: 4 };
+        let cfg = Config {
+            max_turns: 4,
+            temperature: None,
+        };
         let rt = Runtime {
             provider: &provider,
             config: &cfg,
@@ -225,7 +228,10 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
         let mut policy = Policy::default();
         let mut history = vec![Message::User("echo".into())];
         let mut context = ContextManager::default();
-        let cfg = Config { max_turns: 4 };
+        let cfg = Config {
+            max_turns: 4,
+            temperature: None,
+        };
         let rt = Runtime {
             provider: &provider,
             config: &cfg,
@@ -283,7 +289,10 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
         });
         let mut history = vec![Message::User("echo".into())];
         let mut context = ContextManager::default();
-        let cfg = Config { max_turns: 4 };
+        let cfg = Config {
+            max_turns: 4,
+            temperature: None,
+        };
         let rt = Runtime {
             provider: &provider,
             config: &cfg,
@@ -345,7 +354,10 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
         let mut policy = Policy::default();
         let mut history = vec![Message::User("crash".into())];
         let mut context = ContextManager::default();
-        let cfg = Config { max_turns: 4 };
+        let cfg = Config {
+            max_turns: 4,
+            temperature: None,
+        };
         let rt = Runtime {
             provider: &provider,
             config: &cfg,

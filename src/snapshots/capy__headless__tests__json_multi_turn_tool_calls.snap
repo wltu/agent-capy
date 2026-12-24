@@ -1,0 +1,44 @@
+---
+source: src/headless.rs
+expression: result
+---
+{
+  "schema_version": 1,
+  "status": "ok",
+  "session_id": "019b0000-0000-7000-8000-000000000001",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-6",
+  "answer": "Package is named demo.",
+  "turns": 2,
+  "tool_calls": [
+    {
+      "id": "c1",
+      "name": "read_file",
+      "arguments": "{\"path\":\"Cargo.toml\"}",
+      "output": "[package]\nname = \"demo\"\n",
+      "is_error": false
+    },
+    {
+      "id": "c2",
+      "name": "bash",
+      "arguments": "{\"command\":\"rm -rf /\"}",
+      "output": "error: denied by policy: headless mode: `bash` requires interactive approval",
+      "is_error": true
+    },
+    {
+      "id": "c3",
+      "name": "ghost_tool",
+      "arguments": "{}",
+      "output": "error: unknown tool ghost_tool",
+      "is_error": true,
+      "malformed_kind": "unknown_tool"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 950,
+    "completion_tokens": 100,
+    "model_calls": 2,
+    "cost_usd": null
+  },
+  "error": null
+}

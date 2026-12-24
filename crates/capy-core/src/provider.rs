@@ -98,9 +98,10 @@ pub enum StreamEvent {
     ToolCallStarted { id: String, name: String },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ChatOptions<'a> {
     pub reasoning_effort: Option<&'a str>,
+    pub temperature: Option<f32>,
 }
 
 pub type ChatFuture<'a> = Pin<Box<dyn Future<Output = Result<Reply, ProviderError>> + Send + 'a>>;

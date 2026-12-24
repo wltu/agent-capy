@@ -50,12 +50,15 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-pub(super) async fn exec_command(
-    program: &str,
-    args: &[String],
-    timeout: Duration,
-) -> Result<String, ToolError> {
+/// Cloud LLM API keys stripped from tool subprocesses so commands run in
+/// untrusted repositories cannot read credentials exported for `capy`.
+const STRIPPED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"];
+
+fn build_command(program: &str, args: &[String]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
+    for var in STRIPPED_ENV_VARS {
+        command.env_remove(var);
+    }
     command
         .args(args)
         .kill_on_drop(true)
@@ -64,6 +67,15 @@ pub(super) async fn exec_command(
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
+    command
+}
+
+pub(super) async fn exec_command(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<String, ToolError> {
+    let mut command = build_command(program, args);
 
     let mut child = command.spawn().map_err(|e| {
         let context = if program.chars().any(char::is_whitespace) {
@@ -384,6 +396,20 @@ mod tests {
             assert!(!out.contains('\u{FFFD}'), "replacement char in output");
             assert!(out.contains("[truncated: omitted "), "{out}");
             assert!(out.ends_with('é'));
+        }
+    }
+
+    #[test]
+    fn build_command_strips_cloud_api_keys() {
+        let cmd = build_command("echo", &["hi".into()]);
+        let envs: std::collections::BTreeMap<&std::ffi::OsStr, Option<&std::ffi::OsStr>> =
+            cmd.as_std().get_envs().collect();
+        for var in STRIPPED_ENV_VARS {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(var)),
+                Some(&None),
+                "{var} should be stripped from subprocess environment"
+            );
         }
     }
 }

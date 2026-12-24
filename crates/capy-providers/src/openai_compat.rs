@@ -51,7 +51,7 @@ impl OpenAiCompatClient {
     ) -> Self {
         Self {
             profile,
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: url.into(),
             model: model.into(),
             api_key,
@@ -80,7 +80,7 @@ impl Provider for OpenAiCompatClient {
         options: ChatOptions<'a>,
         sink: Option<mpsc::Sender<StreamEvent>>,
     ) -> ChatFuture<'a> {
-        Box::pin(self.chat_stream_inner(messages, tools, options.reasoning_effort, sink))
+        Box::pin(self.chat_stream_inner(messages, tools, options, sink))
     }
 
     fn dry_run_request(&self, messages: &[Message], tools: &[ToolSpec]) -> serde_json::Value {
@@ -88,7 +88,7 @@ impl Provider for OpenAiCompatClient {
             &self.model,
             messages,
             tools,
-            None,
+            ChatOptions::default(),
             self.max_completion_tokens,
         );
         serde_json::to_value(payload).expect("PostData serialization should not fail")
@@ -101,7 +101,7 @@ pub fn build_request<'a>(
     messages: &'a [Message],
     tools: &'a [ToolSpec],
 ) -> PostData<'a> {
-    build_request_full(model, messages, tools, None, None)
+    build_request_full(model, messages, tools, ChatOptions::default(), None)
 }
 
 #[cfg(test)]
@@ -111,14 +111,23 @@ pub fn build_request_with_reasoning<'a>(
     tools: &'a [ToolSpec],
     reasoning_effort: Option<&'a str>,
 ) -> PostData<'a> {
-    build_request_full(model, messages, tools, reasoning_effort, None)
+    build_request_full(
+        model,
+        messages,
+        tools,
+        ChatOptions {
+            reasoning_effort,
+            temperature: None,
+        },
+        None,
+    )
 }
 
 fn build_request_full<'a>(
     model: &'a str,
     messages: &'a [Message],
     tools: &'a [ToolSpec],
-    reasoning_effort: Option<&'a str>,
+    options: ChatOptions<'a>,
     max_completion_tokens: Option<u32>,
 ) -> PostData<'a> {
     PostData {
@@ -129,7 +138,8 @@ fn build_request_full<'a>(
         stream_options: StreamOptions {
             include_usage: true,
         },
-        reasoning_effort,
+        reasoning_effort: options.reasoning_effort,
+        temperature: options.temperature,
         max_completion_tokens,
     }
 }
@@ -269,7 +279,15 @@ async fn chat_stream_with_reasoning(
         max_completion_tokens: None,
     };
     compat
-        .chat_stream_inner(messages, tools, reasoning_effort, ClosureSink(on_event))
+        .chat_stream_inner(
+            messages,
+            tools,
+            ChatOptions {
+                reasoning_effort,
+                temperature: None,
+            },
+            ClosureSink(on_event),
+        )
         .await
 }
 
@@ -278,14 +296,14 @@ impl OpenAiCompatClient {
         &self,
         messages: &[Message],
         tools: &[ToolSpec],
-        reasoning_effort: Option<&str>,
+        options: ChatOptions<'_>,
         mut sink: impl EventSink,
     ) -> Result<Reply, ProviderError> {
         let payload = build_request_full(
             &self.model,
             messages,
             tools,
-            reasoning_effort,
+            options,
             self.max_completion_tokens,
         );
         let mut response = send_request(
@@ -446,6 +464,8 @@ pub struct PostData<'a> {
     stream_options: StreamOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
 }

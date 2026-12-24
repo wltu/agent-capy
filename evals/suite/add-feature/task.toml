@@ -1,0 +1,12 @@
+name = "add-feature"
+prompt = "Add `pub fn slugify_with_limit(input: &str, max_len: usize) -> String` to `src/lib.rs` and export it from the crate root. It must slugify `input` using `slugify`, truncate to at most `max_len` bytes, and strip any trailing `'-'` left after truncation (returning `\"\"` when `max_len == 0`). Add unit tests and run `cargo test`."
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 15
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

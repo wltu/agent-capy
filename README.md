@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/wltu/agent-capy/actions/workflows/ci.yml/badge.svg)](https://github.com/wltu/agent-capy/actions/workflows/ci.yml)
 
-A terminal AI coding agent in Rust, shipped as one binary from a modular Cargo workspace. It runs local models (Ollama) or cloud models (Anthropic Claude, OpenAI ChatGPT, Google Gemini) through a tool-use loop to read, edit, and run code, and asks before risky actions. Supports external stdio MCP servers, config-driven USD cost tracking, saved resumable sessions, and two-stage context compaction.
+A terminal AI coding agent in Rust, shipped as one binary from a modular Cargo workspace. It runs local models (Ollama) or cloud models (Anthropic Claude, OpenAI ChatGPT, Google Gemini) through a tool-use loop to read, edit, and run code, asks before risky actions in interactive mode, runs scriptable deny-by-default headless pipelines (`-p` with versioned `json` and `stream-json` output), and measures itself with a cheat-proof multi-run `capy eval` suite.
 
 ## Status
 
-Phase 5 done. `capy` runs across four providers behind a shared `Provider` trait (**Ollama**, **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini**) with shared SSE streaming and per-turn / cumulative USD cost reporting from config; splits cleanly into a 5-crate Cargo workspace (`capy`, `capy-core`, `capy-tools`, `capy-providers`, `capy-mcp`) with optional feature flags (`openai`, `anthropic`, `gemini`, `mcp` — `--no-default-features` is strictly local Ollama only); exposes seven built-in tools (`read_file`, `run`, `bash`, `glob`, `grep`, `write_file`, `edit_file`) plus user-configured stdio MCP tools (`mcp__<server>__<tool>`) behind a single `Policy` choke point and unified `PathGuard`; loads TOML config, user-level prompt overrides, and fenced `AGENTS.md` project instructions; persists append-only crash-safe JSONL sessions (`capy sessions`, `--continue`, `--resume`) with two-stage context compaction; and runs either as an interactive `reedline` REPL (with Ctrl-C turn cancellation) or in one-shot mode. Gate evaluations: [`evals/gate1.md`](evals/gate1.md) · [`evals/gate2.md`](evals/gate2.md) · [`evals/gate3.md`](evals/gate3.md) · [`evals/gate4.md`](evals/gate4.md) · [`evals/gate5.md`](evals/gate5.md).
+**v1 complete (Phase 6 / Gate 6 passed).** `capy` runs across four providers behind a shared `Provider` trait (**Ollama**, **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini**) with shared SSE streaming, `--temperature` control, and config-driven USD cost tracking; splits cleanly into a 5-crate Cargo workspace (`capy`, `capy-core`, `capy-tools`, `capy-providers`, `capy-mcp`) with optional feature flags (`openai`, `anthropic`, `gemini`, `mcp` — `--no-default-features` is strictly local Ollama only); exposes seven built-in tools (`read_file`, `run`, `bash`, `glob`, `grep`, `write_file`, `edit_file`) plus stdio MCP tools (`mcp__<server>__<tool>`) behind a single `Policy` choke point and unified `PathGuard`; persists append-only crash-safe JSONL sessions (`capy sessions`, `--continue`, `--resume`) with two-stage context compaction; supports interactive REPL, one-shot, and non-interactive headless pipelines (`-p`, `--output-format text|json|stream-json`, `--allow-writes`, typed exit codes); and ships a 6-task cheat-proof eval runner (`capy eval`, `capy eval compare`). Gate evaluations: [`evals/gate1.md`](evals/gate1.md) · [`evals/gate2.md`](evals/gate2.md) · [`evals/gate3.md`](evals/gate3.md) · [`evals/gate4.md`](evals/gate4.md) · [`evals/gate5.md`](evals/gate5.md) · [`evals/gate6.md`](evals/gate6.md).
 
 v1 roadmap:
 
@@ -20,19 +20,32 @@ v1 roadmap:
 - [x] Saved, resumable sessions
 - [x] Context compaction
 - [x] MCP client support (stdio via `rmcp`, behind `Policy`)
-- [ ] Headless mode (`--print`, JSON output)
+- [x] Headless mode (`-p`/`--print`, versioned `json`/`stream-json` output, typed exit codes, and `capy eval`)
 
-## Try it
+## Quickstart
 
-Needs Rust and either a running [Ollama](https://ollama.com) server (for example, `ollama pull qwen3.8-27b`) or an API key for Anthropic, OpenAI, or Gemini exported in your shell.
+Needs Rust (`cargo`) and either a running [Ollama](https://ollama.com) server (for example, `ollama pull qwen3.8-27b`) or an API key for Anthropic, OpenAI, or Gemini exported in your shell.
 
 ```sh
 cargo install --path .
-cd some/project
+```
 
-# Local Ollama (default provider)
-capy --model qwen3.8-27b                          # interactive REPL (Ctrl-C cancels a turn, Ctrl-D exits)
-capy --model qwen3.8-27b "what does this repo do?" # one-shot mode
+Minimal `~/.config/capy/config.toml` for local Ollama (so you don't need to pass `--model` every time):
+
+```toml
+provider = "ollama"
+endpoint = "http://localhost:11434/v1"
+model = "qwen3.8-27b"
+```
+
+Run `capy` in any project directory (the current directory is the project root):
+
+```sh
+# Interactive REPL (Ctrl-C cancels a turn, Ctrl-D exits)
+capy
+
+# One-shot interactive mode
+capy "what does this repo do?"
 
 # Cloud providers (API keys come strictly from env vars, never config.toml)
 export ANTHROPIC_API_KEY="sk-ant-..."
@@ -50,16 +63,75 @@ capy --continue                                   # resume the latest session in
 capy --resume <id-prefix> "follow up"             # resume a specific session with a follow-up task
 ```
 
-Set `model` (or `[providers.<name>].model`) in a config file (below) to omit `--model`. The directory you start `capy` in is the project root. Answers go to stdout; reasoning, tool calls, diffs, compaction notices, token counts, and USD costs go to stderr. In the REPL, `/clear` resets conversation history and starts a fresh session file, `/usage` shows cumulative tokens/cost and context fullness, and `/exit` or `/quit` (or Ctrl-D) exits.
+In interactive / one-shot mode, answers go to stdout and diagnostics (reasoning, tool calls, diffs, compaction notices, token counts, USD costs) go to stderr. In the REPL, `/clear` starts a fresh session, `/usage` shows cumulative tokens/cost and context fullness, and `/exit` or `/quit` (or Ctrl-D) exits.
+
+## Headless mode (`-p` / `--print`)
+
+Headless mode never opens the REPL, never enters raw terminal mode, and never prompts on stdin. Any tool call that would ask is **denied automatically** unless allowed by config (`allow_run`, `allow_bash`) or `--allow-writes` (which allows `write_file`/`edit_file` while keeping `deny_*` rules and `PathGuard` strictly enforced).
+
+```sh
+# Plain text (quiet stderr on normal runs; pure answer on stdout)
+capy -p "summarize Cargo.toml"
+echo "list all crates in this workspace" | capy -p
+
+# Versioned JSON (schema_version: 1) — requires -p
+capy -p --output-format json "what does Cargo.toml declare?" | jq '{schema_version, status, answer, turns, usage}'
+
+# Streaming NDJSON (one event per flushed line, ending with a result event) — requires -p
+capy -p --output-format stream-json "check src/main.rs" | jq -c '{type}'
+
+# Allow file edits in automated coding pipelines (run/bash/mcp still stay denied unless allowlisted in config)
+capy -p --allow-writes --temperature 0.0 "fix the typo in README.md"
+
+# Multi-step scripted pipeline using saved sessions
+capy -p "read Cargo.toml"
+capy -p --continue "now list the workspace crates"
+```
+
+- When `<task>` is passed with `-p`, stdin is ignored (so CI jobs with an open pipe never hang). When `<task>` is omitted, `-p` reads piped stdin (rejecting empty stdin or a TTY with exit code `2`).
+- In `json` and `stream-json` modes, stdout is strictly valid JSON/NDJSON on both success and failure (including startup/config errors), and stderr stays quiet so scripts never mix streams.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Runtime, provider, I/O, or empty-reply error (also `capy eval --threshold` miss) |
+| `2` | CLI usage, config parse/validation, missing API key, disabled feature, unknown/ambiguous session ID, or empty headless prompt |
+| `3` | Stopped at `--max-turns` without a final answer |
+| `130` | Cancelled via `SIGINT` (Ctrl-C) |
+
+## Eval suite (`capy eval`)
+
+`capy eval` runs the 6 cheat-proof fixture tasks in `evals/suite/` (5 zero-dependency Rust crates + 1 stdlib Python `unittest` repo) sequentially against the real `capy` binary (`-p --output-format stream-json`). Each trial copies `repo/` into a fresh `TempDir` (never modifying the fixture), injects hidden grading tests from `check/` *after* `capy` exits, tags malformed tool calls across all 5 categories (`bad_json`, `unknown_tool`, `schema_mismatch`, `faked_call`, `truncated`), writes JSONL results under `evals/results/`, prints a ready-to-paste `3a. Go/no-go data` markdown row, and automatically compares against the previous run in the same directory.
+
+```sh
+# Run the full 6-task suite (3 sequential trials/task at temperature 0.0) and require >= 75% pass rate
+capy eval --runs 3 --temperature 0.0 --threshold 75
+
+# Run a single task with explicit model/provider
+capy eval --task tally-bug --runs 1 --model qwen3.8-27b
+
+# Compare any two saved JSONL runs offline (no model or provider required)
+capy eval compare evals/results/<baseline>.jsonl evals/results/<current>.jsonl
+```
+
+## CLI reference
 
 | Flag / Command | Default | |
 | --- | --- | --- |
-| `sessions` | | List saved sessions for the current project (does not require `--model` or a provider) |
+| `sessions` | | List saved sessions for the current project (does not require `--model`) |
+| `eval` | | Run the eval suite (`--suite`, `--task`, `--runs`, `--temperature`, `--max-turns`, `--trial-timeout`, `--threshold`, `--out`, `--baseline`, `--provider`, `--endpoint`, `--model`, `--config`) |
+| `eval compare <BASE> <CURR>` | | Compare two saved eval JSONL runs offline |
 | `--provider` | `ollama` | Model provider: `ollama`, `anthropic`, `openai`, or `gemini` |
 | `-e, --endpoint` | *(per provider)* | Override provider API base URL |
 | `-m, --model` | *(required)* | Model name (required here or in config) |
-| `--max-turns` | `20` | Model calls before giving up (exit 1) |
+| `--max-turns` | `20` | Model calls before giving up (exit `3`) |
 | `--timeout` | `30` | Command and MCP tool timeout in seconds |
+| `--temperature` | *(provider default)* | Sampling temperature forwarded to the provider (`0.0..=2.0`) |
+| `-p, --print` | `false` | Headless mode: no prompts, no REPL, deny-by-default permissions, quiet stderr |
+| `--allow-writes` | `false` | Allow `write_file` and `edit_file` without prompting (`deny_*` rules and `PathGuard` still win) |
+| `--output-format` | `text` | Headless output format: `text`, `json`, or `stream-json` (`json`/`stream-json` require `-p`) |
 | `--show-reasoning` | `true` | Pass `--show-reasoning=false` to hide reasoning on stderr |
 | `--load-agents-md` | `true` | Pass `--load-agents-md=false` to skip loading project `AGENTS.md` |
 | `--context-window` | `32768` | Model context window in tokens (minimum `1024`) |
@@ -69,13 +141,13 @@ Set `model` (or `[providers.<name>].model`) in a config file (below) to omit `--
 | `--config` | | Path to a user config TOML file (replaces `~/.config/capy/config.toml`) |
 | `--dry-run` | | Print the provider request JSON (including discovered MCP tool schemas) and exit without creating a session file (requires `<task>`) |
 
-### Configuration
+## Configuration
 
 Settings merge in precedence order: built-in defaults → user config → project `.capy/config.toml` → CLI flags.
 
 - **User config (macOS & Linux):** `$XDG_CONFIG_HOME/capy/config.toml`, falling back to `~/.config/capy/config.toml`.
-- **Project config:** `<project_root>/.capy/config.toml`. When present, `capy` prints `→ config: .capy/config.toml` on stderr. `provider`, `endpoint`, `providers.*.endpoint`, `providers.*.max_tokens`, `pricing`, `mcp_servers`, `load_agents_md`, `context_window`, `reserve_output_tokens`, `compact_threshold_pct`, `permissions.allow_run`, and `permissions.allow_bash` are rejected in project config so untrusted repositories cannot redirect API keys, switch to paid cloud providers, raise output token limits or spoof pricing, spawn arbitrary MCP binaries, re-enable repo instructions, bypass local context limits, or grant command execution.
-- **Secrets:** API keys are read **only** from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY` environment variables. Putting `api_key` in TOML is rejected by `deny_unknown_fields`, and provider `Debug` implementations redact keys to `[REDACTED]`.
+- **Project config:** `<project_root>/.capy/config.toml`. `provider`, `endpoint`, `providers.*.endpoint`, `providers.*.max_tokens`, `pricing`, `mcp_servers`, `load_agents_md`, `context_window`, `reserve_output_tokens`, `compact_threshold_pct`, `permissions.allow_run`, and `permissions.allow_bash` are rejected in project config so untrusted repositories cannot redirect API keys, switch to paid providers, spawn arbitrary MCP binaries, bypass context limits, or grant command execution.
+- **Secrets:** API keys are read **only** from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`. Putting `api_key` in TOML is rejected by `deny_unknown_fields`, and provider `Debug` implementations redact keys to `[REDACTED]`.
 
 ```toml
 provider = "ollama"                   # "ollama" | "anthropic" | "openai" | "gemini"; user config / CLI only
@@ -122,16 +194,14 @@ deny_tools = []                       # tool names to deny outright (including e
 deny_paths = []                       # extra globs added to built-in secret-path denies
 ```
 
-`[permissions]` lists union across user and project layers, and **deny always beats allow and session approvals**. `allow_run` entries must name a specific program (not `"*"`).
+`[permissions]` lists union across user and project layers, and **deny always beats allow, `--allow-writes`, and session approvals**. `allow_run` entries must name a specific program (not `"*"`).
 
-Unknown keys, TOML syntax errors, and invalid values fail immediately on startup; parse errors include the file path, line, and column. Passing `--config <path>` requires that file to exist and replaces the user config layer (project `.capy/config.toml` still applies on top).
-
-### Workspace & feature flags
+## Workspace & feature flags
 
 `agent-capy` is organized as a Cargo workspace with a strictly one-way dependency graph (`capy` → adapter crates → `capy-core`):
 
-- **Root (`agent-capy` / `capy` binary):** CLI argument parsing (`src/main.rs`), terminal rendering (`src/cli.rs`), and interactive REPL (`src/repl.rs`).
-- **`crates/capy-core`:** `Message`, `Provider` and `Tool` traits, `Registry`, `agent` loop, `ContextManager`, `Policy`, `SessionWriter`, `AppConfig`, and `Prompts` (zero `reqwest`, `rmcp`, `clap`, concrete tools, or provider implementations).
+- **Root (`agent-capy` / `capy` binary):** CLI argument parsing (`src/main.rs`), exit-code classification (`src/exit.rs`), terminal rendering (`src/cli.rs`), interactive REPL (`src/repl.rs`), headless text/JSON/NDJSON runner (`src/headless.rs`), and eval runner + regression comparison (`src/eval/`).
+- **`crates/capy-core`:** `Message`, `Provider` and `Tool` traits, `Registry`, `agent` loop (`AgentEvent`, `MalformedKind`), `ContextManager`, `Policy`, `SessionWriter`, `AppConfig`, and `Prompts` (zero `reqwest`, `rmcp`, `clap`, concrete tools, or provider implementations).
 - **`crates/capy-tools`:** 7 built-in tools, `PathGuard`, and `AGENTS.md` loader.
 - **`crates/capy-providers`:** Shared `sse` parser, Ollama OpenAI-compatible client (with feature-gated `openai` support), feature-gated native `anthropic`, and feature-gated native `gemini`.
 - **`crates/capy-mcp`:** `rmcp` stdio client, `McpTool` adapter, and `McpManager` lifecycle handler.
@@ -147,35 +217,30 @@ cargo build --no-default-features --features gemini      # Ollama + Gemini
 cargo build --no-default-features --features mcp         # Ollama + MCP
 ```
 
-### Prompt overrides & `AGENTS.md`
+## Prompt overrides, `AGENTS.md`, sessions & compaction
 
-Built-in prompts live in `crates/capy-core/prompts/` (`system.md`, `compact.md`, and `tools/<name>.md`) and are compiled into the binary as defaults. To customize them without recompiling, place overrides under `$XDG_CONFIG_HOME/capy/prompts/` (or `~/.config/capy/prompts/`). Active overrides are logged on stderr (`→ prompt override: ...`), and empty or unreadable override files fail on startup. Project `.capy/prompts/` directories are ignored to prevent prompt injection from cloned repositories.
-
-If `<project_root>/AGENTS.md` exists as a regular UTF-8 file inside the canonicalized project root (symlinks escaping the repo are ignored), `capy` appends it after core safety rules inside a fenced `<project_instructions path="AGENTS.md">` block (capped at 16 KB) and announces `→ project instructions: AGENTS.md (...)` on stderr.
-
-### Sessions & compaction
-
-- **Storage:** Every non-dry-run session is logged as append-only, per-line-flushed JSONL under `$XDG_DATA_HOME/capy/sessions/<project-key>/<uuidv7>.jsonl` (falling back to `~/.local/share/capy/sessions/`), outside your repository so `git status` stays clean.
-- **Crash safety:** Truncated trailing lines (including mid-UTF-8 writes) from `kill -9` are skipped with a warning and cleaned before appending; interrupted tool calls or unanswered prompts are repaired automatically on `--continue` / `--resume`.
-- **Two-stage compaction:** When anchored token estimates cross `compact_threshold_pct` of usable input (`context_window - reserve_output_tokens`), Stage 1 elides bulky old tool outputs (keeping recent exchanges and raw JSONL intact), and Stage 2 summarizes older turns with `prompts/compact.md` at safe turn boundaries while preserving the original task, recent tail, and a persisted `compaction` checkpoint for resume.
+- **Prompt overrides:** Built-in prompts live in `crates/capy-core/prompts/` (`system.md`, `compact.md`, `tools/<name>.md`). Place overrides under `$XDG_CONFIG_HOME/capy/prompts/` (or `~/.config/capy/prompts/`). Project `.capy/prompts/` directories are ignored.
+- **`AGENTS.md`:** If `<project_root>/AGENTS.md` is a regular UTF-8 file inside the canonicalized project root, `capy` appends it after core safety rules inside a fenced `<project_instructions path="AGENTS.md">` block (capped at 16 KB).
+- **Sessions:** Non-dry-run sessions (interactive and headless) are logged as append-only, per-line-flushed JSONL under `$XDG_DATA_HOME/capy/sessions/<project-key>/<uuidv7>.jsonl`. Truncated lines from `kill -9` are skipped with a warning and cleaned before appending; interrupted tool calls are repaired on `--continue` / `--resume`.
+- **Two-stage compaction:** When anchored token estimates cross `compact_threshold_pct` of usable input (`context_window - reserve_output_tokens`), Stage 1 elides bulky old tool outputs (keeping raw JSONL intact), and Stage 2 summarizes older turns with `prompts/compact.md` at safe turn boundaries while persisting a `compaction` checkpoint.
 
 ## Tools & approval
 
-Every tool call passes through a single `Policy` choke point before execution; unknown or external tools fail closed to `Ask`.
+Every tool call passes through a single `Policy` choke point before execution; unknown or external tools fail closed to `Ask` (or `Deny` in `-p` headless mode).
 
 - **Read-only (default `Allow`):** `read_file` (with `offset`/`limit` paging), `glob`, and `grep` (gitignore-aware, capped, confined by `PathGuard`).
 - **Path protection:** `PathGuard` confines all five file tools to the canonicalized project root (blocking `..`, outside symlinks, and symlink loops) and denies sensitive paths by default (`.git`, `.git/**`, `.env`, `.env.*`, `**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, plus `permissions.deny_paths`).
-- **Commands (`run` and `bash`, default `Ask`):** Prefer shell-free `run` (`program` + `args`) for routine commands so exact `allow_run` rules stay safe against metacharacter injection; `bash` is never auto-allowed when a command contains shell control syntax (`;`, `&&`, `||`, `|`, `` ` ``, `$(`, `>`, `<`, `\n`, `\r`). Prompts show `Approve? [y/N/a]` (`a` / `always` allows that exact command for the current session only).
-- **Edits (`write_file` and `edit_file`, default `Ask`):** Show a context-limited unified diff and refuse outside-project, denied, binary, and ambiguous/missing `edit_file` matches *before* prompting. Prompts show `Approve? [y/N]`.
-- **MCP tools (`mcp__<server>__<tool>`, default `Ask`):** Validated/sanitized to `^[a-zA-Z0-9_-]{1,64}$` (portable across Claude, ChatGPT, and Gemini), descriptions capped and labeled `[MCP server: <name>]`, server stderr redirected to `$XDG_DATA_HOME/capy/logs/mcp-<name>.log`, calls bounded by `timeout_secs`, and server crashes return a `ToolError` without terminating `capy`. Prompts show `Approve? [y/N]` and honor `permissions.deny_tools`.
-- `n`, Enter, Esc, or EOF declines. In the REPL, single-key `crossterm` input lets Ctrl-C cancel immediately during an approval prompt without freezing.
+- **Commands (`run` and `bash`, default `Ask`):** Prefer shell-free `run` (`program` + `args`) so exact `allow_run` rules stay safe against metacharacter injection; `bash` is never auto-allowed when a command contains shell control syntax (`;`, `&&`, `||`, `|`, `` ` ``, `$(`, `>`, `<`, `\n`, `\r`). Prompts show `Approve? [y/N/a]` (`a` / `always` allows that exact command for the current session only).
+- **Edits (`write_file` and `edit_file`, default `Ask`):** Show a context-limited unified diff and refuse outside-project, denied, binary, and ambiguous/missing `edit_file` matches *before* prompting. Prompts show `Approve? [y/N]` (or auto-allow when `--allow-writes` is passed).
+- **MCP tools (`mcp__<server>__<tool>`, default `Ask`):** Sanitized to `^[a-zA-Z0-9_-]{1,64}$`, descriptions capped and labeled `[MCP server: <name>]`, server stderr redirected to `$XDG_DATA_HOME/capy/logs/mcp-<name>.log`, calls bounded by `timeout_secs`, and server crashes return a `ToolError` without terminating `capy`.
 
-## Known limits
+## Known limits & v2 roadmap
 
 - `bash` can still read or write anything your user can once approved; OS-level sandboxing waits for v2.
 - Commands and MCP tool calls time out after 30 seconds by default (commands are killed along with their Unix process group via `libc::kill`, configurable via `timeout_secs` or `--timeout`), and commands have no stdin.
 - Command output keeps a 4 KB head + 6 KB tail per stream (`read_file` uses line-numbered paging; MCP tool results are capped at `READ_LIMIT`).
 - Session `a` (always) approvals apply only to the current process (they are not persisted across `--continue` / `--resume`).
+- Planned for v2: persistent project memory, context resets, sub-agents/roles, parallel tool calls, OS-level sandboxing, and a full-screen TUI.
 
 ## License
 

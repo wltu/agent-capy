@@ -1,0 +1,21 @@
+---
+source: src/headless.rs
+expression: max_turns_res
+---
+{
+  "schema_version": 1,
+  "status": "max_turns",
+  "session_id": "019b0000-0000-7000-8000-000000000001",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-6",
+  "answer": null,
+  "turns": 0,
+  "tool_calls": [],
+  "usage": {
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "model_calls": 0,
+    "cost_usd": null
+  },
+  "error": "stopped after 3 turns without a final answer. Rerun with a higher --max-turns, or give capy a smaller task."
+}

@@ -1,4 +1,7 @@
 mod cli;
+mod eval;
+mod exit;
+mod headless;
 mod repl;
 
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
@@ -12,18 +15,21 @@ use capy_providers::openai;
 use capy_tools as tools;
 use clap::{Parser, Subcommand};
 use cli::{DIM, RESET};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Duration;
 
-#[derive(Subcommand, Debug, PartialEq, Eq)]
+#[derive(Subcommand, Debug)]
 enum Command {
     /// List saved sessions for the current project
     Sessions,
+    /// Run the cheat-proof eval suite or compare saved eval runs
+    Eval(Box<eval::EvalArgs>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-enum CliProvider {
+pub enum CliProvider {
     Ollama,
     Anthropic,
     #[value(name = "openai")]
@@ -100,8 +106,70 @@ struct Args {
     #[arg(long, requires = "task")]
     dry_run: bool,
 
+    /// Run headlessly without prompts or REPL, printing the answer to stdout
+    #[arg(short = 'p', long = "print")]
+    print: bool,
+
+    /// Allow write_file and edit_file without prompting (deny rules still win)
+    #[arg(long)]
+    allow_writes: bool,
+
+    /// Sampling temperature forwarded to the provider (0.0..=2.0)
+    #[arg(long, value_parser = parse_temperature)]
+    temperature: Option<f32>,
+
+    /// Output format in headless (-p) mode: text, json, or stream-json
+    #[arg(long, value_enum, default_value_t = headless::OutputFormat::Text)]
+    output_format: headless::OutputFormat,
+
     /// The task for capy, e.g. "what does this repo do?" (omit to start the REPL)
     task: Option<String>,
+}
+
+pub fn parse_temperature(raw: &str) -> Result<f32, String> {
+    let val: f32 = raw.parse().map_err(|_| {
+        format!("invalid temperature `{raw}` (expected a number between 0.0 and 2.0)")
+    })?;
+    if !val.is_finite() || !(0.0..=2.0).contains(&val) {
+        return Err(format!(
+            "temperature must be between 0.0 and 2.0, got {val}"
+        ));
+    }
+    Ok(val)
+}
+
+fn resolve_headless_task(
+    task: Option<String>,
+    stdin_is_tty: bool,
+    mut stdin: impl Read,
+) -> anyhow::Result<String> {
+    match task {
+        Some(t) => {
+            if t.trim().is_empty() {
+                return Err(
+                    exit::UsageError::new("headless mode (-p) requires a non-empty task").into(),
+                );
+            }
+            Ok(t)
+        }
+        None => {
+            if stdin_is_tty {
+                return Err(exit::UsageError::new(
+                    "headless mode (-p) requires a task argument or piped stdin",
+                )
+                .into());
+            }
+            let mut buf = String::new();
+            stdin.read_to_string(&mut buf)?;
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    exit::UsageError::new("headless mode (-p) received empty stdin").into(),
+                );
+            }
+            Ok(trimmed.to_string())
+        }
+    }
 }
 
 fn cli_overrides(args: &Args) -> config::PartialConfig {
@@ -153,10 +221,11 @@ fn build_provider(
         #[cfg(not(feature = "openai"))]
         config::ProviderKind::OpenAi => {
             let _ = (endpoint, model, max_tokens, dry_run);
-            anyhow::bail!(
+            Err(exit::UsageError::new(
                 "this capy binary was built without the `openai` feature; \
-                 rebuild with `--features openai`"
-            );
+                 rebuild with `--features openai`",
+            )
+            .into())
         }
         #[cfg(feature = "anthropic")]
         config::ProviderKind::Anthropic => {
@@ -172,10 +241,11 @@ fn build_provider(
         #[cfg(not(feature = "anthropic"))]
         config::ProviderKind::Anthropic => {
             let _ = (endpoint, model, max_tokens, dry_run);
-            anyhow::bail!(
+            Err(exit::UsageError::new(
                 "this capy binary was built without the `anthropic` feature; \
-                 rebuild with `--features anthropic`"
-            );
+                 rebuild with `--features anthropic`",
+            )
+            .into())
         }
         #[cfg(feature = "gemini")]
         config::ProviderKind::Gemini => {
@@ -191,16 +261,20 @@ fn build_provider(
         #[cfg(not(feature = "gemini"))]
         config::ProviderKind::Gemini => {
             let _ = (endpoint, model, max_tokens, dry_run);
-            anyhow::bail!(
+            Err(exit::UsageError::new(
                 "this capy binary was built without the `gemini` feature; \
-                 rebuild with `--features gemini`"
-            );
+                 rebuild with `--features gemini`",
+            )
+            .into())
         }
     }
 }
 
 fn print_sessions(cwd: &Path) -> anyhow::Result<()> {
-    let sessions = session::list(cwd)?;
+    let (sessions, warnings) = session::list(cwd)?;
+    for warning in warnings {
+        eprintln!("{DIM}warning: {warning}{RESET}");
+    }
     if sessions.is_empty() {
         println!("No saved sessions for this project.");
         return Ok(());
@@ -227,29 +301,103 @@ fn print_sessions(cwd: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
-    let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+fn provider_name_for_cli(provider: Option<CliProvider>) -> &'static str {
+    provider_kind_name(provider.map(Into::into).unwrap_or_default())
+}
 
-    if matches!(args.command, Some(Command::Sessions)) {
-        return print_sessions(&cwd_path);
+pub(crate) fn provider_kind_name(kind: config::ProviderKind) -> &'static str {
+    match kind {
+        config::ProviderKind::Ollama => "ollama",
+        config::ProviderKind::Anthropic => "anthropic",
+        config::ProviderKind::OpenAi => "openai",
+        config::ProviderKind::Gemini => "gemini",
     }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args = Args::parse();
+    let format = args.output_format;
+    let json_output = args.print && format.is_json();
+    let mut fallback_provider = provider_name_for_cli(args.provider).to_string();
+    let mut fallback_model = args.model.clone().unwrap_or_default();
+
+    let mut emitted_json = false;
+    match run_cli(
+        args,
+        &mut emitted_json,
+        &mut fallback_provider,
+        &mut fallback_model,
+    )
+    .await
+    {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            let code = exit::exit_code_for_error(&err);
+            if json_output {
+                if !emitted_json {
+                    let _ = headless::write_startup_error(
+                        format,
+                        fallback_provider,
+                        fallback_model,
+                        format!("{err:#}"),
+                    );
+                }
+            } else {
+                eprintln!("Error: {err:#}");
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+struct AppRuntime {
+    cwd_path: PathBuf,
+    app_config: config::AppConfig,
+    registry: tool::Registry,
+    provider: Box<dyn provider::Provider>,
+    agent_config: agent::Config,
+    system_prompt: String,
+    messages: Vec<message::Message>,
+    context: context::ContextManager,
+    resumed: Option<session::LoadedSession>,
+    price: Option<config::ModelPrice>,
+    quiet_banners: bool,
+    quiet_warnings: bool,
+    #[cfg(feature = "mcp")]
+    mcp_manager: Option<capy_mcp::McpManager>,
+}
+
+async fn build_runtime(
+    args: &Args,
+    cwd_path: PathBuf,
+    has_task: bool,
+    fallback_provider: &mut String,
+    fallback_model: &mut String,
+) -> anyhow::Result<AppRuntime> {
+    let quiet_banners = args.print;
+    let quiet_warnings = args.output_format.is_json();
 
     let loaded = config::load(&cwd_path, args.config.as_deref())?;
     let mut app_config = loaded.config;
-    app_config.apply_cli(cli_overrides(&args));
+    app_config.apply_cli(cli_overrides(args));
+    *fallback_provider = provider_kind_name(app_config.provider).to_string();
+    if let Some(m) = app_config.resolved_model() {
+        *fallback_model = m.to_string();
+    }
     app_config.validate()?;
 
-    if loaded.project_file.is_some() {
+    if loaded.project_file.is_some() && !quiet_banners {
         eprintln!("{DIM}→ config: .capy/config.toml{RESET}");
     }
 
     let timeout = Duration::from_secs(app_config.timeout_secs);
     let timeout_secs = app_config.timeout_secs;
     let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
-    for path in loaded_prompts.overrides() {
-        eprintln!("{DIM}→ prompt override: {}{RESET}", path.display());
+    if !quiet_banners {
+        for path in loaded_prompts.overrides() {
+            eprintln!("{DIM}→ prompt override: {}{RESET}", path.display());
+        }
     }
 
     let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
@@ -279,7 +427,15 @@ async fn main() -> anyhow::Result<()> {
         loaded_prompts.tool("write_file", timeout_secs),
     ));
     let loaded_agents = if app_config.load_agents_md {
-        tools::load_agents_md(&guard)
+        match tools::load_agents_md(&guard) {
+            Ok(loaded) => loaded,
+            Err(warning) => {
+                if !quiet_warnings {
+                    eprintln!("{DIM}warning: {warning}{RESET}");
+                }
+                None
+            }
+        }
     } else {
         None
     };
@@ -291,17 +447,24 @@ async fn main() -> anyhow::Result<()> {
     let reserve_output_tokens = app_config.effective_reserve_output_tokens();
     let provider = build_provider(&app_config, args.dry_run)?;
     let price = app_config.price_for(provider.model());
-    let config = agent::Config {
+    let agent_config = agent::Config {
         max_turns: app_config.max_turns,
+        temperature: args.temperature,
     };
-    let show_reasoning = app_config.show_reasoning;
 
-    if args.task.is_none() && !std::io::stdin().is_terminal() {
-        anyhow::bail!("pass a task argument when stdin is not a terminal");
+    if !args.print && !has_task && !std::io::stdin().is_terminal() {
+        return Err(
+            exit::UsageError::new("pass a task argument when stdin is not a terminal").into(),
+        );
     }
 
     let resumed = if args.r#continue {
-        let path = session::find_latest(&cwd_path)?;
+        let (path, warnings) = session::find_latest(&cwd_path)?;
+        if !quiet_warnings {
+            for warning in warnings {
+                eprintln!("{DIM}warning: {warning}{RESET}");
+            }
+        }
         Some(session::load_session(&path)?)
     } else if let Some(prefix) = args.resume.as_deref() {
         let path = session::resolve_id(&cwd_path, prefix)?;
@@ -324,20 +487,24 @@ async fn main() -> anyhow::Result<()> {
             &existing_names,
         )
         .await;
-        for srv in &report.connected {
-            let word = if srv.tool_count == 1 { "tool" } else { "tools" };
-            eprintln!(
-                "{DIM}→ mcp: connected `{}` ({} {word}){RESET}",
-                srv.name, srv.tool_count
-            );
+        if !quiet_banners {
+            for srv in &report.connected {
+                let word = if srv.tool_count == 1 { "tool" } else { "tools" };
+                eprintln!(
+                    "{DIM}→ mcp: connected `{}` ({} {word}){RESET}",
+                    srv.name, srv.tool_count
+                );
+            }
         }
-        for warn in &report.warnings {
-            eprintln!(
-                "{DIM}⚠ MCP server `{}`: {} (log: {}){RESET}",
-                warn.server,
-                warn.message,
-                warn.log_path.display()
-            );
+        if !quiet_warnings {
+            for warn in &report.warnings {
+                eprintln!(
+                    "{DIM}⚠ MCP server `{}`: {} (log: {}){RESET}",
+                    warn.server,
+                    warn.message,
+                    warn.log_path.display()
+                );
+            }
         }
         for mcp_tool in report.tools {
             registry.register(mcp_tool);
@@ -348,14 +515,14 @@ async fn main() -> anyhow::Result<()> {
     };
 
     #[cfg(not(feature = "mcp"))]
-    if !app_config.mcp_servers.is_empty() {
+    if !app_config.mcp_servers.is_empty() && !quiet_warnings {
         eprintln!(
             "{DIM}⚠ this capy binary was built without the `mcp` feature; \
              ignoring [mcp_servers.*] (rebuild with `--features mcp`){RESET}"
         );
     }
 
-    if let Some(ref agents) = loaded_agents {
+    if !quiet_banners && let Some(ref agents) = loaded_agents {
         let note = if agents.truncated { ", truncated" } else { "" };
         eprintln!(
             "{DIM}→ project instructions: AGENTS.md ({} bytes{note}){RESET}",
@@ -368,18 +535,23 @@ async fn main() -> anyhow::Result<()> {
     );
 
     if let Some(ref loaded_session) = resumed {
-        let msg_count = loaded_session.messages.len();
-        eprintln!(
-            "{DIM}→ resumed session {} ({msg_count} messages){RESET}",
-            session::short_id_str(&loaded_session.id)
-        );
-        if loaded_session.usage.model_calls > 0 {
-            eprintln!("{DIM}→ prior {}{RESET}", loaded_session.usage);
+        if !quiet_banners {
+            let msg_count = loaded_session.messages.len();
+            eprintln!(
+                "{DIM}→ resumed session {} ({msg_count} messages){RESET}",
+                session::short_id_str(&loaded_session.id)
+            );
+            if loaded_session.usage.model_calls > 0 {
+                eprintln!("{DIM}→ prior {}{RESET}", loaded_session.usage);
+            }
         }
-        for warning in &loaded_session.warnings {
-            eprintln!("{DIM}warning: {warning}{RESET}");
+        if !quiet_warnings {
+            for warning in &loaded_session.warnings {
+                eprintln!("{DIM}warning: {warning}{RESET}");
+            }
         }
-        if let Some(prev_model) = loaded_session.model.as_deref()
+        if !quiet_banners
+            && let Some(prev_model) = loaded_session.model.as_deref()
             && prev_model != provider.model()
         {
             eprintln!(
@@ -394,115 +566,296 @@ async fn main() -> anyhow::Result<()> {
         messages.extend(loaded_session.messages.iter().cloned());
     }
 
-    let mut context = context::ContextManager::new(context::ContextBudget {
+    let context = context::ContextManager::new(context::ContextBudget {
         context_window: app_config.context_window,
         reserve_output_tokens,
         compact_threshold_pct: app_config.compact_threshold_pct,
     })
     .with_compact_prompt(loaded_prompts.compact().to_string());
 
-    // Run inside an async block so `?` never bypasses `mcp_manager.shutdown_all()`.
-    let run_result: anyhow::Result<Option<i32>> = async {
-        match args.task {
-            Some(task) => {
-                messages.push(message::Message::User(task.clone()));
-                if args.dry_run {
-                    // Diagnostics go to stderr, so stdout holds only the payload.
-                    eprintln!(
-                        "{DIM}→ {} @ {}{RESET}",
-                        provider.model(),
-                        provider.endpoint_display()
-                    );
-                    let specs = registry.specs();
-                    let payload = provider.dry_run_request(&messages, &specs);
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
-                    Ok(None)
-                } else {
-                    let mut session = match resumed.as_ref() {
-                        Some(loaded_session) => {
-                            session::SessionWriter::open_append(loaded_session, provider.model())?
-                        }
-                        None => session::SessionWriter::create(&cwd_path, provider.model())?,
-                    };
-                    // Diagnostics go to stderr, so stdout holds only the answer.
-                    eprintln!(
-                        "{DIM}→ [{}] {} @ {} · session {}{RESET}",
-                        provider.name(),
-                        provider.model(),
-                        provider.endpoint_display(),
-                        session.short_id()
-                    );
-                    session.append_or_warn(&session::SessionEvent::UserMessage {
-                        text: task,
-                        ts: session::utc_now_rfc3339(),
-                    });
+    Ok(AppRuntime {
+        cwd_path,
+        app_config,
+        registry,
+        provider,
+        agent_config,
+        system_prompt,
+        messages,
+        context,
+        resumed,
+        price,
+        quiet_banners,
+        quiet_warnings,
+        #[cfg(feature = "mcp")]
+        mcp_manager,
+    })
+}
 
-                    let (tx, rx) = tokio::sync::mpsc::channel(64);
-                    let interactive = std::io::stdin().is_terminal();
-                    let mut policy = policy::Policy::from_config(&app_config.permissions);
-                    let rt = agent::Runtime {
-                        provider: &*provider,
-                        config: &config,
-                        registry: &registry,
-                    };
-                    let turn_state = agent::TurnState {
-                        policy: &mut policy,
-                        history: &mut messages,
-                        session: Some(&mut session),
-                        context: &mut context,
-                    };
-                    let (outcome, render_res) = tokio::join!(
-                        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                        cli::render_events(
-                            rx,
-                            show_reasoning,
-                            price,
-                            move |preview, allow_session| {
-                                if interactive {
-                                    repl::prompt_approval(preview, allow_session)
-                                } else {
-                                    cli::prompt_approval(preview, allow_session)
-                                }
-                            },
-                        ),
-                    );
-                    render_res?;
-                    if session.usage().model_calls > 0 {
-                        eprintln!("{DIM}{}{RESET}", session.usage().format_with_price(price));
+fn open_session_writer(
+    resumed: Option<&session::LoadedSession>,
+    cwd: &Path,
+    model: &str,
+    quiet: bool,
+) -> Result<session::SessionWriter, session::SessionError> {
+    let writer = match resumed {
+        Some(loaded_session) => session::SessionWriter::open_append(loaded_session, model)?,
+        None => session::SessionWriter::create(cwd, model)?,
+    };
+    Ok(writer.with_quiet(quiet))
+}
+
+async fn run_headless(
+    app: &mut AppRuntime,
+    task: String,
+    output_format: headless::OutputFormat,
+    allow_writes: bool,
+    emitted_json: &mut bool,
+) -> anyhow::Result<u8> {
+    let mut session = open_session_writer(
+        app.resumed.as_ref(),
+        &app.cwd_path,
+        app.provider.model(),
+        app.quiet_warnings,
+    )?;
+    session.append_or_warn(&session::SessionEvent::UserMessage {
+        text: task,
+        ts: session::utc_now_rfc3339(),
+    });
+
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let mut policy = policy::Policy::from_config(&app.app_config.permissions)
+        .with_headless(true)
+        .with_allow_writes(allow_writes);
+    let rt = agent::Runtime {
+        provider: &*app.provider,
+        config: &app.agent_config,
+        registry: &app.registry,
+    };
+    let session_id = session.id().to_string();
+    let turn_state = agent::TurnState {
+        policy: &mut policy,
+        history: &mut app.messages,
+        session: Some(&mut session),
+        context: &mut app.context,
+    };
+    let meta = headless::RunMeta {
+        session_id: Some(session_id),
+        provider: app.provider.name().to_string(),
+        model: app.provider.model().to_string(),
+    };
+    let (outcome, collector) = match output_format {
+        headless::OutputFormat::Text => {
+            let (outcome, render_res) = tokio::join!(
+                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                headless::render_text(rx, app.price),
+            );
+            (outcome, render_res?)
+        }
+        headless::OutputFormat::Json => {
+            let (outcome, render_res) = tokio::join!(
+                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                headless::collect_json(rx, app.price),
+            );
+            (outcome, render_res?)
+        }
+        headless::OutputFormat::StreamJson => {
+            let (outcome, render_res) = tokio::join!(
+                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                headless::render_stream_json(rx, &meta, app.price),
+            );
+            (outcome, render_res?)
+        }
+    };
+    if output_format.is_json() {
+        let (status, error, malformed) = headless::outcome_status_and_error(&outcome);
+        let result = collector.into_result(meta, status, error, malformed);
+        match output_format {
+            headless::OutputFormat::Json => headless::write_json_result(&result)?,
+            headless::OutputFormat::StreamJson => headless::write_stream_result(result)?,
+            headless::OutputFormat::Text => {}
+        }
+        *emitted_json = true;
+    }
+    match outcome {
+        agent::TurnOutcome::Completed(res) => res.map(|()| exit::EXIT_OK).map_err(Into::into),
+        agent::TurnOutcome::Cancelled => Ok(exit::EXIT_CANCELLED),
+    }
+}
+
+async fn run_oneshot(app: &mut AppRuntime, task: String, allow_writes: bool) -> anyhow::Result<u8> {
+    let mut session = open_session_writer(
+        app.resumed.as_ref(),
+        &app.cwd_path,
+        app.provider.model(),
+        false,
+    )?;
+    // Diagnostics go to stderr, so stdout holds only the answer.
+    eprintln!(
+        "{DIM}→ [{}] {} @ {} · session {}{RESET}",
+        app.provider.name(),
+        app.provider.model(),
+        app.provider.endpoint_display(),
+        session.short_id()
+    );
+    session.append_or_warn(&session::SessionEvent::UserMessage {
+        text: task,
+        ts: session::utc_now_rfc3339(),
+    });
+
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let interactive = std::io::stdin().is_terminal();
+    let mut policy =
+        policy::Policy::from_config(&app.app_config.permissions).with_allow_writes(allow_writes);
+    let rt = agent::Runtime {
+        provider: &*app.provider,
+        config: &app.agent_config,
+        registry: &app.registry,
+    };
+    let turn_state = agent::TurnState {
+        policy: &mut policy,
+        history: &mut app.messages,
+        session: Some(&mut session),
+        context: &mut app.context,
+    };
+    let (outcome, render_res) = tokio::join!(
+        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+        cli::render_events(
+            rx,
+            app.app_config.show_reasoning,
+            app.price,
+            move |preview, allow_session| {
+                if interactive {
+                    repl::prompt_approval(preview, allow_session)
+                } else {
+                    cli::prompt_approval(preview, allow_session)
+                }
+            },
+        ),
+    );
+    render_res?;
+    if session.usage().model_calls > 0 {
+        eprintln!(
+            "{DIM}{}{RESET}",
+            session.usage().format_with_price(app.price)
+        );
+    }
+    match outcome {
+        agent::TurnOutcome::Completed(res) => res.map(|()| exit::EXIT_OK).map_err(Into::into),
+        agent::TurnOutcome::Cancelled => {
+            eprintln!("\n{DIM}[cancelled]{RESET}");
+            Ok(exit::EXIT_CANCELLED)
+        }
+    }
+}
+
+async fn run_cli(
+    args: Args,
+    emitted_json: &mut bool,
+    fallback_provider: &mut String,
+    fallback_model: &mut String,
+) -> anyhow::Result<u8> {
+    let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    match args.command {
+        Some(Command::Sessions) => {
+            print_sessions(&cwd_path)?;
+            return Ok(exit::EXIT_OK);
+        }
+        Some(Command::Eval(eval_args)) => {
+            return eval::run_command(*eval_args, &cwd_path).await;
+        }
+        None => {}
+    }
+
+    if args.output_format.is_json() && !args.print {
+        return Err(exit::UsageError::new(
+            "--output-format json and stream-json require -p / --print",
+        )
+        .into());
+    }
+
+    let resolved_task = if args.print {
+        Some(resolve_headless_task(
+            args.task.clone(),
+            std::io::stdin().is_terminal(),
+            std::io::stdin(),
+        )?)
+    } else {
+        args.task.clone()
+    };
+
+    let mut app = build_runtime(
+        &args,
+        cwd_path,
+        resolved_task.is_some(),
+        fallback_provider,
+        fallback_model,
+    )
+    .await?;
+
+    #[cfg(feature = "mcp")]
+    let mcp_manager = app.mcp_manager.take();
+
+    // Run inside an async block so `?` never bypasses `mcp_manager.shutdown_all()`.
+    let run_result: anyhow::Result<u8> = async {
+        match resolved_task {
+            Some(task) => {
+                app.messages.push(message::Message::User(task.clone()));
+                if args.dry_run {
+                    if !app.quiet_banners {
+                        eprintln!(
+                            "{DIM}→ {} @ {}{RESET}",
+                            app.provider.model(),
+                            app.provider.endpoint_display()
+                        );
                     }
-                    match outcome {
-                        agent::TurnOutcome::Completed(res) => {
-                            res.map(|()| None).map_err(Into::into)
-                        }
-                        agent::TurnOutcome::Cancelled => {
-                            eprintln!("\n{DIM}[cancelled]{RESET}");
-                            Ok(Some(130))
-                        }
-                    }
+                    let specs = app.registry.specs();
+                    let payload = app.provider.dry_run_request(&app.messages, &specs);
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    Ok(exit::EXIT_OK)
+                } else if args.print {
+                    run_headless(
+                        &mut app,
+                        task,
+                        args.output_format,
+                        args.allow_writes,
+                        emitted_json,
+                    )
+                    .await
+                } else {
+                    run_oneshot(&mut app, task, args.allow_writes).await
                 }
             }
             None => {
-                let session = resumed
+                let session = app
+                    .resumed
                     .as_ref()
                     .map(|loaded_session| {
-                        session::SessionWriter::open_append(loaded_session, provider.model())
+                        session::SessionWriter::open_append(loaded_session, app.provider.model())
                     })
                     .transpose()?;
                 let rt = agent::Runtime {
-                    provider: &*provider,
-                    config: &config,
-                    registry: &registry,
+                    provider: &*app.provider,
+                    config: &app.agent_config,
+                    registry: &app.registry,
                 };
                 let state = repl::ReplState {
-                    policy: policy::Policy::from_config(&app_config.permissions),
-                    system_prompt,
-                    history: messages,
+                    policy: policy::Policy::from_config(&app.app_config.permissions)
+                        .with_allow_writes(args.allow_writes),
+                    system_prompt: app.system_prompt.clone(),
+                    history: std::mem::take(&mut app.messages),
                     session,
-                    context,
+                    context: app.context,
                 };
-                repl::run(rt, &cwd_path, state, show_reasoning, price)
-                    .await
-                    .map(|()| None)
+                repl::run(
+                    rt,
+                    &app.cwd_path,
+                    state,
+                    app.app_config.show_reasoning,
+                    app.price,
+                )
+                .await
+                .map(|()| exit::EXIT_OK)
             }
         }
     }
@@ -513,10 +866,7 @@ async fn main() -> anyhow::Result<()> {
         manager.shutdown_all().await;
     }
 
-    match run_result? {
-        Some(code) => std::process::exit(code),
-        None => Ok(()),
-    }
+    run_result
 }
 
 #[cfg(test)]
@@ -600,7 +950,7 @@ mod tests {
     #[test]
     fn sessions_subcommand_and_resume_flags_parse_and_reject_conflicts() {
         let sessions = Args::try_parse_from(["capy", "sessions"]).unwrap();
-        assert_eq!(sessions.command, Some(Command::Sessions));
+        assert!(matches!(sessions.command, Some(Command::Sessions)));
 
         let cont = Args::try_parse_from(["capy", "--continue"]).unwrap();
         assert!(cont.r#continue);
@@ -662,7 +1012,60 @@ mod tests {
             let parsed = Args::try_parse_from(["capy", "--provider", flag, "hi"]).unwrap();
             assert_eq!(parsed.provider, Some(expected));
         }
-        assert!(Args::try_parse_from(["capy", "--provider", "unknown", "hi"]).is_err());
+        let parsed = Args::try_parse_from(["capy", "--provider", "unknown", "hi"]);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn headless_flags_parse_correctly() {
+        let short = Args::try_parse_from(["capy", "-p", "hi"]).unwrap();
+        assert!(short.print);
+        assert!(!short.allow_writes);
+        assert_eq!(short.task.as_deref(), Some("hi"));
+
+        let long = Args::try_parse_from(["capy", "--print"]).unwrap();
+        assert!(long.print);
+        assert_eq!(long.task, None);
+
+        let writes = Args::try_parse_from(["capy", "-p", "--allow-writes", "fix"]).unwrap();
+        assert!(writes.print);
+        assert!(writes.allow_writes);
+        assert_eq!(writes.task.as_deref(), Some("fix"));
+
+        let cont = Args::try_parse_from(["capy", "-p", "--continue", "next"]).unwrap();
+        assert!(cont.print);
+        assert!(cont.r#continue);
+        assert_eq!(cont.task.as_deref(), Some("next"));
+
+        let json_fmt =
+            Args::try_parse_from(["capy", "-p", "--output-format", "json", "hi"]).unwrap();
+        assert_eq!(json_fmt.output_format, headless::OutputFormat::Json);
+
+        let stream_fmt =
+            Args::try_parse_from(["capy", "-p", "--output-format", "stream-json", "hi"]).unwrap();
+        assert_eq!(stream_fmt.output_format, headless::OutputFormat::StreamJson);
+
+        assert!(Args::try_parse_from(["capy", "-p", "--output-format", "yaml", "hi"]).is_err());
+    }
+
+    #[test]
+    fn resolve_headless_task_handles_arg_stdin_and_errors() {
+        // Explicit task ignores stdin completely
+        let t = resolve_headless_task(Some("hi".into()), false, &b""[..]).unwrap();
+        assert_eq!(t, "hi");
+
+        // Piped stdin works when task is omitted
+        let t = resolve_headless_task(None, false, &b"  from pipe \n"[..]).unwrap();
+        assert_eq!(t, "from pipe");
+
+        // Empty stdin fails
+        assert!(resolve_headless_task(None, false, &b"   \n"[..]).is_err());
+
+        // TTY with no task fails
+        assert!(resolve_headless_task(None, true, &b""[..]).is_err());
+
+        // Empty task arg fails
+        assert!(resolve_headless_task(Some("   ".into()), false, &b"ignored"[..]).is_err());
     }
 
     #[cfg(not(feature = "openai"))]

@@ -146,6 +146,7 @@ pub async fn render_events_to(
                 name: _,
                 content,
                 is_error: _,
+                malformed_kind: _,
             } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
@@ -451,6 +452,7 @@ mod tests {
                     name: "read_file".into(),
                     content: "line1\nline2\nline3\nline4\n".into(),
                     is_error: false,
+                    malformed_kind: None,
                 })
                 .await
                 .unwrap();
@@ -673,6 +675,7 @@ mod tests {
                     name: "read_file".into(),
                     content: "[package]\nname = \"capy\"".into(),
                     is_error: false,
+                    malformed_kind: None,
                 })
                 .await
                 .unwrap();

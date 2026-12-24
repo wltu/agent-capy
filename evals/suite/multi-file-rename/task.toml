@@ -1,0 +1,12 @@
+name = "multi-file-rename"
+prompt = "Rename the struct `OldConfig` to `AppSettings` across every file in `src/` (including re-exports, function signatures, and tests) so zero references to `OldConfig` remain anywhere in `src/`, and `appcfg::AppSettings` is publicly exported from `src/lib.rs`. Run `cargo test` to verify."
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 15
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

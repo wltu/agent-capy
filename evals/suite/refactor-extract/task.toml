@@ -1,0 +1,12 @@
+name = "refactor-extract"
+prompt = "Extract the duplicated identifier normalization logic in `src/lib.rs` into a shared public helper `pub fn normalize_identifier(raw: &str, sep: char) -> Option<String>` and update both `validate_username` and `validate_slug` to call it without changing their behavior. Run `cargo test` to verify."
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 15
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

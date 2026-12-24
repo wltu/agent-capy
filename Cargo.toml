@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["evals"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,26 +13,29 @@ capy-core = { path = "crates/capy-core" }
 capy-tools = { path = "crates/capy-tools" }
 capy-providers = { path = "crates/capy-providers" }
 capy-mcp = { path = "crates/capy-mcp" }
-rmcp = { version = "3.16.0", default-features = false }
-anyhow = "1.0.104"
-thiserror = "2.0.21"
-clap = { version = "4.6.7", features = ["derive"] }
+rmcp = { version = "3.17.0", default-features = false }
+anyhow = "1.0.105"
+thiserror = "2.0.24"
+clap = { version = "4.6.10", features = ["derive"] }
 reqwest = { version = "0.13.5", features = ["json"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["full"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["full"] }
 schemars = "1.2.3"
 ignore = "0.4.35"
 globset = "0.4.22"
 regex = "1.13.2"
 similar = "3.3.0"
-reedline = "0.53.0"
+reedline = "0.54.0"
 crossterm = "0.29.0"
 toml = "1.2.3"
 directories = "6.0.0"
-uuid = { version = "1.29.3", features = ["v7"] }
+uuid = { version = "1.30.0", features = ["v7"] }
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
-libc = "0.2.191"
+libc = "0.2.192"
+insta = { version = "1.49.0", features = ["json", "redactions"] }
+tempfile = "3.27.0"
+wiremock = "0.6.5"
 
 [package]
 name = "agent-capy"
@@ -54,14 +58,20 @@ capy-providers = { workspace = true, default-features = false }
 capy-mcp = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
+regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+time.workspace = true
 tokio.workspace = true
+toml.workspace = true
 reedline.workspace = true
 crossterm.workspace = true
 
 [dev-dependencies]
+insta.workspace = true
 schemars.workspace = true
-serde.workspace = true
+wiremock.workspace = true
 
 [[bin]]
 name = "capy"

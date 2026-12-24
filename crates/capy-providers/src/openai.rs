@@ -4,7 +4,6 @@ use capy_core::provider::{ChatFuture, ChatOptions, Provider, ProviderError, Stre
 use capy_core::tool::ToolSpec;
 use tokio::sync::mpsc;
 
-pub const DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1";
 pub const API_KEY_ENV: &str = "OPENAI_API_KEY";
 
 const PROFILE: CompatProfile = CompatProfile {
@@ -62,15 +61,6 @@ impl OpenAiProvider {
             max_completion_tokens,
         ))
     }
-
-    pub fn from_env(
-        endpoint: &str,
-        model: impl Into<String>,
-        max_completion_tokens: Option<u32>,
-    ) -> Result<Self, ProviderError> {
-        let api_key = api_key_from_env()?;
-        Ok(Self::new(endpoint, model, api_key, max_completion_tokens))
-    }
 }
 
 impl Provider for OpenAiProvider {
@@ -109,7 +99,8 @@ mod tests {
     #[test]
     fn openai_debug_redacts_api_key_and_validates_env_value() {
         let secret = "sk-proj-super-secret-openai-key";
-        let openai = OpenAiProvider::new(DEFAULT_ENDPOINT, "gpt-4o", secret, Some(4096));
+        let endpoint = capy_core::config::ProviderKind::OpenAi.default_endpoint();
+        let openai = OpenAiProvider::new(endpoint, "gpt-4o", secret, Some(4096));
         let dbg = format!("{openai:?}");
         assert!(dbg.contains("[REDACTED]"), "{dbg}");
         assert!(!dbg.contains(secret), "secret leaked: {dbg}");

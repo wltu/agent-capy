@@ -1,0 +1,19 @@
+---
+source: src/eval/compare.rs
+expression: report
+---
+Comparison: 20261221-100000-ollama-qwen3.8.jsonl -> 20261222-100000-ollama-qwen3.8.jsonl
+
+Task                   Pass Rate                Avg Turns        Avg Tokens       Avg Time       Status
+--------------------------------------------------------------------------------------------------------
+add-feature            67% -> 100% (+33%)       4.0 -> 3.5       1200 -> 1100     3.5s -> 3.1s   improved
+old-task               removed (was 100%)       -                -                -              removed
+py-off-by-one          new (100%)               2.5              700              1.2s           new
+tally-bug              100% -> 67% (-33%)       3.0 -> 4.5       950 -> 1300      2.1s -> 2.9s   REGRESSION
+--------------------------------------------------------------------------------------------------------
+Overall pass rate: 88.9% -> 88.9% (+0.0%)
+Malformed rate:    0.0% -> 4.0% (+4.0%)
+
+REGRESSIONS:
+  - tally-bug: pass rate dropped 100.0% -> 66.7% (-33.3%)
+  - malformed tool-call rate rose 0.0% -> 4.0% (+4.0%)
