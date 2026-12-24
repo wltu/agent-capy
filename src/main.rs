@@ -1,4 +1,5 @@
 mod cli;
+mod headless;
 mod repl;
 
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
@@ -12,7 +13,7 @@ use capy_providers::openai;
 use capy_tools as tools;
 use clap::{Parser, Subcommand};
 use cli::{DIM, RESET};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -100,8 +101,43 @@ struct Args {
     #[arg(long, requires = "task")]
     dry_run: bool,
 
+    /// Run headlessly without prompts or REPL, printing the answer to stdout
+    #[arg(short = 'p', long = "print")]
+    print: bool,
+
+    /// Allow write_file and edit_file without prompting (deny rules still win)
+    #[arg(long)]
+    allow_writes: bool,
+
     /// The task for capy, e.g. "what does this repo do?" (omit to start the REPL)
     task: Option<String>,
+}
+
+fn resolve_headless_task(
+    task: Option<String>,
+    stdin_is_tty: bool,
+    mut stdin: impl Read,
+) -> anyhow::Result<String> {
+    match task {
+        Some(t) => {
+            if t.trim().is_empty() {
+                anyhow::bail!("headless mode (-p) requires a non-empty task");
+            }
+            Ok(t)
+        }
+        None => {
+            if stdin_is_tty {
+                anyhow::bail!("headless mode (-p) requires a task argument or piped stdin");
+            }
+            let mut buf = String::new();
+            stdin.read_to_string(&mut buf)?;
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("headless mode (-p) received empty stdin");
+            }
+            Ok(trimmed.to_string())
+        }
+    }
 }
 
 fn cli_overrides(args: &Args) -> config::PartialConfig {
@@ -236,20 +272,33 @@ async fn main() -> anyhow::Result<()> {
         return print_sessions(&cwd_path);
     }
 
+    let quiet_banners = args.print;
+    let resolved_task = if args.print {
+        Some(resolve_headless_task(
+            args.task.clone(),
+            std::io::stdin().is_terminal(),
+            std::io::stdin(),
+        )?)
+    } else {
+        args.task.clone()
+    };
+
     let loaded = config::load(&cwd_path, args.config.as_deref())?;
     let mut app_config = loaded.config;
     app_config.apply_cli(cli_overrides(&args));
     app_config.validate()?;
 
-    if loaded.project_file.is_some() {
+    if loaded.project_file.is_some() && !quiet_banners {
         eprintln!("{DIM}→ config: .capy/config.toml{RESET}");
     }
 
     let timeout = Duration::from_secs(app_config.timeout_secs);
     let timeout_secs = app_config.timeout_secs;
     let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
-    for path in loaded_prompts.overrides() {
-        eprintln!("{DIM}→ prompt override: {}{RESET}", path.display());
+    if !quiet_banners {
+        for path in loaded_prompts.overrides() {
+            eprintln!("{DIM}→ prompt override: {}{RESET}", path.display());
+        }
     }
 
     let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
@@ -296,7 +345,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let show_reasoning = app_config.show_reasoning;
 
-    if args.task.is_none() && !std::io::stdin().is_terminal() {
+    if !args.print && resolved_task.is_none() && !std::io::stdin().is_terminal() {
         anyhow::bail!("pass a task argument when stdin is not a terminal");
     }
 
@@ -324,12 +373,14 @@ async fn main() -> anyhow::Result<()> {
             &existing_names,
         )
         .await;
-        for srv in &report.connected {
-            let word = if srv.tool_count == 1 { "tool" } else { "tools" };
-            eprintln!(
-                "{DIM}→ mcp: connected `{}` ({} {word}){RESET}",
-                srv.name, srv.tool_count
-            );
+        if !quiet_banners {
+            for srv in &report.connected {
+                let word = if srv.tool_count == 1 { "tool" } else { "tools" };
+                eprintln!(
+                    "{DIM}→ mcp: connected `{}` ({} {word}){RESET}",
+                    srv.name, srv.tool_count
+                );
+            }
         }
         for warn in &report.warnings {
             eprintln!(
@@ -355,7 +406,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    if let Some(ref agents) = loaded_agents {
+    if !quiet_banners && let Some(ref agents) = loaded_agents {
         let note = if agents.truncated { ", truncated" } else { "" };
         eprintln!(
             "{DIM}→ project instructions: AGENTS.md ({} bytes{note}){RESET}",
@@ -368,18 +419,21 @@ async fn main() -> anyhow::Result<()> {
     );
 
     if let Some(ref loaded_session) = resumed {
-        let msg_count = loaded_session.messages.len();
-        eprintln!(
-            "{DIM}→ resumed session {} ({msg_count} messages){RESET}",
-            session::short_id_str(&loaded_session.id)
-        );
-        if loaded_session.usage.model_calls > 0 {
-            eprintln!("{DIM}→ prior {}{RESET}", loaded_session.usage);
+        if !quiet_banners {
+            let msg_count = loaded_session.messages.len();
+            eprintln!(
+                "{DIM}→ resumed session {} ({msg_count} messages){RESET}",
+                session::short_id_str(&loaded_session.id)
+            );
+            if loaded_session.usage.model_calls > 0 {
+                eprintln!("{DIM}→ prior {}{RESET}", loaded_session.usage);
+            }
         }
         for warning in &loaded_session.warnings {
             eprintln!("{DIM}warning: {warning}{RESET}");
         }
-        if let Some(prev_model) = loaded_session.model.as_deref()
+        if !quiet_banners
+            && let Some(prev_model) = loaded_session.model.as_deref()
             && prev_model != provider.model()
         {
             eprintln!(
@@ -403,20 +457,60 @@ async fn main() -> anyhow::Result<()> {
 
     // Run inside an async block so `?` never bypasses `mcp_manager.shutdown_all()`.
     let run_result: anyhow::Result<Option<i32>> = async {
-        match args.task {
+        match resolved_task {
             Some(task) => {
                 messages.push(message::Message::User(task.clone()));
                 if args.dry_run {
                     // Diagnostics go to stderr, so stdout holds only the payload.
-                    eprintln!(
-                        "{DIM}→ {} @ {}{RESET}",
-                        provider.model(),
-                        provider.endpoint_display()
-                    );
+                    if !quiet_banners {
+                        eprintln!(
+                            "{DIM}→ {} @ {}{RESET}",
+                            provider.model(),
+                            provider.endpoint_display()
+                        );
+                    }
                     let specs = registry.specs();
                     let payload = provider.dry_run_request(&messages, &specs);
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                     Ok(None)
+                } else if args.print {
+                    let mut session = match resumed.as_ref() {
+                        Some(loaded_session) => {
+                            session::SessionWriter::open_append(loaded_session, provider.model())?
+                        }
+                        None => session::SessionWriter::create(&cwd_path, provider.model())?,
+                    };
+                    session.append_or_warn(&session::SessionEvent::UserMessage {
+                        text: task,
+                        ts: session::utc_now_rfc3339(),
+                    });
+
+                    let (tx, rx) = tokio::sync::mpsc::channel(64);
+                    let mut policy = policy::Policy::from_config(&app_config.permissions)
+                        .with_headless(true)
+                        .with_allow_writes(args.allow_writes);
+                    let rt = agent::Runtime {
+                        provider: &*provider,
+                        config: &config,
+                        registry: &registry,
+                    };
+                    let turn_state = agent::TurnState {
+                        policy: &mut policy,
+                        history: &mut messages,
+                        session: Some(&mut session),
+                        context: &mut context,
+                    };
+                    let (outcome, render_res) = tokio::join!(
+                        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                        headless::render_text(rx, price),
+                    );
+                    render_res?;
+                    match outcome {
+                        agent::TurnOutcome::Completed(res) => {
+                            res.map(|()| None).map_err(Into::into)
+                        }
+                        agent::TurnOutcome::Cancelled => Ok(Some(130)),
+                    }
                 } else {
                     let mut session = match resumed.as_ref() {
                         Some(loaded_session) => {
@@ -439,7 +533,8 @@ async fn main() -> anyhow::Result<()> {
 
                     let (tx, rx) = tokio::sync::mpsc::channel(64);
                     let interactive = std::io::stdin().is_terminal();
-                    let mut policy = policy::Policy::from_config(&app_config.permissions);
+                    let mut policy = policy::Policy::from_config(&app_config.permissions)
+                        .with_allow_writes(args.allow_writes);
                     let rt = agent::Runtime {
                         provider: &*provider,
                         config: &config,
@@ -494,7 +589,8 @@ async fn main() -> anyhow::Result<()> {
                     registry: &registry,
                 };
                 let state = repl::ReplState {
-                    policy: policy::Policy::from_config(&app_config.permissions),
+                    policy: policy::Policy::from_config(&app_config.permissions)
+                        .with_allow_writes(args.allow_writes),
                     system_prompt,
                     history: messages,
                     session,
@@ -662,7 +758,50 @@ mod tests {
             let parsed = Args::try_parse_from(["capy", "--provider", flag, "hi"]).unwrap();
             assert_eq!(parsed.provider, Some(expected));
         }
-        assert!(Args::try_parse_from(["capy", "--provider", "unknown", "hi"]).is_err());
+        let parsed = Args::try_parse_from(["capy", "--provider", "unknown", "hi"]);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn headless_flags_parse_correctly() {
+        let short = Args::try_parse_from(["capy", "-p", "hi"]).unwrap();
+        assert!(short.print);
+        assert!(!short.allow_writes);
+        assert_eq!(short.task.as_deref(), Some("hi"));
+
+        let long = Args::try_parse_from(["capy", "--print"]).unwrap();
+        assert!(long.print);
+        assert_eq!(long.task, None);
+
+        let writes = Args::try_parse_from(["capy", "-p", "--allow-writes", "fix"]).unwrap();
+        assert!(writes.print);
+        assert!(writes.allow_writes);
+        assert_eq!(writes.task.as_deref(), Some("fix"));
+
+        let cont = Args::try_parse_from(["capy", "-p", "--continue", "next"]).unwrap();
+        assert!(cont.print);
+        assert!(cont.r#continue);
+        assert_eq!(cont.task.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn resolve_headless_task_handles_arg_stdin_and_errors() {
+        // Explicit task ignores stdin completely
+        let t = resolve_headless_task(Some("hi".into()), false, &b""[..]).unwrap();
+        assert_eq!(t, "hi");
+
+        // Piped stdin works when task is omitted
+        let t = resolve_headless_task(None, false, &b"  from pipe \n"[..]).unwrap();
+        assert_eq!(t, "from pipe");
+
+        // Empty stdin fails
+        assert!(resolve_headless_task(None, false, &b"   \n"[..]).is_err());
+
+        // TTY with no task fails
+        assert!(resolve_headless_task(None, true, &b""[..]).is_err());
+
+        // Empty task arg fails
+        assert!(resolve_headless_task(Some("   ".into()), false, &b"ignored"[..]).is_err());
     }
 
     #[cfg(not(feature = "openai"))]

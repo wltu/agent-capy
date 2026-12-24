@@ -17,6 +17,8 @@ pub struct Policy {
     session_run: HashSet<Vec<String>>,
     session_bash: HashSet<String>,
     overrides: HashMap<String, Decision>,
+    headless: bool,
+    allow_writes: bool,
 }
 
 impl Policy {
@@ -29,6 +31,16 @@ impl Policy {
 
     pub fn with_override(mut self, tool: impl Into<String>, decision: Decision) -> Self {
         self.overrides.insert(tool.into(), decision);
+        self
+    }
+
+    pub fn with_headless(mut self, headless: bool) -> Self {
+        self.headless = headless;
+        self
+    }
+
+    pub fn with_allow_writes(mut self, allow: bool) -> Self {
+        self.allow_writes = allow;
         self
     }
 
@@ -71,7 +83,7 @@ impl Policy {
             return Decision::Deny(format!("tool `{tool}` is denied by configuration"));
         }
 
-        match tool {
+        let decision = match tool {
             "run" => {
                 if let Some(argv) = extract_run_argv(input) {
                     if let Some(rule) = self
@@ -108,19 +120,31 @@ impl Policy {
                         return Decision::Deny(format!("command matches deny_bash rule `{rule}`"));
                     }
                     if has_shell_metacharacters(cmd) {
-                        return Decision::Ask;
-                    }
-                    if self.session_bash.contains(cmd)
+                        Decision::Ask
+                    } else if self.session_bash.contains(cmd)
                         || self.rules.allow_bash.iter().any(|pat| pat == cmd)
                     {
-                        return Decision::Allow;
+                        Decision::Allow
+                    } else {
+                        Decision::Ask
                     }
+                } else {
+                    Decision::Ask
                 }
-                Decision::Ask
             }
             "read_file" | "glob" | "grep" => Decision::Allow,
+            "write_file" | "edit_file" if self.allow_writes => Decision::Allow,
             // Fail closed: mutating and unknown/future tools always ask.
             _ => Decision::Ask,
+        };
+
+        if self.headless && matches!(decision, Decision::Ask) {
+            Decision::Deny(format!(
+                "headless mode: `{tool}` requires interactive approval \
+                 (allow it in config or pass --allow-writes for file edits)"
+            ))
+        } else {
+            decision
         }
     }
 }
@@ -377,5 +401,90 @@ mod tests {
             policy.decide("bash", &json!({ "command": "echo bye" })),
             Decision::Ask
         );
+    }
+
+    #[test]
+    fn headless_denies_all_ask_decisions_by_default() {
+        let policy = Policy::default().with_headless(true);
+
+        for tool in ["read_file", "glob", "grep"] {
+            assert_eq!(policy.decide(tool, &json!({})), Decision::Allow, "{tool}");
+        }
+        for tool in [
+            "write_file",
+            "edit_file",
+            "run",
+            "bash",
+            "mcp__docs__search",
+        ] {
+            match policy.decide(tool, &json!({})) {
+                Decision::Deny(reason) => {
+                    assert!(
+                        reason.contains("headless mode"),
+                        "expected headless reason for {tool}, got: {reason}"
+                    );
+                }
+                other => panic!("expected Deny for {tool} in headless mode, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn headless_respects_allow_run_and_allow_writes_while_deny_always_wins() {
+        let rules = PermissionsConfig {
+            allow_run: vec![vec!["cargo".into(), "test".into()]],
+            deny_tools: vec!["write_file".into()],
+            ..PermissionsConfig::default()
+        };
+        let policy = Policy::from_config(&rules)
+            .with_headless(true)
+            .with_allow_writes(true);
+
+        assert_eq!(
+            policy.decide("run", &json!({ "program": "cargo", "args": ["test"] })),
+            Decision::Allow
+        );
+        assert!(matches!(
+            policy.decide("run", &json!({ "program": "cargo", "args": ["publish"] })),
+            Decision::Deny(_)
+        ));
+        assert_eq!(
+            policy.decide("edit_file", &json!({ "path": "src/lib.rs" })),
+            Decision::Allow
+        );
+        // deny_tools must still beat --allow-writes
+        assert!(matches!(
+            policy.decide("write_file", &json!({ "path": "a.txt" })),
+            Decision::Deny(msg) if msg.contains("denied by configuration")
+        ));
+        // --allow-writes never allows bash or MCP tools
+        assert!(matches!(
+            policy.decide("bash", &json!({ "command": "echo hi" })),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.decide("mcp__docs__edit", &json!({})),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn headless_allow_writes_allows_both_file_edit_tools() {
+        let policy = Policy::default()
+            .with_headless(true)
+            .with_allow_writes(true);
+
+        assert_eq!(
+            policy.decide("write_file", &json!({ "path": "a.txt" })),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy.decide("edit_file", &json!({ "path": "a.txt" })),
+            Decision::Allow
+        );
+        assert!(matches!(
+            policy.decide("bash", &json!({ "command": "cargo test" })),
+            Decision::Deny(_)
+        ));
     }
 }
