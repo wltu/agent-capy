@@ -4,6 +4,8 @@ use crate::policy;
 use crate::provider::{self, ChatOptions, Provider, StreamEvent};
 use crate::session::{self, SessionEvent, SessionWriter};
 use crate::tool as tools;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -146,9 +148,27 @@ pub struct TurnState<'a> {
 
 pub async fn run_cancellable<F>(
     rt: Runtime<'_>,
+    state: TurnState<'_>,
+    events: mpsc::Sender<AgentEvent>,
+    cancel: F,
+) -> TurnOutcome
+where
+    F: std::future::Future,
+{
+    run_cancellable_with_stop(rt, state, events, cancel, None).await
+}
+
+/// Runs the agent loop like `run_cancellable`, additionally checking an optional
+/// `stop_flag` right after each tool finishes. When triggered, any remaining
+/// sibling tool calls in the same assistant turn are skipped with a synthetic
+/// non-error result, a clean closing assistant message is recorded, and the
+/// loop exits with `TurnOutcome::Completed(Ok(()))` without calling the model again.
+pub async fn run_cancellable_with_stop<F>(
+    rt: Runtime<'_>,
     mut state: TurnState<'_>,
     events: mpsc::Sender<AgentEvent>,
     cancel: F,
+    stop_flag: Option<Arc<AtomicBool>>,
 ) -> TurnOutcome
 where
     F: std::future::Future,
@@ -157,7 +177,7 @@ where
     let outcome = tokio::select! {
         biased;
         _ = cancel => TurnOutcome::Cancelled,
-        res = run_inner(rt, &mut state, &mut progress, events) => res,
+        res = run_inner(rt, &mut state, &mut progress, events, stop_flag) => res,
     };
     let reason = match &outcome {
         TurnOutcome::Cancelled => TurnEndReason::Cancelled,
@@ -447,6 +467,7 @@ async fn run_inner(
     state: &mut TurnState<'_>,
     progress: &mut TurnProgress,
     events: mpsc::Sender<AgentEvent>,
+    stop_flag: Option<Arc<AtomicBool>>,
 ) -> TurnOutcome {
     let Runtime {
         provider,
@@ -821,13 +842,67 @@ async fn run_inner(
                 AgentEvent::ToolResult {
                     id: tool_call.id.clone(),
                     name: tool_call.name.clone(),
-                    content,
+                    content: content.clone(),
                     is_error,
                     malformed_kind,
                 },
             )
             .await
             {
+                return TurnOutcome::Completed(Ok(()));
+            }
+
+            if stop_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                for skipped in reply.tool_calls.iter().skip(call_idx + 1) {
+                    let skip_msg =
+                        "skipped: session ended after previous tool completed".to_string();
+                    if let Some(writer) = session.as_deref_mut() {
+                        writer.append_or_warn(&SessionEvent::ToolResult {
+                            call_id: skipped.id.clone(),
+                            content: skip_msg.clone(),
+                            is_error: false,
+                            ts: session::utc_now_rfc3339(),
+                        });
+                    }
+                    history.push(Message::ToolResult {
+                        call_id: skipped.id.clone(),
+                        content: skip_msg.clone(),
+                        is_error: false,
+                    });
+                    if !emit(
+                        &events,
+                        AgentEvent::ToolResult {
+                            id: skipped.id.clone(),
+                            name: skipped.name.clone(),
+                            content: skip_msg,
+                            is_error: false,
+                            malformed_kind: None,
+                        },
+                    )
+                    .await
+                    {
+                        return TurnOutcome::Completed(Ok(()));
+                    }
+                }
+
+                if let Some(writer) = session.as_deref_mut() {
+                    writer.append_or_warn(&SessionEvent::AssistantMessage {
+                        text: Some(content.clone()),
+                        tool_calls: Vec::new(),
+                        ts: session::utc_now_rfc3339(),
+                    });
+                }
+                history.push(Message::Assistant {
+                    text: Some(content.clone()),
+                    tool_calls: Vec::new(),
+                });
+                if !emit(&events, AgentEvent::TextDelta(content)).await {
+                    return TurnOutcome::Completed(Ok(()));
+                }
+                let _ = emit(&events, AgentEvent::TurnDone).await;
                 return TurnOutcome::Completed(Ok(()));
             }
         }
@@ -1604,6 +1679,126 @@ mod tests {
                 content,
                 is_error: false,
             }) if call_id == "c1" && content == "hello from fake"
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_flag_ends_cleanly_after_tool_and_skips_trailing_siblings() {
+        struct StopTool {
+            flag: Arc<AtomicBool>,
+        }
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct EmptyArgs {}
+        impl tools::TypedTool for StopTool {
+            type Input = EmptyArgs;
+            fn run<'a>(&'a self, _: Self::Input) -> tools::ToolFuture<'a> {
+                Box::pin(async move {
+                    self.flag.store(true, Ordering::SeqCst);
+                    Ok("feature verified".into())
+                })
+            }
+            fn preview(&self, _: &Self::Input) -> Result<String, tools::ToolError> {
+                Ok("stop".into())
+            }
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let provider = FakeProvider::new(vec![(
+            vec![],
+            provider::Reply {
+                text: None,
+                tool_calls: vec![
+                    crate::message::ToolCall {
+                        id: "c1".into(),
+                        name: "finish".into(),
+                        arguments: "{}".into(),
+                        opaque_metadata: None,
+                    },
+                    crate::message::ToolCall {
+                        id: "c2".into(),
+                        name: "echo".into(),
+                        arguments: r#"{"text":"must not run"}"#.into(),
+                        opaque_metadata: None,
+                    },
+                ],
+                usage: Some((10, 5)),
+            },
+        )]);
+
+        let mut registry = tools::Registry::new();
+        registry.register(Box::new(tools::Typed::new(
+            "finish",
+            "finish session",
+            StopTool {
+                flag: Arc::clone(&stop_flag),
+            },
+        )));
+        registry.register(EchoTool::boxed());
+        let mut policy = policy::Policy::default()
+            .with_override("finish", policy::Decision::Allow)
+            .with_override("echo", policy::Decision::Allow);
+        let config = Config {
+            max_turns: 5,
+            temperature: None,
+        };
+        let mut history = vec![Message::User("finish F001".into())];
+        let mut context = ContextManager::default();
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let rt = Runtime {
+            provider: &provider,
+            config: &config,
+            registry: &registry,
+        };
+        let state = TurnState {
+            policy: &mut policy,
+            history: &mut history,
+            session: None,
+            context: &mut context,
+        };
+
+        let (outcome, (text, results, saw_done)) = tokio::join!(
+            run_cancellable_with_stop(
+                rt,
+                state,
+                tx,
+                std::future::pending::<()>(),
+                Some(Arc::clone(&stop_flag)),
+            ),
+            async move {
+                let mut text = String::new();
+                let mut results = Vec::new();
+                let mut saw_done = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        AgentEvent::ToolResult {
+                            id,
+                            content,
+                            is_error,
+                            ..
+                        } => results.push((id, content, is_error)),
+                        AgentEvent::TurnDone => saw_done = true,
+                        _ => {}
+                    }
+                }
+                (text, results, saw_done)
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert!(saw_done);
+        assert_eq!(text, "feature verified");
+        assert_eq!(provider.seen_messages.lock().unwrap().len(), 1);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0], ("c1".into(), "feature verified".into(), false));
+        assert!(results[1].1.contains("skipped"), "{:?}", results[1]);
+        assert!(matches!(
+            history.last(),
+            Some(Message::Assistant {
+                text: Some(t),
+                tool_calls,
+            }) if t == "feature verified" && tool_calls.is_empty()
         ));
     }
 }
