@@ -636,36 +636,58 @@ async fn end_to_end_works_identically_on_rust_python_and_go_fixtures() {
     .await;
 
     // 2. Go fixture (go test -count=1 ./...)
-    run_language_fixture(
-        "go",
-        &[
-            ("go.mod", "module example.com/calc\n\ngo 1.22\n"),
-            ("calc.go", "package calc\n\nfunc Add(a, b int) int {\n\treturn 0\n}\n"),
-            (
-                "calc_test.go",
-                "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif got := Add(2, 3); got != 5 {\n\t\tt.Fatalf(\"got %d, want 5\", got)\n\t}\n}\n",
-            ),
-        ],
-        VerifyConfig {
-            language: "go".into(),
-            build: vec!["go".into(), "build".into(), "./...".into()],
-            test: vec!["go".into(), "test".into(), "-count=1".into(), "./...".into()],
-            smoke: vec!["go".into(), "test".into(), "-count=1".into(), "./...".into()],
-            timeout_secs: Some(30),
-            caches: vec![],
-            stub_patterns: vec![],
-        },
-        vec![
-            "go".into(),
-            "test".into(),
-            "-count=1".into(),
-            "-run".into(),
-            "TestAdd".into(),
-            "./...".into(),
-        ],
-        ("calc.go", "return 0", "return a + b"),
-    )
-    .await;
+    // Always runs in CI (where actions/setup-go installs Go); locally skips only if `go` is absent.
+    let has_go = std::process::Command::new("go")
+        .arg("version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_go || std::env::var_os("CI").is_some() {
+        run_language_fixture(
+            "go",
+            &[
+                ("go.mod", "module example.com/calc\n\ngo 1.22\n"),
+                (
+                    "calc.go",
+                    "package calc\n\nfunc Add(a, b int) int {\n\treturn 0\n}\n",
+                ),
+                (
+                    "calc_test.go",
+                    "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif got := Add(2, 3); got != 5 {\n\t\tt.Fatalf(\"got %d, want 5\", got)\n\t}\n}\n",
+                ),
+            ],
+            VerifyConfig {
+                language: "go".into(),
+                build: vec!["go".into(), "build".into(), "./...".into()],
+                test: vec![
+                    "go".into(),
+                    "test".into(),
+                    "-count=1".into(),
+                    "./...".into(),
+                ],
+                smoke: vec![
+                    "go".into(),
+                    "test".into(),
+                    "-count=1".into(),
+                    "./...".into(),
+                ],
+                timeout_secs: Some(30),
+                caches: vec![],
+                stub_patterns: vec![],
+            },
+            vec![
+                "go".into(),
+                "test".into(),
+                "-count=1".into(),
+                "-run".into(),
+                "TestAdd".into(),
+                "./...".into(),
+            ],
+            ("calc.go", "return 0", "return a + b"),
+        )
+        .await;
+    }
 
     // 3. Rust fixture (cargo test)
     run_language_fixture(
