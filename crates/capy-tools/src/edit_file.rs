@@ -228,6 +228,12 @@ fn read_target_for_edit(
     path: &str,
 ) -> Result<(std::path::PathBuf, String, String), ToolError> {
     let target = guard.resolve_existing(path)?;
+    if guard.is_write_denied(&target) {
+        return Err(ToolError::Denied(format!(
+            "{} is write-protected by harness rules",
+            guard.rel_display(&target, path)
+        )));
+    }
     if target.is_dir() {
         return Err(ToolError::InvalidInput(format!("{path} is a directory")));
     }

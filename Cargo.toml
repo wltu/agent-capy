@@ -11,6 +11,7 @@ rust-version = "1.99" # the toolchain this is tested on; lower it after checking
 [workspace.dependencies]
 capy-core = { path = "crates/capy-core" }
 capy-tools = { path = "crates/capy-tools" }
+capy-harness = { path = "crates/capy-harness" }
 capy-providers = { path = "crates/capy-providers" }
 capy-mcp = { path = "crates/capy-mcp" }
 rmcp = { version = "3.17.0", default-features = false }
@@ -20,6 +21,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 reqwest = { version = "0.13.5", features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.10.9"
 tokio = { version = "1.55.0", features = ["full"] }
 schemars = "1.2.3"
 ignore = "0.4.35"
@@ -54,6 +56,7 @@ mcp = ["dep:capy-mcp"]
 [dependencies]
 capy-core.workspace = true
 capy-tools.workspace = true
+capy-harness.workspace = true
 capy-providers = { workspace = true, default-features = false }
 capy-mcp = { workspace = true, optional = true }
 anyhow.workspace = true

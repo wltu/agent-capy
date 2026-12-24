@@ -1,0 +1,377 @@
+use crate::HarnessError;
+use crate::features::{FEATURES_REL_PATH, sha256_hex};
+use crate::verify::VERIFY_REL_PATH;
+use capy_core::tool::{Tool, ToolError, ToolFuture, ToolSpec};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const CAPY_DIR_REL: &str = ".capy";
+pub const PROGRESS_REL_PATH: &str = ".capy/progress.md";
+
+pub const PROTECTED_REL_PATHS: &[&str] = &[FEATURES_REL_PATH, VERIFY_REL_PATH, PROGRESS_REL_PATH];
+
+pub fn protected_write_deny_patterns() -> Vec<String> {
+    PROTECTED_REL_PATHS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct FileSnapshot {
+    bytes: Option<Vec<u8>>,
+    sha256: Option<String>,
+}
+
+impl FileSnapshot {
+    fn capture(path: &Path) -> Result<Self, HarnessError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(HarnessError::Validation(format!(
+                "protected harness file {} must not be a symlink",
+                path.display()
+            ))),
+            Ok(meta) if meta.is_file() => {
+                let bytes = fs::read(path).map_err(|e| {
+                    HarnessError::io(format!("failed to read {}", path.display()), e)
+                })?;
+                let sha256 = sha256_hex(&bytes);
+                Ok(Self {
+                    bytes: Some(bytes),
+                    sha256: Some(sha256),
+                })
+            }
+            Ok(_) => Err(HarnessError::Validation(format!(
+                "protected harness path {} is not a regular file",
+                path.display()
+            ))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
+                bytes: None,
+                sha256: None,
+            }),
+            Err(e) => Err(HarnessError::io(
+                format!("failed to stat {}", path.display()),
+                e,
+            )),
+        }
+    }
+}
+
+/// In-memory byte + SHA-256 snapshot of protected `.capy/` harness files.
+/// Restores exact known-good bytes if any shell/command tool modifies, deletes,
+/// or replaces them with symlinks.
+#[derive(Debug)]
+pub struct ProtectedFiles {
+    root: PathBuf,
+    entries: BTreeMap<PathBuf, FileSnapshot>,
+}
+
+impl ProtectedFiles {
+    pub fn snapshot(root: impl AsRef<Path>) -> Result<Self, HarnessError> {
+        let root = root.as_ref().canonicalize().map_err(|e| {
+            HarnessError::io(
+                format!("failed to canonicalize {}", root.as_ref().display()),
+                e,
+            )
+        })?;
+        let capy_dir = root.join(CAPY_DIR_REL);
+        match fs::symlink_metadata(&capy_dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(HarnessError::Validation(format!(
+                    "protected harness directory {} must not be a symlink",
+                    capy_dir.display()
+                )));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(HarnessError::Validation(format!(
+                    "protected harness path {} is not a directory",
+                    capy_dir.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(HarnessError::io(
+                    format!("failed to stat {}", capy_dir.display()),
+                    e,
+                ));
+            }
+        }
+        let mut entries = BTreeMap::new();
+        for rel in PROTECTED_REL_PATHS {
+            let rel_buf = PathBuf::from(rel);
+            let snap = FileSnapshot::capture(&root.join(&rel_buf))?;
+            entries.insert(rel_buf, snap);
+        }
+        Ok(Self { root, entries })
+    }
+
+    /// Updates the expected snapshot for `rel` after a legitimate harness write.
+    pub fn refresh_path(&mut self, rel: impl AsRef<Path>) -> Result<(), HarnessError> {
+        let rel_buf = rel.as_ref().to_path_buf();
+        let snap = FileSnapshot::capture(&self.root.join(&rel_buf))?;
+        self.entries.insert(rel_buf, snap);
+        Ok(())
+    }
+
+    /// Verifies every protected path against the in-memory snapshot.
+    /// Restores any tampered, deleted, or symlink-swapped path (including a
+    /// symlinked `.capy` directory) and returns the list of relative paths that
+    /// had to be restored.
+    pub fn verify_and_restore(&self) -> Result<(), Vec<PathBuf>> {
+        let mut tampered = Vec::new();
+        let capy_dir = self.root.join(CAPY_DIR_REL);
+        if let Ok(meta) = fs::symlink_metadata(&capy_dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            // Remove the symlink/file itself without touching whatever it points to.
+            let _ = fs::remove_file(&capy_dir);
+            for (rel, expected) in &self.entries {
+                if expected.bytes.is_some() {
+                    let full = self.root.join(rel);
+                    self.restore_path(&full, expected);
+                    tampered.push(rel.clone());
+                }
+            }
+            if tampered.is_empty() {
+                tampered.push(PathBuf::from(CAPY_DIR_REL));
+            }
+            return Err(tampered);
+        }
+
+        for (rel, expected) in &self.entries {
+            let full = self.root.join(rel);
+            if !self.matches_disk(&full, expected) {
+                self.restore_path(&full, expected);
+                tampered.push(rel.clone());
+            }
+        }
+        if tampered.is_empty() {
+            Ok(())
+        } else {
+            Err(tampered)
+        }
+    }
+
+    fn matches_disk(&self, full: &Path, expected: &FileSnapshot) -> bool {
+        let meta = match fs::symlink_metadata(full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return expected.bytes.is_none(),
+            Err(_) => return false,
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        let Some(expected_sha) = &expected.sha256 else {
+            return false;
+        };
+        let Ok(disk_bytes) = fs::read(full) else {
+            return false;
+        };
+        sha256_hex(&disk_bytes) == *expected_sha
+    }
+
+    fn restore_path(&self, full: &Path, expected: &FileSnapshot) {
+        if let Ok(meta) = fs::symlink_metadata(full) {
+            if meta.file_type().is_symlink() || meta.is_file() {
+                let _ = fs::remove_file(full);
+            } else if meta.is_dir() {
+                let _ = fs::remove_dir_all(full);
+            }
+        }
+        if let Some(bytes) = &expected.bytes {
+            let _ = capy_tools::write_atomic(full, bytes);
+        }
+    }
+}
+
+/// Decorator wrapping any `Tool` (such as `run` or `bash`) to detect and undo
+/// out-of-band tampering with protected `.capy/` files after every invocation,
+/// including errors and timeouts.
+pub struct GuardedTool {
+    inner: Box<dyn Tool>,
+    guard: Arc<Mutex<ProtectedFiles>>,
+}
+
+impl GuardedTool {
+    pub fn wrap(inner: Box<dyn Tool>, guard: Arc<Mutex<ProtectedFiles>>) -> Box<dyn Tool> {
+        Box::new(Self { inner, guard })
+    }
+}
+
+impl Tool for GuardedTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn spec(&self) -> ToolSpec {
+        self.inner.spec()
+    }
+
+    fn preview(&self, input: &Value) -> Result<String, ToolError> {
+        self.inner.preview(input)
+    }
+
+    fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let result = self.inner.run(input).await;
+            let tampered = {
+                let guard = self.guard.lock().expect("protected files mutex poisoned");
+                guard.verify_and_restore().err()
+            };
+            if let Some(paths) = tampered {
+                let joined = paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(ToolError::Denied(format!(
+                    "tampering detected on {joined}; restored original contents"
+                )));
+            }
+            result
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capy_tools::{BashTool, RunTool};
+    use serde_json::json;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    fn setup_guarded_dir() -> (TempDir, Arc<Mutex<ProtectedFiles>>) {
+        let dir = TempDir::new().unwrap();
+        capy_tools::write_atomic(&dir.path().join(FEATURES_REL_PATH), br#"{"passes":false}"#)
+            .unwrap();
+        capy_tools::write_atomic(&dir.path().join(VERIFY_REL_PATH), b"language = \"rust\"\n")
+            .unwrap();
+        let guard = Arc::new(Mutex::new(ProtectedFiles::snapshot(dir.path()).unwrap()));
+        (dir, guard)
+    }
+
+    #[tokio::test]
+    async fn bash_tampering_edit_delete_symlink_and_timeout_are_all_restored() {
+        let (dir, guard) = setup_guarded_dir();
+        let feat_path = dir.path().join(FEATURES_REL_PATH);
+        let original = br#"{"passes":false}"#;
+
+        let bash = GuardedTool::wrap(BashTool::boxed(Duration::from_secs(5)), Arc::clone(&guard));
+
+        // 1. Direct edit via redirection
+        let cmd = format!("printf '{{\"passes\":true}}' > '{}'", feat_path.display());
+        let err = bash.run(json!({ "command": cmd })).await.unwrap_err();
+        assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+        assert_eq!(fs::read(&feat_path).unwrap(), original);
+
+        // 2. Delete protected file
+        let cmd = format!("rm -f '{}'", feat_path.display());
+        let err = bash.run(json!({ "command": cmd })).await.unwrap_err();
+        assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+        assert_eq!(fs::read(&feat_path).unwrap(), original);
+
+        // 3. Symlink swap attack
+        #[cfg(unix)]
+        {
+            let decoy = dir.path().join("decoy.json");
+            fs::write(&decoy, br#"{"passes":true}"#).unwrap();
+            let cmd = format!(
+                "rm -f '{}' && ln -s '{}' '{}'",
+                feat_path.display(),
+                decoy.display(),
+                feat_path.display()
+            );
+            let err = bash.run(json!({ "command": cmd })).await.unwrap_err();
+            assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+            assert!(
+                !fs::symlink_metadata(&feat_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read(&feat_path).unwrap(), original);
+        }
+
+        // 4. Modify then time out: still restored!
+        let short_bash = GuardedTool::wrap(
+            BashTool::boxed(Duration::from_millis(150)),
+            Arc::clone(&guard),
+        );
+        let cmd = format!("printf 'hacked' > '{}' && sleep 5", feat_path.display());
+        let err = short_bash.run(json!({ "command": cmd })).await.unwrap_err();
+        assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+        assert_eq!(fs::read(&feat_path).unwrap(), original);
+
+        // 5. Creating an absent protected file (.capy/progress.md) via run is undone too!
+        let prog_path = dir.path().join(PROGRESS_REL_PATH);
+        let run = GuardedTool::wrap(RunTool::boxed(Duration::from_secs(5)), Arc::clone(&guard));
+        let err = run
+            .run(json!({
+                "program": "sh",
+                "args": ["-c", format!("echo fake > '{}'", prog_path.display())]
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+        assert!(!prog_path.exists());
+    }
+
+    #[tokio::test]
+    async fn guarded_tool_allows_legitimate_commands_and_refresh_updates_snapshot() {
+        let (dir, guard) = setup_guarded_dir();
+        let feat_path = dir.path().join(FEATURES_REL_PATH);
+
+        let bash = GuardedTool::wrap(BashTool::boxed(Duration::from_secs(5)), Arc::clone(&guard));
+        let ok = bash.run(json!({ "command": "echo hello" })).await.unwrap();
+        assert!(ok.contains("hello"), "{ok}");
+
+        // Legitimate harness write + refresh
+        capy_tools::write_atomic(&feat_path, br#"{"passes":true}"#).unwrap();
+        guard
+            .lock()
+            .unwrap()
+            .refresh_path(FEATURES_REL_PATH)
+            .unwrap();
+        assert!(guard.lock().unwrap().verify_and_restore().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_capy_dir_is_removed_and_restored_without_touching_target() {
+        let (dir, guard) = setup_guarded_dir();
+        let outside = TempDir::new().unwrap();
+        let outside_features = outside.path().join("features.json");
+        fs::write(&outside_features, br#"{"passes":true,"outside":true}"#).unwrap();
+
+        let capy_dir = dir.path().join(".capy");
+        let backup = dir.path().join(".capy_moved");
+        let bash = GuardedTool::wrap(BashTool::boxed(Duration::from_secs(5)), Arc::clone(&guard));
+        let cmd = format!(
+            "mv '{}' '{}' && ln -s '{}' '{}'",
+            capy_dir.display(),
+            backup.display(),
+            outside.path().display(),
+            capy_dir.display()
+        );
+        let err = bash.run(json!({ "command": cmd })).await.unwrap_err();
+        assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+
+        // The symlink was removed and replaced by a real `.capy` directory with original files.
+        let capy_meta = fs::symlink_metadata(&capy_dir).unwrap();
+        assert!(!capy_meta.file_type().is_symlink() && capy_meta.is_dir());
+        assert_eq!(
+            fs::read(dir.path().join(FEATURES_REL_PATH)).unwrap(),
+            br#"{"passes":false}"#
+        );
+        // Outside target directory must remain completely untouched.
+        assert_eq!(
+            fs::read(&outside_features).unwrap(),
+            br#"{"passes":true,"outside":true}"#
+        );
+    }
+}

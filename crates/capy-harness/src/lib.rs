@@ -1,0 +1,53 @@
+pub mod features;
+pub mod features_tool;
+pub mod git;
+pub mod guard;
+pub mod init;
+pub mod shutdown;
+pub mod startup;
+pub mod trust;
+pub mod verify;
+
+use std::io;
+use std::path::PathBuf;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HarnessError {
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error(transparent)]
+    Tool(#[from] capy_tools::ToolError),
+    #[error("failed to parse JSON {path}: {source}", path = path.display())]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("failed to parse TOML {path}: {source}", path = path.display())]
+    Toml {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("failed to serialize {context}: {message}")]
+    Serialize { context: String, message: String },
+    #[error("validation error: {0}")]
+    Validation(String),
+    #[error("git error: {0}")]
+    Git(String),
+    #[error("untrusted project configuration: {0}")]
+    UntrustedProject(String),
+}
+
+impl HarnessError {
+    pub fn io(context: impl Into<String>, source: io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+}

@@ -1,5 +1,8 @@
 use super::ToolError;
 use std::collections::VecDeque;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -70,12 +73,67 @@ fn build_command(program: &str, args: &[String]) -> tokio::process::Command {
     command
 }
 
+/// Structured output from a shell-free command execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub status_display: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl ExecOutput {
+    pub fn success(&self) -> bool {
+        self.exit_code == Some(0) && self.signal.is_none()
+    }
+
+    /// Formats the result in the same layout used by `run` and `bash` tools.
+    pub fn format_for_tool(&self) -> String {
+        // stdout first and each stream capped on its own, so a flood of
+        // compiler warnings on stderr can't push the results out
+        let mut text = format!("{}\n", self.status_display);
+        for (label, stream) in [("stdout", &self.stdout), ("stderr", &self.stderr)] {
+            let s = stream.trim_end(); // trim_end, not trim: leading indentation matters
+            if !s.is_empty() {
+                text.push_str(&format!("{label}:\n{s}\n"));
+            }
+        }
+        text
+    }
+}
+
+/// Runs `program` with `args` (no shell) inside `cwd`, enforcing process-group
+/// timeout kill, secret env stripping, and head-and-tail output truncation.
+pub async fn exec_in_dir(
+    cwd: &Path,
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<ExecOutput, ToolError> {
+    exec_with_cwd(Some(cwd), program, args, timeout).await
+}
+
 pub(super) async fn exec_command(
     program: &str,
     args: &[String],
     timeout: Duration,
 ) -> Result<String, ToolError> {
+    exec_with_cwd(None, program, args, timeout)
+        .await
+        .map(|out| out.format_for_tool())
+}
+
+async fn exec_with_cwd(
+    cwd: Option<&Path>,
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<ExecOutput, ToolError> {
     let mut command = build_command(program, args);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
 
     let mut child = command.spawn().map_err(|e| {
         let context = if program.chars().any(char::is_whitespace) {
@@ -116,17 +174,18 @@ pub(super) async fn exec_command(
         }
     };
 
-    // stdout first and each stream capped on its own, so a flood of
-    // compiler warnings on stderr can't push the results out
-    let mut text = format!("{status}\n");
-    for (label, captured) in [("stdout", out), ("stderr", err)] {
-        let s = captured.into_string();
-        let s = s.trim_end(); // trim_end, not trim: leading indentation matters
-        if !s.is_empty() {
-            text.push_str(&format!("{label}:\n{s}\n"));
-        }
-    }
-    Ok(text)
+    #[cfg(unix)]
+    let signal = status.signal();
+    #[cfg(not(unix))]
+    let signal = None;
+
+    Ok(ExecOutput {
+        exit_code: status.code(),
+        signal,
+        status_display: status.to_string(),
+        stdout: out.into_string(),
+        stderr: err.into_string(),
+    })
 }
 
 /// Bounded collector that preserves the first `HEAD_BYTES` and rolling last `TAIL_BYTES`
@@ -411,5 +470,37 @@ mod tests {
                 "{var} should be stripped from subprocess environment"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn exec_in_dir_runs_in_target_dir_and_separates_streams() {
+        let tree = crate::tests::TempTree::new("exec_in_dir");
+        let pwd = exec_in_dir(&tree.root, "pwd", &[], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(pwd.success(), "{pwd:?}");
+        assert_eq!(pwd.exit_code, Some(0));
+        assert_eq!(pwd.signal, None);
+        assert_eq!(
+            Path::new(pwd.stdout.trim()).canonicalize().unwrap(),
+            tree.root
+        );
+        assert!(pwd.stderr.is_empty(), "{pwd:?}");
+
+        let fail = exec_in_dir(
+            &tree.root,
+            "sh",
+            &["-c".into(), "echo out_msg; echo err_msg >&2; exit 7".into()],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(!fail.success());
+        assert_eq!(fail.exit_code, Some(7));
+        assert_eq!(fail.stdout, "out_msg\n");
+        assert_eq!(fail.stderr, "err_msg\n");
+        let formatted = fail.format_for_tool();
+        assert!(formatted.contains("stdout:\nout_msg\n"), "{formatted}");
+        assert!(formatted.contains("stderr:\nerr_msg\n"), "{formatted}");
     }
 }
