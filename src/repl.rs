@@ -271,6 +271,12 @@ pub async fn run(
                     match outcome {
                         TurnOutcome::Completed(Ok(())) => {}
                         TurnOutcome::Cancelled => eprintln!("\n{DIM}[cancelled]{RESET}"),
+                        TurnOutcome::ResetForced { reason } => {
+                            eprintln!("\n{DIM}[reset forced: {reason}]{RESET}")
+                        }
+                        TurnOutcome::EarlyWrapUp { attempts } => {
+                            eprintln!("\n{DIM}[early wrap-up after {attempts} attempt(s)]{RESET}")
+                        }
                         TurnOutcome::Completed(Err(e)) => {
                             eprintln!("\n{RED}error: {:#}{RESET}", anyhow::Error::from(e));
                         }

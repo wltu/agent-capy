@@ -172,6 +172,37 @@ pub async fn render_events_to(
                 text_since_diag = false;
                 writeln!(err, "{DIM}→ compacted (stage {stage}): {summary}{RESET}")?;
             }
+            AgentEvent::ResetRequested {
+                reason,
+                turns_remaining,
+            } => {
+                close_text(&mut out, &mut text_needs_nl)?;
+                close_reasoning(&mut err, &mut reasoning_open)?;
+                text_since_diag = false;
+                writeln!(
+                    err,
+                    "{DIM}→ reset requested ({reason}; {turns_remaining} grace turn(s) left){RESET}"
+                )?;
+            }
+            AgentEvent::EarlyWrapUp {
+                feature_id,
+                attempt,
+                check_passed,
+                summary,
+            } => {
+                close_text(&mut out, &mut text_needs_nl)?;
+                close_reasoning(&mut err, &mut reasoning_open)?;
+                text_since_diag = false;
+                let state = if check_passed {
+                    "check passed (mark_passing not called)"
+                } else {
+                    "check still failing"
+                };
+                writeln!(
+                    err,
+                    "{DIM}⚠ early wrap-up on {feature_id} (attempt {attempt}, {state}): {summary}{RESET}"
+                )?;
+            }
             AgentEvent::TurnDone => {
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 close_text(&mut out, &mut text_needs_nl)?;

@@ -41,7 +41,9 @@ async fn run(
     };
     match run_cancellable(rt, state, events, std::future::pending::<()>()).await {
         TurnOutcome::Completed(res) => res,
-        TurnOutcome::Cancelled => Ok(()),
+        TurnOutcome::Cancelled
+        | TurnOutcome::ResetForced { .. }
+        | TurnOutcome::EarlyWrapUp { .. } => Ok(()),
     }
 }
 
@@ -654,7 +656,10 @@ async fn collect_run(
                         content,
                         is_error,
                     },
-                    AgentEvent::ContextWarning { .. } | AgentEvent::Compacted { .. } => {
+                    AgentEvent::ContextWarning { .. }
+                    | AgentEvent::Compacted { .. }
+                    | AgentEvent::ResetRequested { .. }
+                    | AgentEvent::EarlyWrapUp { .. } => {
                         continue;
                     }
                     AgentEvent::TurnDone => RecordedEvent::TurnDone,
@@ -2267,6 +2272,8 @@ async fn session_writer_logs_full_tool_turn_in_order() {
             SessionEvent::ToolResult { .. } => "tool",
             SessionEvent::Usage { .. } => "usage",
             SessionEvent::Compaction { .. } => "compaction",
+            SessionEvent::Handoff { .. } => "handoff",
+            SessionEvent::EarlyWrapUp { .. } => "early_wrap_up",
         })
         .collect();
     assert_eq!(
