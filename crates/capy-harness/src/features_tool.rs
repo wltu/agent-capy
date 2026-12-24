@@ -70,21 +70,7 @@ impl FeaturesTool {
     }
 
     fn verify_protected(&self) -> Result<(), ToolError> {
-        let tampered = {
-            let guard = self.guard.lock().expect("protected files mutex poisoned");
-            guard.verify_and_restore().err()
-        };
-        if let Some(paths) = tampered {
-            let joined = paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(ToolError::Denied(format!(
-                "tampering detected on {joined}; restored original contents"
-            )));
-        }
-        Ok(())
+        crate::guard::verify_or_denied(&self.guard)
     }
 
     fn run_list(&self) -> Result<String, ToolError> {

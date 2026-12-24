@@ -1,6 +1,6 @@
 use crate::HarnessError;
 use crate::features_tool::SessionFeatureOutcome;
-use crate::git;
+use crate::git::{self, TreeFingerprint};
 use crate::guard::{PROGRESS_REL_PATH, ProtectedFiles};
 use crate::startup::StartupContext;
 use std::fs;
@@ -14,6 +14,8 @@ const MAX_COMMIT_SUMMARY_CHARS: usize = 56;
 pub enum CommitPolicy {
     /// Interactive session: display status + proposed message and ask `[y/N]`.
     Prompt,
+    /// Mid-feature reset: append `.capy/progress.md` without prompting or committing yet.
+    DeferCommit,
     /// Headless default: never commit automatically.
     Skip,
     /// Headless opt-in (`--auto-commit`): commit without prompting.
@@ -23,6 +25,9 @@ pub enum CommitPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEndReason {
     FeaturePassed,
+    HandedOff,
+    EarlyWrapUp,
+    MaxResets,
     ModelStopped,
     MaxTurns,
     Cancelled,
@@ -33,6 +38,9 @@ impl SessionEndReason {
     fn label(self) -> &'static str {
         match self {
             Self::FeaturePassed => "passed",
+            Self::HandedOff => "handed_off",
+            Self::EarlyWrapUp => "early_wrap_up",
+            Self::MaxResets => "max_resets",
             Self::ModelStopped => "stopped",
             Self::MaxTurns => "max_turns",
             Self::Cancelled => "cancelled",
@@ -73,6 +81,32 @@ pub async fn finish_session<F>(
 where
     F: FnOnce(&str, &str) -> bool,
 {
+    finish_session_since(
+        ctx,
+        &ctx.startup_fingerprint,
+        outcome,
+        end_reason,
+        guard,
+        commit_policy,
+        confirm_commit,
+    )
+    .await
+}
+
+/// Variant of `finish_session` allowing a multi-reset chain to compare against
+/// the working-tree fingerprint from the start of the whole chain.
+pub async fn finish_session_since<F>(
+    ctx: &StartupContext,
+    baseline_fingerprint: &TreeFingerprint,
+    outcome: &SessionFeatureOutcome,
+    end_reason: SessionEndReason,
+    guard: &Arc<Mutex<ProtectedFiles>>,
+    commit_policy: CommitPolicy,
+    confirm_commit: F,
+) -> Result<ShutdownOutcome, HarnessError>
+where
+    F: FnOnce(&str, &str) -> bool,
+{
     let restored_tampered: Vec<String> = {
         let g = guard.lock().expect("protected files mutex poisoned");
         match g.verify_and_restore() {
@@ -82,7 +116,14 @@ where
     };
 
     let current_fp = git::working_tree_fingerprint(&ctx.project_root).await?;
-    let changed = current_fp != ctx.startup_fingerprint || outcome.passed;
+    let changed = current_fp != *baseline_fingerprint
+        || outcome.passed
+        || matches!(
+            end_reason,
+            SessionEndReason::HandedOff
+                | SessionEndReason::EarlyWrapUp
+                | SessionEndReason::MaxResets
+        );
     if !changed {
         return Ok(ShutdownOutcome::NoChanges);
     }
@@ -97,6 +138,16 @@ where
         .expect("protected files mutex poisoned")
         .refresh_path(PROGRESS_REL_PATH)?;
 
+    if matches!(
+        commit_policy,
+        CommitPolicy::DeferCommit | CommitPolicy::Skip
+    ) {
+        return Ok(ShutdownOutcome::LoggedOnly {
+            suggested_message,
+            restored_tampered,
+        });
+    }
+
     if !git::is_git_repo(&ctx.project_root).await? {
         return Ok(ShutdownOutcome::LoggedOnly {
             suggested_message,
@@ -104,7 +155,7 @@ where
         });
     }
 
-    let status = git::status_short(&ctx.project_root).await?;
+    let status = git::committable_status_short(&ctx.project_root).await?;
     if status.trim().is_empty() {
         return Ok(ShutdownOutcome::LoggedOnly {
             suggested_message,
@@ -113,7 +164,7 @@ where
     }
 
     match commit_policy {
-        CommitPolicy::Skip => Ok(ShutdownOutcome::LoggedOnly {
+        CommitPolicy::Skip | CommitPolicy::DeferCommit => Ok(ShutdownOutcome::LoggedOnly {
             suggested_message,
             restored_tampered,
         }),
@@ -305,6 +356,9 @@ mod tests {
                 trust_override: false,
                 interactive: false,
                 default_timeout: Duration::from_secs(5),
+                handoff_archive_dir: None,
+                handoff_archive_label: None,
+                resets_enabled: false,
             },
             |_| false,
         )
@@ -468,6 +522,9 @@ mod tests {
                 trust_override: false,
                 interactive: false,
                 default_timeout: Duration::from_secs(5),
+                handoff_archive_dir: None,
+                handoff_archive_label: None,
+                resets_enabled: false,
             },
             |_| false,
         )

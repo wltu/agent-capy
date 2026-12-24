@@ -1,5 +1,6 @@
 use crate::HarnessError;
 use crate::features::{hex_encode, sha256_hex};
+use crate::handoff::HANDOFF_REL_PATH;
 use capy_tools::{ExecOutput, exec_in_dir};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -125,12 +126,67 @@ pub async fn is_git_repo(root: &Path) -> Result<bool, HarnessError> {
     Ok(out.success() && out.stdout.trim() == "true")
 }
 
+/// Parsed entry from `git status --porcelain=v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PorcelainEntry {
+    pub status: String,
+    pub paths: Vec<String>,
+}
+
+/// Parses `git status --porcelain=v1` lines into status codes and unquoted paths
+/// (preserving both old and new paths on renames).
+pub(crate) fn parse_porcelain_entries(porcelain: &str) -> Vec<PorcelainEntry> {
+    let mut out = Vec::new();
+    for line in porcelain.lines() {
+        if line.len() <= 3 {
+            continue;
+        }
+        let status = line[..2].trim().to_string();
+        let rest = &line[3..];
+        let paths = if let Some((old, new)) = rest.split_once(" -> ") {
+            vec![unquote_git_path(old), unquote_git_path(new)]
+        } else {
+            vec![unquote_git_path(rest)]
+        };
+        out.push(PorcelainEntry { status, paths });
+    }
+    out
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Returns concise `git status --short` output (empty when clean or not a git repo).
 pub async fn status_short(root: &Path) -> Result<String, HarnessError> {
     if !is_git_repo(root).await? {
         return Ok(String::new());
     }
     let out = run_git(root, &["status", "--short"]).await?;
+    if !out.success() {
+        return Err(HarnessError::Git(format!(
+            "git status --short failed: {}",
+            out.stderr.trim()
+        )));
+    }
+    Ok(out.stdout.trim_end().to_string())
+}
+
+/// Returns concise `git status --short` output excluding ephemeral `.capy/handoff.json`
+/// so shutdown never prompts or fails trying to commit an empty changeset.
+pub async fn committable_status_short(root: &Path) -> Result<String, HarnessError> {
+    if !is_git_repo(root).await? {
+        return Ok(String::new());
+    }
+    let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
+    let out = run_git(root, &["status", "--short", "--", ".", &exclude_handoff]).await?;
     if !out.success() {
         return Err(HarnessError::Git(format!(
             "git status --short failed: {}",
@@ -285,15 +341,16 @@ pub async fn working_tree_fingerprint(root: &Path) -> Result<TreeFingerprint, Ha
     Ok(TreeFingerprint(hex_encode(hasher.finalize().as_slice())))
 }
 
-/// Stages all non-ignored changes (`git add -A`) and commits with `message`,
-/// returning the short commit hash.
+/// Stages all non-ignored changes except ephemeral `.capy/handoff.json` and
+/// commits with `message`, returning the short commit hash.
 pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessError> {
     if message.trim().is_empty() {
         return Err(HarnessError::Validation(
             "commit message must not be empty".into(),
         ));
     }
-    let add = run_git(root, &["add", "-A"]).await?;
+    let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
+    let add = run_git(root, &["add", "-A", "--", ".", &exclude_handoff]).await?;
     if !add.success() {
         return Err(HarnessError::Git(format!(
             "git add -A failed: {}",
@@ -475,6 +532,36 @@ mod tests {
         assert_ne!(
             fp_before, fp_after,
             "middle-of-diff edit past 10 KB must change working_tree_fingerprint"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_all_never_commits_ephemeral_handoff_json() {
+        let dir = TempDir::new().unwrap();
+        init_repo(dir.path()).await;
+
+        fs::write(dir.path().join("src.txt"), "v1\n").unwrap();
+        commit_all(dir.path(), "initial").await.unwrap();
+
+        fs::write(dir.path().join("src.txt"), "v2\n").unwrap();
+        capy_tools::write_atomic(&dir.path().join(HANDOFF_REL_PATH), br#"{"ephemeral":true}"#)
+            .unwrap();
+
+        commit_all(dir.path(), "wip(F001): Save progress")
+            .await
+            .unwrap();
+
+        let tracked = run_git(dir.path(), &["ls-files", HANDOFF_REL_PATH])
+            .await
+            .unwrap();
+        assert!(
+            tracked.stdout.trim().is_empty(),
+            "handoff.json must never be committed: {}",
+            tracked.stdout
+        );
+        assert!(
+            dir.path().join(HANDOFF_REL_PATH).is_file(),
+            "handoff.json must remain on disk for the next session"
         );
     }
 }

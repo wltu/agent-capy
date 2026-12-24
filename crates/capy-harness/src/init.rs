@@ -7,6 +7,7 @@ use crate::trust::{TrustStore, project_trust_hash};
 use crate::verify::{
     Detection, VERIFY_REL_PATH, VerifyConfig, detect_language, save_verify_config_atomic,
 };
+use capy_core::config::WorkUnitSize;
 use capy_core::tool::{Tool, ToolError, ToolFuture, Typed, TypedTool};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -129,8 +130,16 @@ impl TypedTool for ProposeInitTool {
 }
 
 /// Builds the initial user prompt for `capy init "<description>"`, injecting
-/// language marker detection results so the model works cleanly in any language.
+/// language marker detection results and model profile `unit_size` scoping guidance.
 pub fn build_init_prompt(root: &Path, description: &str) -> String {
+    build_init_prompt_for_unit(root, description, WorkUnitSize::Medium)
+}
+
+pub fn build_init_prompt_for_unit(
+    root: &Path,
+    description: &str,
+    unit_size: WorkUnitSize,
+) -> String {
     let detection_note = match detect_language(root) {
         Detection::Detected(lang, cfg) => format!(
             "Detected project language: `{lang}`\n\
@@ -160,10 +169,27 @@ pub fn build_init_prompt(root: &Path, description: &str) -> String {
         }
     };
 
+    let sizing_guidance = match unit_size {
+        WorkUnitSize::Small => {
+            "Target work unit size: `small`. Decompose the project into small, tightly scoped \
+             single-concern features (~1–3 file edits each) that fit comfortably in a small local \
+             model context window and can be verified by one focused command."
+        }
+        WorkUnitSize::Medium => {
+            "Target work unit size: `medium`. Decompose the project into standard cohesive \
+             user-visible features, each verifiable by one clear end-to-end check."
+        }
+        WorkUnitSize::Large => {
+            "Target work unit size: `large`. Cohesive multi-step capabilities per feature are \
+             acceptable as long as each feature remains independently verifiable."
+        }
+    };
+
     format!(
         "{INIT_INSTRUCTIONS}\n\
          ## Project root\n{}\n\n\
          ## Environment detection\n{detection_note}\n\n\
+         ## Feature scoping (`unit_size`)\n{sizing_guidance}\n\n\
          ## User project description\n{}\n",
         root.display(),
         description.trim()
