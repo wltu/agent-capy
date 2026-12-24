@@ -11,6 +11,7 @@ const MESSAGE_OVERHEAD_TOKENS: u32 = 8;
 const TOOL_CALL_OVERHEAD_TOKENS: u32 = 12;
 const TOOL_SPEC_OVERHEAD_TOKENS: u32 = 24;
 pub const DEFAULT_STAGE1_KEEP_GROUPS: usize = 2;
+pub const DEFAULT_RESET_THRESHOLD_PCT: u8 = 60;
 const MIN_ELIDE_BYTES: usize = 400;
 const ELIDED_PREFIX: &str = "[output of ";
 const MAX_ARG_LABEL_CHARS: usize = 60;
@@ -18,6 +19,45 @@ const STAGE2_TAIL_BUDGET_PCT: u64 = 35;
 const MIN_SUMMARY_INPUT_BYTES: usize = 2_000;
 const SUMMARY_HEADER: &str = "[Summary of earlier conversation]";
 const CONTINUE_BRIDGE: &str = "Continue the task using the summary above.";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextStrategy {
+    #[default]
+    Compact,
+    Reset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResetReason {
+    ContextThreshold {
+        estimated_tokens: u32,
+        threshold_tokens: u32,
+        context_window: u32,
+    },
+    MaxTurns {
+        turn: u32,
+        max_turns: u32,
+    },
+}
+
+impl std::fmt::Display for ResetReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ContextThreshold {
+                estimated_tokens,
+                threshold_tokens,
+                context_window,
+            } => write!(
+                f,
+                "context reached ~{estimated_tokens} / {context_window} tokens (reset threshold {threshold_tokens})"
+            ),
+            Self::MaxTurns { turn, max_turns } => {
+                write!(f, "reached turn {turn} (reset_max_turns {max_turns})")
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextBudget {
@@ -73,6 +113,9 @@ struct TokenAnchor {
 #[derive(Debug, Clone)]
 pub struct ContextManager {
     budget: ContextBudget,
+    strategy: ContextStrategy,
+    reset_threshold_pct: u8,
+    reset_max_turns: Option<u32>,
     anchor: Option<TokenAnchor>,
     /// Observed difference between the provider's true `prompt_tokens` and our
     /// raw char-based estimate on the first turn (chat template + tool-schema framing).
@@ -90,6 +133,9 @@ impl ContextManager {
     pub fn new(budget: ContextBudget) -> Self {
         Self {
             budget,
+            strategy: ContextStrategy::Compact,
+            reset_threshold_pct: DEFAULT_RESET_THRESHOLD_PCT,
+            reset_max_turns: None,
             anchor: None,
             calibrated_overhead: 0,
             compact_prompt: prompts::default_compact_prompt().to_string(),
@@ -99,6 +145,59 @@ impl ContextManager {
     pub fn with_compact_prompt(mut self, prompt: String) -> Self {
         self.compact_prompt = prompt;
         self
+    }
+
+    pub fn with_strategy(mut self, strategy: ContextStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    pub fn with_reset_threshold_pct(mut self, pct: u8) -> Self {
+        self.reset_threshold_pct = pct;
+        self
+    }
+
+    pub fn with_reset_max_turns(mut self, max_turns: Option<u32>) -> Self {
+        self.reset_max_turns = max_turns;
+        self
+    }
+
+    pub fn strategy(&self) -> ContextStrategy {
+        self.strategy
+    }
+
+    pub fn reset_threshold_tokens(&self) -> u32 {
+        ((u64::from(self.budget.usable_input()) * u64::from(self.reset_threshold_pct)) / 100) as u32
+    }
+
+    /// Evaluates reset triggers when `ContextStrategy::Reset` is active.
+    /// Always returns `None` when `ContextStrategy::Compact` is selected.
+    pub fn check_reset(
+        &self,
+        history: &[Message],
+        tools: &[ToolSpec],
+        turn: u32,
+    ) -> Option<ResetReason> {
+        if self.strategy != ContextStrategy::Reset {
+            return None;
+        }
+        let estimated_tokens = self.estimate_tokens(history, tools);
+        let threshold_tokens = self.reset_threshold_tokens();
+        // Always allow turn 1 to execute so a fresh session gets at least one real
+        // turn (and a provider-anchored token measurement) before resetting.
+        if turn > 1 && threshold_tokens > 0 && estimated_tokens >= threshold_tokens {
+            return Some(ResetReason::ContextThreshold {
+                estimated_tokens,
+                threshold_tokens,
+                context_window: self.budget.context_window,
+            });
+        }
+        if let Some(max_turns) = self.reset_max_turns
+            && turn > max_turns
+        {
+            return Some(ResetReason::MaxTurns { turn, max_turns });
+        }
+        None
     }
 
     pub fn compact_prompt(&self) -> &str {
@@ -1081,5 +1180,66 @@ mod tests {
         let formatted = format_for_summary(&huge, 1000);
         assert!(formatted.len() <= 1000);
         assert!(formatted.contains("truncated for summarization"));
+    }
+
+    #[test]
+    fn reset_trigger_respects_strategy_token_threshold_and_max_turns() {
+        let history = vec![
+            Message::System("sys".into()),
+            Message::User("work on feature".into()),
+        ];
+        let tools = Vec::new();
+        let budget = ContextBudget {
+            context_window: 4000,
+            reserve_output_tokens: 1000,
+            compact_threshold_pct: 80,
+        };
+
+        // Compact never triggers reset.
+        let mut compact = ContextManager::new(budget)
+            .with_strategy(ContextStrategy::Compact)
+            .with_reset_threshold_pct(50)
+            .with_reset_max_turns(Some(2));
+        compact.record_usage(2, 2500);
+        assert_eq!(compact.check_reset(&history, &tools, 5), None);
+
+        // Reset triggers at 60% of 3000 usable = 1800 tokens.
+        let mut reset = ContextManager::new(budget)
+            .with_strategy(ContextStrategy::Reset)
+            .with_reset_threshold_pct(60)
+            .with_reset_max_turns(Some(4));
+        assert_eq!(reset.reset_threshold_tokens(), 1800);
+        reset.record_usage(2, 1200);
+        assert_eq!(reset.check_reset(&history, &tools, 4), None);
+        assert!(matches!(
+            reset.check_reset(&history, &tools, 5),
+            Some(ResetReason::MaxTurns {
+                turn: 5,
+                max_turns: 4
+            })
+        ));
+
+        // reset_max_turns = 1 must still let turn 1 execute before triggering on turn 2.
+        let one_turn = ContextManager::new(budget)
+            .with_strategy(ContextStrategy::Reset)
+            .with_reset_max_turns(Some(1));
+        assert_eq!(one_turn.check_reset(&history, &tools, 1), None);
+        assert!(matches!(
+            one_turn.check_reset(&history, &tools, 2),
+            Some(ResetReason::MaxTurns {
+                turn: 2,
+                max_turns: 1
+            })
+        ));
+
+        reset.record_usage(2, 1850);
+        assert!(matches!(
+            reset.check_reset(&history, &tools, 2),
+            Some(ResetReason::ContextThreshold {
+                estimated_tokens: 1850,
+                threshold_tokens: 1800,
+                context_window: 4000
+            })
+        ));
     }
 }

@@ -217,6 +217,15 @@ impl Registry {
         self.tools.push(tool);
     }
 
+    /// Replaces an existing tool with the same name in place, or appends it if absent.
+    pub fn replace(&mut self, tool: Box<dyn Tool>) {
+        if let Some(slot) = self.tools.iter_mut().find(|t| t.name() == tool.name()) {
+            *slot = tool;
+        } else {
+            self.tools.push(tool);
+        }
+    }
+
     /// The tool whose spec has this name, or None.
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {
         self.tools
