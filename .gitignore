@@ -25,6 +25,7 @@ rustc-ice-*.txt
 
 # Project Specific
 /plan
+/evals/results/
 .env
 .env.*
 .env

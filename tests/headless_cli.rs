@@ -835,6 +835,196 @@ async fn exit_code_3_for_max_turns_and_130_for_sigint() {
     assert_eq!(val["status"], "cancelled");
 }
 
+#[tokio::test]
+async fn capy_eval_end_to_end_isolates_fixtures_checks_threshold_and_compares_offline() {
+    let env = TestEnv::new();
+
+    // Build a tiny self-contained fixture suite inside work_dir.
+    let suite = env.work_path().join("suite");
+    let task_dir = suite.join("fix-val");
+    fs::create_dir_all(task_dir.join("repo")).unwrap();
+    fs::create_dir_all(task_dir.join("check")).unwrap();
+    fs::write(task_dir.join("repo/value.txt"), "broken\n").unwrap();
+    fs::write(
+        task_dir.join("check/verify.py"),
+        "import pathlib, sys\nsys.exit(0 if pathlib.Path('value.txt').read_text().strip() == 'fixed' else 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        task_dir.join("task.toml"),
+        r#"
+name = "fix-val"
+prompt = "Change broken to fixed in value.txt"
+allow_writes = true
+allow_run = []
+max_turns = 5
+forbid_edits = false
+check_command = ["python3", "verify.py"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/verify.py"
+dst = "verify.py"
+"#,
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    // Run 1 (2 trials, both pass): each trial does edit_file then plain answer.
+    for _ in 0..2 {
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse_response(sse_tool_calls(&[(
+                "c1",
+                "edit_file",
+                r#"{"path":"value.txt","old_string":"broken","new_string":"fixed"}"#,
+            )])))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse_response(sse_text("Fixed value.txt.")))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let endpoint = format!("{}/v1", server.uri());
+    let out1_path = env.work_path().join("results/run1.jsonl");
+
+    let run1 = env
+        .capy()
+        .args([
+            "eval",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--runs",
+            "2",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+            "--temperature",
+            "0.0",
+            "--threshold",
+            "100",
+            "--out",
+            out1_path.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        run1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    // Source fixture must remain completely untouched.
+    assert_eq!(
+        fs::read_to_string(task_dir.join("repo/value.txt")).unwrap(),
+        "broken\n"
+    );
+    assert!(!task_dir.join("repo/verify.py").exists());
+
+    // JSONL has 1 header + 2 trials + 1 summary = 4 lines.
+    let jsonl = fs::read_to_string(&out1_path).unwrap();
+    let recs: Vec<Value> = jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(recs.len(), 4);
+    assert_eq!(recs[0]["type"], "header");
+    assert_eq!(recs[0]["response_format"], false);
+    assert_eq!(recs[1]["type"], "trial");
+    assert_eq!(recs[1]["passed"], true);
+    assert_eq!(recs[2]["type"], "trial");
+    assert_eq!(recs[2]["passed"], true);
+    assert_eq!(recs[3]["type"], "summary");
+    assert_eq!(recs[3]["overall_pass_rate"], 100.0);
+
+    // Run 2: 1 pass + 1 fail (doesn't edit file) -> threshold 100 misses -> exit 1!
+    let server2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "c1",
+            "edit_file",
+            r#"{"path":"value.txt","old_string":"broken","new_string":"fixed"}"#,
+        )])))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server2)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(sse_text("Fixed.")))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server2)
+        .await;
+    // Trial 2 skips editing -> hidden verify.py fails.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(sse_text("I think it is fine.")))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server2)
+        .await;
+
+    let endpoint2 = format!("{}/v1", server2.uri());
+    let out2_path = env.work_path().join("results/run2.jsonl");
+    let run2 = env
+        .capy()
+        .args([
+            "eval",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--runs",
+            "2",
+            "--endpoint",
+            &endpoint2,
+            "--model",
+            "fake",
+            "--threshold",
+            "100",
+            "--baseline",
+            out1_path.to_str().unwrap(),
+            "--out",
+            out2_path.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(run2.status.code(), Some(1));
+    let run2_stdout = String::from_utf8(run2.stdout).unwrap();
+    assert!(run2_stdout.contains("REGRESSION"), "{run2_stdout}");
+
+    // Offline compare works with zero model/provider/config!
+    let cmp_out = env
+        .capy()
+        .args([
+            "eval",
+            "compare",
+            out1_path.to_str().unwrap(),
+            out2_path.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        cmp_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&cmp_out.stderr)
+    );
+    let cmp_stdout = String::from_utf8(cmp_out.stdout).unwrap();
+    assert!(cmp_stdout.contains("REGRESSIONS:"), "{cmp_stdout}");
+    assert!(cmp_stdout.contains("3a. Go/no-go row:"), "{cmp_stdout}");
+}
+
 async fn drain_http_request(sock: &mut TcpStream) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];

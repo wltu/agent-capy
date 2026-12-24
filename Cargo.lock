@@ -15,11 +15,14 @@ dependencies = [
  "crossterm",
  "insta",
  "reedline",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
  "tempfile",
+ "time",
  "tokio",
+ "toml",
  "wiremock",
 ]
 

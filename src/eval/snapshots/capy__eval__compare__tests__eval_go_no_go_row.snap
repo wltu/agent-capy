@@ -1,0 +1,5 @@
+---
+source: src/eval/compare.rs
+expression: row
+---
+| 2026-12-22 | qwen3.8-27b | ollama | off | 25 | 1 | 4.0% | 88.9% (8/9) | bad_json | provider=ollama, runs=3, temp=0 |

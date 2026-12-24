@@ -1,4 +1,5 @@
 mod cli;
+mod eval;
 mod exit;
 mod headless;
 mod repl;
@@ -19,14 +20,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-#[derive(Subcommand, Debug, PartialEq, Eq)]
+#[derive(Subcommand, Debug)]
 enum Command {
     /// List saved sessions for the current project
     Sessions,
+    /// Run the cheat-proof eval suite or compare saved eval runs
+    Eval(Box<eval::EvalArgs>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-enum CliProvider {
+pub enum CliProvider {
     Ollama,
     Anthropic,
     #[value(name = "openai")]
@@ -123,7 +126,7 @@ struct Args {
     task: Option<String>,
 }
 
-fn parse_temperature(raw: &str) -> Result<f32, String> {
+pub fn parse_temperature(raw: &str) -> Result<f32, String> {
     let val: f32 = raw.parse().map_err(|_| {
         format!("invalid temperature `{raw}` (expected a number between 0.0 and 2.0)")
     })?;
@@ -353,9 +356,15 @@ async fn run_cli(
 ) -> anyhow::Result<u8> {
     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-    if matches!(args.command, Some(Command::Sessions)) {
-        print_sessions(&cwd_path)?;
-        return Ok(exit::EXIT_OK);
+    match args.command {
+        Some(Command::Sessions) => {
+            print_sessions(&cwd_path)?;
+            return Ok(exit::EXIT_OK);
+        }
+        Some(Command::Eval(eval_args)) => {
+            return eval::run_command(*eval_args, &cwd_path).await;
+        }
+        None => {}
     }
 
     if args.output_format.is_json() && !args.print {
@@ -835,7 +844,7 @@ mod tests {
     #[test]
     fn sessions_subcommand_and_resume_flags_parse_and_reject_conflicts() {
         let sessions = Args::try_parse_from(["capy", "sessions"]).unwrap();
-        assert_eq!(sessions.command, Some(Command::Sessions));
+        assert!(matches!(sessions.command, Some(Command::Sessions)));
 
         let cont = Args::try_parse_from(["capy", "--continue"]).unwrap();
         assert!(cont.r#continue);

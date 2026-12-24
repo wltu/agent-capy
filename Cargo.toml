@@ -58,9 +58,13 @@ capy-providers = { workspace = true, default-features = false }
 capy-mcp = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+time.workspace = true
 tokio.workspace = true
+toml.workspace = true
 reedline.workspace = true
 crossterm.workspace = true
 
@@ -68,7 +72,6 @@ crossterm.workspace = true
 insta.workspace = true
 schemars.workspace = true
 serde.workspace = true
-tempfile.workspace = true
 wiremock.workspace = true
 
 [[bin]]
