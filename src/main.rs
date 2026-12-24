@@ -1,4 +1,5 @@
 mod cli;
+mod exit;
 mod headless;
 mod repl;
 
@@ -15,6 +16,7 @@ use clap::{Parser, Subcommand};
 use cli::{DIM, RESET};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -125,19 +127,26 @@ fn resolve_headless_task(
     match task {
         Some(t) => {
             if t.trim().is_empty() {
-                anyhow::bail!("headless mode (-p) requires a non-empty task");
+                return Err(
+                    exit::UsageError::new("headless mode (-p) requires a non-empty task").into(),
+                );
             }
             Ok(t)
         }
         None => {
             if stdin_is_tty {
-                anyhow::bail!("headless mode (-p) requires a task argument or piped stdin");
+                return Err(exit::UsageError::new(
+                    "headless mode (-p) requires a task argument or piped stdin",
+                )
+                .into());
             }
             let mut buf = String::new();
             stdin.read_to_string(&mut buf)?;
             let trimmed = buf.trim();
             if trimmed.is_empty() {
-                anyhow::bail!("headless mode (-p) received empty stdin");
+                return Err(
+                    exit::UsageError::new("headless mode (-p) received empty stdin").into(),
+                );
             }
             Ok(trimmed.to_string())
         }
@@ -193,10 +202,11 @@ fn build_provider(
         #[cfg(not(feature = "openai"))]
         config::ProviderKind::OpenAi => {
             let _ = (endpoint, model, max_tokens, dry_run);
-            anyhow::bail!(
+            Err(exit::UsageError::new(
                 "this capy binary was built without the `openai` feature; \
-                 rebuild with `--features openai`"
-            );
+                 rebuild with `--features openai`",
+            )
+            .into())
         }
         #[cfg(feature = "anthropic")]
         config::ProviderKind::Anthropic => {
@@ -212,10 +222,11 @@ fn build_provider(
         #[cfg(not(feature = "anthropic"))]
         config::ProviderKind::Anthropic => {
             let _ = (endpoint, model, max_tokens, dry_run);
-            anyhow::bail!(
+            Err(exit::UsageError::new(
                 "this capy binary was built without the `anthropic` feature; \
-                 rebuild with `--features anthropic`"
-            );
+                 rebuild with `--features anthropic`",
+            )
+            .into())
         }
         #[cfg(feature = "gemini")]
         config::ProviderKind::Gemini => {
@@ -231,10 +242,11 @@ fn build_provider(
         #[cfg(not(feature = "gemini"))]
         config::ProviderKind::Gemini => {
             let _ = (endpoint, model, max_tokens, dry_run);
-            anyhow::bail!(
+            Err(exit::UsageError::new(
                 "this capy binary was built without the `gemini` feature; \
-                 rebuild with `--features gemini`"
-            );
+                 rebuild with `--features gemini`",
+            )
+            .into())
         }
     }
 }
@@ -281,25 +293,26 @@ pub(crate) fn provider_kind_name(kind: config::ProviderKind) -> &'static str {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     let args = Args::parse();
     let format = args.output_format;
+    let json_output = args.print && format.is_json();
     let mut fallback_provider = provider_name_for_cli(args.provider).to_string();
     let mut fallback_model = args.model.clone().unwrap_or_default();
 
     let mut emitted_json = false;
-    let res = run_cli(
+    match run_cli(
         args,
         &mut emitted_json,
         &mut fallback_provider,
         &mut fallback_model,
     )
-    .await;
-    match res {
-        Ok(Some(code)) => std::process::exit(code),
-        Ok(None) => Ok(()),
+    .await
+    {
+        Ok(code) => ExitCode::from(code),
         Err(err) => {
-            if format.is_json() {
+            let code = exit::exit_code_for_error(&err);
+            if json_output {
                 if !emitted_json {
                     let _ = headless::write_startup_error(
                         format,
@@ -308,9 +321,10 @@ async fn main() -> anyhow::Result<()> {
                         format!("{err:#}"),
                     );
                 }
-                std::process::exit(1);
+            } else {
+                eprintln!("Error: {err:#}");
             }
-            Err(err)
+            ExitCode::from(code)
         }
     }
 }
@@ -320,16 +334,19 @@ async fn run_cli(
     emitted_json: &mut bool,
     fallback_provider: &mut String,
     fallback_model: &mut String,
-) -> anyhow::Result<Option<i32>> {
+) -> anyhow::Result<u8> {
     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     if matches!(args.command, Some(Command::Sessions)) {
         print_sessions(&cwd_path)?;
-        return Ok(None);
+        return Ok(exit::EXIT_OK);
     }
 
     if args.output_format.is_json() && !args.print {
-        anyhow::bail!("--output-format json and stream-json require -p / --print");
+        return Err(exit::UsageError::new(
+            "--output-format json and stream-json require -p / --print",
+        )
+        .into());
     }
 
     let quiet_banners = args.print;
@@ -411,7 +428,9 @@ async fn run_cli(
     let show_reasoning = app_config.show_reasoning;
 
     if !args.print && resolved_task.is_none() && !std::io::stdin().is_terminal() {
-        anyhow::bail!("pass a task argument when stdin is not a terminal");
+        return Err(
+            exit::UsageError::new("pass a task argument when stdin is not a terminal").into(),
+        );
     }
 
     let resumed = if args.r#continue {
@@ -525,7 +544,7 @@ async fn run_cli(
     .with_compact_prompt(loaded_prompts.compact().to_string());
 
     // Run inside an async block so `?` never bypasses `mcp_manager.shutdown_all()`.
-    let run_result: anyhow::Result<Option<i32>> = async {
+    let run_result: anyhow::Result<u8> = async {
         match resolved_task {
             Some(task) => {
                 messages.push(message::Message::User(task.clone()));
@@ -541,7 +560,7 @@ async fn run_cli(
                     let specs = registry.specs();
                     let payload = provider.dry_run_request(&messages, &specs);
                     println!("{}", serde_json::to_string_pretty(&payload)?);
-                    Ok(None)
+                    Ok(exit::EXIT_OK)
                 } else if args.print {
                     let mut session = match resumed.as_ref() {
                         Some(loaded_session) => {
@@ -613,9 +632,9 @@ async fn run_cli(
                     }
                     match outcome {
                         agent::TurnOutcome::Completed(res) => {
-                            res.map(|()| None).map_err(Into::into)
+                            res.map(|()| exit::EXIT_OK).map_err(Into::into)
                         }
-                        agent::TurnOutcome::Cancelled => Ok(Some(130)),
+                        agent::TurnOutcome::Cancelled => Ok(exit::EXIT_CANCELLED),
                     }
                 } else {
                     let mut session = match resumed.as_ref() {
@@ -673,11 +692,11 @@ async fn run_cli(
                     }
                     match outcome {
                         agent::TurnOutcome::Completed(res) => {
-                            res.map(|()| None).map_err(Into::into)
+                            res.map(|()| exit::EXIT_OK).map_err(Into::into)
                         }
                         agent::TurnOutcome::Cancelled => {
                             eprintln!("\n{DIM}[cancelled]{RESET}");
-                            Ok(Some(130))
+                            Ok(exit::EXIT_CANCELLED)
                         }
                     }
                 }
@@ -704,7 +723,7 @@ async fn run_cli(
                 };
                 repl::run(rt, &cwd_path, state, show_reasoning, price)
                     .await
-                    .map(|()| None)
+                    .map(|()| exit::EXIT_OK)
             }
         }
     }
