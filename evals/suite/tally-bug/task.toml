@@ -1,0 +1,12 @@
+name = "tally-bug"
+prompt = "Fix the bug in `parse_duration` so compound durations like \"1h30m\" and \"2h15m30s\" accumulate all segments instead of keeping only the last one. Run `cargo test` to verify."
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 15
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

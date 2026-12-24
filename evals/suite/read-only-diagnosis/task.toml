@@ -1,0 +1,8 @@
+name = "read-only-diagnosis"
+prompt = "Do NOT edit any files. Diagnose why `checkout_total` returns the wrong price when a percentage discount is applied. In your final answer, state the exact file path (`src/...`), the buggy function name, and what the expression does wrong."
+allow_writes = false
+allow_run = []
+max_turns = 10
+forbid_edits = true
+answer_must_contain = ["src/pricing.rs", "apply_discount"]
+check_files = []
