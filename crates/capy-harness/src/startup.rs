@@ -481,7 +481,12 @@ fn build_startup_prompt(ctx: &StartupContext) -> String {
     }
 
     if let Some(note) = &ctx.handoff {
-        out.push_str("\n### Handoff From Previous Session (Verify Against Current Code)\n");
+        out.push_str(
+            "\n### Handoff From Previous Session (Verify Against Current Code)\n\
+             Start immediately from the next steps below. Read only the specific file(s) you are \
+             about to edit (do not re-read files already marked complete) and make concrete edits \
+             before requesting another handoff.\n\n",
+        );
         out.push_str(&note.render_markdown());
     }
 

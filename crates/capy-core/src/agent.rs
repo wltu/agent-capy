@@ -665,10 +665,20 @@ async fn run_inner(
                 {
                     return TurnOutcome::Completed(Ok(()));
                 }
-                let nudge = format!(
-                    "[HARNESS NOTICE] Context reset requested ({reason_str}). Finish your current micro-step and call `handoff` within {} turn(s) so a fresh session can continue cleanly.",
-                    hooks.reset_grace_turns
-                );
+                let nudge = if hooks.reset_grace_turns >= 2 {
+                    format!(
+                        "[HARNESS NOTICE] Context reset requested ({reason_str}). You have {} turn(s) remaining: \
+                         complete a concrete edit or micro-step now if you haven't modified files yet, then call \
+                         `handoff` on your next turn so a fresh session can continue cleanly.",
+                        hooks.reset_grace_turns
+                    )
+                } else {
+                    format!(
+                        "[HARNESS NOTICE] Context reset requested ({reason_str}). Finish your current micro-step \
+                         and call `handoff` within {} turn(s) so a fresh session can continue cleanly.",
+                        hooks.reset_grace_turns
+                    )
+                };
                 if let Some(writer) = session.as_deref_mut() {
                     writer.append_or_warn(&SessionEvent::UserMessage {
                         text: nudge.clone(),

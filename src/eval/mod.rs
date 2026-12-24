@@ -1542,7 +1542,7 @@ mod tests {
         let task = &tasks[0];
         assert_eq!(task.manifest.name, "multi-module-cli");
         assert!(task.is_project_mode);
-        assert_eq!(task.manifest.context_window, Some(10240));
+        assert_eq!(task.manifest.context_window, Some(16384));
         assert_eq!(task.manifest.max_resets, Some(5));
 
         let app_cfg = AppConfig::default();
@@ -1572,7 +1572,7 @@ mod tests {
             "{args:?}"
         );
         assert!(
-            args.windows(2).any(|w| w == ["--context-window", "10240"]),
+            args.windows(2).any(|w| w == ["--context-window", "16384"]),
             "{args:?}"
         );
         assert!(
