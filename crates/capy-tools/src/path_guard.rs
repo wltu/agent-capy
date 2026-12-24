@@ -35,6 +35,7 @@ impl PathGuard {
         for pat in deny_patterns {
             let glob = GlobBuilder::new(pat)
                 .literal_separator(true)
+                .case_insensitive(true)
                 .build()
                 .map_err(|e| {
                     ToolError::InvalidInput(format!("invalid deny path pattern `{pat}`: {e}"))
@@ -529,6 +530,44 @@ mod tests {
 
         let grep_out = GrepTool::boxed(guard)
             .run(json!({ "pattern": "TOP_SECRET|TOKEN" }))
+            .await
+            .unwrap();
+        assert!(grep_out.contains("no matches"), "{grep_out}");
+    }
+
+    #[tokio::test]
+    async fn default_deny_patterns_match_case_insensitively() {
+        let tree = TempTree::new("pg_case_insensitive");
+        tree.write(".ENV", "SECRET=upper\n");
+        tree.write("certs/ca.PEM", "PRIVATE KEY\n");
+        tree.write("tls/server.KEY", "SECRET KEY\n");
+        tree.write("public.txt", "ok\n");
+        let guard = PathGuard::default_for(&tree.root).unwrap();
+
+        for secret in [".ENV", ".Env.local", "certs/ca.PEM", "tls/server.KEY"] {
+            assert!(
+                matches!(guard.resolve_write(secret), Err(ToolError::Denied(_))),
+                "{secret} should be denied for write"
+            );
+        }
+        for existing in [".ENV", "certs/ca.PEM", "tls/server.KEY"] {
+            assert!(
+                matches!(guard.resolve_existing(existing), Err(ToolError::Denied(_))),
+                "{existing} should be denied for read"
+            );
+        }
+
+        let glob_out = GlobTool::boxed(guard.clone())
+            .run(json!({ "pattern": "**/*" }))
+            .await
+            .unwrap();
+        assert!(glob_out.contains("public.txt"), "{glob_out}");
+        assert!(!glob_out.contains(".ENV"), "{glob_out}");
+        assert!(!glob_out.contains(".PEM"), "{glob_out}");
+        assert!(!glob_out.contains(".KEY"), "{glob_out}");
+
+        let grep_out = GrepTool::boxed(guard)
+            .run(json!({ "pattern": "SECRET|PRIVATE" }))
             .await
             .unwrap();
         assert!(grep_out.contains("no matches"), "{grep_out}");

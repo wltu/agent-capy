@@ -13,8 +13,6 @@ use tokio::sync::mpsc;
 
 static NEXT_FALLBACK_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
-#[allow(dead_code)] // public library constant in capy-providers (5.6)
-pub const DEFAULT_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const API_KEY_ENV: &str = "GEMINI_API_KEY";
 const PROVIDER_DISPLAY_NAME: &str = "Gemini";
 const UNREACHABLE_HINT: &str = " Check your network connection and API endpoint.";
@@ -56,22 +54,12 @@ impl GeminiProvider {
             model
         );
         Self {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url,
             model,
             api_key: api_key.into(),
             max_output_tokens,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn from_env(
-        endpoint: &str,
-        model: impl Into<String>,
-        max_output_tokens: u32,
-    ) -> Result<Self, ProviderError> {
-        let api_key = api_key_from_env()?;
-        Ok(Self::new(endpoint, model, api_key, max_output_tokens))
     }
 }
 
@@ -575,7 +563,8 @@ mod tests {
     #[test]
     fn debug_redacts_api_key_and_url_never_contains_key() {
         let secret = "AIzaSySecretKeyNeverLeak";
-        let provider = GeminiProvider::new(DEFAULT_ENDPOINT, "gemini-2.5-pro", secret, 4096);
+        let endpoint = capy_core::config::ProviderKind::Gemini.default_endpoint();
+        let provider = GeminiProvider::new(endpoint, "gemini-2.5-pro", secret, 4096);
         let debug = format!("{provider:?}");
         assert!(debug.contains("[REDACTED]"), "{debug}");
         assert!(!debug.contains(secret), "secret leaked in Debug: {debug}");
@@ -585,8 +574,7 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
         );
 
-        let prefixed =
-            GeminiProvider::new(DEFAULT_ENDPOINT, "models/gemini-2.5-flash", secret, 4096);
+        let prefixed = GeminiProvider::new(endpoint, "models/gemini-2.5-flash", secret, 4096);
         assert_eq!(prefixed.model(), "gemini-2.5-flash");
         assert_eq!(
             prefixed.endpoint_display(),

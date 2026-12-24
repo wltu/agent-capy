@@ -1,11 +1,11 @@
-use super::{PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, walk_files};
+use super::{
+    GLOB_MAX_RESULTS, PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool,
+    walk_files,
+};
 use globset::{GlobBuilder, GlobMatcher};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
-
-// Max glob results
-pub(crate) const MAX_RESULTS: usize = 200;
 
 pub struct GlobTool {
     guard: PathGuard,
@@ -82,7 +82,7 @@ fn glob_in(guard: &PathGuard, start: &Path, pattern: &str) -> Result<String, Too
         let Some(rel_str) = rel_path.to_str() else {
             continue;
         };
-        if count == MAX_RESULTS
+        if count == GLOB_MAX_RESULTS
             || (!matches.is_empty() && matches.len() + rel_str.len() + 1 > READ_LIMIT)
         {
             truncated = true;
@@ -115,7 +115,7 @@ pub struct GlobArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::MAX_RESULTS;
+    use super::GLOB_MAX_RESULTS as MAX_RESULTS;
     use crate::PathGuard;
     use crate::tests::{TempTree, glob, model_sees};
     use serde_json::json;

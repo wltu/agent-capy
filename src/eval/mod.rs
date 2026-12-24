@@ -874,17 +874,27 @@ pub fn inject_check_files(task_dir: &Path, work_dir: &Path, files: &[CheckFile])
     Ok(())
 }
 
-pub fn snapshot_dir(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
-    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum SnapshotEntry {
+    File(Vec<u8>),
+    Dir,
+    Symlink(PathBuf),
+}
+
+pub fn snapshot_dir(root: &Path) -> Result<BTreeMap<PathBuf, SnapshotEntry>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, SnapshotEntry>) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
             let ty = entry.file_type()?;
+            let rel = path.strip_prefix(base)?.to_path_buf();
             if ty.is_dir() {
+                out.insert(rel, SnapshotEntry::Dir);
                 walk(base, &path, out)?;
+            } else if ty.is_symlink() {
+                out.insert(rel, SnapshotEntry::Symlink(fs::read_link(&path)?));
             } else if ty.is_file() {
-                let rel = path.strip_prefix(base)?.to_path_buf();
-                out.insert(rel, fs::read(&path)?);
+                out.insert(rel, SnapshotEntry::File(fs::read(&path)?));
             }
         }
         Ok(())
@@ -1310,5 +1320,23 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--model", "claude-sonnet-4-6"])
         );
+    }
+
+    #[test]
+    fn snapshot_dir_detects_empty_dirs_and_symlinks() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("file.txt"), "hello").unwrap();
+        let before = snapshot_dir(dir.path()).unwrap();
+
+        fs::create_dir(dir.path().join("empty_dir")).unwrap();
+        let after_dir = snapshot_dir(dir.path()).unwrap();
+        assert_ne!(before, after_dir);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("file.txt", dir.path().join("link.txt")).unwrap();
+            let after_link = snapshot_dir(dir.path()).unwrap();
+            assert_ne!(after_dir, after_link);
+        }
     }
 }

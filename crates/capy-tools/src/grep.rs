@@ -1,5 +1,6 @@
 use super::{
-    PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture, Typed, TypedTool, truncate_line, walk_files,
+    GREP_MAX_FILE_BYTES, GREP_MAX_MATCHES, PathGuard, READ_LIMIT, Tool, ToolError, ToolFuture,
+    Typed, TypedTool, truncate_line, walk_files,
 };
 use globset::GlobMatcher;
 use regex::Regex;
@@ -7,9 +8,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use std::ops::ControlFlow;
 use std::path::Path;
-
-pub(crate) const MAX_MATCHES: usize = 100;
-pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct GrepTool {
     guard: PathGuard,
@@ -139,11 +137,11 @@ fn matches_glob(filter: Option<&(GlobMatcher, bool)>, base: &Path, path: &Path) 
 fn read_searchable(path: &Path, display: &str) -> Result<String, ToolError> {
     let meta =
         std::fs::metadata(path).map_err(|e| ToolError::io(format!("can't read {display}"), e))?;
-    if meta.len() > MAX_FILE_BYTES {
+    if meta.len() > GREP_MAX_FILE_BYTES {
         return Err(ToolError::TooLarge {
             path: display.to_string(),
             size: meta.len(),
-            limit_mb: MAX_FILE_BYTES / (1024 * 1024),
+            limit_mb: GREP_MAX_FILE_BYTES / (1024 * 1024),
             hint: "; use bash to search it",
         });
     }
@@ -171,7 +169,7 @@ fn search_text(
         let snippet = truncate_line(line);
 
         let entry = format!("{rel_str}:{}:{snippet}\n", i + 1);
-        if *count == MAX_MATCHES || (!out.is_empty() && out.len() + entry.len() > READ_LIMIT) {
+        if *count == GREP_MAX_MATCHES || (!out.is_empty() && out.len() + entry.len() > READ_LIMIT) {
             return ControlFlow::Break(());
         }
         out.push_str(&entry);
@@ -192,7 +190,7 @@ pub struct GrepArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_FILE_BYTES, MAX_MATCHES};
+    use super::{GREP_MAX_FILE_BYTES as MAX_FILE_BYTES, GREP_MAX_MATCHES as MAX_MATCHES};
     use crate::{MAX_LINE_BYTES, PathGuard};
 
     fn grep_in(
@@ -430,15 +428,15 @@ mod tests {
         );
         assert_eq!(over_out.lines().count(), MAX_MATCHES + 1);
 
-        // Byte cap: 80 lines * ~220 bytes > READ_LIMIT (10_000), under MAX_MATCHES (100)
+        // Byte cap: 48 lines * ~220 bytes > READ_LIMIT (10_000), under GREP_MAX_MATCHES (50)
         let bytes = TempTree::new("byte_cap");
-        let wide_body: String = (0..80)
+        let wide_body: String = (0..48)
             .map(|i| format!("hit {i:02} {}\n", "x".repeat(200)))
             .collect();
         bytes.write("wide.txt", wide_body.as_bytes());
         let byte_out = grep_in(&bytes.root, &bytes.root, "hit", None).unwrap();
         assert!(byte_out.contains("[truncated"), "{byte_out}");
-        assert!(!byte_out.contains("hit 79"), "{byte_out}");
+        assert!(!byte_out.contains("hit 47"), "{byte_out}");
     }
 
     #[tokio::test]

@@ -51,7 +51,7 @@ impl OpenAiCompatClient {
     ) -> Self {
         Self {
             profile,
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: url.into(),
             model: model.into(),
             api_key,

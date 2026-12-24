@@ -71,7 +71,6 @@ crossterm.workspace = true
 [dev-dependencies]
 insta.workspace = true
 schemars.workspace = true
-serde.workspace = true
 wiremock.workspace = true
 
 [[bin]]

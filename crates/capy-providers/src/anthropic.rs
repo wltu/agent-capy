@@ -10,8 +10,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use tokio::sync::mpsc;
 
-#[allow(dead_code)] // public library constant in capy-providers (5.6)
-pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com/v1";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 const PROVIDER_DISPLAY_NAME: &str = "Anthropic";
@@ -54,22 +52,12 @@ impl AnthropicProvider {
         max_tokens: u32,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: url.into(),
             model: model.into(),
             api_key: api_key.into(),
             max_tokens,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn from_env(
-        endpoint: &str,
-        model: impl Into<String>,
-        max_tokens: u32,
-    ) -> Result<Self, ProviderError> {
-        let api_key = api_key_from_env()?;
-        Ok(Self::new(endpoint, model, api_key, max_tokens))
     }
 }
 
@@ -569,7 +557,8 @@ mod tests {
     #[test]
     fn debug_redacts_api_key() {
         let secret = "sk-ant-super-secret-value-12345";
-        let provider = AnthropicProvider::new(DEFAULT_ENDPOINT, "claude-sonnet-4-6", secret, 4096);
+        let endpoint = capy_core::config::ProviderKind::Anthropic.default_endpoint();
+        let provider = AnthropicProvider::new(endpoint, "claude-sonnet-4-6", secret, 4096);
         let debug = format!("{provider:?}");
         assert!(debug.contains("[REDACTED]"), "{debug}");
         assert!(!debug.contains(secret), "secret leaked in Debug: {debug}");

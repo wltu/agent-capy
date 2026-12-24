@@ -12,6 +12,18 @@ pub mod sse;
 pub(crate) mod testutil;
 
 const SNIPPET_LIMIT: usize = 200;
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Builds a shared `reqwest::Client` with bounded connect and per-chunk read timeouts
+/// so stalled sockets fail instead of hanging headless runs indefinitely.
+pub(crate) fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .build()
+        .expect("default reqwest client configuration is valid")
+}
 
 /// Truncates HTTP/SSE error bodies to a safe UTF-8 prefix for diagnostics.
 pub(crate) fn snippet(body: &str) -> String {

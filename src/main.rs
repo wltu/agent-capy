@@ -271,7 +271,10 @@ fn build_provider(
 }
 
 fn print_sessions(cwd: &Path) -> anyhow::Result<()> {
-    let sessions = session::list(cwd)?;
+    let (sessions, warnings) = session::list(cwd)?;
+    for warning in warnings {
+        eprintln!("{DIM}warning: {warning}{RESET}");
+    }
     if sessions.is_empty() {
         println!("No saved sessions for this project.");
         return Ok(());
@@ -348,47 +351,36 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run_cli(
-    args: Args,
-    emitted_json: &mut bool,
+struct AppRuntime {
+    cwd_path: PathBuf,
+    app_config: config::AppConfig,
+    registry: tool::Registry,
+    provider: Box<dyn provider::Provider>,
+    agent_config: agent::Config,
+    system_prompt: String,
+    messages: Vec<message::Message>,
+    context: context::ContextManager,
+    resumed: Option<session::LoadedSession>,
+    price: Option<config::ModelPrice>,
+    quiet_banners: bool,
+    quiet_warnings: bool,
+    #[cfg(feature = "mcp")]
+    mcp_manager: Option<capy_mcp::McpManager>,
+}
+
+async fn build_runtime(
+    args: &Args,
+    cwd_path: PathBuf,
+    has_task: bool,
     fallback_provider: &mut String,
     fallback_model: &mut String,
-) -> anyhow::Result<u8> {
-    let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-
-    match args.command {
-        Some(Command::Sessions) => {
-            print_sessions(&cwd_path)?;
-            return Ok(exit::EXIT_OK);
-        }
-        Some(Command::Eval(eval_args)) => {
-            return eval::run_command(*eval_args, &cwd_path).await;
-        }
-        None => {}
-    }
-
-    if args.output_format.is_json() && !args.print {
-        return Err(exit::UsageError::new(
-            "--output-format json and stream-json require -p / --print",
-        )
-        .into());
-    }
-
+) -> anyhow::Result<AppRuntime> {
     let quiet_banners = args.print;
     let quiet_warnings = args.output_format.is_json();
-    let resolved_task = if args.print {
-        Some(resolve_headless_task(
-            args.task.clone(),
-            std::io::stdin().is_terminal(),
-            std::io::stdin(),
-        )?)
-    } else {
-        args.task.clone()
-    };
 
     let loaded = config::load(&cwd_path, args.config.as_deref())?;
     let mut app_config = loaded.config;
-    app_config.apply_cli(cli_overrides(&args));
+    app_config.apply_cli(cli_overrides(args));
     *fallback_provider = provider_kind_name(app_config.provider).to_string();
     if let Some(m) = app_config.resolved_model() {
         *fallback_model = m.to_string();
@@ -435,7 +427,15 @@ async fn run_cli(
         loaded_prompts.tool("write_file", timeout_secs),
     ));
     let loaded_agents = if app_config.load_agents_md {
-        tools::load_agents_md(&guard)
+        match tools::load_agents_md(&guard) {
+            Ok(loaded) => loaded,
+            Err(warning) => {
+                if !quiet_warnings {
+                    eprintln!("{DIM}warning: {warning}{RESET}");
+                }
+                None
+            }
+        }
     } else {
         None
     };
@@ -447,20 +447,24 @@ async fn run_cli(
     let reserve_output_tokens = app_config.effective_reserve_output_tokens();
     let provider = build_provider(&app_config, args.dry_run)?;
     let price = app_config.price_for(provider.model());
-    let config = agent::Config {
+    let agent_config = agent::Config {
         max_turns: app_config.max_turns,
         temperature: args.temperature,
     };
-    let show_reasoning = app_config.show_reasoning;
 
-    if !args.print && resolved_task.is_none() && !std::io::stdin().is_terminal() {
+    if !args.print && !has_task && !std::io::stdin().is_terminal() {
         return Err(
             exit::UsageError::new("pass a task argument when stdin is not a terminal").into(),
         );
     }
 
     let resumed = if args.r#continue {
-        let path = session::find_latest(&cwd_path)?;
+        let (path, warnings) = session::find_latest(&cwd_path)?;
+        if !quiet_warnings {
+            for warning in warnings {
+                eprintln!("{DIM}warning: {warning}{RESET}");
+            }
+        }
         Some(session::load_session(&path)?)
     } else if let Some(prefix) = args.resume.as_deref() {
         let path = session::resolve_id(&cwd_path, prefix)?;
@@ -562,194 +566,296 @@ async fn run_cli(
         messages.extend(loaded_session.messages.iter().cloned());
     }
 
-    let mut context = context::ContextManager::new(context::ContextBudget {
+    let context = context::ContextManager::new(context::ContextBudget {
         context_window: app_config.context_window,
         reserve_output_tokens,
         compact_threshold_pct: app_config.compact_threshold_pct,
     })
     .with_compact_prompt(loaded_prompts.compact().to_string());
 
+    Ok(AppRuntime {
+        cwd_path,
+        app_config,
+        registry,
+        provider,
+        agent_config,
+        system_prompt,
+        messages,
+        context,
+        resumed,
+        price,
+        quiet_banners,
+        quiet_warnings,
+        #[cfg(feature = "mcp")]
+        mcp_manager,
+    })
+}
+
+fn open_session_writer(
+    resumed: Option<&session::LoadedSession>,
+    cwd: &Path,
+    model: &str,
+    quiet: bool,
+) -> Result<session::SessionWriter, session::SessionError> {
+    let writer = match resumed {
+        Some(loaded_session) => session::SessionWriter::open_append(loaded_session, model)?,
+        None => session::SessionWriter::create(cwd, model)?,
+    };
+    Ok(writer.with_quiet(quiet))
+}
+
+async fn run_headless(
+    app: &mut AppRuntime,
+    task: String,
+    output_format: headless::OutputFormat,
+    allow_writes: bool,
+    emitted_json: &mut bool,
+) -> anyhow::Result<u8> {
+    let mut session = open_session_writer(
+        app.resumed.as_ref(),
+        &app.cwd_path,
+        app.provider.model(),
+        app.quiet_warnings,
+    )?;
+    session.append_or_warn(&session::SessionEvent::UserMessage {
+        text: task,
+        ts: session::utc_now_rfc3339(),
+    });
+
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let mut policy = policy::Policy::from_config(&app.app_config.permissions)
+        .with_headless(true)
+        .with_allow_writes(allow_writes);
+    let rt = agent::Runtime {
+        provider: &*app.provider,
+        config: &app.agent_config,
+        registry: &app.registry,
+    };
+    let session_id = session.id().to_string();
+    let turn_state = agent::TurnState {
+        policy: &mut policy,
+        history: &mut app.messages,
+        session: Some(&mut session),
+        context: &mut app.context,
+    };
+    let meta = headless::RunMeta {
+        session_id: Some(session_id),
+        provider: app.provider.name().to_string(),
+        model: app.provider.model().to_string(),
+    };
+    let (outcome, collector) = match output_format {
+        headless::OutputFormat::Text => {
+            let (outcome, render_res) = tokio::join!(
+                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                headless::render_text(rx, app.price),
+            );
+            (outcome, render_res?)
+        }
+        headless::OutputFormat::Json => {
+            let (outcome, render_res) = tokio::join!(
+                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                headless::collect_json(rx, app.price),
+            );
+            (outcome, render_res?)
+        }
+        headless::OutputFormat::StreamJson => {
+            let (outcome, render_res) = tokio::join!(
+                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                headless::render_stream_json(rx, &meta, app.price),
+            );
+            (outcome, render_res?)
+        }
+    };
+    if output_format.is_json() {
+        let (status, error, malformed) = headless::outcome_status_and_error(&outcome);
+        let result = collector.into_result(meta, status, error, malformed);
+        match output_format {
+            headless::OutputFormat::Json => headless::write_json_result(&result)?,
+            headless::OutputFormat::StreamJson => headless::write_stream_result(result)?,
+            headless::OutputFormat::Text => {}
+        }
+        *emitted_json = true;
+    }
+    match outcome {
+        agent::TurnOutcome::Completed(res) => res.map(|()| exit::EXIT_OK).map_err(Into::into),
+        agent::TurnOutcome::Cancelled => Ok(exit::EXIT_CANCELLED),
+    }
+}
+
+async fn run_oneshot(app: &mut AppRuntime, task: String, allow_writes: bool) -> anyhow::Result<u8> {
+    let mut session = open_session_writer(
+        app.resumed.as_ref(),
+        &app.cwd_path,
+        app.provider.model(),
+        false,
+    )?;
+    // Diagnostics go to stderr, so stdout holds only the answer.
+    eprintln!(
+        "{DIM}→ [{}] {} @ {} · session {}{RESET}",
+        app.provider.name(),
+        app.provider.model(),
+        app.provider.endpoint_display(),
+        session.short_id()
+    );
+    session.append_or_warn(&session::SessionEvent::UserMessage {
+        text: task,
+        ts: session::utc_now_rfc3339(),
+    });
+
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let interactive = std::io::stdin().is_terminal();
+    let mut policy =
+        policy::Policy::from_config(&app.app_config.permissions).with_allow_writes(allow_writes);
+    let rt = agent::Runtime {
+        provider: &*app.provider,
+        config: &app.agent_config,
+        registry: &app.registry,
+    };
+    let turn_state = agent::TurnState {
+        policy: &mut policy,
+        history: &mut app.messages,
+        session: Some(&mut session),
+        context: &mut app.context,
+    };
+    let (outcome, render_res) = tokio::join!(
+        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+        cli::render_events(
+            rx,
+            app.app_config.show_reasoning,
+            app.price,
+            move |preview, allow_session| {
+                if interactive {
+                    repl::prompt_approval(preview, allow_session)
+                } else {
+                    cli::prompt_approval(preview, allow_session)
+                }
+            },
+        ),
+    );
+    render_res?;
+    if session.usage().model_calls > 0 {
+        eprintln!(
+            "{DIM}{}{RESET}",
+            session.usage().format_with_price(app.price)
+        );
+    }
+    match outcome {
+        agent::TurnOutcome::Completed(res) => res.map(|()| exit::EXIT_OK).map_err(Into::into),
+        agent::TurnOutcome::Cancelled => {
+            eprintln!("\n{DIM}[cancelled]{RESET}");
+            Ok(exit::EXIT_CANCELLED)
+        }
+    }
+}
+
+async fn run_cli(
+    args: Args,
+    emitted_json: &mut bool,
+    fallback_provider: &mut String,
+    fallback_model: &mut String,
+) -> anyhow::Result<u8> {
+    let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    match args.command {
+        Some(Command::Sessions) => {
+            print_sessions(&cwd_path)?;
+            return Ok(exit::EXIT_OK);
+        }
+        Some(Command::Eval(eval_args)) => {
+            return eval::run_command(*eval_args, &cwd_path).await;
+        }
+        None => {}
+    }
+
+    if args.output_format.is_json() && !args.print {
+        return Err(exit::UsageError::new(
+            "--output-format json and stream-json require -p / --print",
+        )
+        .into());
+    }
+
+    let resolved_task = if args.print {
+        Some(resolve_headless_task(
+            args.task.clone(),
+            std::io::stdin().is_terminal(),
+            std::io::stdin(),
+        )?)
+    } else {
+        args.task.clone()
+    };
+
+    let mut app = build_runtime(
+        &args,
+        cwd_path,
+        resolved_task.is_some(),
+        fallback_provider,
+        fallback_model,
+    )
+    .await?;
+
+    #[cfg(feature = "mcp")]
+    let mcp_manager = app.mcp_manager.take();
+
     // Run inside an async block so `?` never bypasses `mcp_manager.shutdown_all()`.
     let run_result: anyhow::Result<u8> = async {
         match resolved_task {
             Some(task) => {
-                messages.push(message::Message::User(task.clone()));
+                app.messages.push(message::Message::User(task.clone()));
                 if args.dry_run {
-                    // Diagnostics go to stderr, so stdout holds only the payload.
-                    if !quiet_banners {
+                    if !app.quiet_banners {
                         eprintln!(
                             "{DIM}→ {} @ {}{RESET}",
-                            provider.model(),
-                            provider.endpoint_display()
+                            app.provider.model(),
+                            app.provider.endpoint_display()
                         );
                     }
-                    let specs = registry.specs();
-                    let payload = provider.dry_run_request(&messages, &specs);
+                    let specs = app.registry.specs();
+                    let payload = app.provider.dry_run_request(&app.messages, &specs);
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                     Ok(exit::EXIT_OK)
                 } else if args.print {
-                    let mut session = match resumed.as_ref() {
-                        Some(loaded_session) => {
-                            session::SessionWriter::open_append(loaded_session, provider.model())?
-                        }
-                        None => session::SessionWriter::create(&cwd_path, provider.model())?,
-                    };
-                    session.append_or_warn(&session::SessionEvent::UserMessage {
-                        text: task,
-                        ts: session::utc_now_rfc3339(),
-                    });
-
-                    let (tx, rx) = tokio::sync::mpsc::channel(64);
-                    let mut policy = policy::Policy::from_config(&app_config.permissions)
-                        .with_headless(true)
-                        .with_allow_writes(args.allow_writes);
-                    let rt = agent::Runtime {
-                        provider: &*provider,
-                        config: &config,
-                        registry: &registry,
-                    };
-                    let session_id = session.id().to_string();
-                    let turn_state = agent::TurnState {
-                        policy: &mut policy,
-                        history: &mut messages,
-                        session: Some(&mut session),
-                        context: &mut context,
-                    };
-                    let meta = headless::RunMeta {
-                        session_id: Some(session_id),
-                        provider: provider.name().to_string(),
-                        model: provider.model().to_string(),
-                    };
-                    let (outcome, collector) = match args.output_format {
-                        headless::OutputFormat::Text => {
-                            let (outcome, render_res) = tokio::join!(
-                                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                                headless::render_text(rx, price),
-                            );
-                            (outcome, render_res?)
-                        }
-                        headless::OutputFormat::Json => {
-                            let (outcome, render_res) = tokio::join!(
-                                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                                headless::collect_json(rx, price),
-                            );
-                            (outcome, render_res?)
-                        }
-                        headless::OutputFormat::StreamJson => {
-                            let (outcome, render_res) = tokio::join!(
-                                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                                headless::render_stream_json(rx, &meta, price),
-                            );
-                            (outcome, render_res?)
-                        }
-                    };
-                    if args.output_format.is_json() {
-                        let (status, error, malformed) =
-                            headless::outcome_status_and_error(&outcome);
-                        let result = collector.into_result(meta, status, error, malformed);
-                        match args.output_format {
-                            headless::OutputFormat::Json => headless::write_json_result(&result)?,
-                            headless::OutputFormat::StreamJson => {
-                                headless::write_stream_result(result)?
-                            }
-                            headless::OutputFormat::Text => {}
-                        }
-                        *emitted_json = true;
-                    }
-                    match outcome {
-                        agent::TurnOutcome::Completed(res) => {
-                            res.map(|()| exit::EXIT_OK).map_err(Into::into)
-                        }
-                        agent::TurnOutcome::Cancelled => Ok(exit::EXIT_CANCELLED),
-                    }
+                    run_headless(
+                        &mut app,
+                        task,
+                        args.output_format,
+                        args.allow_writes,
+                        emitted_json,
+                    )
+                    .await
                 } else {
-                    let mut session = match resumed.as_ref() {
-                        Some(loaded_session) => {
-                            session::SessionWriter::open_append(loaded_session, provider.model())?
-                        }
-                        None => session::SessionWriter::create(&cwd_path, provider.model())?,
-                    };
-                    // Diagnostics go to stderr, so stdout holds only the answer.
-                    eprintln!(
-                        "{DIM}→ [{}] {} @ {} · session {}{RESET}",
-                        provider.name(),
-                        provider.model(),
-                        provider.endpoint_display(),
-                        session.short_id()
-                    );
-                    session.append_or_warn(&session::SessionEvent::UserMessage {
-                        text: task,
-                        ts: session::utc_now_rfc3339(),
-                    });
-
-                    let (tx, rx) = tokio::sync::mpsc::channel(64);
-                    let interactive = std::io::stdin().is_terminal();
-                    let mut policy = policy::Policy::from_config(&app_config.permissions)
-                        .with_allow_writes(args.allow_writes);
-                    let rt = agent::Runtime {
-                        provider: &*provider,
-                        config: &config,
-                        registry: &registry,
-                    };
-                    let turn_state = agent::TurnState {
-                        policy: &mut policy,
-                        history: &mut messages,
-                        session: Some(&mut session),
-                        context: &mut context,
-                    };
-                    let (outcome, render_res) = tokio::join!(
-                        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                        cli::render_events(
-                            rx,
-                            show_reasoning,
-                            price,
-                            move |preview, allow_session| {
-                                if interactive {
-                                    repl::prompt_approval(preview, allow_session)
-                                } else {
-                                    cli::prompt_approval(preview, allow_session)
-                                }
-                            },
-                        ),
-                    );
-                    render_res?;
-                    if session.usage().model_calls > 0 {
-                        eprintln!("{DIM}{}{RESET}", session.usage().format_with_price(price));
-                    }
-                    match outcome {
-                        agent::TurnOutcome::Completed(res) => {
-                            res.map(|()| exit::EXIT_OK).map_err(Into::into)
-                        }
-                        agent::TurnOutcome::Cancelled => {
-                            eprintln!("\n{DIM}[cancelled]{RESET}");
-                            Ok(exit::EXIT_CANCELLED)
-                        }
-                    }
+                    run_oneshot(&mut app, task, args.allow_writes).await
                 }
             }
             None => {
-                let session = resumed
+                let session = app
+                    .resumed
                     .as_ref()
                     .map(|loaded_session| {
-                        session::SessionWriter::open_append(loaded_session, provider.model())
+                        session::SessionWriter::open_append(loaded_session, app.provider.model())
                     })
                     .transpose()?;
                 let rt = agent::Runtime {
-                    provider: &*provider,
-                    config: &config,
-                    registry: &registry,
+                    provider: &*app.provider,
+                    config: &app.agent_config,
+                    registry: &app.registry,
                 };
                 let state = repl::ReplState {
-                    policy: policy::Policy::from_config(&app_config.permissions)
+                    policy: policy::Policy::from_config(&app.app_config.permissions)
                         .with_allow_writes(args.allow_writes),
-                    system_prompt,
-                    history: messages,
+                    system_prompt: app.system_prompt.clone(),
+                    history: std::mem::take(&mut app.messages),
                     session,
-                    context,
+                    context: app.context,
                 };
-                repl::run(rt, &cwd_path, state, show_reasoning, price)
-                    .await
-                    .map(|()| exit::EXIT_OK)
+                repl::run(
+                    rt,
+                    &app.cwd_path,
+                    state,
+                    app.app_config.show_reasoning,
+                    app.price,
+                )
+                .await
+                .map(|()| exit::EXIT_OK)
             }
         }
     }

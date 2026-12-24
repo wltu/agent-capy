@@ -81,14 +81,7 @@ pub enum SessionEvent {
     },
 }
 
-/// Returns `$XDG_DATA_HOME/capy`, falling back to `~/.local/share/capy` on all platforms.
-pub fn user_data_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("capy"));
-    }
-    directories::BaseDirs::new()
-        .map(|dirs| dirs.home_dir().join(".local").join("share").join("capy"))
-}
+pub use crate::config::user_data_dir;
 
 /// Deterministic, collision-resistant, filesystem-safe directory name for a project root.
 pub fn project_key(project_root: &Path) -> String {
@@ -339,46 +332,45 @@ enum SummaryEvent {
     },
 }
 
-pub fn list(project_root: &Path) -> Result<Vec<SessionSummary>, SessionError> {
+pub fn list(project_root: &Path) -> Result<(Vec<SessionSummary>, Vec<String>), SessionError> {
     let base_dir = user_data_dir().ok_or(SessionError::NoDataDir)?;
     list_in(&base_dir, project_root)
 }
 
-pub fn list_in(base_dir: &Path, project_root: &Path) -> Result<Vec<SessionSummary>, SessionError> {
+pub fn list_in(
+    base_dir: &Path,
+    project_root: &Path,
+) -> Result<(Vec<SessionSummary>, Vec<String>), SessionError> {
     let entries = session_files_in(base_dir, project_root)?;
     let mut summaries = Vec::with_capacity(entries.len());
+    let mut warnings = Vec::new();
     for (id, path) in entries {
         match summarize_file(&id, &path) {
             Ok(Some(summary)) => summaries.push(summary),
             Ok(None) => {}
-            Err(err) => {
-                eprintln!("{DIM}warning: skipping unreadable session {id}: {err}{RESET}");
-            }
+            Err(err) => warnings.push(format!("skipping unreadable session {id}: {err}")),
         }
     }
-    Ok(summaries)
+    Ok((summaries, warnings))
 }
 
-pub fn find_latest(project_root: &Path) -> Result<PathBuf, SessionError> {
+pub fn find_latest(project_root: &Path) -> Result<(PathBuf, Vec<String>), SessionError> {
     let base_dir = user_data_dir().ok_or(SessionError::NoDataDir)?;
     find_latest_in(&base_dir, project_root)
 }
 
-pub fn find_latest_in(base_dir: &Path, project_root: &Path) -> Result<PathBuf, SessionError> {
+pub fn find_latest_in(
+    base_dir: &Path,
+    project_root: &Path,
+) -> Result<(PathBuf, Vec<String>), SessionError> {
     let entries = session_files_in(base_dir, project_root)?;
+    let mut warnings = Vec::new();
     for (id, path) in entries {
         match summarize_file(&id, &path) {
-            Ok(Some(summary)) if summary.turns > 0 => return Ok(path),
+            Ok(Some(summary)) if summary.turns > 0 => return Ok((path, warnings)),
             Ok(Some(_)) => {}
-            Ok(None) => {
-                eprintln!(
-                    "{DIM}warning: skipping empty session file {}{RESET}",
-                    path.display()
-                );
-            }
-            Err(err) => {
-                eprintln!("{DIM}warning: skipping unreadable session {id}: {err}{RESET}");
-            }
+            Ok(None) => warnings.push(format!("skipping empty session file {}", path.display())),
+            Err(err) => warnings.push(format!("skipping unreadable session {id}: {err}")),
         }
     }
     Err(SessionError::NotFound(
@@ -598,6 +590,7 @@ pub struct SessionWriter {
     writer: BufWriter<File>,
     usage: TokenTotals,
     warned_write_err: bool,
+    quiet: bool,
 }
 
 impl SessionWriter {
@@ -672,6 +665,7 @@ impl SessionWriter {
             writer: BufWriter::new(file),
             usage: loaded.usage,
             warned_write_err: false,
+            quiet: false,
         };
         for event in &loaded.repair_events {
             session.append(event)?;
@@ -729,6 +723,7 @@ impl SessionWriter {
             writer: BufWriter::new(file),
             usage: TokenTotals::default(),
             warned_write_err: false,
+            quiet: false,
         };
         session.append(&SessionEvent::SessionStarted {
             v: SCHEMA_VERSION,
@@ -764,12 +759,19 @@ impl SessionWriter {
         self.usage
     }
 
+    pub fn with_quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
     pub fn append_or_warn(&mut self, event: &SessionEvent) {
         if let Err(err) = self.append(event)
             && !self.warned_write_err
         {
             self.warned_write_err = true;
-            eprintln!("{DIM}warning: failed to persist session transcript: {err}{RESET}");
+            if !self.quiet {
+                eprintln!("{DIM}warning: failed to persist session transcript: {err}{RESET}");
+            }
         }
     }
 
@@ -932,7 +934,7 @@ mod tests {
         let repo_a = dir.mkdir("repo_a");
         let repo_b = dir.mkdir("repo_b");
 
-        assert!(list_in(&data_dir, &repo_a).unwrap().is_empty());
+        assert!(list_in(&data_dir, &repo_a).unwrap().0.is_empty());
 
         let mut s1 = SessionWriter::create_in(&data_dir, &repo_a, "m1").unwrap();
         s1.append(&SessionEvent::UserMessage {
@@ -956,7 +958,8 @@ mod tests {
 
         let _other = SessionWriter::create_in(&data_dir, &repo_b, "m3").unwrap();
 
-        let listed_a = list_in(&data_dir, &repo_a).unwrap();
+        let (listed_a, warnings_a) = list_in(&data_dir, &repo_a).unwrap();
+        assert!(warnings_a.is_empty());
         assert_eq!(listed_a.len(), 2);
         assert_eq!(listed_a[0].id, s2.id());
         assert_eq!(listed_a[0].turns, 2);
@@ -969,16 +972,16 @@ mod tests {
         assert!(snippet.ends_with('…'), "{snippet}");
         assert_eq!(snippet.chars().count(), SNIPPET_CHARS + 1);
 
-        let listed_b = list_in(&data_dir, &repo_b).unwrap();
+        let (listed_b, _) = list_in(&data_dir, &repo_b).unwrap();
         assert_eq!(listed_b.len(), 1);
         assert_eq!(listed_b[0].model.as_deref(), Some("m3"));
 
-        assert_eq!(find_latest_in(&data_dir, &repo_a).unwrap(), s2.path());
+        assert_eq!(find_latest_in(&data_dir, &repo_a).unwrap().0, s2.path());
 
         // A newer 0-turn session (e.g. opened and closed without a prompt) must not hijack --continue.
         std::thread::sleep(std::time::Duration::from_millis(2));
         let _empty = SessionWriter::create_in(&data_dir, &repo_a, "m2").unwrap();
-        assert_eq!(find_latest_in(&data_dir, &repo_a).unwrap(), s2.path());
+        assert_eq!(find_latest_in(&data_dir, &repo_a).unwrap().0, s2.path());
     }
 
     #[test]
@@ -1451,10 +1454,13 @@ mod tests {
         let dead = sdir.join("ffff9999-0000-7000-8000-000000000000.jsonl");
         fs::write(&dead, b"").unwrap();
 
-        let summaries = list_in(&data_dir, &project).unwrap();
+        let (summaries, _) = list_in(&data_dir, &project).unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].id, valid_id);
-        assert_eq!(find_latest_in(&data_dir, &project).unwrap(), valid_path);
+        let (latest_path, latest_warnings) = find_latest_in(&data_dir, &project).unwrap();
+        assert_eq!(latest_path, valid_path);
+        assert_eq!(latest_warnings.len(), 1);
+        assert!(latest_warnings[0].contains("empty session file"));
     }
 
     #[test]
@@ -1615,7 +1621,7 @@ mod tests {
         assert_eq!(reloaded.model.as_deref(), Some("model-b"));
         assert_eq!(reloaded.messages.len(), 2);
 
-        let listed = list_in(&data_dir, &project).unwrap();
+        let (listed, _) = list_in(&data_dir, &project).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].model.as_deref(), Some("model-b"));
     }

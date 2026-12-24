@@ -4,8 +4,6 @@ use capy_core::provider::{ChatFuture, ChatOptions, Provider, StreamEvent};
 use capy_core::tool::ToolSpec;
 use tokio::sync::mpsc;
 
-pub const DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
-
 pub(crate) const PROFILE: CompatProfile = CompatProfile {
     id: "ollama",
     display_name: "Ollama",
