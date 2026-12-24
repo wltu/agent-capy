@@ -1,0 +1,21 @@
+---
+source: src/headless.rs
+expression: result
+---
+{
+  "schema_version": 1,
+  "status": "ok",
+  "session_id": "019b0000-0000-7000-8000-000000000001",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-6",
+  "answer": "Hello from capy.",
+  "turns": 1,
+  "tool_calls": [],
+  "usage": {
+    "prompt_tokens": 1000,
+    "completion_tokens": 200,
+    "model_calls": 1,
+    "cost_usd": 0.006
+  },
+  "error": null
+}

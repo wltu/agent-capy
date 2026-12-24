@@ -641,6 +641,7 @@ async fn collect_run(
                         name,
                         content,
                         is_error,
+                        ..
                     } => RecordedEvent::ToolResult {
                         id,
                         name,

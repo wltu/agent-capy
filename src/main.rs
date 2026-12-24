@@ -109,6 +109,10 @@ struct Args {
     #[arg(long)]
     allow_writes: bool,
 
+    /// Output format in headless (-p) mode: text, json, or stream-json
+    #[arg(long, value_enum, default_value_t = headless::OutputFormat::Text)]
+    output_format: headless::OutputFormat,
+
     /// The task for capy, e.g. "what does this repo do?" (omit to start the REPL)
     task: Option<String>,
 }
@@ -263,16 +267,73 @@ fn print_sessions(cwd: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn provider_name_for_cli(provider: Option<CliProvider>) -> &'static str {
+    provider_kind_name(provider.map(Into::into).unwrap_or_default())
+}
+
+pub(crate) fn provider_kind_name(kind: config::ProviderKind) -> &'static str {
+    match kind {
+        config::ProviderKind::Ollama => "ollama",
+        config::ProviderKind::Anthropic => "anthropic",
+        config::ProviderKind::OpenAi => "openai",
+        config::ProviderKind::Gemini => "gemini",
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    let format = args.output_format;
+    let mut fallback_provider = provider_name_for_cli(args.provider).to_string();
+    let mut fallback_model = args.model.clone().unwrap_or_default();
+
+    let mut emitted_json = false;
+    let res = run_cli(
+        args,
+        &mut emitted_json,
+        &mut fallback_provider,
+        &mut fallback_model,
+    )
+    .await;
+    match res {
+        Ok(Some(code)) => std::process::exit(code),
+        Ok(None) => Ok(()),
+        Err(err) => {
+            if format.is_json() {
+                if !emitted_json {
+                    let _ = headless::write_startup_error(
+                        format,
+                        fallback_provider,
+                        fallback_model,
+                        format!("{err:#}"),
+                    );
+                }
+                std::process::exit(1);
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn run_cli(
+    args: Args,
+    emitted_json: &mut bool,
+    fallback_provider: &mut String,
+    fallback_model: &mut String,
+) -> anyhow::Result<Option<i32>> {
     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     if matches!(args.command, Some(Command::Sessions)) {
-        return print_sessions(&cwd_path);
+        print_sessions(&cwd_path)?;
+        return Ok(None);
+    }
+
+    if args.output_format.is_json() && !args.print {
+        anyhow::bail!("--output-format json and stream-json require -p / --print");
     }
 
     let quiet_banners = args.print;
+    let quiet_warnings = args.output_format.is_json();
     let resolved_task = if args.print {
         Some(resolve_headless_task(
             args.task.clone(),
@@ -286,6 +347,10 @@ async fn main() -> anyhow::Result<()> {
     let loaded = config::load(&cwd_path, args.config.as_deref())?;
     let mut app_config = loaded.config;
     app_config.apply_cli(cli_overrides(&args));
+    *fallback_provider = provider_kind_name(app_config.provider).to_string();
+    if let Some(m) = app_config.resolved_model() {
+        *fallback_model = m.to_string();
+    }
     app_config.validate()?;
 
     if loaded.project_file.is_some() && !quiet_banners {
@@ -382,13 +447,15 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
-        for warn in &report.warnings {
-            eprintln!(
-                "{DIM}⚠ MCP server `{}`: {} (log: {}){RESET}",
-                warn.server,
-                warn.message,
-                warn.log_path.display()
-            );
+        if !quiet_warnings {
+            for warn in &report.warnings {
+                eprintln!(
+                    "{DIM}⚠ MCP server `{}`: {} (log: {}){RESET}",
+                    warn.server,
+                    warn.message,
+                    warn.log_path.display()
+                );
+            }
         }
         for mcp_tool in report.tools {
             registry.register(mcp_tool);
@@ -399,7 +466,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     #[cfg(not(feature = "mcp"))]
-    if !app_config.mcp_servers.is_empty() {
+    if !app_config.mcp_servers.is_empty() && !quiet_warnings {
         eprintln!(
             "{DIM}⚠ this capy binary was built without the `mcp` feature; \
              ignoring [mcp_servers.*] (rebuild with `--features mcp`){RESET}"
@@ -429,8 +496,10 @@ async fn main() -> anyhow::Result<()> {
                 eprintln!("{DIM}→ prior {}{RESET}", loaded_session.usage);
             }
         }
-        for warning in &loaded_session.warnings {
-            eprintln!("{DIM}warning: {warning}{RESET}");
+        if !quiet_warnings {
+            for warning in &loaded_session.warnings {
+                eprintln!("{DIM}warning: {warning}{RESET}");
+            }
         }
         if !quiet_banners
             && let Some(prev_model) = loaded_session.model.as_deref()
@@ -494,17 +563,54 @@ async fn main() -> anyhow::Result<()> {
                         config: &config,
                         registry: &registry,
                     };
+                    let session_id = session.id().to_string();
                     let turn_state = agent::TurnState {
                         policy: &mut policy,
                         history: &mut messages,
                         session: Some(&mut session),
                         context: &mut context,
                     };
-                    let (outcome, render_res) = tokio::join!(
-                        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                        headless::render_text(rx, price),
-                    );
-                    render_res?;
+                    let meta = headless::RunMeta {
+                        session_id: Some(session_id),
+                        provider: provider.name().to_string(),
+                        model: provider.model().to_string(),
+                    };
+                    let (outcome, collector) = match args.output_format {
+                        headless::OutputFormat::Text => {
+                            let (outcome, render_res) = tokio::join!(
+                                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                                headless::render_text(rx, price),
+                            );
+                            (outcome, render_res?)
+                        }
+                        headless::OutputFormat::Json => {
+                            let (outcome, render_res) = tokio::join!(
+                                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                                headless::collect_json(rx, price),
+                            );
+                            (outcome, render_res?)
+                        }
+                        headless::OutputFormat::StreamJson => {
+                            let (outcome, render_res) = tokio::join!(
+                                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                                headless::render_stream_json(rx, &meta, price),
+                            );
+                            (outcome, render_res?)
+                        }
+                    };
+                    if args.output_format.is_json() {
+                        let (status, error, malformed) =
+                            headless::outcome_status_and_error(&outcome);
+                        let result = collector.into_result(meta, status, error, malformed);
+                        match args.output_format {
+                            headless::OutputFormat::Json => headless::write_json_result(&result)?,
+                            headless::OutputFormat::StreamJson => {
+                                headless::write_stream_result(result)?
+                            }
+                            headless::OutputFormat::Text => {}
+                        }
+                        *emitted_json = true;
+                    }
                     match outcome {
                         agent::TurnOutcome::Completed(res) => {
                             res.map(|()| None).map_err(Into::into)
@@ -609,10 +715,7 @@ async fn main() -> anyhow::Result<()> {
         manager.shutdown_all().await;
     }
 
-    match run_result? {
-        Some(code) => std::process::exit(code),
-        None => Ok(()),
-    }
+    run_result
 }
 
 #[cfg(test)]
@@ -782,6 +885,16 @@ mod tests {
         assert!(cont.print);
         assert!(cont.r#continue);
         assert_eq!(cont.task.as_deref(), Some("next"));
+
+        let json_fmt =
+            Args::try_parse_from(["capy", "-p", "--output-format", "json", "hi"]).unwrap();
+        assert_eq!(json_fmt.output_format, headless::OutputFormat::Json);
+
+        let stream_fmt =
+            Args::try_parse_from(["capy", "-p", "--output-format", "stream-json", "hi"]).unwrap();
+        assert_eq!(stream_fmt.output_format, headless::OutputFormat::StreamJson);
+
+        assert!(Args::try_parse_from(["capy", "-p", "--output-format", "yaml", "hi"]).is_err());
     }
 
     #[test]

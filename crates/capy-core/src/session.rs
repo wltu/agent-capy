@@ -777,7 +777,6 @@ impl SessionWriter {
         short_id_str(&self.id)
     }
 
-    #[cfg(test)]
     pub fn id(&self) -> &str {
         &self.id
     }

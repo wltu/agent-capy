@@ -1,0 +1,22 @@
+---
+source: src/headless.rs
+expression: dropped_res
+---
+{
+  "schema_version": 1,
+  "status": "error",
+  "session_id": "019b0000-0000-7000-8000-000000000001",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-6",
+  "answer": null,
+  "turns": 0,
+  "tool_calls": [],
+  "usage": {
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "model_calls": 0,
+    "cost_usd": null
+  },
+  "error": "model call failed on turn 2; 1 tool call(s) already ran and their effects remain: stream ended unexpectedly before completion (received 0 bytes of text, 0 bytes of reasoning, 1 tool call(s))",
+  "malformed_kind": "truncated"
+}

@@ -49,6 +49,15 @@ pub enum ApprovalDecision {
     Cancel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MalformedKind {
+    BadJson,
+    UnknownTool,
+    SchemaMismatch,
+    Truncated,
+}
+
 #[derive(Debug)]
 pub enum AgentEvent {
     TextDelta(String),
@@ -66,20 +75,17 @@ pub enum AgentEvent {
         arguments: String,
     },
     ApprovalNeeded {
-        #[allow(dead_code)]
         tool: String,
         preview: String,
         allow_session: bool,
         respond: oneshot::Sender<ApprovalDecision>,
     },
     ToolResult {
-        #[allow(dead_code)]
         id: String,
-        #[allow(dead_code)]
         name: String,
         content: String,
-        #[allow(dead_code)]
         is_error: bool,
+        malformed_kind: Option<MalformedKind>,
     },
     ContextWarning {
         estimated_tokens: u32,
@@ -700,65 +706,89 @@ async fn run_inner(
                 return TurnOutcome::Completed(Ok(()));
             }
             // Every failure here is a result the model sees, never an end to the run.
-            let result = match registry.get(&tool_call.name) {
-                None => Err(format!(
-                    "unknown tool {}: available tools {}",
-                    tool_call.name,
-                    registry.names().join(", "),
-                )),
-                Some(tool) => {
-                    enum ToolStep {
-                        Output(String),
-                        ReceiverClosed,
-                        Cancelled,
-                    }
-                    // `?` in here leaves this block, not `run_inner`
-                    let outcome: Result<ToolStep, tools::ToolError> = async {
-                        let input = tools::parse_input(tool, &tool_call.arguments)?;
-                        match policy.decide(tool.name(), &input) {
-                            policy::Decision::Deny(reason) => Err(tools::ToolError::Denied(reason)),
-                            policy::Decision::Allow => {
-                                progress.active = Some((call_idx, ToolPhase::Running));
-                                tools_run += 1;
-                                tool.run(input).await.map(ToolStep::Output)
+            let (result, malformed_kind): (Result<String, String>, Option<MalformedKind>) =
+                match registry.get(&tool_call.name) {
+                    None => (
+                        Err(format!(
+                            "unknown tool {}: available tools {}",
+                            tool_call.name,
+                            registry.names().join(", "),
+                        )),
+                        Some(MalformedKind::UnknownTool),
+                    ),
+                    Some(tool) => match tools::parse_input(tool, &tool_call.arguments) {
+                        Err(e) => (Err(e.to_string()), Some(MalformedKind::BadJson)),
+                        Ok(input) => {
+                            enum ToolStep {
+                                Output(String),
+                                ReceiverClosed,
+                                Cancelled,
                             }
-                            policy::Decision::Ask => {
-                                let text = tool.preview(&input)?;
-                                let allow_session =
-                                    policy.can_allow_for_session(tool.name(), &input);
-                                progress.active = Some((call_idx, ToolPhase::AwaitingApproval));
-                                match request_approval(&events, tool.name(), &text, allow_session)
-                                    .await
-                                {
-                                    None => Ok(ToolStep::ReceiverClosed),
-                                    Some(ApprovalDecision::Approve) => {
+                            // `?` in here leaves this block, not `run_inner`
+                            let outcome: Result<ToolStep, tools::ToolError> = async {
+                                match policy.decide(tool.name(), &input) {
+                                    policy::Decision::Deny(reason) => {
+                                        Err(tools::ToolError::Denied(reason))
+                                    }
+                                    policy::Decision::Allow => {
                                         progress.active = Some((call_idx, ToolPhase::Running));
                                         tools_run += 1;
                                         tool.run(input).await.map(ToolStep::Output)
                                     }
-                                    Some(ApprovalDecision::ApproveSession) => {
-                                        policy.allow_for_session(tool.name(), &input);
-                                        progress.active = Some((call_idx, ToolPhase::Running));
-                                        tools_run += 1;
-                                        tool.run(input).await.map(ToolStep::Output)
+                                    policy::Decision::Ask => {
+                                        let text = tool.preview(&input)?;
+                                        let allow_session =
+                                            policy.can_allow_for_session(tool.name(), &input);
+                                        progress.active =
+                                            Some((call_idx, ToolPhase::AwaitingApproval));
+                                        match request_approval(
+                                            &events,
+                                            tool.name(),
+                                            &text,
+                                            allow_session,
+                                        )
+                                        .await
+                                        {
+                                            None => Ok(ToolStep::ReceiverClosed),
+                                            Some(ApprovalDecision::Approve) => {
+                                                progress.active =
+                                                    Some((call_idx, ToolPhase::Running));
+                                                tools_run += 1;
+                                                tool.run(input).await.map(ToolStep::Output)
+                                            }
+                                            Some(ApprovalDecision::ApproveSession) => {
+                                                policy.allow_for_session(tool.name(), &input);
+                                                progress.active =
+                                                    Some((call_idx, ToolPhase::Running));
+                                                tools_run += 1;
+                                                tool.run(input).await.map(ToolStep::Output)
+                                            }
+                                            Some(ApprovalDecision::Decline) => {
+                                                Ok(ToolStep::Output(declined(tool.name(), &text)))
+                                            }
+                                            Some(ApprovalDecision::Cancel) => {
+                                                Ok(ToolStep::Cancelled)
+                                            }
+                                        }
                                     }
-                                    Some(ApprovalDecision::Decline) => {
-                                        Ok(ToolStep::Output(declined(tool.name(), &text)))
-                                    }
-                                    Some(ApprovalDecision::Cancel) => Ok(ToolStep::Cancelled),
+                                }
+                            }
+                            .await;
+                            match outcome {
+                                Ok(ToolStep::ReceiverClosed) => {
+                                    return TurnOutcome::Completed(Ok(()));
+                                }
+                                Ok(ToolStep::Cancelled) => return TurnOutcome::Cancelled,
+                                Ok(ToolStep::Output(output)) => (Ok(output), None),
+                                Err(e) => {
+                                    let kind = matches!(e, tools::ToolError::InvalidArgs { .. })
+                                        .then_some(MalformedKind::SchemaMismatch);
+                                    (Err(e.to_string()), kind)
                                 }
                             }
                         }
-                    }
-                    .await;
-                    match outcome {
-                        Ok(ToolStep::ReceiverClosed) => return TurnOutcome::Completed(Ok(())),
-                        Ok(ToolStep::Cancelled) => return TurnOutcome::Cancelled,
-                        Ok(ToolStep::Output(output)) => Ok(output),
-                        Err(e) => Err(e.to_string()),
-                    }
-                }
-            };
+                    },
+                };
 
             let is_error = result.is_err();
             let content = result.unwrap_or_else(|e| format!("error: {e}"));
@@ -785,6 +815,7 @@ async fn run_inner(
                     name: tool_call.name.clone(),
                     content,
                     is_error,
+                    malformed_kind,
                 },
             )
             .await

@@ -32,6 +32,7 @@ directories = "6.0.0"
 uuid = { version = "1.29.3", features = ["v7"] }
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 libc = "0.2.191"
+insta = { version = "1", features = ["json", "redactions"] }
 
 [package]
 name = "agent-capy"
@@ -54,12 +55,14 @@ capy-providers = { workspace = true, default-features = false }
 capy-mcp = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 reedline.workspace = true
 crossterm.workspace = true
 
 [dev-dependencies]
+insta.workspace = true
 schemars.workspace = true
 serde.workspace = true
 

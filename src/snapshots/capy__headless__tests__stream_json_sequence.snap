@@ -1,0 +1,79 @@
+---
+source: src/headless.rs
+expression: lines
+---
+[
+  {
+    "model": "claude-sonnet-4-6",
+    "provider": "anthropic",
+    "schema_version": 1,
+    "session_id": "019b0000-0000-7000-8000-000000000001",
+    "type": "session_start"
+  },
+  {
+    "text": "checking Cargo.toml",
+    "type": "reasoning_delta"
+  },
+  {
+    "id": "c1",
+    "name": "read_file",
+    "type": "tool_call_started"
+  },
+  {
+    "arguments": "{\"path\":\"Cargo.toml\"}",
+    "id": "c1",
+    "type": "tool_call_arguments"
+  },
+  {
+    "content": "name = \"demo\"",
+    "id": "c1",
+    "is_error": false,
+    "name": "read_file",
+    "type": "tool_result"
+  },
+  {
+    "completion_tokens": 40,
+    "cost_usd": 0.0012,
+    "prompt_tokens": 200,
+    "type": "usage"
+  },
+  {
+    "text": "It is demo.",
+    "type": "text_delta"
+  },
+  {
+    "completion_tokens": 10,
+    "cost_usd": 0.00093,
+    "prompt_tokens": 260,
+    "type": "usage"
+  },
+  {
+    "type": "turn_done"
+  },
+  {
+    "answer": "It is demo.",
+    "error": null,
+    "model": "claude-sonnet-4-6",
+    "provider": "anthropic",
+    "schema_version": 1,
+    "session_id": "019b0000-0000-7000-8000-000000000001",
+    "status": "ok",
+    "tool_calls": [
+      {
+        "arguments": "{\"path\":\"Cargo.toml\"}",
+        "id": "c1",
+        "is_error": false,
+        "name": "read_file",
+        "output": "name = \"demo\""
+      }
+    ],
+    "turns": 2,
+    "type": "result",
+    "usage": {
+      "completion_tokens": 50,
+      "cost_usd": 0.00213,
+      "model_calls": 2,
+      "prompt_tokens": 460
+    }
+  }
+]
