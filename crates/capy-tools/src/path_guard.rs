@@ -23,6 +23,24 @@ pub const DEFAULT_DENY_PATTERNS: &[&str] = &[
 pub struct PathGuard {
     root: PathBuf,
     deny_set: GlobSet,
+    write_deny_set: GlobSet,
+}
+
+fn compile_glob_set(patterns: &[String]) -> Result<GlobSet, ToolError> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let glob = GlobBuilder::new(pat)
+            .literal_separator(true)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| {
+                ToolError::InvalidInput(format!("invalid deny path pattern `{pat}`: {e}"))
+            })?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|e| ToolError::InvalidInput(format!("failed to compile deny patterns: {e}")))
 }
 
 impl PathGuard {
@@ -31,21 +49,19 @@ impl PathGuard {
             .as_ref()
             .canonicalize()
             .map_err(|e| ToolError::io("can't resolve project root", e))?;
-        let mut builder = GlobSetBuilder::new();
-        for pat in deny_patterns {
-            let glob = GlobBuilder::new(pat)
-                .literal_separator(true)
-                .case_insensitive(true)
-                .build()
-                .map_err(|e| {
-                    ToolError::InvalidInput(format!("invalid deny path pattern `{pat}`: {e}"))
-                })?;
-            builder.add(glob);
-        }
-        let deny_set = builder.build().map_err(|e| {
-            ToolError::InvalidInput(format!("failed to compile deny patterns: {e}"))
-        })?;
-        Ok(Self { root, deny_set })
+        let deny_set = compile_glob_set(deny_patterns)?;
+        Ok(Self {
+            root,
+            deny_set,
+            write_deny_set: GlobSet::empty(),
+        })
+    }
+
+    /// Configures write-only deny globs (reads remain allowed while `write_file`
+    /// and `edit_file` are blocked).
+    pub fn with_write_denies(mut self, patterns: &[String]) -> Result<Self, ToolError> {
+        self.write_deny_set = compile_glob_set(patterns)?;
+        Ok(self)
     }
 
     pub fn default_for(root: impl AsRef<Path>) -> Result<Self, ToolError> {
@@ -86,6 +102,16 @@ impl PathGuard {
         rel.ancestors()
             .take_while(|a| !a.as_os_str().is_empty())
             .any(|a| self.deny_set.is_match(a))
+    }
+
+    /// Returns true if `path` (or any of its ancestors under `self.root`) matches a write-deny glob.
+    pub fn is_write_denied(&self, path: &Path) -> bool {
+        let Ok(rel) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        rel.ancestors()
+            .take_while(|a| !a.as_os_str().is_empty())
+            .any(|a| self.write_deny_set.is_match(a))
     }
 
     /// Resolves an existing file or directory inside the project root and rejects denied paths.
@@ -130,6 +156,12 @@ impl PathGuard {
         if self.is_denied(&target) {
             return Err(ToolError::Denied(format!(
                 "{} is protected by path deny rules",
+                self.rel_display(&target, path)
+            )));
+        }
+        if self.is_write_denied(&target) {
+            return Err(ToolError::Denied(format!(
+                "{} is write-protected by harness rules",
                 self.rel_display(&target, path)
             )));
         }
@@ -571,5 +603,62 @@ mod tests {
             .await
             .unwrap();
         assert!(grep_out.contains("no matches"), "{grep_out}");
+    }
+
+    #[tokio::test]
+    async fn write_denies_allow_reads_but_block_writes_edits_and_symlinks() {
+        let tree = TempTree::new("pg_write_deny");
+        tree.write(".capy/features.json", "{\"ok\":true}\n");
+        tree.write(".capy/verify.toml", "language = \"rust\"\n");
+        tree.write(".capy/progress.md", "# Progress\n");
+
+        let guard = PathGuard::default_for(&tree.root)
+            .unwrap()
+            .with_write_denies(&[
+                ".capy/features.json".into(),
+                ".capy/verify.toml".into(),
+                ".capy/progress.md".into(),
+            ])
+            .unwrap();
+
+        for protected in [
+            ".capy/features.json",
+            ".capy/verify.toml",
+            ".capy/progress.md",
+        ] {
+            let read_out = ReadFileTool::boxed(guard.clone())
+                .run(json!({ "path": protected }))
+                .await
+                .unwrap();
+            assert!(!read_out.is_empty(), "{protected}");
+
+            let write_err = WriteFileTool::boxed(guard.clone())
+                .preview(&json!({ "path": protected, "content": "hacked\n" }))
+                .unwrap_err();
+            assert!(
+                matches!(write_err, ToolError::Denied(_)),
+                "{protected}: {write_err:?}"
+            );
+
+            let edit_err = EditFileTool::boxed(guard.clone())
+                .preview(&json!({
+                    "path": protected,
+                    "old_string": "a",
+                    "new_string": "b"
+                }))
+                .unwrap_err();
+            assert!(
+                matches!(edit_err, ToolError::Denied(_)),
+                "{protected}: {edit_err:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".capy/features.json", tree.root.join("alias.json"))
+                .unwrap();
+            let err = guard.resolve_write("alias.json").unwrap_err();
+            assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+        }
     }
 }

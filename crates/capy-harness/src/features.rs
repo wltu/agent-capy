@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 
 pub const SCHEMA_VERSION: u32 = 1;
+pub const FEATURES_REL_PATH: &str = ".capy/features.json";
 const MAX_FEATURE_ID_LEN: usize = 64;
 
 /// Validated feature identifier (e.g. `"F001"`).
@@ -87,7 +88,6 @@ pub struct PassingEvidence {
 }
 
 impl PassingEvidence {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         command: Vec<String>,
         exit_code: i32,
@@ -173,7 +173,6 @@ impl Feature {
         self.evidence.as_ref()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn mark_passing(&mut self, evidence: PassingEvidence) {
         self.passes = true;
         self.evidence = Some(evidence);
@@ -313,6 +312,10 @@ impl FeatureList {
 
     pub fn get(&self, id: &FeatureId) -> Option<&Feature> {
         self.features.iter().find(|f| &f.id == id)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: &FeatureId) -> Option<&mut Feature> {
+        self.features.iter_mut().find(|f| &f.id == id)
     }
 
     /// Deterministic SHA-256 hex digest over immutable feature definitions

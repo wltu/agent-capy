@@ -1,5 +1,8 @@
 pub mod features;
+pub mod features_tool;
 pub mod git;
+pub mod guard;
+pub mod trust;
 pub mod verify;
 
 use std::io;
@@ -33,6 +36,8 @@ pub enum HarnessError {
     Validation(String),
     #[error("git error: {0}")]
     Git(String),
+    #[error("untrusted project configuration: {0}")]
+    UntrustedProject(String),
 }
 
 impl HarnessError {
