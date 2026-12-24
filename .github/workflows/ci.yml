@@ -9,7 +9,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
+  matrix:
     strategy:
       fail-fast: false
       matrix:
@@ -36,3 +36,12 @@ jobs:
       - run: cargo test --no-default-features --features mcp
       - run: cargo clippy --no-default-features --features openai,anthropic,gemini --all-targets -- -D warnings
       - run: cargo test --no-default-features --features openai,anthropic,gemini
+
+  test:
+    needs: [matrix]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify matrix succeeded
+        if: needs.matrix.result != 'success'
+        run: exit 1
