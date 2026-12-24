@@ -1,0 +1,480 @@
+use crate::HarnessError;
+use crate::features::{hex_encode, sha256_hex};
+use capy_tools::{ExecOutput, exec_in_dir};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Deterministic digest of a repository's working tree and HEAD state.
+/// Used to detect whether *this* session changed any files even when the repo
+/// started with pre-existing uncommitted edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeFingerprint(String);
+
+impl TreeFingerprint {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+async fn run_git(root: &Path, args: &[&str]) -> Result<ExecOutput, HarnessError> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    exec_in_dir(root, "git", &owned, GIT_TIMEOUT)
+        .await
+        .map_err(HarnessError::from)
+}
+
+/// Runs a git command without `exec_in_dir`'s 10 KB output truncation so
+/// full status lists and diffs are never silently dropped.
+async fn run_git_untruncated(
+    root: &Path,
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, Vec<u8>, String), HarnessError> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .args(args)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            HarnessError::Git(format!(
+                "git {} timed out after {}s",
+                args.join(" "),
+                GIT_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|e| HarnessError::io(format!("failed to run git {}", args.join(" ")), e))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok((output.status, output.stdout, stderr))
+}
+
+/// Streams a git command's full stdout directly into `hasher` in O(1) memory,
+/// enforcing `GIT_TIMEOUT` and checking exit status.
+async fn hash_git_stdout(
+    root: &Path,
+    args: &[&str],
+    hasher: &mut Sha256,
+) -> Result<(), HarnessError> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .args(args)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| HarnessError::io(format!("failed to start git {}", args.join(" ")), e))?;
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+
+    let run = async {
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf).await;
+            buf
+        });
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stdout.read(&mut buf).await.map_err(|e| {
+                HarnessError::io(format!("failed reading git {} stdout", args.join(" ")), e)
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let status = child.wait().await.map_err(|e| {
+            HarnessError::io(format!("failed waiting on git {}", args.join(" ")), e)
+        })?;
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        Ok::<_, HarnessError>((status, stderr_bytes))
+    };
+
+    let (status, stderr_bytes) = tokio::time::timeout(GIT_TIMEOUT, run).await.map_err(|_| {
+        HarnessError::Git(format!(
+            "git {} timed out after {}s",
+            args.join(" "),
+            GIT_TIMEOUT.as_secs()
+        ))
+    })??;
+
+    if !status.success() {
+        let msg = String::from_utf8_lossy(&stderr_bytes);
+        return Err(HarnessError::Git(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            msg.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Returns true if `root` is inside a git working tree.
+pub async fn is_git_repo(root: &Path) -> Result<bool, HarnessError> {
+    let out = run_git(root, &["rev-parse", "--is-inside-work-tree"]).await?;
+    Ok(out.success() && out.stdout.trim() == "true")
+}
+
+/// Returns concise `git status --short` output (empty when clean or not a git repo).
+pub async fn status_short(root: &Path) -> Result<String, HarnessError> {
+    if !is_git_repo(root).await? {
+        return Ok(String::new());
+    }
+    let out = run_git(root, &["status", "--short"]).await?;
+    if !out.success() {
+        return Err(HarnessError::Git(format!(
+            "git status --short failed: {}",
+            out.stderr.trim()
+        )));
+    }
+    Ok(out.stdout.trim_end().to_string())
+}
+
+/// Returns machine-readable `git status --porcelain=v1 -uall` output without truncation.
+pub async fn status_porcelain(root: &Path) -> Result<String, HarnessError> {
+    if !is_git_repo(root).await? {
+        return Ok(String::new());
+    }
+    let (status, stdout, stderr) =
+        run_git_untruncated(root, &["status", "--porcelain=v1", "-uall"]).await?;
+    if !status.success() {
+        return Err(HarnessError::Git(format!(
+            "git status --porcelain failed: {stderr}"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+/// Returns up to `limit` lines of `git log --oneline`.
+/// Returns an empty list cleanly for non-git dirs or unborn HEADs (0 commits).
+pub async fn log_oneline(root: &Path, limit: usize) -> Result<Vec<String>, HarnessError> {
+    if limit == 0 || !is_git_repo(root).await? {
+        return Ok(Vec::new());
+    }
+    let limit_arg = limit.to_string();
+    let out = run_git(root, &["log", "-n", &limit_arg, "--oneline"]).await?;
+    if !out.success() {
+        let stderr = out.stderr.to_lowercase();
+        if stderr.contains("does not have any commits yet")
+            || stderr.contains("unknown revision")
+            || stderr.contains("ambiguous argument 'head'")
+        {
+            return Ok(Vec::new());
+        }
+        return Err(HarnessError::Git(format!(
+            "git log failed: {}",
+            out.stderr.trim()
+        )));
+    }
+    Ok(out
+        .stdout
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// Returns a concise summary of unstaged, staged, and untracked changes.
+pub async fn diff_stat(root: &Path) -> Result<String, HarnessError> {
+    if !is_git_repo(root).await? {
+        return Ok(String::new());
+    }
+    let mut sections = Vec::new();
+
+    let unstaged = run_git(root, &["diff", "--stat"]).await?;
+    if unstaged.success() && !unstaged.stdout.trim().is_empty() {
+        sections.push(unstaged.stdout.trim_end().to_string());
+    }
+
+    let staged = run_git(root, &["diff", "--cached", "--stat"]).await?;
+    if staged.success() && !staged.stdout.trim().is_empty() {
+        sections.push(format!("staged:\n{}", staged.stdout.trim_end()));
+    }
+
+    let untracked = run_git(root, &["ls-files", "--others", "--exclude-standard"]).await?;
+    if untracked.success() && !untracked.stdout.trim().is_empty() {
+        let files: Vec<&str> = untracked.stdout.lines().filter(|l| !l.is_empty()).collect();
+        if !files.is_empty() {
+            sections.push(format!("untracked: {}", files.join(", ")));
+        }
+    }
+
+    Ok(sections.join("\n"))
+}
+
+/// Computes a deterministic fingerprint of `HEAD`, tracked diffs, and untracked
+/// non-ignored files (or a directory tree hash when not in a git repo).
+pub async fn working_tree_fingerprint(root: &Path) -> Result<TreeFingerprint, HarnessError> {
+    if !is_git_repo(root).await? {
+        return non_git_fingerprint(root);
+    }
+
+    let mut hasher = Sha256::new();
+
+    let head = run_git(root, &["rev-parse", "HEAD"]).await?;
+    hasher.update(b"HEAD\0");
+    if head.success() {
+        hasher.update(head.stdout.trim().as_bytes());
+    } else {
+        hasher.update(b"UNBORN");
+    }
+    hasher.update(b"\0");
+
+    hasher.update(b"STATUS\0");
+    hash_git_stdout(
+        root,
+        &["status", "--porcelain=v1", "-uall", "-z"],
+        &mut hasher,
+    )
+    .await?;
+    hasher.update(b"\0");
+
+    hasher.update(b"DIFF\0");
+    hash_git_stdout(root, &["diff"], &mut hasher).await?;
+    hasher.update(b"\0");
+
+    hasher.update(b"CACHED\0");
+    hash_git_stdout(root, &["diff", "--cached"], &mut hasher).await?;
+    hasher.update(b"\0");
+
+    let (untracked_status, untracked_stdout, untracked_stderr) =
+        run_git_untruncated(root, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    if !untracked_status.success() {
+        return Err(HarnessError::Git(format!(
+            "git ls-files failed: {untracked_stderr}"
+        )));
+    }
+    let mut paths: Vec<&[u8]> = untracked_stdout
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .collect();
+    paths.sort_unstable();
+    hasher.update(b"UNTRACKED\0");
+    for rel_bytes in paths {
+        hasher.update(rel_bytes);
+        hasher.update(b"\0");
+        let rel = String::from_utf8_lossy(rel_bytes);
+        let full = root.join(rel.as_ref());
+        if let Ok(meta) = fs::symlink_metadata(&full) {
+            if meta.file_type().is_symlink() {
+                hasher.update(b"L:");
+                if let Ok(target) = fs::read_link(&full) {
+                    hasher.update(target.to_string_lossy().as_bytes());
+                }
+            } else if meta.is_file() {
+                hasher.update(b"F:");
+                if let Ok(bytes) = fs::read(&full) {
+                    hasher.update(sha256_hex(&bytes).as_bytes());
+                }
+            }
+        }
+        hasher.update(b"\0");
+    }
+
+    Ok(TreeFingerprint(hex_encode(hasher.finalize().as_slice())))
+}
+
+/// Stages all non-ignored changes (`git add -A`) and commits with `message`,
+/// returning the short commit hash.
+pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessError> {
+    if message.trim().is_empty() {
+        return Err(HarnessError::Validation(
+            "commit message must not be empty".into(),
+        ));
+    }
+    let add = run_git(root, &["add", "-A"]).await?;
+    if !add.success() {
+        return Err(HarnessError::Git(format!(
+            "git add -A failed: {}",
+            add.stderr.trim()
+        )));
+    }
+    let commit = run_git(root, &["commit", "-m", message]).await?;
+    if !commit.success() {
+        let detail = if !commit.stderr.trim().is_empty() {
+            commit.stderr.trim()
+        } else {
+            commit.stdout.trim()
+        };
+        return Err(HarnessError::Git(format!("git commit failed: {detail}")));
+    }
+    let rev = run_git(root, &["rev-parse", "--short", "HEAD"]).await?;
+    Ok(rev.stdout.trim().to_string())
+}
+
+fn non_git_fingerprint(root: &Path) -> Result<TreeFingerprint, HarnessError> {
+    let mut files = Vec::new();
+    collect_files(root, root, &mut files)?;
+    files.sort();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"NOGIT\0");
+    for rel in files {
+        hasher.update(rel.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        let full = root.join(&rel);
+        if let Ok(bytes) = fs::read(&full) {
+            hasher.update(sha256_hex(&bytes).as_bytes());
+        }
+        hasher.update(b"\0");
+    }
+    Ok(TreeFingerprint(hex_encode(hasher.finalize().as_slice())))
+}
+
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), HarnessError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| HarnessError::io(format!("failed to read {}", dir.display()), e))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| HarnessError::io(format!("failed to read {}", dir.display()), e))?;
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some(".git" | "target" | "node_modules" | "__pycache__" | ".venv")
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    async fn init_repo(root: &Path) {
+        assert!(run_git(root, &["init"]).await.unwrap().success());
+        assert!(
+            run_git(root, &["config", "user.name", "Capy Test"])
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            run_git(root, &["config", "user.email", "capy@example.com"])
+                .await
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[tokio::test]
+    async fn non_git_directory_is_handled_gracefully() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+
+        assert!(!is_git_repo(dir.path()).await.unwrap());
+        assert!(status_short(dir.path()).await.unwrap().is_empty());
+        assert!(log_oneline(dir.path(), 5).await.unwrap().is_empty());
+        assert!(diff_stat(dir.path()).await.unwrap().is_empty());
+
+        let fp1 = working_tree_fingerprint(dir.path()).await.unwrap();
+        let fp2 = working_tree_fingerprint(dir.path()).await.unwrap();
+        assert_eq!(fp1, fp2);
+
+        fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+        let fp3 = working_tree_fingerprint(dir.path()).await.unwrap();
+        assert_ne!(fp1, fp3);
+    }
+
+    #[tokio::test]
+    async fn unborn_head_and_dirty_tree_fingerprints_and_commit_all() {
+        let dir = TempDir::new().unwrap();
+        init_repo(dir.path()).await;
+
+        assert!(is_git_repo(dir.path()).await.unwrap());
+        assert!(log_oneline(dir.path(), 10).await.unwrap().is_empty());
+
+        fs::write(dir.path().join(".gitignore"), "ignored.log\n").unwrap();
+        fs::write(dir.path().join("tracked.txt"), "v1\n").unwrap();
+        let sha1 = commit_all(dir.path(), "initial commit").await.unwrap();
+        assert!(!sha1.is_empty());
+        assert_eq!(log_oneline(dir.path(), 10).await.unwrap().len(), 1);
+        assert!(status_short(dir.path()).await.unwrap().is_empty());
+
+        // Pre-existing dirty state: fingerprint stays stable when nothing changes.
+        fs::write(dir.path().join("tracked.txt"), "v2\n").unwrap();
+        fs::write(dir.path().join("notes.txt"), "draft 1\n").unwrap();
+        fs::write(dir.path().join("ignored.log"), "noise\n").unwrap();
+        let dirty_fp1 = working_tree_fingerprint(dir.path()).await.unwrap();
+        let dirty_fp2 = working_tree_fingerprint(dir.path()).await.unwrap();
+        assert_eq!(dirty_fp1, dirty_fp2);
+
+        // Editing an untracked file changes the fingerprint.
+        fs::write(dir.path().join("notes.txt"), "draft 2\n").unwrap();
+        let dirty_fp3 = working_tree_fingerprint(dir.path()).await.unwrap();
+        assert_ne!(dirty_fp1, dirty_fp3);
+
+        let stat = diff_stat(dir.path()).await.unwrap();
+        assert!(stat.contains("tracked.txt"), "{stat}");
+        assert!(stat.contains("notes.txt"), "{stat}");
+
+        // Committing stages tracked + untracked while respecting .gitignore.
+        let sha2 = commit_all(dir.path(), "feat(F001): Update files")
+            .await
+            .unwrap();
+        assert_ne!(sha1, sha2);
+        assert!(status_short(dir.path()).await.unwrap().is_empty());
+        assert_eq!(log_oneline(dir.path(), 10).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn working_tree_fingerprint_detects_middle_edit_in_large_diff() {
+        let dir = TempDir::new().unwrap();
+        init_repo(dir.path()).await;
+
+        let initial: String = (0..400)
+            .map(|i| format!("line_{i:04}: {}\n", "a".repeat(50)))
+            .collect();
+        fs::write(dir.path().join("big.txt"), &initial).unwrap();
+        commit_all(dir.path(), "initial big file").await.unwrap();
+
+        // Create a >20 KB pre-existing dirty diff (well beyond exec_in_dir's 10 KB cap).
+        let dirty_a: String = (0..400)
+            .map(|i| format!("line_{i:04}: {}\n", "b".repeat(50)))
+            .collect();
+        fs::write(dir.path().join("big.txt"), &dirty_a).unwrap();
+        let fp_before = working_tree_fingerprint(dir.path()).await.unwrap();
+
+        // Flip a single byte in the middle (same byte & line count).
+        let mut dirty_b = dirty_a;
+        let target = "line_0200: bbb";
+        let replacement = "line_0200: bXb";
+        assert!(dirty_b.contains(target));
+        dirty_b = dirty_b.replacen(target, replacement, 1);
+        fs::write(dir.path().join("big.txt"), &dirty_b).unwrap();
+
+        let fp_after = working_tree_fingerprint(dir.path()).await.unwrap();
+        assert_ne!(
+            fp_before, fp_after,
+            "middle-of-diff edit past 10 KB must change working_tree_fingerprint"
+        );
+    }
+}

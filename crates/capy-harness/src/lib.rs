@@ -1,4 +1,5 @@
 pub mod features;
+pub mod git;
 pub mod verify;
 
 use std::io;
@@ -30,6 +31,8 @@ pub enum HarnessError {
     Serialize { context: String, message: String },
     #[error("validation error: {0}")]
     Validation(String),
+    #[error("git error: {0}")]
+    Git(String),
 }
 
 impl HarnessError {
