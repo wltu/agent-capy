@@ -1,0 +1,42 @@
+pub mod features;
+pub mod verify;
+
+use std::io;
+use std::path::PathBuf;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HarnessError {
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error(transparent)]
+    Tool(#[from] capy_tools::ToolError),
+    #[error("failed to parse JSON {path}: {source}", path = path.display())]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("failed to parse TOML {path}: {source}", path = path.display())]
+    Toml {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("failed to serialize {context}: {message}")]
+    Serialize { context: String, message: String },
+    #[error("validation error: {0}")]
+    Validation(String),
+}
+
+impl HarnessError {
+    pub fn io(context: impl Into<String>, source: io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+}
