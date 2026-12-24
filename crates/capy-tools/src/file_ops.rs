@@ -32,7 +32,7 @@ pub(super) fn read_existing_utf8(
     })?))
 }
 
-pub(super) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

@@ -21,6 +21,8 @@ pub use capy_core::tool::{
     truncate_line,
 };
 pub use edit_file::EditFileTool;
+pub use exec::{ExecOutput, exec_in_dir};
+pub use file_ops::write_atomic;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
 use ignore::WalkBuilder;
