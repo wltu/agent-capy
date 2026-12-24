@@ -1,15 +1,15 @@
-mod agent;
 mod cli;
-mod config;
-mod context;
-mod message;
-mod ollama;
-mod policy;
-mod prompts;
 mod repl;
-mod session;
-mod tools;
 
+use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
+#[cfg(feature = "anthropic")]
+use capy_providers::anthropic;
+#[cfg(feature = "gemini")]
+use capy_providers::gemini;
+use capy_providers::ollama;
+#[cfg(feature = "openai")]
+use capy_providers::openai;
+use capy_tools as tools;
 use clap::{Parser, Subcommand};
 use cli::{DIM, RESET};
 use std::io::IsTerminal;
@@ -22,14 +22,38 @@ enum Command {
     Sessions,
 }
 
-/// capy: a small coding agent that drives a local model
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliProvider {
+    Ollama,
+    Anthropic,
+    #[value(name = "openai")]
+    OpenAi,
+    Gemini,
+}
+
+impl From<CliProvider> for config::ProviderKind {
+    fn from(value: CliProvider) -> Self {
+        match value {
+            CliProvider::Ollama => Self::Ollama,
+            CliProvider::Anthropic => Self::Anthropic,
+            CliProvider::OpenAi => Self::OpenAi,
+            CliProvider::Gemini => Self::Gemini,
+        }
+    }
+}
+
+/// capy: a small coding agent that drives local or cloud models
 #[derive(Parser, Debug)]
 #[command(author, version, args_conflicts_with_subcommands = true)]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// OpenAI-compatible API base URL [default: http://localhost:11434/v1]
+    /// Model provider to use [default: ollama]
+    #[arg(long, value_enum)]
+    provider: Option<CliProvider>,
+
+    /// Provider API base URL (defaults per provider)
     #[arg(short, long)]
     endpoint: Option<String>,
 
@@ -82,6 +106,10 @@ struct Args {
 
 fn cli_overrides(args: &Args) -> config::PartialConfig {
     config::PartialConfig {
+        provider: args.provider.map(Into::into),
+        providers: None,
+        pricing: None,
+        mcp_servers: None,
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
         max_turns: args.max_turns,
@@ -92,6 +120,82 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         reserve_output_tokens: args.reserve_output,
         compact_threshold_pct: None,
         permissions: None,
+    }
+}
+
+fn build_provider(
+    app_config: &config::AppConfig,
+    dry_run: bool,
+) -> anyhow::Result<Box<dyn provider::Provider>> {
+    let model = app_config
+        .resolved_model()
+        .expect("validate() ensures model is set")
+        .to_string();
+    let endpoint = app_config.resolved_endpoint();
+    let max_tokens = app_config.resolved_max_tokens();
+
+    match app_config.provider {
+        config::ProviderKind::Ollama => Ok(Box::new(ollama::OllamaProvider::new(endpoint, model))),
+        #[cfg(feature = "openai")]
+        config::ProviderKind::OpenAi => {
+            let api_key = if dry_run {
+                openai::api_key_from_env().unwrap_or_default()
+            } else {
+                openai::api_key_from_env()?
+            };
+            Ok(Box::new(openai::OpenAiProvider::new(
+                endpoint,
+                model,
+                api_key,
+                Some(max_tokens),
+            )))
+        }
+        #[cfg(not(feature = "openai"))]
+        config::ProviderKind::OpenAi => {
+            let _ = (endpoint, model, max_tokens, dry_run);
+            anyhow::bail!(
+                "this capy binary was built without the `openai` feature; \
+                 rebuild with `--features openai`"
+            );
+        }
+        #[cfg(feature = "anthropic")]
+        config::ProviderKind::Anthropic => {
+            let api_key = if dry_run {
+                anthropic::api_key_from_env().unwrap_or_default()
+            } else {
+                anthropic::api_key_from_env()?
+            };
+            Ok(Box::new(anthropic::AnthropicProvider::new(
+                endpoint, model, api_key, max_tokens,
+            )))
+        }
+        #[cfg(not(feature = "anthropic"))]
+        config::ProviderKind::Anthropic => {
+            let _ = (endpoint, model, max_tokens, dry_run);
+            anyhow::bail!(
+                "this capy binary was built without the `anthropic` feature; \
+                 rebuild with `--features anthropic`"
+            );
+        }
+        #[cfg(feature = "gemini")]
+        config::ProviderKind::Gemini => {
+            let api_key = if dry_run {
+                gemini::api_key_from_env().unwrap_or_default()
+            } else {
+                gemini::api_key_from_env()?
+            };
+            Ok(Box::new(gemini::GeminiProvider::new(
+                endpoint, model, api_key, max_tokens,
+            )))
+        }
+        #[cfg(not(feature = "gemini"))]
+        config::ProviderKind::Gemini => {
+            let _ = (endpoint, model, max_tokens, dry_run);
+            anyhow::bail!(
+                "this capy binary was built without the `gemini` feature; \
+                 rebuild with `--features gemini`"
+            );
+        }
     }
 }
 
@@ -134,7 +238,7 @@ async fn main() -> anyhow::Result<()> {
 
     let loaded = config::load(&cwd_path, args.config.as_deref())?;
     let mut app_config = loaded.config;
-    app_config.apply(cli_overrides(&args));
+    app_config.apply_cli(cli_overrides(&args));
     app_config.validate()?;
 
     if loaded.project_file.is_some() {
@@ -149,7 +253,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
-    let mut registry = tools::Registry::new();
+    let mut registry = tool::Registry::new();
     registry.register(tools::ReadFileTool::boxed_with_description(
         guard.clone(),
         loaded_prompts.tool("read_file", timeout_secs),
@@ -175,7 +279,7 @@ async fn main() -> anyhow::Result<()> {
         loaded_prompts.tool("write_file", timeout_secs),
     ));
     let loaded_agents = if app_config.load_agents_md {
-        prompts::load_agents_md(&guard)
+        tools::load_agents_md(&guard)
     } else {
         None
     };
@@ -185,16 +289,71 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     let reserve_output_tokens = app_config.effective_reserve_output_tokens();
-    let model = app_config.model.expect("validate() ensures model is set");
+    let provider = build_provider(&app_config, args.dry_run)?;
+    let price = app_config.price_for(provider.model());
     let config = agent::Config {
-        url: format!(
-            "{}/chat/completions",
-            app_config.endpoint.trim_end_matches('/')
-        ),
-        model,
         max_turns: app_config.max_turns,
     };
     let show_reasoning = app_config.show_reasoning;
+
+    if args.task.is_none() && !std::io::stdin().is_terminal() {
+        anyhow::bail!("pass a task argument when stdin is not a terminal");
+    }
+
+    let resumed = if args.r#continue {
+        let path = session::find_latest(&cwd_path)?;
+        Some(session::load_session(&path)?)
+    } else if let Some(prefix) = args.resume.as_deref() {
+        let path = session::resolve_id(&cwd_path, prefix)?;
+        Some(session::load_session(&path)?)
+    } else {
+        None
+    };
+
+    #[cfg(feature = "mcp")]
+    let mcp_manager = if !app_config.mcp_servers.is_empty() {
+        let log_dir = config::user_data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("capy"))
+            .join("logs");
+        let existing_names = registry.names();
+        let report = capy_mcp::McpManager::connect_all(
+            &app_config.mcp_servers,
+            &log_dir,
+            Duration::from_secs(15),
+            timeout,
+            &existing_names,
+        )
+        .await;
+        for srv in &report.connected {
+            let word = if srv.tool_count == 1 { "tool" } else { "tools" };
+            eprintln!(
+                "{DIM}→ mcp: connected `{}` ({} {word}){RESET}",
+                srv.name, srv.tool_count
+            );
+        }
+        for warn in &report.warnings {
+            eprintln!(
+                "{DIM}⚠ MCP server `{}`: {} (log: {}){RESET}",
+                warn.server,
+                warn.message,
+                warn.log_path.display()
+            );
+        }
+        for mcp_tool in report.tools {
+            registry.register(mcp_tool);
+        }
+        Some(report.manager)
+    } else {
+        None
+    };
+
+    #[cfg(not(feature = "mcp"))]
+    if !app_config.mcp_servers.is_empty() {
+        eprintln!(
+            "{DIM}⚠ this capy binary was built without the `mcp` feature; \
+             ignoring [mcp_servers.*] (rebuild with `--features mcp`){RESET}"
+        );
+    }
 
     if let Some(ref agents) = loaded_agents {
         let note = if agents.truncated { ", truncated" } else { "" };
@@ -207,17 +366,6 @@ async fn main() -> anyhow::Result<()> {
         &cwd_path.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
     );
-    let client = reqwest::Client::new();
-
-    let resumed = if args.r#continue {
-        let path = session::find_latest(&cwd_path)?;
-        Some(session::load_session(&path)?)
-    } else if let Some(prefix) = args.resume.as_deref() {
-        let path = session::resolve_id(&cwd_path, prefix)?;
-        Some(session::load_session(&path)?)
-    } else {
-        None
-    };
 
     if let Some(ref loaded_session) = resumed {
         let msg_count = loaded_session.messages.len();
@@ -232,11 +380,11 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("{DIM}warning: {warning}{RESET}");
         }
         if let Some(prev_model) = loaded_session.model.as_deref()
-            && prev_model != config.model
+            && prev_model != provider.model()
         {
             eprintln!(
                 "{DIM}→ note: session last used `{prev_model}`, now using `{}`{RESET}",
-                config.model
+                provider.model()
             );
         }
     }
@@ -253,102 +401,123 @@ async fn main() -> anyhow::Result<()> {
     })
     .with_compact_prompt(loaded_prompts.compact().to_string());
 
-    match args.task {
-        Some(task) => {
-            messages.push(message::Message::User(task.clone()));
-            if args.dry_run {
-                // Diagnostics go to stderr, so stdout holds only the payload.
-                eprintln!("{DIM}→ {} @ {}{RESET}", config.model, config.url);
-                let specs = registry.specs();
-                let payload = ollama::build_request(&config.model, &messages, &specs);
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-                return Ok(());
-            }
+    // Run inside an async block so `?` never bypasses `mcp_manager.shutdown_all()`.
+    let run_result: anyhow::Result<Option<i32>> = async {
+        match args.task {
+            Some(task) => {
+                messages.push(message::Message::User(task.clone()));
+                if args.dry_run {
+                    // Diagnostics go to stderr, so stdout holds only the payload.
+                    eprintln!(
+                        "{DIM}→ {} @ {}{RESET}",
+                        provider.model(),
+                        provider.endpoint_display()
+                    );
+                    let specs = registry.specs();
+                    let payload = provider.dry_run_request(&messages, &specs);
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    Ok(None)
+                } else {
+                    let mut session = match resumed.as_ref() {
+                        Some(loaded_session) => {
+                            session::SessionWriter::open_append(loaded_session, provider.model())?
+                        }
+                        None => session::SessionWriter::create(&cwd_path, provider.model())?,
+                    };
+                    // Diagnostics go to stderr, so stdout holds only the answer.
+                    eprintln!(
+                        "{DIM}→ [{}] {} @ {} · session {}{RESET}",
+                        provider.name(),
+                        provider.model(),
+                        provider.endpoint_display(),
+                        session.short_id()
+                    );
+                    session.append_or_warn(&session::SessionEvent::UserMessage {
+                        text: task,
+                        ts: session::utc_now_rfc3339(),
+                    });
 
-            let mut session = match resumed.as_ref() {
-                Some(loaded_session) => {
-                    session::SessionWriter::open_append(loaded_session, &config.model)?
-                }
-                None => session::SessionWriter::create(&cwd_path, &config.model)?,
-            };
-            // Diagnostics go to stderr, so stdout holds only the answer.
-            eprintln!(
-                "{DIM}→ {} @ {} · session {}{RESET}",
-                config.model,
-                config.url,
-                session.short_id()
-            );
-            session.append_or_warn(&session::SessionEvent::UserMessage {
-                text: task,
-                ts: session::utc_now_rfc3339(),
-            });
-
-            let (tx, rx) = tokio::sync::mpsc::channel(64);
-            let interactive = std::io::stdin().is_terminal();
-            let mut policy = policy::Policy::from_config(&app_config.permissions);
-            let rt = agent::Runtime {
-                client: &client,
-                config: &config,
-                registry: &registry,
-            };
-            let turn_state = agent::TurnState {
-                policy: &mut policy,
-                history: &mut messages,
-                session: Some(&mut session),
-                context: &mut context,
-            };
-            let (outcome, render_res) = tokio::join!(
-                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                cli::render_events(rx, show_reasoning, move |preview, allow_session| {
-                    if interactive {
-                        repl::prompt_approval(preview, allow_session)
-                    } else {
-                        cli::prompt_approval(preview, allow_session)
+                    let (tx, rx) = tokio::sync::mpsc::channel(64);
+                    let interactive = std::io::stdin().is_terminal();
+                    let mut policy = policy::Policy::from_config(&app_config.permissions);
+                    let rt = agent::Runtime {
+                        provider: &*provider,
+                        config: &config,
+                        registry: &registry,
+                    };
+                    let turn_state = agent::TurnState {
+                        policy: &mut policy,
+                        history: &mut messages,
+                        session: Some(&mut session),
+                        context: &mut context,
+                    };
+                    let (outcome, render_res) = tokio::join!(
+                        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                        cli::render_events(
+                            rx,
+                            show_reasoning,
+                            price,
+                            move |preview, allow_session| {
+                                if interactive {
+                                    repl::prompt_approval(preview, allow_session)
+                                } else {
+                                    cli::prompt_approval(preview, allow_session)
+                                }
+                            },
+                        ),
+                    );
+                    render_res?;
+                    if session.usage().model_calls > 0 {
+                        eprintln!("{DIM}{}{RESET}", session.usage().format_with_price(price));
                     }
-                }),
-            );
-            render_res?;
-            if session.usage().model_calls > 0 {
-                eprintln!("{DIM}{}{RESET}", session.usage());
-            }
-            match outcome {
-                agent::TurnOutcome::Completed(res) => res?,
-                agent::TurnOutcome::Cancelled => {
-                    eprintln!("\n{DIM}[cancelled]{RESET}");
-                    std::process::exit(130);
+                    match outcome {
+                        agent::TurnOutcome::Completed(res) => {
+                            res.map(|()| None).map_err(Into::into)
+                        }
+                        agent::TurnOutcome::Cancelled => {
+                            eprintln!("\n{DIM}[cancelled]{RESET}");
+                            Ok(Some(130))
+                        }
+                    }
                 }
             }
-        }
-        None => {
-            if !std::io::stdin().is_terminal() {
-                anyhow::bail!("pass a task argument when stdin is not a terminal");
+            None => {
+                let session = resumed
+                    .as_ref()
+                    .map(|loaded_session| {
+                        session::SessionWriter::open_append(loaded_session, provider.model())
+                    })
+                    .transpose()?;
+                let rt = agent::Runtime {
+                    provider: &*provider,
+                    config: &config,
+                    registry: &registry,
+                };
+                let state = repl::ReplState {
+                    policy: policy::Policy::from_config(&app_config.permissions),
+                    system_prompt,
+                    history: messages,
+                    session,
+                    context,
+                };
+                repl::run(rt, &cwd_path, state, show_reasoning, price)
+                    .await
+                    .map(|()| None)
             }
-            let session = resumed
-                .as_ref()
-                .map(|loaded_session| {
-                    session::SessionWriter::open_append(loaded_session, &config.model)
-                })
-                .transpose()?;
-            let rt = agent::Runtime {
-                client: &client,
-                config: &config,
-                registry: &registry,
-            };
-            let state = repl::ReplState {
-                policy: policy::Policy::from_config(&app_config.permissions),
-                system_prompt,
-                history: messages,
-                session,
-                context,
-            };
-            repl::run(rt, &cwd_path, state, show_reasoning).await?;
         }
     }
-    Ok(())
-}
+    .await;
 
-#[cfg(test)]
-mod testutil;
+    #[cfg(feature = "mcp")]
+    if let Some(manager) = mcp_manager {
+        manager.shutdown_all().await;
+    }
+
+    match run_result? {
+        Some(code) => std::process::exit(code),
+        None => Ok(()),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -480,5 +649,55 @@ mod tests {
 
         let enabled = Args::try_parse_from(["capy", "--load-agents-md=true", "hi"]).unwrap();
         assert_eq!(enabled.load_agents_md, Some(true));
+    }
+
+    #[test]
+    fn provider_flag_parses_all_four_providers() {
+        for (flag, expected) in [
+            ("ollama", CliProvider::Ollama),
+            ("anthropic", CliProvider::Anthropic),
+            ("openai", CliProvider::OpenAi),
+            ("gemini", CliProvider::Gemini),
+        ] {
+            let parsed = Args::try_parse_from(["capy", "--provider", flag, "hi"]).unwrap();
+            assert_eq!(parsed.provider, Some(expected));
+        }
+        assert!(Args::try_parse_from(["capy", "--provider", "unknown", "hi"]).is_err());
+    }
+
+    #[cfg(not(feature = "openai"))]
+    #[test]
+    fn disabled_openai_feature_returns_actionable_error() {
+        let cfg = config::AppConfig {
+            provider: config::ProviderKind::OpenAi,
+            model: Some("gpt-4o".into()),
+            ..config::AppConfig::default()
+        };
+        let err = build_provider(&cfg, true).err().unwrap();
+        assert!(err.to_string().contains("--features openai"), "{err}");
+    }
+
+    #[cfg(not(feature = "anthropic"))]
+    #[test]
+    fn disabled_anthropic_feature_returns_actionable_error() {
+        let cfg = config::AppConfig {
+            provider: config::ProviderKind::Anthropic,
+            model: Some("claude-sonnet-4-6".into()),
+            ..config::AppConfig::default()
+        };
+        let err = build_provider(&cfg, true).err().unwrap();
+        assert!(err.to_string().contains("--features anthropic"), "{err}");
+    }
+
+    #[cfg(not(feature = "gemini"))]
+    #[test]
+    fn disabled_gemini_feature_returns_actionable_error() {
+        let cfg = config::AppConfig {
+            provider: config::ProviderKind::Gemini,
+            model: Some("gemini-2.5-pro".into()),
+            ..config::AppConfig::default()
+        };
+        let err = build_provider(&cfg, true).err().unwrap();
+        assert!(err.to_string().contains("--features gemini"), "{err}");
     }
 }

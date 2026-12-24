@@ -1,0 +1,1566 @@
+use crate::context::{self, ContextManager};
+use crate::message::Message;
+use crate::policy;
+use crate::provider::{self, ChatOptions, Provider, StreamEvent};
+use crate::session::{self, SessionEvent, SessionWriter};
+use crate::tool as tools;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+const STAGE2_REASONING_EFFORT: &str = "low";
+const STAGE2_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error("{}", provider_error_header(*.turn, *.tools_run))]
+    Provider {
+        turn: u32,
+        tools_run: usize,
+        #[source]
+        source: provider::ProviderError,
+    },
+    #[error(
+        "the model ended without an answer (any reasoning it gave is shown above). \
+         Try rephrasing the task, or another --model."
+    )]
+    EmptyReply,
+    #[error(
+        "stopped after {0} turns without a final answer. \
+         Rerun with a higher --max-turns, or give capy a smaller task."
+    )]
+    MaxTurns(u32),
+}
+
+fn provider_error_header(turn: u32, tools_run: usize) -> String {
+    match tools_run {
+        0 => format!("model call failed on turn {turn}"),
+        n => format!(
+            "model call failed on turn {turn}; {n} tool call(s) already ran \
+             and their effects remain"
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approve,
+    ApproveSession,
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug)]
+pub enum AgentEvent {
+    TextDelta(String),
+    ReasoningDelta(String),
+    Usage {
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    },
+    ToolCallStarted {
+        id: String,
+        name: String,
+    },
+    ToolCallArguments {
+        id: String,
+        arguments: String,
+    },
+    ApprovalNeeded {
+        #[allow(dead_code)]
+        tool: String,
+        preview: String,
+        allow_session: bool,
+        respond: oneshot::Sender<ApprovalDecision>,
+    },
+    ToolResult {
+        #[allow(dead_code)]
+        id: String,
+        #[allow(dead_code)]
+        name: String,
+        content: String,
+        #[allow(dead_code)]
+        is_error: bool,
+    },
+    ContextWarning {
+        estimated_tokens: u32,
+        threshold_tokens: u32,
+        context_window: u32,
+    },
+    Compacted {
+        stage: u8,
+        summary: String,
+    },
+    TurnDone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolPhase {
+    AwaitingApproval, // guaranteed not started
+    Running,          // may have partially run
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnEndReason {
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Default)]
+struct TurnProgress {
+    active: Option<(usize, ToolPhase)>, // (tool_call index, phase)
+}
+
+#[derive(Debug)]
+pub enum TurnOutcome {
+    Completed(Result<(), AgentError>),
+    Cancelled,
+}
+
+// Settings for one run, fixed before it starts.
+pub struct Config {
+    pub max_turns: u32,
+}
+
+// Shared, immutable services for agent runs.
+#[derive(Clone, Copy)]
+pub struct Runtime<'a> {
+    pub provider: &'a dyn Provider,
+    pub config: &'a Config,
+    pub registry: &'a tools::Registry,
+}
+
+// Mutable per-turn conversation and persistence state.
+pub struct TurnState<'a> {
+    pub policy: &'a mut policy::Policy,
+    pub history: &'a mut Vec<Message>,
+    pub session: Option<&'a mut SessionWriter>,
+    pub context: &'a mut ContextManager,
+}
+
+pub async fn run_cancellable<F>(
+    rt: Runtime<'_>,
+    mut state: TurnState<'_>,
+    events: mpsc::Sender<AgentEvent>,
+    cancel: F,
+) -> TurnOutcome
+where
+    F: std::future::Future,
+{
+    let mut progress = TurnProgress::default();
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel => TurnOutcome::Cancelled,
+        res = run_inner(rt, &mut state, &mut progress, events) => res,
+    };
+    let reason = match &outcome {
+        TurnOutcome::Cancelled => TurnEndReason::Cancelled,
+        // Also run on Completed(Ok(())) so an early stop (closed event receiver)
+        // still repairs dangling messages; a cleanly finished turn is untouched.
+        TurnOutcome::Completed(_) => TurnEndReason::Failed,
+    };
+    repair_history_with_session(
+        state.history,
+        &mut progress,
+        reason,
+        state.session.as_deref_mut(),
+    );
+    outcome
+}
+
+#[cfg(test)]
+fn repair_history(history: &mut Vec<Message>, progress: &mut TurnProgress, reason: TurnEndReason) {
+    repair_history_with_session(history, progress, reason, None);
+}
+
+pub struct ResumedRepair {
+    pub warnings: Vec<String>,
+    pub events: Vec<SessionEvent>,
+}
+
+// Keep conversation history valid after a resumed crash.
+// Returns human-readable notices and synthesized events to persist before appending.
+pub fn repair_resumed_history(history: &mut Vec<Message>) -> ResumedRepair {
+    let mut warnings = Vec::new();
+    let mut events = Vec::new();
+
+    if drop_trailing_empty_assistant(history) {
+        warnings.push("dropped incomplete empty assistant message from interrupted turn".into());
+    }
+
+    let missing_ids = missing_trailing_tool_call_ids(history);
+    if !missing_ids.is_empty() {
+        let count = missing_ids.len();
+        for call_id in missing_ids {
+            let content =
+                "Interrupted before completing (previous session ended unexpectedly).".to_string();
+            events.push(SessionEvent::ToolResult {
+                call_id: call_id.clone(),
+                content: content.clone(),
+                is_error: true,
+                ts: session::utc_now_rfc3339(),
+            });
+            history.push(Message::ToolResult {
+                call_id,
+                content,
+                is_error: true,
+            });
+        }
+        warnings.push(format!(
+            "synthesized {count} interrupted tool result(s) for unfinished tool calls"
+        ));
+    }
+
+    match history.last() {
+        Some(Message::ToolResult { .. }) => {
+            events.push(SessionEvent::AssistantMessage {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+                ts: session::utc_now_rfc3339(),
+            });
+            history.push(Message::Assistant {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+            });
+            warnings.push("closed interrupted tool turn before resuming".into());
+        }
+        Some(Message::User(_)) => {
+            events.push(SessionEvent::AssistantMessage {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+                ts: session::utc_now_rfc3339(),
+            });
+            history.push(Message::Assistant {
+                text: Some("[interrupted]".into()),
+                tool_calls: Vec::new(),
+            });
+            warnings.push("previous prompt was interrupted before a reply".into());
+        }
+        _ => {}
+    }
+
+    ResumedRepair { warnings, events }
+}
+
+fn drop_trailing_empty_assistant(history: &mut Vec<Message>) -> bool {
+    if matches!(
+        history.last(),
+        Some(Message::Assistant { text, tool_calls })
+            if tool_calls.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty())
+    ) {
+        history.pop();
+        true
+    } else {
+        false
+    }
+}
+
+fn missing_trailing_tool_call_ids(history: &[Message]) -> Vec<String> {
+    let mut seen_count = 0usize;
+    let mut idx = history.len();
+    while idx > 0 {
+        match &history[idx - 1] {
+            Message::ToolResult { .. } => {
+                seen_count += 1;
+                idx -= 1;
+            }
+            _ => break,
+        }
+    }
+    if let Some(Message::Assistant { tool_calls, .. }) =
+        idx.checked_sub(1).and_then(|i| history.get(i))
+        && !tool_calls.is_empty()
+    {
+        tool_calls
+            .iter()
+            .skip(seen_count)
+            .map(|tc| tc.id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+// Keep conversation history valid after a cancelled, failed, or cut-short turn.
+// Idempotent: calling it again on a repaired or already-valid history changes nothing.
+fn repair_history_with_session(
+    history: &mut Vec<Message>,
+    progress: &mut TurnProgress,
+    reason: TurnEndReason,
+    mut session: Option<&mut SessionWriter>,
+) {
+    // Drop an empty assistant reply (e.g. from "ended without an answer").
+    drop_trailing_empty_assistant(history);
+
+    // Count trailing ToolResult messages and find the Assistant message before them.
+    let mut seen_count = 0usize;
+    let mut idx = history.len();
+    while idx > 0 {
+        match &history[idx - 1] {
+            Message::ToolResult { .. } => {
+                seen_count += 1;
+                idx -= 1;
+            }
+            _ => break,
+        }
+    }
+    let missing = if let Some(Message::Assistant { tool_calls, .. }) =
+        idx.checked_sub(1).and_then(|i| history.get(i))
+        && !tool_calls.is_empty()
+    {
+        // Tools always execute sequentially in `tool_calls` order, so matching by index
+        // handles backends that emit empty or duplicate call IDs.
+        tool_calls
+            .iter()
+            .enumerate()
+            .skip(seen_count)
+            .map(|(i, tc)| {
+                let phase = progress
+                    .active
+                    .filter(|(active_idx, _)| *active_idx == i)
+                    .map(|(_, p)| p);
+                let content = match (reason, phase) {
+                    (TurnEndReason::Cancelled, Some(ToolPhase::AwaitingApproval)) => {
+                        "Cancelled by user before running (awaiting approval)."
+                    }
+                    (TurnEndReason::Failed, Some(ToolPhase::AwaitingApproval)) => {
+                        "Failed before running (awaiting approval)."
+                    }
+                    (TurnEndReason::Cancelled, Some(ToolPhase::Running)) => {
+                        "Cancelled by user while running; side effects may remain."
+                    }
+                    (TurnEndReason::Failed, Some(ToolPhase::Running)) => {
+                        "Failed while running; side effects may remain."
+                    }
+                    (TurnEndReason::Cancelled, None) => "Not run because the turn was cancelled.",
+                    (TurnEndReason::Failed, None) => "Not run because the turn failed.",
+                };
+                (tc.id.clone(), content)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for (call_id, content) in missing {
+        let content_str = content.to_string();
+        if let Some(writer) = session.as_deref_mut() {
+            writer.append_or_warn(&SessionEvent::ToolResult {
+                call_id: call_id.clone(),
+                content: content_str.clone(),
+                is_error: true,
+                ts: session::utc_now_rfc3339(),
+            });
+        }
+        history.push(Message::ToolResult {
+            call_id,
+            content: content_str,
+            is_error: true,
+        });
+    }
+
+    match (history.last(), reason) {
+        (Some(Message::User(_)) | Some(Message::ToolResult { .. }), TurnEndReason::Cancelled) => {
+            if let Some(writer) = session {
+                writer.append_or_warn(&SessionEvent::AssistantMessage {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: Vec::new(),
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
+            history.push(Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: Vec::new(),
+            });
+        }
+        (Some(Message::ToolResult { .. }), TurnEndReason::Failed) => {
+            if let Some(writer) = session {
+                writer.append_or_warn(&SessionEvent::AssistantMessage {
+                    text: Some("[failed]".into()),
+                    tool_calls: Vec::new(),
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
+            history.push(Message::Assistant {
+                text: Some("[failed]".into()),
+                tool_calls: Vec::new(),
+            });
+        }
+        (Some(Message::User(_)), TurnEndReason::Failed) => {
+            if let Some(writer) = session {
+                // UserMessage is already flushed to the append-only JSONL file, so close
+                // the turn on disk and in memory to keep transcript replay in sync.
+                writer.append_or_warn(&SessionEvent::AssistantMessage {
+                    text: Some("[failed]".into()),
+                    tool_calls: Vec::new(),
+                    ts: session::utc_now_rfc3339(),
+                });
+                history.push(Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: Vec::new(),
+                });
+            } else {
+                history.pop();
+            }
+        }
+        _ => {}
+    }
+
+    progress.active = None;
+}
+
+#[cfg(test)]
+async fn run(
+    provider: &dyn Provider,
+    config: &Config,
+    registry: &tools::Registry,
+    policy: &mut policy::Policy,
+    history: &mut Vec<Message>,
+    events: mpsc::Sender<AgentEvent>,
+) -> Result<(), AgentError> {
+    let mut context = ContextManager::default();
+    let rt = Runtime {
+        provider,
+        config,
+        registry,
+    };
+    let state = TurnState {
+        policy,
+        history,
+        session: None,
+        context: &mut context,
+    };
+    match run_cancellable(rt, state, events, std::future::pending::<()>()).await {
+        TurnOutcome::Completed(res) => res,
+        TurnOutcome::Cancelled => Ok(()),
+    }
+}
+
+async fn run_inner(
+    rt: Runtime<'_>,
+    state: &mut TurnState<'_>,
+    progress: &mut TurnProgress,
+    events: mpsc::Sender<AgentEvent>,
+) -> TurnOutcome {
+    let Runtime {
+        provider,
+        config: Config { max_turns },
+        registry,
+    } = rt;
+    let TurnState {
+        policy,
+        history,
+        session,
+        context,
+    } = state;
+    let specs = registry.specs();
+    let mut tools_run = 0;
+    let mut stage2_disabled = false;
+    let mut stage2_use_reasoning_effort = true;
+    let mut min_stage2_middle_tokens: u32 = 150;
+    for turn in 1..=*max_turns {
+        let mut status = context.status(history, &specs);
+        if status.over_threshold {
+            let mut report = context.compact_stage1(history);
+            if report.elided_count > 0 {
+                status = context.status(history, &specs);
+            }
+            // Before escalating to a Stage 2 model call, try eliding down to the
+            // single most recent assistant+tool exchange (still keeping fresh outputs verbatim).
+            if status.over_threshold {
+                let extra = context.compact_stage1_keeping(history, 1);
+                report.elided_count += extra.elided_count;
+                report.bytes_freed += extra.bytes_freed;
+                if extra.elided_count > 0 {
+                    status = context.status(history, &specs);
+                }
+            }
+            if report.elided_count > 0 {
+                let freed_tokens = report.bytes_freed.div_ceil(4);
+                let summary = format!(
+                    "elided {} tool output(s) (~{freed_tokens} tokens freed)",
+                    report.elided_count
+                );
+                if !emit(&events, AgentEvent::Compacted { stage: 1, summary }).await {
+                    return TurnOutcome::Completed(Ok(()));
+                }
+            }
+            if status.over_threshold
+                && !stage2_disabled
+                && let Some(plan) =
+                    context::plan_stage2(history, context.stage2_target_tail_tokens())
+            {
+                let middle_tokens =
+                    context::estimate_messages_tokens(&history[plan.middle_range.clone()]);
+                if middle_tokens >= min_stage2_middle_tokens {
+                    let transcript = context::format_for_summary(
+                        &history[plan.middle_range.clone()],
+                        context.stage2_max_summary_input_bytes(),
+                    );
+                    let summary_messages = [
+                        Message::System(context.compact_prompt().to_string()),
+                        Message::User(transcript),
+                    ];
+                    match run_stage2_summary(
+                        provider,
+                        &summary_messages,
+                        STAGE2_TIMEOUT,
+                        &mut stage2_use_reasoning_effort,
+                    )
+                    .await
+                    {
+                        Ok(summary_reply) => {
+                            if let Some((prompt_tokens, completion_tokens)) = summary_reply.usage
+                                && let Some(writer) = session.as_deref_mut()
+                            {
+                                writer.append_or_warn(&SessionEvent::Usage {
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    ts: session::utc_now_rfc3339(),
+                                });
+                            }
+                            if let Some(summary_text) =
+                                summary_reply.text.filter(|text| !text.trim().is_empty())
+                            {
+                                let summary_tokens =
+                                    context::estimate_message_tokens(&Message::Assistant {
+                                        text: Some(summary_text.clone()),
+                                        tool_calls: Vec::new(),
+                                    });
+                                if summary_tokens >= middle_tokens {
+                                    min_stage2_middle_tokens = summary_tokens
+                                        .saturating_add(1)
+                                        .max(min_stage2_middle_tokens);
+                                    let _ = emit(
+                                        &events,
+                                        AgentEvent::Compacted {
+                                            stage: 2,
+                                            summary:
+                                                "skipped (summary was not smaller than original)"
+                                                    .into(),
+                                        },
+                                    )
+                                    .await;
+                                } else {
+                                    min_stage2_middle_tokens = 150;
+                                    let before_tokens = status.estimated_tokens;
+                                    let compacted_msgs = plan.middle_range.len();
+                                    let kept_tail =
+                                        context::apply_stage2(history, &plan, &summary_text);
+                                    context.invalidate_anchor();
+                                    if let Some(writer) = session.as_deref_mut() {
+                                        writer.append_or_warn(&SessionEvent::Compaction {
+                                            summary: summary_text,
+                                            kept_tail,
+                                            ts: session::utc_now_rfc3339(),
+                                        });
+                                    }
+                                    status = context.status(history, &specs);
+                                    let summary = format!(
+                                        "summarized {compacted_msgs} messages (~{before_tokens} → ~{} tokens)",
+                                        status.estimated_tokens
+                                    );
+                                    if !emit(&events, AgentEvent::Compacted { stage: 2, summary })
+                                        .await
+                                    {
+                                        return TurnOutcome::Completed(Ok(()));
+                                    }
+                                }
+                            } else {
+                                stage2_disabled = true;
+                                let _ = emit(
+                                    &events,
+                                    AgentEvent::Compacted {
+                                        stage: 2,
+                                        summary: "skipped (empty summary)".into(),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        Err(err) => {
+                            stage2_disabled = true;
+                            let _ = emit(
+                                &events,
+                                AgentEvent::Compacted {
+                                    stage: 2,
+                                    summary: format!("skipped ({err})"),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            if status.over_threshold
+                && !emit(
+                    &events,
+                    AgentEvent::ContextWarning {
+                        estimated_tokens: status.estimated_tokens,
+                        threshold_tokens: status.threshold_tokens,
+                        context_window: status.context_window,
+                    },
+                )
+                .await
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
+        }
+
+        let sent_msg_count = history.len();
+        let (stx, srx) = mpsc::channel(64);
+        // say what already happened: earlier commands' effects remain
+        let (reply_res, receiver_closed) = tokio::join!(
+            provider.chat_stream(history, &specs, ChatOptions::default(), Some(stx)),
+            forward_stream(srx, &events),
+        );
+        if receiver_closed {
+            return TurnOutcome::Completed(Ok(()));
+        }
+        let reply = match reply_res.map_err(|source| AgentError::Provider {
+            turn,
+            tools_run,
+            source,
+        }) {
+            Ok(reply) => reply,
+            Err(e) => return TurnOutcome::Completed(Err(e)),
+        };
+
+        if let Some((prompt_tokens, completion_tokens)) = reply.usage {
+            context.record_usage_for(&history[..sent_msg_count], &specs, prompt_tokens);
+            if let Some(writer) = session.as_deref_mut() {
+                writer.append_or_warn(&SessionEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
+            if !emit(
+                &events,
+                AgentEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                },
+            )
+            .await
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
+        }
+
+        // Cloned because the loop below still reads `reply`. Pushing after the
+        // tool loop would avoid it; one small copy per turn isn't worth the reorder.
+        let has_content = !reply.tool_calls.is_empty()
+            || reply.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        if has_content && let Some(writer) = session.as_deref_mut() {
+            writer.append_or_warn(&SessionEvent::AssistantMessage {
+                text: reply.text.clone(),
+                tool_calls: reply.tool_calls.clone(),
+                ts: session::utc_now_rfc3339(),
+            });
+        }
+        history.push(Message::Assistant {
+            text: reply.text.clone(),
+            tool_calls: reply.tool_calls.clone(),
+        });
+
+        if reply.tool_calls.is_empty() {
+            return TurnOutcome::Completed(match reply.text {
+                Some(t) if !t.trim().is_empty() => {
+                    let _ = emit(&events, AgentEvent::TurnDone).await;
+                    Ok(())
+                }
+                _ => Err(AgentError::EmptyReply),
+            });
+        }
+
+        for (call_idx, tool_call) in reply.tool_calls.iter().enumerate() {
+            // Streaming already announced non-empty names as they arrived; any empty-name
+            // call is announced right before execution.
+            if tool_call.name.is_empty()
+                && !emit(
+                    &events,
+                    AgentEvent::ToolCallStarted {
+                        id: tool_call.id.clone(),
+                        name: tool_call.name.clone(),
+                    },
+                )
+                .await
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
+            if !emit(
+                &events,
+                AgentEvent::ToolCallArguments {
+                    id: tool_call.id.clone(),
+                    arguments: tool_call.arguments.clone(),
+                },
+            )
+            .await
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
+            // Every failure here is a result the model sees, never an end to the run.
+            let result = match registry.get(&tool_call.name) {
+                None => Err(format!(
+                    "unknown tool {}: available tools {}",
+                    tool_call.name,
+                    registry.names().join(", "),
+                )),
+                Some(tool) => {
+                    enum ToolStep {
+                        Output(String),
+                        ReceiverClosed,
+                        Cancelled,
+                    }
+                    // `?` in here leaves this block, not `run_inner`
+                    let outcome: Result<ToolStep, tools::ToolError> = async {
+                        let input = tools::parse_input(tool, &tool_call.arguments)?;
+                        match policy.decide(tool.name(), &input) {
+                            policy::Decision::Deny(reason) => Err(tools::ToolError::Denied(reason)),
+                            policy::Decision::Allow => {
+                                progress.active = Some((call_idx, ToolPhase::Running));
+                                tools_run += 1;
+                                tool.run(input).await.map(ToolStep::Output)
+                            }
+                            policy::Decision::Ask => {
+                                let text = tool.preview(&input)?;
+                                let allow_session =
+                                    policy.can_allow_for_session(tool.name(), &input);
+                                progress.active = Some((call_idx, ToolPhase::AwaitingApproval));
+                                match request_approval(&events, tool.name(), &text, allow_session)
+                                    .await
+                                {
+                                    None => Ok(ToolStep::ReceiverClosed),
+                                    Some(ApprovalDecision::Approve) => {
+                                        progress.active = Some((call_idx, ToolPhase::Running));
+                                        tools_run += 1;
+                                        tool.run(input).await.map(ToolStep::Output)
+                                    }
+                                    Some(ApprovalDecision::ApproveSession) => {
+                                        policy.allow_for_session(tool.name(), &input);
+                                        progress.active = Some((call_idx, ToolPhase::Running));
+                                        tools_run += 1;
+                                        tool.run(input).await.map(ToolStep::Output)
+                                    }
+                                    Some(ApprovalDecision::Decline) => {
+                                        Ok(ToolStep::Output(declined(tool.name(), &text)))
+                                    }
+                                    Some(ApprovalDecision::Cancel) => Ok(ToolStep::Cancelled),
+                                }
+                            }
+                        }
+                    }
+                    .await;
+                    match outcome {
+                        Ok(ToolStep::ReceiverClosed) => return TurnOutcome::Completed(Ok(())),
+                        Ok(ToolStep::Cancelled) => return TurnOutcome::Cancelled,
+                        Ok(ToolStep::Output(output)) => Ok(output),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+            };
+
+            let is_error = result.is_err();
+            let content = result.unwrap_or_else(|e| format!("error: {e}"));
+            // Record in history before emitting so a cancellation right after the tool finishes
+            // cannot drop a completed result.
+            if let Some(writer) = session.as_deref_mut() {
+                writer.append_or_warn(&SessionEvent::ToolResult {
+                    call_id: tool_call.id.clone(),
+                    content: content.clone(),
+                    is_error,
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
+            history.push(Message::ToolResult {
+                call_id: tool_call.id.clone(),
+                content: content.clone(),
+                is_error,
+            });
+            progress.active = None;
+            if !emit(
+                &events,
+                AgentEvent::ToolResult {
+                    id: tool_call.id.clone(),
+                    name: tool_call.name.clone(),
+                    content,
+                    is_error,
+                },
+            )
+            .await
+            {
+                return TurnOutcome::Completed(Ok(()));
+            }
+        }
+    }
+    TurnOutcome::Completed(Err(AgentError::MaxTurns(*max_turns)))
+}
+
+async fn forward_stream(
+    mut rx: mpsc::Receiver<StreamEvent>,
+    events: &mpsc::Sender<AgentEvent>,
+) -> bool {
+    while let Some(event) = rx.recv().await {
+        let agent_event = match event {
+            StreamEvent::Text(s) => AgentEvent::TextDelta(s),
+            StreamEvent::Reasoning(s) => AgentEvent::ReasoningDelta(s),
+            StreamEvent::ToolCallStarted { id, name } => AgentEvent::ToolCallStarted { id, name },
+        };
+        if !emit(events, agent_event).await {
+            return true;
+        }
+    }
+    false
+}
+
+async fn run_stage2_summary(
+    provider: &dyn Provider,
+    messages: &[Message],
+    timeout: Duration,
+    use_reasoning_effort: &mut bool,
+) -> Result<provider::Reply, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let effort = use_reasoning_effort.then_some(STAGE2_REASONING_EFFORT);
+    match tokio::time::timeout_at(
+        deadline,
+        provider.chat_stream(
+            messages,
+            &[],
+            ChatOptions {
+                reasoning_effort: effort,
+            },
+            None,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(provider::ProviderError::HttpStatus { status, .. }))
+            if *use_reasoning_effort && status == 400 =>
+        {
+            // Non-thinking models and strict OpenAI-compatible servers reject
+            // `reasoning_effort` with HTTP 400; retry once without it and remember.
+            *use_reasoning_effort = false;
+            match tokio::time::timeout_at(
+                deadline,
+                provider.chat_stream(messages, &[], ChatOptions::default(), None),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => Ok(reply),
+                Ok(Err(err)) => Err(format!("summarizer error: {err}")),
+                Err(_) => Err(format!("summarizer timed out after {}s", timeout.as_secs())),
+            }
+        }
+        Ok(Err(err)) => Err(format!("summarizer error: {err}")),
+        Err(_) => Err(format!("summarizer timed out after {}s", timeout.as_secs())),
+    }
+}
+
+async fn emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> bool {
+    tx.send(event).await.is_ok()
+}
+
+// Returns None if the event receiver closed before approval completed.
+// A dropped oneshot responder while the receiver is still open defaults to Decline.
+async fn request_approval(
+    tx: &mpsc::Sender<AgentEvent>,
+    tool: &str,
+    preview: &str,
+    allow_session: bool,
+) -> Option<ApprovalDecision> {
+    let (respond, rx) = oneshot::channel();
+    if !emit(
+        tx,
+        AgentEvent::ApprovalNeeded {
+            tool: tool.to_string(),
+            preview: preview.to_string(),
+            allow_session,
+            respond,
+        },
+    )
+    .await
+    {
+        return None;
+    }
+    match rx.await {
+        Ok(decision) => Some(decision),
+        Err(_) if tx.is_closed() => None,
+        Err(_) => Some(ApprovalDecision::Decline),
+    }
+}
+
+fn declined(tool: &str, text: &str) -> String {
+    format!(
+        "The user declined this {tool} call: {text}\n\
+         Do not run it again. Continue without it, or ask the user what to do instead."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+    use serde_json::json;
+
+    // A tool agent.rs has never seen, for the extensibility test.
+    struct EchoTool;
+
+    #[derive(Deserialize, JsonSchema)]
+    struct EchoArgs {
+        input: String,
+    }
+
+    impl tools::TypedTool for EchoTool {
+        type Input = EchoArgs;
+
+        fn run<'a>(&'a self, input: Self::Input) -> tools::ToolFuture<'a> {
+            Box::pin(async move { Ok(input.input) })
+        }
+
+        fn preview(&self, input: &Self::Input) -> Result<String, tools::ToolError> {
+            Ok(format!("echo {}", input.input))
+        }
+    }
+
+    impl EchoTool {
+        pub fn boxed() -> Box<dyn tools::Tool> {
+            Box::new(tools::Typed::new("echo", "Echo any string.", EchoTool))
+        }
+    }
+
+    fn tc(id: &str) -> crate::message::ToolCall {
+        crate::message::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"echo ok"}"#.into(),
+            opaque_metadata: None,
+        }
+    }
+
+    #[test]
+    fn repair_history_leaves_completed_conversation_untouched() {
+        let base = vec![
+            Message::System("sys".into()),
+            Message::User("hi".into()),
+            Message::Assistant {
+                text: Some("hello".into()),
+                tool_calls: vec![],
+            },
+        ];
+        for reason in [TurnEndReason::Cancelled, TurnEndReason::Failed] {
+            let mut h = base.clone();
+            let mut p = TurnProgress::default();
+            repair_history(&mut h, &mut p, reason);
+            assert_eq!(h, base);
+            assert_eq!(p.active, None);
+        }
+    }
+
+    #[test]
+    fn repair_history_handles_dangling_user_and_empty_assistant() {
+        let completed = vec![
+            Message::System("sys".into()),
+            Message::User("q1".into()),
+            Message::Assistant {
+                text: Some("a1".into()),
+                tool_calls: vec![],
+            },
+        ];
+
+        // Cancelled with dangling User -> stub Assistant("[cancelled]")
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        let mut p = TurnProgress::default();
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h.len(), 5);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+        let once = h.clone();
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h, once, "idempotent");
+
+        // Failed with dangling User -> popped
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h, completed);
+
+        // Empty Assistant after User on Failed -> pops both
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        h.push(Message::Assistant {
+            text: Some("   ".into()),
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h, completed);
+
+        // Empty Assistant after User on Cancelled -> pops empty, pushes stub
+        let mut h = completed.clone();
+        h.push(Message::User("q2".into()));
+        h.push(Message::Assistant {
+            text: None,
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h.len(), 5);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+
+        // Empty Assistant after completed ToolResult -> closes turn with stub on both Failed and Cancelled
+        let with_tool = vec![
+            Message::User("q".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1")],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "ok".into(),
+                is_error: false,
+            },
+        ];
+        let mut h = with_tool.clone();
+        h.push(Message::Assistant {
+            text: Some("".into()),
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h.len(), 4);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[failed]".into()),
+                tool_calls: vec![],
+            })
+        );
+        let once = h.clone();
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(h, once, "idempotent");
+
+        let mut h = with_tool.clone();
+        h.push(Message::Assistant {
+            text: None,
+            tool_calls: vec![],
+        });
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h.len(), 4);
+        assert_eq!(
+            h.last(),
+            Some(&Message::Assistant {
+                text: Some("[cancelled]".into()),
+                tool_calls: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn repair_history_tracks_per_tool_state_and_is_idempotent() {
+        // Zero results, c1 running, c2/c3 not reached (Cancelled)
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((0, ToolPhase::Running)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(p.active, None);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Cancelled by user while running; side effects may remain.".into(),
+                    is_error: true,
+                },
+                Message::ToolResult {
+                    call_id: "c2".into(),
+                    content: "Not run because the turn was cancelled.".into(),
+                    is_error: true,
+                },
+                Message::ToolResult {
+                    call_id: "c3".into(),
+                    content: "Not run because the turn was cancelled.".into(),
+                    is_error: true,
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+        let once = h.clone();
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(h, once, "idempotent");
+
+        // c1 completed, c2 awaiting approval, c3 not reached (Cancelled)
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "real output".into(),
+                is_error: false,
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((1, ToolPhase::AwaitingApproval)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "real output".into(),
+                    is_error: false,
+                },
+                Message::ToolResult {
+                    call_id: "c2".into(),
+                    content: "Cancelled by user before running (awaiting approval).".into(),
+                    is_error: true,
+                },
+                Message::ToolResult {
+                    call_id: "c3".into(),
+                    content: "Not run because the turn was cancelled.".into(),
+                    is_error: true,
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        // Failed wording differs from Cancelled
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((0, ToolPhase::Running)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Failed while running; side effects may remain.".into(),
+                    is_error: true,
+                },
+                Message::ToolResult {
+                    call_id: "c2".into(),
+                    content: "Not run because the turn failed.".into(),
+                    is_error: true,
+                },
+                Message::ToolResult {
+                    call_id: "c3".into(),
+                    content: "Not run because the turn failed.".into(),
+                    is_error: true,
+                },
+                Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc("c1")],
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((0, ToolPhase::AwaitingApproval)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Failed);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "c1".into(),
+                    content: "Failed before running (awaiting approval).".into(),
+                    is_error: true,
+                },
+                Message::Assistant {
+                    text: Some("[failed]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+
+        // Duplicate/empty tool call IDs still get one ToolResult per missing call.
+        let mut h = vec![
+            Message::User("run".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![tc(""), tc("")],
+            },
+            Message::ToolResult {
+                call_id: "".into(),
+                content: "first ok".into(),
+                is_error: false,
+            },
+        ];
+        let mut p = TurnProgress {
+            active: Some((1, ToolPhase::Running)),
+        };
+        repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
+        assert_eq!(
+            &h[2..],
+            &[
+                Message::ToolResult {
+                    call_id: "".into(),
+                    content: "first ok".into(),
+                    is_error: false,
+                },
+                Message::ToolResult {
+                    call_id: "".into(),
+                    content: "Cancelled by user while running; side effects may remain.".into(),
+                    is_error: true,
+                },
+                Message::Assistant {
+                    text: Some("[cancelled]".into()),
+                    tool_calls: vec![],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn repair_history_with_session_closes_failed_user_on_disk_and_in_memory() {
+        let dir = crate::testutil::TempDir::new("failed_user");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "fail me".into(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("fail me".into()),
+        ];
+        let mut progress = TurnProgress::default();
+        repair_history_with_session(
+            &mut history,
+            &mut progress,
+            TurnEndReason::Failed,
+            Some(&mut writer),
+        );
+
+        assert_eq!(
+            history.last(),
+            Some(&Message::Assistant {
+                text: Some("[failed]".into()),
+                tool_calls: vec![],
+            })
+        );
+        let raw = std::fs::read_to_string(writer.path()).unwrap();
+        let events: Vec<SessionEvent> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(matches!(
+            events.last(),
+            Some(SessionEvent::AssistantMessage {
+                text: Some(t),
+                tool_calls,
+                ..
+            }) if t == "[failed]" && tool_calls.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn stage2_summary_times_out_cleanly() {
+        struct HangingProvider;
+        impl Provider for HangingProvider {
+            fn name(&self) -> &str {
+                "hanging"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "memory://hanging"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(provider::Reply {
+                        text: Some("late".into()),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                    })
+                })
+            }
+            fn dry_run_request(&self, _: &[Message], _: &[tools::ToolSpec]) -> serde_json::Value {
+                json!({})
+            }
+        }
+
+        let msgs = [
+            Message::System("summarize".into()),
+            Message::User("transcript".into()),
+        ];
+        let mut use_reasoning = true;
+        let err = run_stage2_summary(
+            &HangingProvider,
+            &msgs,
+            Duration::from_millis(50),
+            &mut use_reasoning,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stage2_summary_falls_back_without_reasoning_effort_on_http_400() {
+        struct RejectEffortOnce {
+            seen_efforts: std::sync::Mutex<Vec<Option<String>>>,
+        }
+        impl Provider for RejectEffortOnce {
+            fn name(&self) -> &str {
+                "reject"
+            }
+            fn model(&self) -> &str {
+                "llama3.1"
+            }
+            fn endpoint_display(&self) -> &str {
+                "memory://reject"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                let eff = options.reasoning_effort.map(str::to_string);
+                self.seen_efforts.lock().unwrap().push(eff.clone());
+                Box::pin(async move {
+                    if eff.is_some() {
+                        Err(provider::ProviderError::HttpStatus {
+                            status: 400,
+                            snippet: "model does not support thinking".into(),
+                            hint: "",
+                        })
+                    } else {
+                        Ok(provider::Reply {
+                            text: Some("compact summary".into()),
+                            tool_calls: Vec::new(),
+                            usage: None,
+                        })
+                    }
+                })
+            }
+            fn dry_run_request(&self, _: &[Message], _: &[tools::ToolSpec]) -> serde_json::Value {
+                json!({})
+            }
+        }
+
+        let provider = RejectEffortOnce {
+            seen_efforts: std::sync::Mutex::new(Vec::new()),
+        };
+        let msgs = [
+            Message::System("summarize".into()),
+            Message::User("transcript".into()),
+        ];
+        let mut use_reasoning = true;
+        let reply =
+            run_stage2_summary(&provider, &msgs, Duration::from_secs(5), &mut use_reasoning)
+                .await
+                .expect("should fall back cleanly on HTTP 400");
+        assert_eq!(reply.text.as_deref(), Some("compact summary"));
+        assert!(
+            !use_reasoning,
+            "should remember not to send reasoning_effort again"
+        );
+        assert_eq!(
+            *provider.seen_efforts.lock().unwrap(),
+            vec![Some("low".to_string()), None]
+        );
+    }
+
+    struct FakeProvider {
+        turns: std::sync::Mutex<std::collections::VecDeque<(Vec<StreamEvent>, provider::Reply)>>,
+        seen_messages: std::sync::Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl FakeProvider {
+        fn new(turns: Vec<(Vec<StreamEvent>, provider::Reply)>) -> Self {
+            Self {
+                turns: std::sync::Mutex::new(turns.into()),
+                seen_messages: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Provider for FakeProvider {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        fn model(&self) -> &str {
+            "fake-in-memory"
+        }
+
+        fn endpoint_display(&self) -> &str {
+            "memory://fake"
+        }
+
+        fn chat_stream<'a>(
+            &'a self,
+            messages: &'a [Message],
+            _tools: &'a [tools::ToolSpec],
+            _options: ChatOptions<'a>,
+            sink: Option<mpsc::Sender<StreamEvent>>,
+        ) -> provider::ChatFuture<'a> {
+            self.seen_messages.lock().unwrap().push(messages.to_vec());
+            let next = self
+                .turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("FakeProvider ran out of scripted turns");
+            Box::pin(async move {
+                let (events, reply) = next;
+                if let Some(tx) = sink {
+                    for ev in events {
+                        if tx.send(ev).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(reply)
+            })
+        }
+
+        fn dry_run_request(
+            &self,
+            _messages: &[Message],
+            _tools: &[tools::ToolSpec],
+        ) -> serde_json::Value {
+            json!({ "provider": "fake" })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_provider_needs_only_the_trait() {
+        let provider = FakeProvider::new(vec![
+            (
+                vec![
+                    StreamEvent::Reasoning("thinking".into()),
+                    StreamEvent::ToolCallStarted {
+                        id: "c1".into(),
+                        name: "echo".into(),
+                    },
+                ],
+                provider::Reply {
+                    text: None,
+                    tool_calls: vec![crate::message::ToolCall {
+                        id: "c1".into(),
+                        name: "echo".into(),
+                        arguments: r#"{"input":"hello from fake"}"#.into(),
+                        opaque_metadata: None,
+                    }],
+                    usage: Some((10, 5)),
+                },
+            ),
+            (
+                vec![
+                    StreamEvent::Text("echoed: ".into()),
+                    StreamEvent::Text("hello from fake".into()),
+                ],
+                provider::Reply {
+                    text: Some("echoed: hello from fake".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some((20, 8)),
+                },
+            ),
+        ]);
+
+        let mut registry = tools::Registry::new();
+        registry.register(EchoTool::boxed());
+        let mut policy = policy::Policy::default().with_override("echo", policy::Decision::Allow);
+        let config = Config { max_turns: 5 };
+        let mut history = vec![Message::User("say hello".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let (res, (text, reasoning, usage_events, saw_done)) = tokio::join!(
+            run(&provider, &config, &registry, &mut policy, &mut history, tx),
+            async move {
+                let mut text = String::new();
+                let mut reasoning = String::new();
+                let mut usages = Vec::new();
+                let mut saw_done = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::TextDelta(s) => text.push_str(&s),
+                        AgentEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+                        AgentEvent::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                        } => usages.push((prompt_tokens, completion_tokens)),
+                        AgentEvent::TurnDone => saw_done = true,
+                        _ => {}
+                    }
+                }
+                (text, reasoning, usages, saw_done)
+            }
+        );
+
+        res.unwrap();
+        assert_eq!(text, "echoed: hello from fake");
+        assert_eq!(reasoning, "thinking");
+        assert_eq!(usage_events, vec![(10, 5), (20, 8)]);
+        assert!(saw_done);
+
+        let seen = provider.seen_messages.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(matches!(
+            seen[1].last(),
+            Some(Message::ToolResult {
+                call_id,
+                content,
+                is_error: false,
+            }) if call_id == "c1" && content == "hello from fake"
+        ));
+    }
+}

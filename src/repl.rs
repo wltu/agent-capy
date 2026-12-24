@@ -1,9 +1,10 @@
-use crate::agent::{self, ApprovalDecision, TurnOutcome};
 use crate::cli::{self, DIM, RED, RESET};
-use crate::context::ContextManager;
-use crate::message::Message;
-use crate::policy;
-use crate::session::{self, SessionEvent, SessionWriter};
+use capy_core::agent::{self, ApprovalDecision, TurnOutcome};
+use capy_core::config::ModelPrice;
+use capy_core::context::ContextManager;
+use capy_core::message::Message;
+use capy_core::policy;
+use capy_core::session::{self, SessionEvent, SessionWriter};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use reedline::{Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal};
@@ -169,6 +170,7 @@ pub async fn run(
     cwd: &Path,
     mut state: ReplState,
     show_reasoning: bool,
+    price: Option<ModelPrice>,
 ) -> anyhow::Result<()> {
     let prompt = CapyPrompt::from_cwd(cwd);
     let specs = rt.registry.specs();
@@ -176,15 +178,15 @@ pub async fn run(
     match &state.session {
         Some(session) => eprintln!(
             "{DIM}→ {} @ {} ({}) · session {} · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
-            rt.config.model,
-            rt.config.url,
+            rt.provider.model(),
+            rt.provider.endpoint_display(),
             cwd.display(),
             session.short_id()
         ),
         None => eprintln!(
             "{DIM}→ {} @ {} ({}) · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
-            rt.config.model,
-            rt.config.url,
+            rt.provider.model(),
+            rt.provider.endpoint_display(),
             cwd.display(),
         ),
     }
@@ -223,7 +225,8 @@ pub async fn run(
                         );
                     } else {
                         eprintln!(
-                            "{DIM}{usage} · context: ~{} / {} tokens ({}%){RESET}",
+                            "{DIM}{} · context: ~{} / {} tokens ({}%){RESET}",
+                            usage.format_with_price(price),
                             status.estimated_tokens,
                             status.context_window,
                             status.pct_of_window()
@@ -232,7 +235,7 @@ pub async fn run(
                 }
                 ReplInput::Task(task) => {
                     if state.session.is_none() {
-                        match SessionWriter::create(cwd, &rt.config.model) {
+                        match SessionWriter::create(cwd, rt.provider.model()) {
                             Ok(new_session) => {
                                 eprintln!("{DIM}→ session {}{RESET}", new_session.short_id());
                                 state.session = Some(new_session);
@@ -260,7 +263,7 @@ pub async fn run(
                     };
                     let (outcome, render_res) = tokio::join!(
                         agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                        cli::render_events(rx, show_reasoning, prompt_approval),
+                        cli::render_events(rx, show_reasoning, price, prompt_approval),
                     );
                     if let Err(e) = render_res {
                         eprintln!("\n{RED}output error: {e:#}{RESET}");
@@ -281,7 +284,7 @@ pub async fn run(
     if let Some(session) = state.session.as_ref()
         && session.usage().model_calls > 0
     {
-        eprintln!("{DIM}{}{RESET}", session.usage());
+        eprintln!("{DIM}{}{RESET}", session.usage().format_with_price(price));
     }
     Ok(())
 }

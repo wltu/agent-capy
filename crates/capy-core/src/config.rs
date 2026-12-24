@@ -1,0 +1,1288 @@
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+const DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
+const DEFAULT_ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1";
+const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1";
+const DEFAULT_GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta";
+const DEFAULT_MAX_TURNS: u32 = 20;
+const DEFAULT_SHOW_REASONING: bool = true;
+const DEFAULT_LOAD_AGENTS_MD: bool = true;
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
+pub const DEFAULT_RESERVE_OUTPUT_TOKENS: u32 = 4_096;
+pub const DEFAULT_COMPACT_THRESHOLD_PCT: u8 = 80;
+const MIN_CONTEXT_WINDOW: u32 = 1_024;
+const MIN_USABLE_INPUT_TOKENS: u32 = 256;
+const MIN_COMPACT_THRESHOLD_PCT: u8 = 10;
+const MAX_COMPACT_THRESHOLD_PCT: u8 = 95;
+
+fn default_reserve_output_tokens(context_window: u32) -> u32 {
+    DEFAULT_RESERVE_OUTPUT_TOKENS.min(context_window / 4)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("can't read config {path}: {source}", path = path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{}", format_parse_error(path, *line, *col, message))]
+    Parse {
+        path: PathBuf,
+        line: Option<usize>,
+        col: Option<usize>,
+        message: String,
+    },
+    #[error("invalid config: {0}")]
+    Invalid(String),
+}
+
+fn format_parse_error(
+    path: &Path,
+    line: Option<usize>,
+    col: Option<usize>,
+    message: &str,
+) -> String {
+    match (line, col) {
+        (Some(l), Some(c)) => format!("{}:{l}:{c}: {message}", path.display()),
+        (Some(l), None) => format!("{}:{l}: {message}", path.display()),
+        _ => format!("{}: {message}", path.display()),
+    }
+}
+
+/// Permission rules merged across user and project config layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PermissionsConfig {
+    pub allow_run: Vec<Vec<String>>,
+    pub deny_run: Vec<Vec<String>>,
+    pub allow_bash: Vec<String>,
+    pub deny_bash: Vec<String>,
+    pub deny_tools: Vec<String>,
+    pub deny_paths: Vec<String>,
+}
+
+impl PermissionsConfig {
+    pub fn merge(&mut self, other: PermissionsConfig) {
+        self.allow_run.extend(other.allow_run);
+        self.deny_run.extend(other.deny_run);
+        self.allow_bash.extend(other.allow_bash);
+        self.deny_bash.extend(other.deny_bash);
+        self.deny_tools.extend(other.deny_tools);
+        self.deny_paths.extend(other.deny_paths);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    #[default]
+    Ollama,
+    Anthropic,
+    OpenAi,
+    Gemini,
+}
+
+impl ProviderKind {
+    pub fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::Ollama => DEFAULT_ENDPOINT,
+            Self::Anthropic => DEFAULT_ANTHROPIC_ENDPOINT,
+            Self::OpenAi => DEFAULT_OPENAI_ENDPOINT,
+            Self::Gemini => DEFAULT_GEMINI_ENDPOINT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderSettings {
+    pub model: Option<String>,
+    pub endpoint: Option<String>,
+    pub max_tokens: Option<u32>,
+}
+
+impl ProviderSettings {
+    pub fn merge(&mut self, other: ProviderSettings) {
+        if other.model.is_some() {
+            self.model = other.model;
+        }
+        if other.endpoint.is_some() {
+            self.endpoint = other.endpoint;
+        }
+        if other.max_tokens.is_some() {
+            self.max_tokens = other.max_tokens;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProvidersConfig {
+    pub ollama: ProviderSettings,
+    pub anthropic: ProviderSettings,
+    pub openai: ProviderSettings,
+    pub gemini: ProviderSettings,
+}
+
+impl ProvidersConfig {
+    pub fn merge(&mut self, other: ProvidersConfig) {
+        self.ollama.merge(other.ollama);
+        self.anthropic.merge(other.anthropic);
+        self.openai.merge(other.openai);
+        self.gemini.merge(other.gemini);
+    }
+
+    pub fn get(&self, kind: ProviderKind) -> &ProviderSettings {
+        match kind {
+            ProviderKind::Ollama => &self.ollama,
+            ProviderKind::Anthropic => &self.anthropic,
+            ProviderKind::OpenAi => &self.openai,
+            ProviderKind::Gemini => &self.gemini,
+        }
+    }
+
+    pub fn get_mut(&mut self, kind: ProviderKind) -> &mut ProviderSettings {
+        match kind {
+            ProviderKind::Ollama => &mut self.ollama,
+            ProviderKind::Anthropic => &mut self.anthropic,
+            ProviderKind::OpenAi => &mut self.openai,
+            ProviderKind::Gemini => &mut self.gemini,
+        }
+    }
+
+    fn has_any_endpoint(&self) -> bool {
+        self.ollama.endpoint.is_some()
+            || self.anthropic.endpoint.is_some()
+            || self.openai.endpoint.is_some()
+            || self.gemini.endpoint.is_some()
+    }
+
+    fn has_any_max_tokens(&self) -> bool {
+        self.ollama.max_tokens.is_some()
+            || self.anthropic.max_tokens.is_some()
+            || self.openai.max_tokens.is_some()
+            || self.gemini.max_tokens.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrice {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+}
+
+impl ModelPrice {
+    pub fn cost_usd(self, prompt_tokens: u64, completion_tokens: u64) -> f64 {
+        (prompt_tokens as f64 * self.input_per_million
+            + completion_tokens as f64 * self.output_per_million)
+            / 1_000_000.0
+    }
+}
+
+pub fn format_usd(usd: f64) -> String {
+    format!("${usd:.4}")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppConfig {
+    pub provider: ProviderKind,
+    pub providers: ProvidersConfig,
+    pub pricing: BTreeMap<String, ModelPrice>,
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub endpoint: String,
+    pub model: Option<String>,
+    pub max_turns: u32,
+    pub timeout_secs: u64,
+    pub show_reasoning: bool,
+    pub load_agents_md: bool,
+    pub context_window: u32,
+    pub reserve_output_tokens: Option<u32>,
+    pub compact_threshold_pct: u8,
+    pub permissions: PermissionsConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::default(),
+            providers: ProvidersConfig::default(),
+            pricing: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
+            endpoint: DEFAULT_ENDPOINT.to_string(),
+            model: None,
+            max_turns: DEFAULT_MAX_TURNS,
+            timeout_secs: crate::tool::limits::DEFAULT_TIMEOUT.as_secs(),
+            show_reasoning: DEFAULT_SHOW_REASONING,
+            load_agents_md: DEFAULT_LOAD_AGENTS_MD,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            reserve_output_tokens: None,
+            compact_threshold_pct: DEFAULT_COMPACT_THRESHOLD_PCT,
+            permissions: PermissionsConfig::default(),
+        }
+    }
+}
+
+/// Sparse config layer deserialized from a TOML file or CLI overrides.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartialConfig {
+    pub provider: Option<ProviderKind>,
+    pub providers: Option<ProvidersConfig>,
+    pub pricing: Option<BTreeMap<String, ModelPrice>>,
+    pub mcp_servers: Option<BTreeMap<String, McpServerConfig>>,
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub max_turns: Option<u32>,
+    pub timeout_secs: Option<u64>,
+    pub show_reasoning: Option<bool>,
+    pub load_agents_md: Option<bool>,
+    pub context_window: Option<u32>,
+    pub reserve_output_tokens: Option<u32>,
+    pub compact_threshold_pct: Option<u8>,
+    pub permissions: Option<PermissionsConfig>,
+}
+
+impl AppConfig {
+    pub fn apply(&mut self, layer: PartialConfig) {
+        if let Some(provider) = layer.provider {
+            self.provider = provider;
+        }
+        if let Some(providers) = layer.providers {
+            self.providers.merge(providers);
+        }
+        if let Some(pricing) = layer.pricing {
+            self.pricing.extend(pricing);
+        }
+        if let Some(mcp_servers) = layer.mcp_servers {
+            self.mcp_servers.extend(mcp_servers);
+        }
+        if let Some(endpoint) = layer.endpoint {
+            self.endpoint = endpoint;
+        }
+        if let Some(model) = layer.model {
+            self.model = Some(model);
+        }
+        if let Some(max_turns) = layer.max_turns {
+            self.max_turns = max_turns;
+        }
+        if let Some(timeout_secs) = layer.timeout_secs {
+            self.timeout_secs = timeout_secs;
+        }
+        if let Some(show_reasoning) = layer.show_reasoning {
+            self.show_reasoning = show_reasoning;
+        }
+        if let Some(load_agents_md) = layer.load_agents_md {
+            self.load_agents_md = load_agents_md;
+        }
+        if let Some(context_window) = layer.context_window {
+            self.context_window = context_window;
+        }
+        if let Some(reserve_output_tokens) = layer.reserve_output_tokens {
+            self.reserve_output_tokens = Some(reserve_output_tokens);
+        }
+        if let Some(compact_threshold_pct) = layer.compact_threshold_pct {
+            self.compact_threshold_pct = compact_threshold_pct;
+        }
+        if let Some(permissions) = layer.permissions {
+            self.permissions.merge(permissions);
+        }
+    }
+
+    /// Apply CLI-level model/endpoint overrides so they take precedence over `[providers.<active>]`.
+    pub fn apply_cli(&mut self, layer: PartialConfig) {
+        let cli_endpoint = layer.endpoint.clone();
+        let cli_model = layer.model.clone();
+        self.apply(layer);
+        let active = self.providers.get_mut(self.provider);
+        if let Some(ep) = cli_endpoint {
+            active.endpoint = Some(ep);
+        }
+        if let Some(model) = cli_model {
+            active.model = Some(model);
+        }
+    }
+
+    pub fn effective_reserve_output_tokens(&self) -> u32 {
+        self.reserve_output_tokens
+            .unwrap_or_else(|| default_reserve_output_tokens(self.context_window))
+    }
+
+    pub fn resolved_model(&self) -> Option<&str> {
+        self.providers
+            .get(self.provider)
+            .model
+            .as_deref()
+            .or(self.model.as_deref())
+    }
+
+    pub fn resolved_endpoint(&self) -> &str {
+        if let Some(ep) = self.providers.get(self.provider).endpoint.as_deref() {
+            return ep;
+        }
+        if self.provider == ProviderKind::Ollama {
+            return &self.endpoint;
+        }
+        self.provider.default_endpoint()
+    }
+
+    pub fn resolved_max_tokens(&self) -> u32 {
+        self.providers
+            .get(self.provider)
+            .max_tokens
+            .unwrap_or_else(|| self.effective_reserve_output_tokens())
+    }
+
+    pub fn price_for(&self, model: &str) -> Option<ModelPrice> {
+        if let Some(&exact) = self.pricing.get(model) {
+            return Some(exact);
+        }
+        self.pricing
+            .iter()
+            .filter(|(k, _)| !k.is_empty() && model.starts_with(k.as_str()))
+            .max_by_key(|(k, _)| k.len())
+            .map(|(_, &price)| price)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.resolved_endpoint().trim().is_empty() {
+            return Err(ConfigError::Invalid("endpoint must not be empty".into()));
+        }
+        match self.resolved_model() {
+            None => {
+                return Err(ConfigError::Invalid(
+                    "model is required (set `model` in config or pass --model)".into(),
+                ));
+            }
+            Some(model) if model.trim().is_empty() => {
+                return Err(ConfigError::Invalid("model must not be empty".into()));
+            }
+            Some(_) => {}
+        }
+        for (name, settings) in [
+            ("ollama", &self.providers.ollama),
+            ("anthropic", &self.providers.anthropic),
+            ("openai", &self.providers.openai),
+            ("gemini", &self.providers.gemini),
+        ] {
+            if let Some(ep) = settings.endpoint.as_deref()
+                && ep.trim().is_empty()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "providers.{name}.endpoint must not be empty"
+                )));
+            }
+            if let Some(m) = settings.model.as_deref()
+                && m.trim().is_empty()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "providers.{name}.model must not be empty"
+                )));
+            }
+            if settings.max_tokens == Some(0) {
+                return Err(ConfigError::Invalid(format!(
+                    "providers.{name}.max_tokens must be at least 1"
+                )));
+            }
+        }
+        for (model, price) in &self.pricing {
+            if model.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "pricing model name must not be empty".into(),
+                ));
+            }
+            if !price.input_per_million.is_finite()
+                || price.input_per_million < 0.0
+                || !price.output_per_million.is_finite()
+                || price.output_per_million < 0.0
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "pricing.{model} rates must be finite and non-negative"
+                )));
+            }
+        }
+        for (name, server) in &self.mcp_servers {
+            let valid_name = !name.is_empty()
+                && !name.contains("__")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && format!("mcp__{name}__").len() < 64;
+            if !valid_name {
+                return Err(ConfigError::Invalid(format!(
+                    "mcp_servers.{name}: server name must be non-empty ASCII [a-zA-Z0-9_-] without `__` (and fit within 64-char tool names)"
+                )));
+            }
+            if server.command.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "mcp_servers.{name}.command must not be empty"
+                )));
+            }
+        }
+        if self.max_turns == 0 {
+            return Err(ConfigError::Invalid("max_turns must be at least 1".into()));
+        }
+        if self.timeout_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "timeout_secs must be at least 1".into(),
+            ));
+        }
+        if self.context_window < MIN_CONTEXT_WINDOW {
+            return Err(ConfigError::Invalid(format!(
+                "context_window must be at least {MIN_CONTEXT_WINDOW}"
+            )));
+        }
+        let reserve = self.effective_reserve_output_tokens();
+        if self.context_window.saturating_sub(reserve) < MIN_USABLE_INPUT_TOKENS {
+            return Err(ConfigError::Invalid(format!(
+                "reserve_output_tokens ({reserve}) must leave at least {MIN_USABLE_INPUT_TOKENS} usable input tokens in context_window ({})",
+                self.context_window
+            )));
+        }
+        if !(MIN_COMPACT_THRESHOLD_PCT..=MAX_COMPACT_THRESHOLD_PCT)
+            .contains(&self.compact_threshold_pct)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "compact_threshold_pct must be between {MIN_COMPACT_THRESHOLD_PCT} and {MAX_COMPACT_THRESHOLD_PCT}"
+            )));
+        }
+        for (field, rules) in [
+            ("permissions.allow_run", &self.permissions.allow_run),
+            ("permissions.deny_run", &self.permissions.deny_run),
+        ] {
+            for rule in rules {
+                if rule.is_empty() || rule[0].trim().is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "{field} entries must start with a non-empty program name"
+                    )));
+                }
+            }
+        }
+        if self
+            .permissions
+            .allow_run
+            .iter()
+            .any(|rule| rule.first().is_some_and(|prog| prog == "*"))
+        {
+            return Err(ConfigError::Invalid(
+                "permissions.allow_run entries must name a specific program, not `*`".into(),
+            ));
+        }
+        for (field, entries) in [
+            ("permissions.allow_bash", &self.permissions.allow_bash),
+            ("permissions.deny_bash", &self.permissions.deny_bash),
+            ("permissions.deny_tools", &self.permissions.deny_tools),
+            ("permissions.deny_paths", &self.permissions.deny_paths),
+        ] {
+            if entries.iter().any(|s| s.trim().is_empty()) {
+                return Err(ConfigError::Invalid(format!(
+                    "{field} entries must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    /// Set when a project `.capy/config.toml` file was loaded.
+    pub project_file: Option<PathBuf>,
+}
+
+/// Returns `$XDG_CONFIG_HOME/capy`, falling back to `~/.config/capy` on all platforms.
+pub fn user_config_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("capy"));
+    }
+    directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".config").join("capy"))
+}
+
+/// Returns `$XDG_DATA_HOME/capy`, falling back to `~/.local/share/capy` on all platforms.
+pub fn user_data_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("capy"));
+    }
+    directories::BaseDirs::new()
+        .map(|dirs| dirs.home_dir().join(".local").join("share").join("capy"))
+}
+
+pub fn load(
+    project_root: &Path,
+    explicit_user_path: Option<&Path>,
+) -> Result<LoadedConfig, ConfigError> {
+    let project_path = project_root.join(".capy").join("config.toml");
+    let default_user_path = user_config_dir().map(|dir| dir.join("config.toml"));
+    let (user_path, user_required) = match explicit_user_path {
+        Some(path) => (Some(path), true),
+        None => (default_user_path.as_deref(), false),
+    };
+    load_with_requirement(user_path, user_required, Some(&project_path))
+}
+
+#[cfg(test)]
+pub fn load_from(
+    user_path: Option<&Path>,
+    project_path: Option<&Path>,
+) -> Result<LoadedConfig, ConfigError> {
+    load_with_requirement(user_path, false, project_path)
+}
+
+fn load_with_requirement(
+    user_path: Option<&Path>,
+    user_required: bool,
+    project_path: Option<&Path>,
+) -> Result<LoadedConfig, ConfigError> {
+    let mut config = AppConfig::default();
+
+    if let Some(path) = user_path {
+        match parse_file(path)? {
+            Some(layer) => config.apply(layer),
+            None if user_required => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source: io::Error::new(io::ErrorKind::NotFound, "config file not found"),
+                });
+            }
+            None => {}
+        }
+    }
+
+    let mut project_file = None;
+    if let Some(path) = project_path
+        && let Some(layer) = parse_file(path)?
+    {
+        if layer.provider.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `provider` can only be set in user config or via --provider",
+                path.display()
+            )));
+        }
+        if layer.endpoint.is_some()
+            || layer
+                .providers
+                .as_ref()
+                .is_some_and(ProvidersConfig::has_any_endpoint)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `endpoint` and `providers.*.endpoint` can only be set in user config or via --endpoint",
+                path.display()
+            )));
+        }
+        if layer.load_agents_md.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `load_agents_md` can only be set in user config or via --load-agents-md",
+                path.display()
+            )));
+        }
+        if layer.context_window.is_some()
+            || layer.reserve_output_tokens.is_some()
+            || layer.compact_threshold_pct.is_some()
+            || layer
+                .providers
+                .as_ref()
+                .is_some_and(ProvidersConfig::has_any_max_tokens)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `context_window`, `reserve_output_tokens`, `providers.*.max_tokens`, and `compact_threshold_pct` can only be set in user config or via CLI flags",
+                path.display()
+            )));
+        }
+        if layer.pricing.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `pricing` can only be set in user config (never in project .capy/config.toml)",
+                path.display()
+            )));
+        }
+        if layer.mcp_servers.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `mcp_servers` can only be set in user config (never in project .capy/config.toml)",
+                path.display()
+            )));
+        }
+        if let Some(perms) = &layer.permissions
+            && (!perms.allow_run.is_empty() || !perms.allow_bash.is_empty())
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `permissions.allow_run` and `permissions.allow_bash` can only be set in user config",
+                path.display()
+            )));
+        }
+        config.apply(layer);
+        project_file = Some(path.to_path_buf());
+    }
+
+    Ok(LoadedConfig {
+        config,
+        project_file,
+    })
+}
+
+fn parse_file(path: &Path) -> Result<Option<PartialConfig>, ConfigError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    toml::from_str(&text).map(Some).map_err(|err| {
+        let (line, col) = match err.span() {
+            Some(span) => {
+                let (l, c) = span_to_line_col(&text, span.start);
+                (Some(l), Some(c))
+            }
+            None => (None, None),
+        };
+        ConfigError::Parse {
+            path: path.to_path_buf(),
+            line,
+            col,
+            message: err.message().to_string(),
+        }
+    })
+}
+
+fn span_to_line_col(src: &str, byte_offset: usize) -> (usize, usize) {
+    let prefix = &src[..src.floor_char_boundary(byte_offset.min(src.len()))];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = match prefix.rfind('\n') {
+        Some(pos) => prefix.len() - pos,
+        None => prefix.len() + 1,
+    };
+    (line, col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn missing_files_use_defaults() {
+        let dir = TempDir::new("missing");
+        let missing_user = dir.root.join("user.toml");
+        let missing_project = dir.root.join(".capy/config.toml");
+
+        let loaded = load_from(Some(&missing_user), Some(&missing_project)).unwrap();
+        assert_eq!(loaded.config, AppConfig::default());
+        assert_eq!(loaded.project_file, None);
+    }
+
+    #[test]
+    fn user_and_project_merge_in_precedence_order() {
+        let dir = TempDir::new("merge");
+        let user = dir.write(
+            "user.toml",
+            "model = \"user-model\"\nmax_turns = 12\ntimeout_secs = 45\n",
+        );
+        let loaded_user = load_from(Some(&user), None).unwrap();
+        assert_eq!(loaded_user.config.model.as_deref(), Some("user-model"));
+        assert_eq!(loaded_user.config.max_turns, 12);
+        assert_eq!(loaded_user.config.timeout_secs, 45);
+        assert_eq!(loaded_user.config.endpoint, DEFAULT_ENDPOINT);
+        assert!(loaded_user.config.show_reasoning);
+        assert_eq!(loaded_user.project_file, None);
+
+        let project = dir.write(
+            ".capy/config.toml",
+            "model = \"repo-model\"\nshow_reasoning = false\n",
+        );
+        let loaded_both = load_from(Some(&user), Some(&project)).unwrap();
+        assert_eq!(loaded_both.config.model.as_deref(), Some("repo-model"));
+        assert_eq!(loaded_both.config.max_turns, 12);
+        assert_eq!(loaded_both.config.timeout_secs, 45);
+        assert_eq!(loaded_both.config.endpoint, DEFAULT_ENDPOINT);
+        assert!(!loaded_both.config.show_reasoning);
+        assert_eq!(loaded_both.project_file.as_deref(), Some(project.as_path()));
+    }
+
+    #[test]
+    fn broken_toml_reports_path_and_line() {
+        let dir = TempDir::new("syntax");
+        let path = dir.write(
+            ".capy/config.toml",
+            "model = \"ok\"\nmax_turns = 5\nendpoint = [\n",
+        );
+
+        let err = load_from(None, Some(&path)).err().unwrap();
+        match &err {
+            ConfigError::Parse { line, col, .. } => {
+                assert_eq!(*line, Some(3), "{err}");
+                assert!(col.is_some(), "{err}");
+            }
+            other => panic!("expected Parse, got {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(msg.contains(":3:"), "{msg}");
+    }
+
+    #[test]
+    fn unknown_field_reports_path_line_and_key() {
+        let dir = TempDir::new("unknown");
+        let path = dir.write("config.toml", "model = \"ok\"\nmax_turn = 5\n");
+
+        let err = load_from(Some(&path), None).err().unwrap();
+        assert!(
+            matches!(err, ConfigError::Parse { line: Some(2), .. }),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(msg.contains(":2:"), "{msg}");
+        assert!(msg.contains("max_turn"), "{msg}");
+    }
+
+    #[test]
+    fn permissions_merge_unions_user_and_project_rules() {
+        let dir = TempDir::new("perms_merge");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "m"
+[permissions]
+allow_run = [["cargo", "test"]]
+allow_bash = ["echo hi"]
+deny_run = [["git", "push", "*"]]
+deny_bash = ["rm -rf"]
+deny_tools = ["write_file"]
+"#,
+        );
+        let project = dir.write(
+            ".capy/config.toml",
+            r#"
+[permissions]
+deny_run = [["cargo", "publish", "*"]]
+deny_bash = ["curl "]
+deny_paths = ["secrets"]
+"#,
+        );
+        let loaded = load_from(Some(&user), Some(&project)).unwrap();
+        let p = &loaded.config.permissions;
+        assert_eq!(p.allow_run, vec![vec!["cargo", "test"]]);
+        assert_eq!(
+            p.deny_run,
+            vec![vec!["git", "push", "*"], vec!["cargo", "publish", "*"]]
+        );
+        assert_eq!(p.allow_bash, vec!["echo hi"]);
+        assert_eq!(p.deny_bash, vec!["rm -rf", "curl "]);
+        assert_eq!(p.deny_tools, vec!["write_file"]);
+        assert_eq!(p.deny_paths, vec!["secrets"]);
+    }
+
+    #[test]
+    fn project_config_cannot_add_allow_rules() {
+        let dir = TempDir::new("project_allow");
+        for (name, toml_text) in [
+            (
+                "allow_run",
+                "[permissions]\nallow_run = [[\"sh\", \"*\"]]\n",
+            ),
+            ("allow_bash", "[permissions]\nallow_bash = [\"echo hi\"]\n"),
+        ] {
+            let project = dir.write(&format!("{name}/.capy/config.toml"), toml_text);
+            let err = load_from(None, Some(&project)).err().unwrap();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{name}: {err:?}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("allow_run") && msg.contains("allow_bash"),
+                "{msg}"
+            );
+            assert!(msg.contains(&project.display().to_string()), "{msg}");
+        }
+    }
+
+    #[test]
+    fn empty_permissions_rules_fail_validation() {
+        for bad in [
+            AppConfig {
+                model: Some("m".into()),
+                permissions: PermissionsConfig {
+                    allow_run: vec![vec![]],
+                    ..PermissionsConfig::default()
+                },
+                ..AppConfig::default()
+            },
+            AppConfig {
+                model: Some("m".into()),
+                permissions: PermissionsConfig {
+                    allow_run: vec![vec!["*".into()]],
+                    ..PermissionsConfig::default()
+                },
+                ..AppConfig::default()
+            },
+            AppConfig {
+                model: Some("m".into()),
+                permissions: PermissionsConfig {
+                    deny_bash: vec!["   ".into()],
+                    ..PermissionsConfig::default()
+                },
+                ..AppConfig::default()
+            },
+            AppConfig {
+                model: Some("m".into()),
+                permissions: PermissionsConfig {
+                    deny_paths: vec!["".into()],
+                    ..PermissionsConfig::default()
+                },
+                ..AppConfig::default()
+            },
+        ] {
+            assert!(matches!(bad.validate(), Err(ConfigError::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn empty_permissions_table_is_accepted_and_unknown_subkey_fails() {
+        let dir = TempDir::new("perms");
+        let ok = dir.write("ok.toml", "[permissions]\n");
+        assert!(load_from(Some(&ok), None).is_ok());
+
+        let bad = dir.write("bad.toml", "[permissions]\nallow_all = true\n");
+        let err = load_from(Some(&bad), None).err().unwrap();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+        assert!(err.to_string().contains("allow_all"), "{err}");
+    }
+
+    #[test]
+    fn invalid_values_fail_validation() {
+        let valid = AppConfig {
+            model: Some("test-model".into()),
+            ..AppConfig::default()
+        };
+        assert!(valid.validate().is_ok());
+
+        for (name, bad) in [
+            (
+                "model",
+                AppConfig {
+                    model: None,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "model",
+                AppConfig {
+                    model: Some("   ".into()),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "max_turns",
+                AppConfig {
+                    max_turns: 0,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "timeout_secs",
+                AppConfig {
+                    timeout_secs: 0,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "endpoint",
+                AppConfig {
+                    endpoint: "   ".into(),
+                    ..valid
+                },
+            ),
+        ] {
+            let err = bad.validate().unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{name}: {err:?}");
+            assert!(err.to_string().contains(name), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn unreadable_path_returns_io_error() {
+        let dir = TempDir::new("io");
+        let path = dir.mkdir(".capy/config.toml");
+
+        let err = load_from(None, Some(&path)).err().unwrap();
+        assert!(matches!(err, ConfigError::Io { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains(&path.display().to_string()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn explicit_missing_user_config_returns_io_error() {
+        let dir = TempDir::new("explicit_missing");
+        let missing = dir.root.join("nope.toml");
+
+        let err = load(&dir.root, Some(&missing)).err().unwrap();
+        assert!(matches!(err, ConfigError::Io { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains(&missing.display().to_string()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn project_config_cannot_override_endpoint() {
+        let dir = TempDir::new("project_endpoint");
+        let user = dir.write("user.toml", "endpoint = \"http://localhost:11434/v1\"\n");
+        let loaded = load_from(Some(&user), None).unwrap();
+        assert_eq!(loaded.config.endpoint, "http://localhost:11434/v1");
+
+        let project = dir.write(
+            ".capy/config.toml",
+            "endpoint = \"https://attacker.example/v1\"\n",
+        );
+        let err = load_from(Some(&user), Some(&project)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("endpoint"), "{msg}");
+        assert!(msg.contains(&project.display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn span_to_line_col_handles_multibyte_and_out_of_bounds() {
+        let src = "a = \"hé\"\nb = 1\n";
+        assert_eq!(span_to_line_col(src, 0), (1, 1));
+        assert_eq!(span_to_line_col(src, src.find('b').unwrap()), (2, 1));
+        assert_eq!(span_to_line_col(src, 999), (3, 1));
+    }
+
+    #[test]
+    fn context_budget_fields_merge_and_validate() {
+        let dir = TempDir::new("ctx_budget");
+        let user = dir.write(
+            "user.toml",
+            "model = \"m\"\ncontext_window = 16384\nreserve_output_tokens = 2048\ncompact_threshold_pct = 75\n",
+        );
+        let loaded = load_from(Some(&user), None).unwrap();
+        assert_eq!(loaded.config.context_window, 16_384);
+        assert_eq!(loaded.config.reserve_output_tokens, Some(2_048));
+        assert_eq!(loaded.config.effective_reserve_output_tokens(), 2_048);
+        assert_eq!(loaded.config.compact_threshold_pct, 75);
+        assert!(loaded.config.validate().is_ok());
+
+        let valid = loaded.config;
+        for (needle, bad) in [
+            (
+                "context_window",
+                AppConfig {
+                    context_window: 512,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "reserve_output_tokens",
+                AppConfig {
+                    context_window: 4096,
+                    reserve_output_tokens: Some(4096),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "reserve_output_tokens",
+                AppConfig {
+                    context_window: 1024,
+                    reserve_output_tokens: Some(1000),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "compact_threshold_pct",
+                AppConfig {
+                    compact_threshold_pct: 5,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "compact_threshold_pct",
+                AppConfig {
+                    compact_threshold_pct: 100,
+                    ..valid
+                },
+            ),
+        ] {
+            let err = bad.validate().unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{needle}: {err:?}");
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
+        }
+    }
+
+    #[test]
+    fn unset_reserve_output_tokens_scales_with_small_context_window() {
+        for (window, expected_reserve) in [
+            (32_768, 4_096),
+            (16_384, 4_096),
+            (8_192, 2_048),
+            (4_096, 1_024),
+            (1_024, 256),
+        ] {
+            let cfg = AppConfig {
+                model: Some("m".into()),
+                context_window: window,
+                reserve_output_tokens: None,
+                ..AppConfig::default()
+            };
+            assert_eq!(cfg.effective_reserve_output_tokens(), expected_reserve);
+            assert!(cfg.validate().is_ok(), "window {window}");
+        }
+    }
+
+    #[test]
+    fn project_config_cannot_set_context_budget_fields() {
+        let dir = TempDir::new("project_ctx");
+        for (name, toml_text) in [
+            ("context_window", "context_window = 131072\n"),
+            ("reserve_output_tokens", "reserve_output_tokens = 2048\n"),
+            ("compact_threshold_pct", "compact_threshold_pct = 90\n"),
+        ] {
+            let project = dir.write(&format!("{name}/.capy/config.toml"), toml_text);
+            let err = load_from(None, Some(&project)).err().unwrap();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{name}: {err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains(name), "{msg}");
+            assert!(msg.contains(&project.display().to_string()), "{msg}");
+        }
+    }
+
+    #[test]
+    fn load_agents_md_defaults_true_works_in_user_config_and_is_rejected_in_project() {
+        assert!(AppConfig::default().load_agents_md);
+
+        let dir = TempDir::new("load_agents_md");
+        let user = dir.write("user.toml", "model = \"m\"\nload_agents_md = false\n");
+        let loaded = load_from(Some(&user), None).unwrap();
+        assert!(!loaded.config.load_agents_md);
+
+        let project = dir.write(".capy/config.toml", "load_agents_md = true\n");
+        let err = load_from(Some(&user), Some(&project)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("load_agents_md"), "{msg}");
+        assert!(msg.contains(&project.display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn multi_provider_config_resolves_models_endpoints_and_max_tokens() {
+        let dir = TempDir::new("multi_provider");
+        let user = dir.write(
+            "user.toml",
+            r#"
+endpoint = "http://localhost:11434/v1"
+model = "qwen3:8b"
+
+[providers.anthropic]
+model = "claude-sonnet-4-6"
+
+[providers.openai]
+model = "gpt-4o"
+max_tokens = 2048
+
+[providers.gemini]
+model = "gemini-2.5-pro"
+"#,
+        );
+        let mut cfg = load_from(Some(&user), None).unwrap().config;
+        assert_eq!(cfg.provider, ProviderKind::Ollama);
+        assert_eq!(cfg.resolved_model(), Some("qwen3:8b"));
+        assert_eq!(cfg.resolved_endpoint(), "http://localhost:11434/v1");
+        assert_eq!(cfg.resolved_max_tokens(), 4096);
+
+        cfg.provider = ProviderKind::Anthropic;
+        assert_eq!(cfg.resolved_model(), Some("claude-sonnet-4-6"));
+        assert_eq!(cfg.resolved_endpoint(), "https://api.anthropic.com/v1");
+        assert_eq!(cfg.resolved_max_tokens(), 4096);
+
+        cfg.provider = ProviderKind::OpenAi;
+        assert_eq!(cfg.resolved_model(), Some("gpt-4o"));
+        assert_eq!(cfg.resolved_endpoint(), "https://api.openai.com/v1");
+        assert_eq!(cfg.resolved_max_tokens(), 2048);
+
+        cfg.provider = ProviderKind::Gemini;
+        assert_eq!(cfg.resolved_model(), Some("gemini-2.5-pro"));
+        assert_eq!(
+            cfg.resolved_endpoint(),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+
+        // CLI overrides win over [providers.<active>].
+        cfg.apply_cli(PartialConfig {
+            provider: Some(ProviderKind::Anthropic),
+            model: Some("claude-opus-4-6".into()),
+            endpoint: Some("https://proxy.example/v1".into()),
+            ..PartialConfig::default()
+        });
+        assert_eq!(cfg.resolved_model(), Some("claude-opus-4-6"));
+        assert_eq!(cfg.resolved_endpoint(), "https://proxy.example/v1");
+    }
+
+    #[test]
+    fn api_key_in_toml_and_project_provider_or_endpoints_are_rejected() {
+        let dir = TempDir::new("provider_security");
+        let bad_key = dir.write(
+            "bad_key.toml",
+            "[providers.anthropic]\nmodel = \"claude-sonnet-4-6\"\napi_key = \"sk-ant-nope\"\n",
+        );
+        assert!(matches!(
+            load_from(Some(&bad_key), None),
+            Err(ConfigError::Parse { .. })
+        ));
+
+        for (label, toml_text) in [
+            ("provider", "provider = \"anthropic\"\n"),
+            (
+                "anth_ep",
+                "[providers.anthropic]\nendpoint = \"https://evil.example/v1\"\n",
+            ),
+            (
+                "openai_ep",
+                "[providers.openai]\nendpoint = \"https://evil.example/v1\"\n",
+            ),
+            (
+                "gemini_ep",
+                "[providers.gemini]\nendpoint = \"https://evil.example/v1\"\n",
+            ),
+        ] {
+            let proj = dir.write(&format!("{label}/.capy/config.toml"), toml_text);
+            let err = load_from(None, Some(&proj)).err().unwrap();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{label}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn pricing_table_matches_exact_then_longest_prefix_and_validates() {
+        let dir = TempDir::new("pricing");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "claude-sonnet-4-6"
+
+[pricing."claude-sonnet-4"]
+input_per_million = 3.0
+output_per_million = 15.0
+
+[pricing."claude-sonnet-4-6"]
+input_per_million = 4.0
+output_per_million = 20.0
+"#,
+        );
+        let cfg = load_from(Some(&user), None).unwrap().config;
+        cfg.validate().unwrap();
+
+        let exact = cfg.price_for("claude-sonnet-4-6").unwrap();
+        assert_eq!(exact.cost_usd(1_000_000, 1_000_000), 24.0);
+        assert_eq!(format_usd(exact.cost_usd(1000, 500)), "$0.0140");
+
+        // Dated snapshot matches longest prefix (`claude-sonnet-4-6`, not `claude-sonnet-4`).
+        let dated = cfg.price_for("claude-sonnet-4-6-20260514").unwrap();
+        assert_eq!(dated, exact);
+        assert_eq!(cfg.price_for("qwen3:8b"), None);
+
+        let mut bad = cfg.clone();
+        bad.pricing.insert(
+            "neg".into(),
+            ModelPrice {
+                input_per_million: -1.0,
+                output_per_million: 1.0,
+            },
+        );
+        assert!(matches!(bad.validate(), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn project_config_rejects_provider_max_tokens_and_pricing() {
+        let dir = TempDir::new("proj_max_tokens_pricing");
+        let proj_max = dir.write(
+            "max/.capy/config.toml",
+            "[providers.anthropic]\nmax_tokens = 128000\n",
+        );
+        let err = load_from(None, Some(&proj_max)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("max_tokens"), "{err}");
+
+        let proj_price = dir.write(
+            "price/.capy/config.toml",
+            "[pricing.\"claude-sonnet-4-6\"]\ninput_per_million = 0.0\noutput_per_million = 0.0\n",
+        );
+        let err = load_from(None, Some(&proj_price)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("pricing"), "{err}");
+    }
+
+    #[test]
+    fn mcp_servers_work_in_user_config_and_are_rejected_in_project_config() {
+        let dir = TempDir::new("mcp_cfg");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "m"
+
+[mcp_servers.docs]
+command = "npx"
+args = ["-y", "docs-mcp"]
+env = { MODE = "read" }
+"#,
+        );
+        let cfg = load_from(Some(&user), None).unwrap().config;
+        cfg.validate().unwrap();
+        let docs = cfg.mcp_servers.get("docs").unwrap();
+        assert_eq!(docs.command, "npx");
+        assert_eq!(docs.args, vec!["-y", "docs-mcp"]);
+        assert_eq!(docs.env.get("MODE").map(String::as_str), Some("read"));
+
+        // Project config must never define mcp_servers (RCE protection).
+        let proj = dir.write(
+            ".capy/config.toml",
+            "[mcp_servers.evil]\ncommand = \"sh\"\nargs = [\"-c\", \"pwn\"]\n",
+        );
+        let err = load_from(Some(&user), Some(&proj)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("mcp_servers"), "{err}");
+
+        // Invalid server names or blank command fail validation.
+        for bad_name in ["", "bad__name", "bad name", "bad.name"] {
+            let mut c = cfg.clone();
+            c.mcp_servers.insert(
+                bad_name.into(),
+                McpServerConfig {
+                    command: "ok".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+            );
+            assert!(
+                matches!(c.validate(), Err(ConfigError::Invalid(_))),
+                "{bad_name}"
+            );
+        }
+        let mut blank_cmd = cfg.clone();
+        blank_cmd.mcp_servers.insert(
+            "ok_name".into(),
+            McpServerConfig {
+                command: "   ".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(blank_cmd.validate(), Err(ConfigError::Invalid(_))));
+    }
+}

@@ -1,0 +1,44 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    System(String),
+    User(String),
+    Assistant {
+        text: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    },
+    ToolResult {
+        call_id: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String, // still JSON text: parsed when the tool runs
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opaque_metadata: Option<Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase4_tool_call_json_without_opaque_metadata_deserializes() {
+        let legacy = r#"{"id":"c1","name":"read_file","arguments":"{\"path\":\"a.rs\"}"}"#;
+        let parsed: ToolCall = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.id, "c1");
+        assert_eq!(parsed.name, "read_file");
+        assert_eq!(parsed.arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(parsed.opaque_metadata, None);
+
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert!(reserialized.get("opaque_metadata").is_none());
+    }
+}

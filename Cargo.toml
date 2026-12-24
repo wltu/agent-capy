@@ -1,11 +1,18 @@
-[package]
-name = "agent-capy"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99" # the toolchain this is tested on; lower it after checking with `cargo msrv`
-default-run = "capy"
 
-[dependencies]
+[workspace.dependencies]
+capy-core = { path = "crates/capy-core" }
+capy-tools = { path = "crates/capy-tools" }
+capy-providers = { path = "crates/capy-providers" }
+capy-mcp = { path = "crates/capy-mcp" }
+rmcp = { version = "3.16.0", default-features = false }
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.7", features = ["derive"] }
@@ -24,9 +31,37 @@ toml = "1.2.3"
 directories = "6.0.0"
 uuid = { version = "1.29.3", features = ["v7"] }
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
-
-[target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+
+[package]
+name = "agent-capy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+default-run = "capy"
+
+[features]
+default = ["openai", "anthropic", "gemini", "mcp"]
+openai = ["capy-providers/openai"]
+anthropic = ["capy-providers/anthropic"]
+gemini = ["capy-providers/gemini"]
+mcp = ["dep:capy-mcp"]
+
+[dependencies]
+capy-core.workspace = true
+capy-tools.workspace = true
+capy-providers = { workspace = true, default-features = false }
+capy-mcp = { workspace = true, optional = true }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reedline.workspace = true
+crossterm.workspace = true
+
+[dev-dependencies]
+schemars.workspace = true
+serde.workspace = true
 
 [[bin]]
 name = "capy"

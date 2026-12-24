@@ -1,0 +1,536 @@
+use super::ToolError;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+pub const DEFAULT_DENY_PATTERNS: &[&str] = &[
+    ".git",
+    ".git/**",
+    ".env",
+    ".env.*",
+    "**/.env",
+    "**/.env.*",
+    "**/*.pem",
+    "**/*.key",
+];
+
+/// Enforces a canonicalized project-root boundary and sensitive-path deny globs
+/// across all file tools.
+#[derive(Clone, Debug)]
+pub struct PathGuard {
+    root: PathBuf,
+    deny_set: GlobSet,
+}
+
+impl PathGuard {
+    pub fn new(root: impl AsRef<Path>, deny_patterns: &[String]) -> Result<Self, ToolError> {
+        let root = root
+            .as_ref()
+            .canonicalize()
+            .map_err(|e| ToolError::io("can't resolve project root", e))?;
+        let mut builder = GlobSetBuilder::new();
+        for pat in deny_patterns {
+            let glob = GlobBuilder::new(pat)
+                .literal_separator(true)
+                .build()
+                .map_err(|e| {
+                    ToolError::InvalidInput(format!("invalid deny path pattern `{pat}`: {e}"))
+                })?;
+            builder.add(glob);
+        }
+        let deny_set = builder.build().map_err(|e| {
+            ToolError::InvalidInput(format!("failed to compile deny patterns: {e}"))
+        })?;
+        Ok(Self { root, deny_set })
+    }
+
+    pub fn default_for(root: impl AsRef<Path>) -> Result<Self, ToolError> {
+        let patterns: Vec<String> = DEFAULT_DENY_PATTERNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        Self::new(root, &patterns)
+    }
+
+    pub fn with_extra_denies(root: impl AsRef<Path>, extra: &[String]) -> Result<Self, ToolError> {
+        let mut patterns: Vec<String> = DEFAULT_DENY_PATTERNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        patterns.extend(extra.iter().cloned());
+        Self::new(root, &patterns)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn rel_display(&self, target: &Path, fallback: &str) -> String {
+        target
+            .strip_prefix(&self.root)
+            .ok()
+            .map(|p| p.display().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    /// Returns true if `path` (or any of its ancestors under `self.root`) matches a deny glob.
+    pub fn is_denied(&self, path: &Path) -> bool {
+        let Ok(rel) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        rel.ancestors()
+            .take_while(|a| !a.as_os_str().is_empty())
+            .any(|a| self.deny_set.is_match(a))
+    }
+
+    /// Resolves an existing file or directory inside the project root and rejects denied paths.
+    pub fn resolve_existing(&self, path: &str) -> Result<PathBuf, ToolError> {
+        if path.trim().is_empty() {
+            return Err(ToolError::InvalidInput("path must not be empty".into()));
+        }
+        let candidate = self.join_candidate(path);
+        // canonicalize resolves `..` and symlinks, so both boundary and deny checks
+        // evaluate the real target path.
+        let full = fs::canonicalize(&candidate)
+            .map_err(|e| ToolError::io(format!("can't open {path}"), e))?;
+        if !full.starts_with(&self.root) {
+            return Err(ToolError::outside_project(path, &self.root));
+        }
+        if self.is_denied(&full) {
+            return Err(ToolError::Denied(format!(
+                "{} is protected by path deny rules",
+                self.rel_display(&full, path)
+            )));
+        }
+        Ok(full)
+    }
+
+    /// Resolves a writable file path (existing or not yet created) inside the project root
+    /// and rejects directories, outside-root escapes, and denied sensitive paths.
+    pub fn resolve_write(&self, path: &str) -> Result<PathBuf, ToolError> {
+        if path.trim().is_empty() {
+            return Err(ToolError::InvalidInput("path must not be empty".into()));
+        }
+        if path.chars().last().is_some_and(std::path::is_separator)
+            || path == "."
+            || path.ends_with("/.")
+            || path.ends_with("\\.")
+        {
+            return Err(ToolError::InvalidInput(format!(
+                "{path} is a directory path, not a file"
+            )));
+        }
+        let candidate = self.join_candidate(path);
+        let target = self.resolve_write_candidate(path, &candidate, 0)?;
+        if self.is_denied(&target) {
+            return Err(ToolError::Denied(format!(
+                "{} is protected by path deny rules",
+                self.rel_display(&target, path)
+            )));
+        }
+        Ok(target)
+    }
+
+    fn join_candidate(&self, path: &str) -> PathBuf {
+        let p = Path::new(path);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.root.join(p)
+        }
+    }
+
+    fn resolve_write_candidate(
+        &self,
+        display_path: &str,
+        candidate: &Path,
+        depth: usize,
+    ) -> Result<PathBuf, ToolError> {
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(ToolError::InvalidInput(format!(
+                "too many levels of symbolic links: {display_path}"
+            )));
+        }
+
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if let Ok(canon) = fs::canonicalize(candidate) {
+                        return self.ensure_writable_file(display_path, canon);
+                    }
+                    let link_target = fs::read_link(candidate).map_err(|e| {
+                        ToolError::io(format!("can't read symlink {display_path}"), e)
+                    })?;
+                    let next = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        candidate.parent().unwrap_or(&self.root).join(link_target)
+                    };
+                    return self.resolve_write_candidate(display_path, &next, depth + 1);
+                }
+                let canon = fs::canonicalize(candidate)
+                    .map_err(|e| ToolError::io(format!("can't resolve {display_path}"), e))?;
+                self.ensure_writable_file(display_path, canon)
+            }
+            Err(e) if is_missing_or_not_dir(&e) => {
+                self.resolve_missing_path(display_path, candidate)
+            }
+            Err(e) => Err(ToolError::io(format!("can't access {display_path}"), e)),
+        }
+    }
+
+    fn ensure_writable_file(
+        &self,
+        display_path: &str,
+        canon: PathBuf,
+    ) -> Result<PathBuf, ToolError> {
+        if !canon.starts_with(&self.root) {
+            return Err(ToolError::outside_project(display_path, &self.root));
+        }
+        if canon == self.root {
+            return Err(ToolError::InvalidInput(format!(
+                "{display_path} resolves to the project root"
+            )));
+        }
+        if canon.is_dir() {
+            return Err(ToolError::InvalidInput(format!(
+                "{display_path} is a directory"
+            )));
+        }
+        Ok(canon)
+    }
+
+    fn resolve_missing_path(
+        &self,
+        display_path: &str,
+        candidate: &Path,
+    ) -> Result<PathBuf, ToolError> {
+        let ancestor = candidate
+            .ancestors()
+            .find_map(|anc| match fs::symlink_metadata(anc) {
+                Ok(_) => Some(Ok(anc)),
+                Err(e) if is_missing_or_not_dir(&e) => None,
+                Err(e) => Some(Err(e)),
+            })
+            .transpose()
+            .map_err(|e| ToolError::io(format!("can't access {display_path}"), e))?
+            .ok_or_else(|| ToolError::InvalidInput(format!("can't resolve {display_path}")))?;
+
+        let canon_ancestor = fs::canonicalize(ancestor)
+            .map_err(|e| ToolError::io(format!("can't resolve {display_path}"), e))?;
+        if !canon_ancestor.starts_with(&self.root) {
+            return Err(ToolError::outside_project(display_path, &self.root));
+        }
+        if !canon_ancestor.is_dir() {
+            return Err(ToolError::InvalidInput(format!(
+                "parent {} of {display_path} is not a directory",
+                ancestor.display()
+            )));
+        }
+
+        let tail = candidate
+            .strip_prefix(ancestor)
+            .map_err(|_| ToolError::InvalidInput(format!("can't resolve {display_path}")))?;
+        let mut resolved = canon_ancestor;
+        for comp in tail.components() {
+            match comp {
+                Component::Normal(seg) => resolved.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(ToolError::outside_project(display_path, &self.root));
+                }
+            }
+        }
+        if resolved == self.root {
+            return Err(ToolError::InvalidInput(format!(
+                "{display_path} resolves to the project root"
+            )));
+        }
+        if fs::symlink_metadata(&resolved).is_ok() {
+            return Err(ToolError::InvalidInput(format!(
+                "{display_path} is not a valid file path"
+            )));
+        }
+        Ok(resolved)
+    }
+}
+
+fn is_missing_or_not_dir(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TempTree;
+    use crate::{EditFileTool, GlobTool, GrepTool, ReadFileTool, WriteFileTool};
+    use serde_json::json;
+
+    #[test]
+    fn resolves_existing_new_and_nested_paths_inside_root() {
+        let tree = TempTree::new("pg_ok");
+        tree.write("existing.txt", "hi\n");
+        tree.mkdir("dir");
+        let guard = PathGuard::default_for(&tree.root).unwrap();
+
+        assert_eq!(guard.resolve_existing(".").unwrap(), tree.root);
+        assert_eq!(
+            guard.resolve_existing("dir").unwrap(),
+            tree.root.join("dir")
+        );
+        assert_eq!(
+            guard.resolve_existing("dir/../existing.txt").unwrap(),
+            tree.root.join("existing.txt")
+        );
+        assert_eq!(
+            guard.resolve_write("existing.txt").unwrap(),
+            tree.root.join("existing.txt")
+        );
+        assert_eq!(
+            guard.resolve_write("./dir/new.txt").unwrap(),
+            tree.root.join("dir/new.txt")
+        );
+        assert_eq!(
+            guard.resolve_write("a/b/c/nested.txt").unwrap(),
+            tree.root.join("a/b/c/nested.txt")
+        );
+    }
+
+    #[test]
+    fn refuses_outside_paths_root_empty_and_directories() {
+        let tree = TempTree::new("pg_bad");
+        tree.mkdir("sub");
+        tree.write("real.txt", "ok\n");
+        let guard = PathGuard::default_for(&tree.root).unwrap();
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "sub",
+            "sub/",
+            "sub/.",
+            "newdir/",
+            "newdir/.",
+            "real.txt/",
+            "real.txt/.",
+            "real.txt/child.txt",
+            "..",
+            "/etc/passwd",
+            "a/../../outside",
+            "sub/../../outside",
+        ] {
+            assert!(
+                guard.resolve_write(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+
+        for outside in ["..", "/etc", "a/../../outside", "sub/../../outside"] {
+            let err = guard.resolve_write(outside).unwrap_err();
+            assert!(
+                matches!(err, ToolError::OutsideProject { .. }),
+                "{outside}: {err:?}"
+            );
+        }
+
+        for outside in ["..", "/etc", "sub/../../"] {
+            let err = guard.resolve_existing(outside).unwrap_err();
+            assert!(
+                matches!(err, ToolError::OutsideProject { .. }),
+                "{outside}: {err:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinks_pointing_outside_and_allows_symlinks_inside() {
+        use std::os::unix::fs::symlink;
+
+        let tree = TempTree::new("pg_symlinks");
+        tree.write("real.txt", "ok\n");
+        tree.mkdir("dir");
+        let guard = PathGuard::default_for(&tree.root).unwrap();
+
+        symlink("/etc/hosts", tree.root.join("out_existing")).unwrap();
+        assert!(matches!(
+            guard.resolve_existing("out_existing").unwrap_err(),
+            ToolError::OutsideProject { .. }
+        ));
+        assert!(guard.resolve_write("out_existing").is_err());
+
+        symlink("/etc/capy_nonexistent_xyz", tree.root.join("out_dangling")).unwrap();
+        assert!(guard.resolve_write("out_dangling").is_err());
+
+        symlink("/etc", tree.root.join("out_dir")).unwrap();
+        assert!(matches!(
+            guard.resolve_write("out_dir/new.txt").unwrap_err(),
+            ToolError::OutsideProject { .. }
+        ));
+
+        symlink("real.txt", tree.root.join("in_existing")).unwrap();
+        assert_eq!(
+            guard.resolve_write("in_existing").unwrap(),
+            tree.root.join("real.txt")
+        );
+
+        symlink("dir/future.txt", tree.root.join("in_dangling")).unwrap();
+        assert_eq!(
+            guard.resolve_write("in_dangling").unwrap(),
+            tree.root.join("dir/future.txt")
+        );
+
+        symlink("loop_b", tree.root.join("loop_a")).unwrap();
+        symlink("loop_a", tree.root.join("loop_b")).unwrap();
+        assert!(
+            guard
+                .resolve_write("loop_a")
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic links")
+        );
+    }
+
+    #[test]
+    fn denies_sensitive_paths_and_allows_lookalikes() {
+        let tree = TempTree::new("pg_sensitive");
+        tree.write(".env", "SECRET=hunter2\n");
+        tree.write("sub/.env.local", "TOKEN=abc\n");
+        tree.write(".git/config", "[core]\n");
+        tree.write("certs/server.key", "KEY\n");
+        tree.write("certs/ca.pem", "PEM\n");
+        tree.write("src/env.rs", "fn env() {}\n");
+        tree.write("Cargo.toml", "[package]\n");
+        let guard = PathGuard::default_for(&tree.root).unwrap();
+
+        for secret in [
+            ".env",
+            "sub/.env.local",
+            ".git/config",
+            "certs/server.key",
+            "certs/ca.pem",
+        ] {
+            let r_err = guard.resolve_existing(secret).unwrap_err();
+            assert!(matches!(r_err, ToolError::Denied(_)), "{secret}: {r_err:?}");
+            let w_err = guard.resolve_write(secret).unwrap_err();
+            assert!(matches!(w_err, ToolError::Denied(_)), "{secret}: {w_err:?}");
+        }
+
+        for allowed in ["src/env.rs", "Cargo.toml"] {
+            assert!(guard.resolve_existing(allowed).is_ok(), "{allowed}");
+            assert!(guard.resolve_write(allowed).is_ok(), "{allowed}");
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".env", tree.root.join("innocent.txt")).unwrap();
+            let err = guard.resolve_existing("innocent.txt").unwrap_err();
+            assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+            let w_err = guard.resolve_write("innocent.txt").unwrap_err();
+            assert!(matches!(w_err, ToolError::Denied(_)), "{w_err:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_root_normalizes_cleanly() {
+        let tree = TempTree::new("pg_symroot");
+        tree.write("ok.txt", "hello\n");
+        let link = std::env::temp_dir().join(format!("capy_symroot_link_{}", std::process::id()));
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&tree.root, &link).unwrap();
+
+        let guard = PathGuard::default_for(&link).unwrap();
+        let resolved = guard.resolve_existing("ok.txt").unwrap();
+        let _ = fs::remove_file(&link);
+        assert_eq!(resolved, tree.root.join("ok.txt"));
+        assert_eq!(guard.root(), &tree.root);
+    }
+
+    #[tokio::test]
+    async fn all_five_file_tools_enforce_path_guard() {
+        let tree = TempTree::new("pg_all_tools");
+        tree.write(".env", "SECRET=hunter2\n");
+        tree.write("visible.txt", "hello\n");
+        let guard = PathGuard::default_for(&tree.root).unwrap();
+
+        let read_err = ReadFileTool::boxed(guard.clone())
+            .run(json!({ "path": ".env" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(read_err, ToolError::Denied(_)), "{read_err:?}");
+
+        let glob_out = GlobTool::boxed(guard.clone())
+            .run(json!({ "pattern": "**/*" }))
+            .await
+            .unwrap();
+        assert!(glob_out.contains("visible.txt"), "{glob_out}");
+        assert!(!glob_out.contains(".env"), "{glob_out}");
+
+        let grep_out = GrepTool::boxed(guard.clone())
+            .run(json!({ "pattern": "hunter2" }))
+            .await
+            .unwrap();
+        assert!(grep_out.contains("no matches"), "{grep_out}");
+
+        let write_err = WriteFileTool::boxed(guard.clone())
+            .preview(&json!({ "path": ".env", "content": "overwritten\n" }))
+            .unwrap_err();
+        assert!(matches!(write_err, ToolError::Denied(_)), "{write_err:?}");
+
+        let edit_err = EditFileTool::boxed(guard)
+            .preview(&json!({
+                "path": ".env",
+                "old_string": "hunter2",
+                "new_string": "nope"
+            }))
+            .unwrap_err();
+        assert!(matches!(edit_err, ToolError::Denied(_)), "{edit_err:?}");
+
+        assert_eq!(
+            fs::read_to_string(tree.root.join(".env")).unwrap(),
+            "SECRET=hunter2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn directory_name_in_deny_paths_blocks_nested_files() {
+        let tree = TempTree::new("pg_deny_dir");
+        tree.write("secrets/api.txt", "TOP_SECRET\n");
+        tree.write("secrets/nested/token.txt", "TOKEN\n");
+        tree.write("public.txt", "hello\n");
+        let guard = PathGuard::with_extra_denies(&tree.root, &["secrets".into()]).unwrap();
+
+        for secret in ["secrets/api.txt", "secrets/nested/token.txt"] {
+            assert!(matches!(
+                guard.resolve_existing(secret),
+                Err(ToolError::Denied(_))
+            ));
+            assert!(matches!(
+                guard.resolve_write(secret),
+                Err(ToolError::Denied(_))
+            ));
+        }
+
+        let glob_out = GlobTool::boxed(guard.clone())
+            .run(json!({ "pattern": "**/*" }))
+            .await
+            .unwrap();
+        assert!(glob_out.contains("public.txt"), "{glob_out}");
+        assert!(!glob_out.contains("secrets"), "{glob_out}");
+
+        let grep_out = GrepTool::boxed(guard)
+            .run(json!({ "pattern": "TOP_SECRET|TOKEN" }))
+            .await
+            .unwrap();
+        assert!(grep_out.contains("no matches"), "{grep_out}");
+    }
+}

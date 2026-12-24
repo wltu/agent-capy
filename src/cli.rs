@@ -1,4 +1,5 @@
-use crate::agent::{AgentEvent, ApprovalDecision};
+use capy_core::agent::{AgentEvent, ApprovalDecision};
+use capy_core::config::{ModelPrice, format_usd};
 use std::io::{self, IsTerminal, Write};
 use tokio::sync::mpsc;
 
@@ -12,9 +13,19 @@ pub const RESET: &str = "\x1b[0m";
 pub async fn render_events(
     rx: mpsc::Receiver<AgentEvent>,
     show_reasoning: bool,
+    price: Option<ModelPrice>,
     approve: impl FnMut(&str, bool) -> ApprovalDecision,
 ) -> io::Result<()> {
-    match render_events_to(rx, io::stdout(), io::stderr(), show_reasoning, approve).await {
+    match render_events_to(
+        rx,
+        io::stdout(),
+        io::stderr(),
+        show_reasoning,
+        price,
+        approve,
+    )
+    .await
+    {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         res => res,
     }
@@ -25,6 +36,7 @@ pub async fn render_events_to(
     mut out: impl Write,
     mut err: impl Write,
     show_reasoning: bool,
+    price: Option<ModelPrice>,
     mut approve: impl FnMut(&str, bool) -> ApprovalDecision,
 ) -> io::Result<()> {
     let mut text_needs_nl = false;
@@ -68,10 +80,20 @@ pub async fn render_events_to(
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 text_since_diag = false;
-                writeln!(
-                    err,
-                    "{DIM}tokens: {prompt_tokens} in, {completion_tokens} out{RESET}"
-                )?;
+                if let Some(p) = price {
+                    let usd = format_usd(
+                        p.cost_usd(u64::from(prompt_tokens), u64::from(completion_tokens)),
+                    );
+                    writeln!(
+                        err,
+                        "{DIM}tokens: {prompt_tokens} in, {completion_tokens} out ({usd}){RESET}"
+                    )?;
+                } else {
+                    writeln!(
+                        err,
+                        "{DIM}tokens: {prompt_tokens} in, {completion_tokens} out{RESET}"
+                    )?;
+                }
             }
             AgentEvent::TextDelta(chunk) => {
                 if chunk.is_empty() {
@@ -364,7 +386,7 @@ mod tests {
                     .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+            render_events_to(rx, &mut out, &mut err, true, None, |_, _| {
                 panic!("unexpected approval")
             })
         );
@@ -391,7 +413,7 @@ mod tests {
                 }
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+            render_events_to(rx, &mut out, &mut err, true, None, |_, _| {
                 ApprovalDecision::Approve
             })
         );
@@ -437,7 +459,7 @@ mod tests {
                     .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+            render_events_to(rx, &mut out, &mut err, true, None, |_, _| {
                 ApprovalDecision::Approve
             })
         );
@@ -487,14 +509,21 @@ mod tests {
                 let second = resp_rx2.await.unwrap();
                 (first, second)
             },
-            render_events_to(rx, &mut out, &mut err, true, |preview, allow_session| {
-                seen_previews.push((preview.to_string(), allow_session));
-                if preview == "ls -la" {
-                    ApprovalDecision::Approve
-                } else {
-                    ApprovalDecision::Decline
+            render_events_to(
+                rx,
+                &mut out,
+                &mut err,
+                true,
+                None,
+                |preview, allow_session| {
+                    seen_previews.push((preview.to_string(), allow_session));
+                    if preview == "ls -la" {
+                        ApprovalDecision::Approve
+                    } else {
+                        ApprovalDecision::Decline
+                    }
                 }
-            })
+            )
         );
         res.unwrap();
 
@@ -528,7 +557,7 @@ mod tests {
             async move {
                 let _ = tx.send(AgentEvent::TextDelta("answer".into())).await;
             },
-            render_events_to(rx, FailWriter, &mut err, true, |_, _| {
+            render_events_to(rx, FailWriter, &mut err, true, None, |_, _| {
                 ApprovalDecision::Approve
             })
         );
@@ -555,7 +584,7 @@ mod tests {
                 .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, false, |_, _| {
+            render_events_to(rx, &mut out, &mut err, false, None, |_, _| {
                 ApprovalDecision::Approve
             })
         );
@@ -594,7 +623,7 @@ mod tests {
                 .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+            render_events_to(rx, &mut out, &mut err, true, None, |_, _| {
                 ApprovalDecision::Approve
             })
         );
@@ -653,7 +682,7 @@ mod tests {
                     .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+            render_events_to(rx, &mut out, &mut err, true, None, |_, _| {
                 ApprovalDecision::Approve
             })
         );
@@ -695,7 +724,7 @@ mod tests {
                 let _ = tx.send(AgentEvent::TextDelta("after cancel".into())).await;
                 outcome
             },
-            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+            render_events_to(rx, &mut out, &mut err, true, None, |_, _| {
                 ApprovalDecision::Cancel
             })
         );
@@ -723,7 +752,7 @@ mod tests {
                 .await
                 .unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+            render_events_to(rx, &mut out, &mut err, true, None, |_, _| {
                 panic!("approver must not be called after responder closed")
             })
         );
@@ -751,7 +780,7 @@ mod tests {
                 .unwrap();
                 tx.send(AgentEvent::TurnDone).await.unwrap();
             },
-            render_events_to(rx, &mut out, &mut err, true, |_, _| {
+            render_events_to(rx, &mut out, &mut err, true, None, |_, _| {
                 ApprovalDecision::Approve
             })
         );
@@ -762,6 +791,52 @@ mod tests {
         assert_eq!(
             String::from_utf8(err).unwrap(),
             format!("\n{DIM}→ [c1] edit_file{RESET}\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_prints_usd_only_when_model_price_is_configured() {
+        let price = ModelPrice {
+            input_per_million: 3.0,
+            output_per_million: 15.0,
+        };
+        let (tx, rx) = mpsc::channel(16);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let ((), res) = tokio::join!(
+            async move {
+                tx.send(AgentEvent::Usage {
+                    prompt_tokens: 1_000,
+                    completion_tokens: 200,
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::TextDelta("done".into())).await.unwrap();
+                tx.send(AgentEvent::TurnDone).await.unwrap();
+            },
+            render_events_to(rx, &mut out, &mut err, true, Some(price), |_, _| {
+                ApprovalDecision::Approve
+            })
+        );
+        res.unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "done\n");
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            format!("{DIM}tokens: 1000 in, 200 out ($0.0060){RESET}\n")
+        );
+
+        let totals = capy_core::session::TokenTotals {
+            prompt_tokens: 1_000,
+            completion_tokens: 200,
+            model_calls: 2,
+        };
+        assert_eq!(
+            totals.format_with_price(Some(price)),
+            "session total: 1000 in, 200 out ($0.0060, 2 calls)"
+        );
+        assert_eq!(
+            totals.format_with_price(None),
+            "session total: 1000 in, 200 out (2 calls)"
         );
     }
 }
