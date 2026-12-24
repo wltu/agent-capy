@@ -2,6 +2,7 @@ mod cli;
 mod eval;
 mod exit;
 mod headless;
+mod project;
 mod repl;
 
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
@@ -18,10 +19,14 @@ use cli::{DIM, RESET};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Initialize durable project memory (.capy/features.json, verify.toml, progress.md)
+    Init(Box<project::InitArgs>),
     /// List saved sessions for the current project
     Sessions,
     /// Run the cheat-proof eval suite or compare saved eval runs
@@ -122,7 +127,23 @@ struct Args {
     #[arg(long, value_enum, default_value_t = headless::OutputFormat::Text)]
     output_format: headless::OutputFormat,
 
-    /// The task for capy, e.g. "what does this repo do?" (omit to start the REPL)
+    /// Disable automatic project-memory mode even when .capy/features.json exists
+    #[arg(long)]
+    no_project: bool,
+
+    /// Target a specific failing feature ID in project-memory mode (e.g. F002)
+    #[arg(long, value_name = "ID")]
+    feature: Option<String>,
+
+    /// Trust project .capy/verify.toml and .capy/features.json non-interactively
+    #[arg(long)]
+    trust: bool,
+
+    /// Commit changed files automatically at shutdown in headless (-p) project mode
+    #[arg(long)]
+    auto_commit: bool,
+
+    /// The task for capy, e.g. "what does this repo do?" (omit to start project mode or REPL)
     task: Option<String>,
 }
 
@@ -191,7 +212,7 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
     }
 }
 
-fn build_provider(
+pub(crate) fn build_provider(
     app_config: &config::AppConfig,
     dry_run: bool,
 ) -> anyhow::Result<Box<dyn provider::Provider>> {
@@ -351,6 +372,281 @@ async fn main() -> ExitCode {
     }
 }
 
+pub(crate) fn register_builtin_tools(
+    registry: &mut tool::Registry,
+    guard: &tools::PathGuard,
+    loaded_prompts: &prompts::Prompts,
+    timeout_secs: u64,
+    wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
+) {
+    let timeout = Duration::from_secs(timeout_secs);
+    registry.register(tools::ReadFileTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("read_file", timeout_secs),
+    ));
+    registry.register(wrap_cmd(tools::RunTool::boxed_with_description(
+        timeout,
+        loaded_prompts.tool("run", timeout_secs),
+    )));
+    registry.register(wrap_cmd(tools::BashTool::boxed_with_description(
+        timeout,
+        loaded_prompts.tool("bash", timeout_secs),
+    )));
+    registry.register(tools::GlobTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("glob", timeout_secs),
+    ));
+    registry.register(tools::GrepTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("grep", timeout_secs),
+    ));
+    registry.register(tools::WriteFileTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("write_file", timeout_secs),
+    ));
+    registry.register(tools::EditFileTool::boxed_with_description(
+        guard.clone(),
+        loaded_prompts.tool("edit_file", timeout_secs),
+    ));
+}
+
+pub(crate) fn load_agents_with_warning(
+    app_config: &config::AppConfig,
+    guard: &tools::PathGuard,
+    quiet_warnings: bool,
+) -> Option<tools::LoadedAgentsMd> {
+    if !app_config.load_agents_md {
+        return None;
+    }
+    match tools::load_agents_md(guard) {
+        Ok(loaded) => loaded,
+        Err(warning) => {
+            if !quiet_warnings {
+                eprintln!("{DIM}warning: {warning}{RESET}");
+            }
+            None
+        }
+    }
+}
+
+pub(crate) fn build_context_manager(
+    app_config: &config::AppConfig,
+    loaded_prompts: &prompts::Prompts,
+) -> context::ContextManager {
+    context::ContextManager::new(context::ContextBudget {
+        context_window: app_config.context_window,
+        reserve_output_tokens: app_config.effective_reserve_output_tokens(),
+        compact_threshold_pct: app_config.compact_threshold_pct,
+    })
+    .with_compact_prompt(loaded_prompts.compact().to_string())
+}
+
+#[cfg(feature = "mcp")]
+pub(crate) async fn connect_mcp_tools(
+    app_config: &config::AppConfig,
+    registry: &mut tool::Registry,
+    quiet_banners: bool,
+    quiet_warnings: bool,
+    wrap_tool: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
+) -> Option<capy_mcp::McpManager> {
+    if app_config.mcp_servers.is_empty() {
+        return None;
+    }
+    let log_dir = config::user_data_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("capy"))
+        .join("logs");
+    let existing_names = registry.names();
+    let timeout = Duration::from_secs(app_config.timeout_secs);
+    let report = capy_mcp::McpManager::connect_all(
+        &app_config.mcp_servers,
+        &log_dir,
+        Duration::from_secs(15),
+        timeout,
+        &existing_names,
+    )
+    .await;
+    if !quiet_banners {
+        for srv in &report.connected {
+            let word = if srv.tool_count == 1 { "tool" } else { "tools" };
+            eprintln!(
+                "{DIM}→ mcp: connected `{}` ({} {word}){RESET}",
+                srv.name, srv.tool_count
+            );
+        }
+    }
+    if !quiet_warnings {
+        for warn in &report.warnings {
+            eprintln!(
+                "{DIM}⚠ MCP server `{}`: {} (log: {}){RESET}",
+                warn.server,
+                warn.message,
+                warn.log_path.display()
+            );
+        }
+    }
+    for mcp_tool in report.tools {
+        registry.register(wrap_tool(mcp_tool));
+    }
+    Some(report.manager)
+}
+
+#[cfg(not(feature = "mcp"))]
+pub(crate) fn warn_disabled_mcp(app_config: &config::AppConfig, quiet_warnings: bool) {
+    if !app_config.mcp_servers.is_empty() && !quiet_warnings {
+        eprintln!(
+            "{DIM}⚠ this capy binary was built without the `mcp` feature; \
+             ignoring [mcp_servers.*] (rebuild with `--features mcp`){RESET}"
+        );
+    }
+}
+
+pub(crate) struct HeadlessTurnOptions {
+    pub format: headless::OutputFormat,
+    pub price: Option<config::ModelPrice>,
+    pub stop_flag: Option<Arc<AtomicBool>>,
+}
+
+pub(crate) async fn run_headless_turn(
+    rt: agent::Runtime<'_>,
+    turn_state: agent::TurnState<'_>,
+    meta: &headless::RunMeta,
+    opts: HeadlessTurnOptions,
+) -> anyhow::Result<(agent::TurnOutcome, headless::HeadlessCollector)> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let run = agent::run_cancellable_with_stop(
+        rt,
+        turn_state,
+        tx,
+        tokio::signal::ctrl_c(),
+        opts.stop_flag,
+    );
+    match opts.format {
+        headless::OutputFormat::Text => {
+            let (outcome, render_res) = tokio::join!(run, headless::render_text(rx, opts.price));
+            Ok((outcome, render_res?))
+        }
+        headless::OutputFormat::Json => {
+            let (outcome, render_res) = tokio::join!(run, headless::collect_json(rx, opts.price));
+            Ok((outcome, render_res?))
+        }
+        headless::OutputFormat::StreamJson => {
+            let (outcome, render_res) =
+                tokio::join!(run, headless::render_stream_json(rx, meta, opts.price));
+            Ok((outcome, render_res?))
+        }
+    }
+}
+
+pub(crate) fn emit_headless_json(
+    format: headless::OutputFormat,
+    meta: headless::RunMeta,
+    outcome: &agent::TurnOutcome,
+    collector: headless::HeadlessCollector,
+    emitted_json: &mut bool,
+) -> anyhow::Result<()> {
+    if !format.is_json() {
+        return Ok(());
+    }
+    let (status, error, malformed) = headless::outcome_status_and_error(outcome);
+    let result = collector.into_result(meta, status, error, malformed);
+    match format {
+        headless::OutputFormat::Json => headless::write_json_result(&result)?,
+        headless::OutputFormat::StreamJson => headless::write_stream_result(result)?,
+        headless::OutputFormat::Text => {}
+    }
+    *emitted_json = true;
+    Ok(())
+}
+
+pub(crate) async fn run_interactive_turn(
+    rt: agent::Runtime<'_>,
+    turn_state: agent::TurnState<'_>,
+    show_reasoning: bool,
+    price: Option<config::ModelPrice>,
+    stop_flag: Option<Arc<AtomicBool>>,
+) -> anyhow::Result<agent::TurnOutcome> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let interactive = std::io::stdin().is_terminal();
+    let (outcome, render_res) = tokio::join!(
+        agent::run_cancellable_with_stop(rt, turn_state, tx, tokio::signal::ctrl_c(), stop_flag),
+        cli::render_events(rx, show_reasoning, price, move |preview, allow_session| {
+            if interactive {
+                repl::prompt_approval(preview, allow_session)
+            } else {
+                cli::prompt_approval(preview, allow_session)
+            }
+        },),
+    );
+    render_res?;
+    Ok(outcome)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProjectModeDecision {
+    Project,
+    Standard { piped_task: Option<String> },
+}
+
+fn resolve_project_mode(
+    args: &Args,
+    has_project_features: bool,
+    stdin_is_tty: bool,
+    mut stdin: impl Read,
+) -> anyhow::Result<ProjectModeDecision> {
+    if args.auto_commit && !args.print {
+        return Err(exit::UsageError::new(
+            "--auto-commit requires -p / --print (interactive mode always prompts before committing)",
+        )
+        .into());
+    }
+
+    let has_project_flags = args.feature.is_some() || args.trust || args.auto_commit;
+    let resuming = args.r#continue || args.resume.is_some();
+
+    let mut piped_task = None;
+    let use_project =
+        if !args.no_project && !resuming && args.task.is_none() && has_project_features {
+            if args.print {
+                if args.feature.is_some() || stdin_is_tty {
+                    true
+                } else {
+                    let mut buf = String::new();
+                    stdin.read_to_string(&mut buf)?;
+                    let trimmed = buf.trim().to_string();
+                    if trimmed.is_empty() {
+                        true
+                    } else {
+                        piped_task = Some(trimmed);
+                        false
+                    }
+                }
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+    if use_project {
+        return Ok(ProjectModeDecision::Project);
+    }
+
+    if has_project_flags {
+        let reason = if !has_project_features {
+            "--feature, --trust, and --auto-commit require project memory (.capy/features.json not found in this directory)"
+        } else if args.no_project {
+            "--feature, --trust, and --auto-commit cannot be used with --no-project"
+        } else if resuming {
+            "--feature, --trust, and --auto-commit cannot be combined with --continue or --resume"
+        } else {
+            "--feature, --trust, and --auto-commit cannot be used with an ad-hoc task"
+        };
+        return Err(exit::UsageError::new(reason).into());
+    }
+
+    Ok(ProjectModeDecision::Standard { piped_task })
+}
+
 struct AppRuntime {
     cwd_path: PathBuf,
     app_config: config::AppConfig,
@@ -391,7 +687,6 @@ async fn build_runtime(
         eprintln!("{DIM}→ config: .capy/config.toml{RESET}");
     }
 
-    let timeout = Duration::from_secs(app_config.timeout_secs);
     let timeout_secs = app_config.timeout_secs;
     let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
     if !quiet_banners {
@@ -402,49 +697,9 @@ async fn build_runtime(
 
     let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
     let mut registry = tool::Registry::new();
-    registry.register(tools::ReadFileTool::boxed_with_description(
-        guard.clone(),
-        loaded_prompts.tool("read_file", timeout_secs),
-    ));
-    registry.register(tools::RunTool::boxed_with_description(
-        timeout,
-        loaded_prompts.tool("run", timeout_secs),
-    ));
-    registry.register(tools::BashTool::boxed_with_description(
-        timeout,
-        loaded_prompts.tool("bash", timeout_secs),
-    ));
-    registry.register(tools::GlobTool::boxed_with_description(
-        guard.clone(),
-        loaded_prompts.tool("glob", timeout_secs),
-    ));
-    registry.register(tools::GrepTool::boxed_with_description(
-        guard.clone(),
-        loaded_prompts.tool("grep", timeout_secs),
-    ));
-    registry.register(tools::WriteFileTool::boxed_with_description(
-        guard.clone(),
-        loaded_prompts.tool("write_file", timeout_secs),
-    ));
-    let loaded_agents = if app_config.load_agents_md {
-        match tools::load_agents_md(&guard) {
-            Ok(loaded) => loaded,
-            Err(warning) => {
-                if !quiet_warnings {
-                    eprintln!("{DIM}warning: {warning}{RESET}");
-                }
-                None
-            }
-        }
-    } else {
-        None
-    };
-    registry.register(tools::EditFileTool::boxed_with_description(
-        guard,
-        loaded_prompts.tool("edit_file", timeout_secs),
-    ));
+    register_builtin_tools(&mut registry, &guard, &loaded_prompts, timeout_secs, |t| t);
+    let loaded_agents = load_agents_with_warning(&app_config, &guard, quiet_warnings);
 
-    let reserve_output_tokens = app_config.effective_reserve_output_tokens();
     let provider = build_provider(&app_config, args.dry_run)?;
     let price = app_config.price_for(provider.model());
     let agent_config = agent::Config {
@@ -474,53 +729,17 @@ async fn build_runtime(
     };
 
     #[cfg(feature = "mcp")]
-    let mcp_manager = if !app_config.mcp_servers.is_empty() {
-        let log_dir = config::user_data_dir()
-            .unwrap_or_else(|| std::env::temp_dir().join("capy"))
-            .join("logs");
-        let existing_names = registry.names();
-        let report = capy_mcp::McpManager::connect_all(
-            &app_config.mcp_servers,
-            &log_dir,
-            Duration::from_secs(15),
-            timeout,
-            &existing_names,
-        )
-        .await;
-        if !quiet_banners {
-            for srv in &report.connected {
-                let word = if srv.tool_count == 1 { "tool" } else { "tools" };
-                eprintln!(
-                    "{DIM}→ mcp: connected `{}` ({} {word}){RESET}",
-                    srv.name, srv.tool_count
-                );
-            }
-        }
-        if !quiet_warnings {
-            for warn in &report.warnings {
-                eprintln!(
-                    "{DIM}⚠ MCP server `{}`: {} (log: {}){RESET}",
-                    warn.server,
-                    warn.message,
-                    warn.log_path.display()
-                );
-            }
-        }
-        for mcp_tool in report.tools {
-            registry.register(mcp_tool);
-        }
-        Some(report.manager)
-    } else {
-        None
-    };
+    let mcp_manager = connect_mcp_tools(
+        &app_config,
+        &mut registry,
+        quiet_banners,
+        quiet_warnings,
+        |t| t,
+    )
+    .await;
 
     #[cfg(not(feature = "mcp"))]
-    if !app_config.mcp_servers.is_empty() && !quiet_warnings {
-        eprintln!(
-            "{DIM}⚠ this capy binary was built without the `mcp` feature; \
-             ignoring [mcp_servers.*] (rebuild with `--features mcp`){RESET}"
-        );
-    }
+    warn_disabled_mcp(&app_config, quiet_warnings);
 
     if !quiet_banners && let Some(ref agents) = loaded_agents {
         let note = if agents.truncated { ", truncated" } else { "" };
@@ -566,12 +785,7 @@ async fn build_runtime(
         messages.extend(loaded_session.messages.iter().cloned());
     }
 
-    let context = context::ContextManager::new(context::ContextBudget {
-        context_window: app_config.context_window,
-        reserve_output_tokens,
-        compact_threshold_pct: app_config.compact_threshold_pct,
-    })
-    .with_compact_prompt(loaded_prompts.compact().to_string());
+    let context = build_context_manager(&app_config, &loaded_prompts);
 
     Ok(AppRuntime {
         cwd_path,
@@ -591,7 +805,7 @@ async fn build_runtime(
     })
 }
 
-fn open_session_writer(
+pub(crate) fn open_session_writer(
     resumed: Option<&session::LoadedSession>,
     cwd: &Path,
     model: &str,
@@ -622,7 +836,6 @@ async fn run_headless(
         ts: session::utc_now_rfc3339(),
     });
 
-    let (tx, rx) = tokio::sync::mpsc::channel(64);
     let mut policy = policy::Policy::from_config(&app.app_config.permissions)
         .with_headless(true)
         .with_allow_writes(allow_writes);
@@ -643,39 +856,18 @@ async fn run_headless(
         provider: app.provider.name().to_string(),
         model: app.provider.model().to_string(),
     };
-    let (outcome, collector) = match output_format {
-        headless::OutputFormat::Text => {
-            let (outcome, render_res) = tokio::join!(
-                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                headless::render_text(rx, app.price),
-            );
-            (outcome, render_res?)
-        }
-        headless::OutputFormat::Json => {
-            let (outcome, render_res) = tokio::join!(
-                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                headless::collect_json(rx, app.price),
-            );
-            (outcome, render_res?)
-        }
-        headless::OutputFormat::StreamJson => {
-            let (outcome, render_res) = tokio::join!(
-                agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                headless::render_stream_json(rx, &meta, app.price),
-            );
-            (outcome, render_res?)
-        }
-    };
-    if output_format.is_json() {
-        let (status, error, malformed) = headless::outcome_status_and_error(&outcome);
-        let result = collector.into_result(meta, status, error, malformed);
-        match output_format {
-            headless::OutputFormat::Json => headless::write_json_result(&result)?,
-            headless::OutputFormat::StreamJson => headless::write_stream_result(result)?,
-            headless::OutputFormat::Text => {}
-        }
-        *emitted_json = true;
-    }
+    let (outcome, collector) = run_headless_turn(
+        rt,
+        turn_state,
+        &meta,
+        HeadlessTurnOptions {
+            format: output_format,
+            price: app.price,
+            stop_flag: None,
+        },
+    )
+    .await?;
+    emit_headless_json(output_format, meta, &outcome, collector, emitted_json)?;
     match outcome {
         agent::TurnOutcome::Completed(res) => res.map(|()| exit::EXIT_OK).map_err(Into::into),
         agent::TurnOutcome::Cancelled => Ok(exit::EXIT_CANCELLED),
@@ -702,8 +894,6 @@ async fn run_oneshot(app: &mut AppRuntime, task: String, allow_writes: bool) -> 
         ts: session::utc_now_rfc3339(),
     });
 
-    let (tx, rx) = tokio::sync::mpsc::channel(64);
-    let interactive = std::io::stdin().is_terminal();
     let mut policy =
         policy::Policy::from_config(&app.app_config.permissions).with_allow_writes(allow_writes);
     let rt = agent::Runtime {
@@ -717,22 +907,14 @@ async fn run_oneshot(app: &mut AppRuntime, task: String, allow_writes: bool) -> 
         session: Some(&mut session),
         context: &mut app.context,
     };
-    let (outcome, render_res) = tokio::join!(
-        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-        cli::render_events(
-            rx,
-            app.app_config.show_reasoning,
-            app.price,
-            move |preview, allow_session| {
-                if interactive {
-                    repl::prompt_approval(preview, allow_session)
-                } else {
-                    cli::prompt_approval(preview, allow_session)
-                }
-            },
-        ),
-    );
-    render_res?;
+    let outcome = run_interactive_turn(
+        rt,
+        turn_state,
+        app.app_config.show_reasoning,
+        app.price,
+        None,
+    )
+    .await?;
     if session.usage().model_calls > 0 {
         eprintln!(
             "{DIM}{}{RESET}",
@@ -757,6 +939,9 @@ async fn run_cli(
     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     match args.command {
+        Some(Command::Init(init_args)) => {
+            return project::run_init(*init_args, &cwd_path).await;
+        }
         Some(Command::Sessions) => {
             print_sessions(&cwd_path)?;
             return Ok(exit::EXIT_OK);
@@ -774,7 +959,51 @@ async fn run_cli(
         .into());
     }
 
-    let resolved_task = if args.print {
+    let has_project_features = cwd_path
+        .join(capy_harness::features::FEATURES_REL_PATH)
+        .is_file();
+
+    let piped_task_override = match resolve_project_mode(
+        &args,
+        has_project_features,
+        std::io::stdin().is_terminal(),
+        std::io::stdin(),
+    )? {
+        ProjectModeDecision::Project => {
+            let loaded = config::load(&cwd_path, args.config.as_deref())?;
+            let mut app_config = loaded.config;
+            app_config.apply_cli(cli_overrides(&args));
+            *fallback_provider = provider_kind_name(app_config.provider).to_string();
+            if let Some(m) = app_config.resolved_model() {
+                *fallback_model = m.to_string();
+            }
+            app_config.validate()?;
+            let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+            let provider = build_provider(&app_config, false)?;
+            return project::run_project_session(
+                &cwd_path,
+                &app_config,
+                &loaded_prompts,
+                &*provider,
+                project::ProjectSessionOptions {
+                    requested_feature: args.feature.clone(),
+                    trust_override: args.trust,
+                    auto_commit: args.auto_commit,
+                    allow_writes: args.allow_writes,
+                    print: args.print,
+                    output_format: args.output_format,
+                    temperature: args.temperature,
+                },
+                emitted_json,
+            )
+            .await;
+        }
+        ProjectModeDecision::Standard { piped_task } => piped_task,
+    };
+
+    let resolved_task = if let Some(piped) = piped_task_override {
+        Some(piped)
+    } else if args.print {
         Some(resolve_headless_task(
             args.task.clone(),
             std::io::stdin().is_terminal(),
@@ -1066,6 +1295,90 @@ mod tests {
 
         // Empty task arg fails
         assert!(resolve_headless_task(Some("   ".into()), false, &b"ignored"[..]).is_err());
+    }
+
+    #[test]
+    fn project_memory_and_init_flags_parse_cleanly() {
+        let init = Args::try_parse_from([
+            "capy",
+            "init",
+            "Build a CLI todo app",
+            "--force",
+            "--model",
+            "qwen3",
+            "--allow-writes",
+        ])
+        .unwrap();
+        match init.command {
+            Some(Command::Init(init_args)) => {
+                assert_eq!(init_args.description, "Build a CLI todo app");
+                assert!(init_args.force);
+                assert_eq!(init_args.model.as_deref(), Some("qwen3"));
+                assert!(init_args.allow_writes);
+            }
+            other => panic!("expected Command::Init, got {other:?}"),
+        }
+
+        let work = Args::try_parse_from([
+            "capy",
+            "-p",
+            "--trust",
+            "--auto-commit",
+            "--allow-writes",
+            "--feature",
+            "F002",
+        ])
+        .unwrap();
+        assert!(work.print);
+        assert!(work.trust);
+        assert!(work.auto_commit);
+        assert!(work.allow_writes);
+        assert_eq!(work.feature.as_deref(), Some("F002"));
+        assert!(!work.no_project);
+
+        let opt_out = Args::try_parse_from(["capy", "--no-project"]).unwrap();
+        assert!(opt_out.no_project);
+    }
+
+    #[test]
+    fn resolve_project_mode_respects_resume_and_rejects_misused_project_flags() {
+        // `--continue` and `--resume` bypass project mode so saved sessions still resume.
+        let cont = Args::try_parse_from(["capy", "--continue"]).unwrap();
+        assert_eq!(
+            resolve_project_mode(&cont, true, true, &b""[..]).unwrap(),
+            ProjectModeDecision::Standard { piped_task: None }
+        );
+        let res = Args::try_parse_from(["capy", "--resume", "abc"]).unwrap();
+        assert_eq!(
+            resolve_project_mode(&res, true, true, &b""[..]).unwrap(),
+            ProjectModeDecision::Standard { piped_task: None }
+        );
+
+        // Project flags fail with a usage error when project mode is inactive or incompatible.
+        for (argv, has_features) in [
+            (&["capy", "--feature", "F001"][..], false),
+            (&["capy", "--trust"][..], false),
+            (&["capy", "--no-project", "--feature", "F001"][..], true),
+            (&["capy", "--continue", "--feature", "F001"][..], true),
+            (&["capy", "--feature", "F001", "ad-hoc task"][..], true),
+            (&["capy", "--auto-commit"][..], true),
+        ] {
+            let parsed = Args::try_parse_from(argv).unwrap();
+            let err = resolve_project_mode(&parsed, has_features, true, &b""[..]).unwrap_err();
+            assert_eq!(
+                exit::exit_code_for_error(&err),
+                exit::EXIT_USAGE,
+                "expected usage error for {argv:?}, got {err:#}"
+            );
+        }
+
+        // Valid headless project mode with `--auto-commit` and `--feature` activates project mode.
+        let ok =
+            Args::try_parse_from(["capy", "-p", "--auto-commit", "--feature", "F001"]).unwrap();
+        assert_eq!(
+            resolve_project_mode(&ok, true, true, &b""[..]).unwrap(),
+            ProjectModeDecision::Project
+        );
     }
 
     #[cfg(not(feature = "openai"))]

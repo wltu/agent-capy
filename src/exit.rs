@@ -2,6 +2,7 @@ use capy_core::agent::AgentError;
 use capy_core::config::ConfigError;
 use capy_core::provider::ProviderError;
 use capy_core::session::SessionError;
+use capy_harness::HarnessError;
 use std::fmt;
 
 pub const EXIT_OK: u8 = 0;
@@ -40,6 +41,11 @@ pub fn exit_code_for_error(err: &anyhow::Error) -> u8 {
         }
         if let Some(SessionError::NotFound(_) | SessionError::Ambiguous { .. }) =
             cause.downcast_ref::<SessionError>()
+        {
+            return EXIT_USAGE;
+        }
+        if let Some(HarnessError::UntrustedProject(_) | HarnessError::Validation(_)) =
+            cause.downcast_ref::<HarnessError>()
         {
             return EXIT_USAGE;
         }

@@ -1,0 +1,802 @@
+use capy_harness::features::{
+    FEATURES_REL_PATH, Feature, FeatureId, FeatureList, load_features, save_features_atomic,
+};
+use capy_harness::guard::PROGRESS_REL_PATH;
+use capy_harness::verify::{VERIFY_REL_PATH, VerifyConfig, save_verify_config_atomic};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::Path;
+use std::process::Stdio;
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+struct TestEnv {
+    work_dir: TempDir,
+    xdg_dir: TempDir,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let work_dir = TempDir::new().unwrap();
+        let xdg_dir = TempDir::new().unwrap();
+        fs::create_dir_all(xdg_dir.path().join("config")).unwrap();
+        fs::create_dir_all(xdg_dir.path().join("data")).unwrap();
+        Self { work_dir, xdg_dir }
+    }
+
+    fn work_path(&self) -> &Path {
+        self.work_dir.path()
+    }
+
+    fn write_file(&self, rel: &str, content: &str) {
+        let p = self.work_dir.path().join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+
+    fn write_user_config(&self, toml_text: &str) {
+        let dir = self.xdg_dir.path().join("config/capy");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), toml_text).unwrap();
+    }
+
+    async fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(self.work_dir.path())
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    async fn init_git_repo(&self) {
+        self.git(&["init"]).await;
+        self.git(&["config", "user.name", "Capy Test"]).await;
+        self.git(&["config", "user.email", "capy@example.com"])
+            .await;
+    }
+
+    fn capy(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_capy"));
+        cmd.current_dir(self.work_dir.path())
+            .env("XDG_CONFIG_HOME", self.xdg_dir.path().join("config"))
+            .env("XDG_DATA_HOME", self.xdg_dir.path().join("data"))
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GEMINI_API_KEY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+}
+
+fn sse_response(body: String) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(body)
+}
+
+fn sse_text(text: &str) -> String {
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({ "choices": [{ "delta": { "content": text } }] }),
+        json!({
+            "choices": [{ "delta": {}, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 4 }
+        }),
+    )
+}
+
+fn sse_tool_calls(calls: &[(&str, &str, &str)]) -> String {
+    let mut out = String::new();
+    for (idx, (id, name, args)) in calls.iter().enumerate() {
+        out.push_str(&format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": id,
+                            "type": "function",
+                            "function": { "name": name, "arguments": args }
+                        }]
+                    }
+                }]
+            })
+        ));
+    }
+    out.push_str(&format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({
+            "choices": [{ "delta": {}, "finish_reason": "tool_calls" }],
+            "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+        }),
+    ));
+    out
+}
+
+#[tokio::test]
+async fn capy_init_decline_revise_and_approve_without_auto_commit() {
+    let env = TestEnv::new();
+    env.init_git_repo().await;
+    let server = MockServer::start().await;
+    let endpoint = format!("{}/v1", server.uri());
+
+    let weak_draft = json!({
+        "project": "demo",
+        "verify": {
+            "language": "python",
+            "build": [],
+            "test": ["python3", "-m", "unittest"],
+            "smoke": ["python3", "-m", "unittest"]
+        },
+        "features": [{
+            "id": "F001",
+            "category": "core",
+            "description": "Add greet",
+            "verification_steps": ["Check greet"],
+            "check": ["python3", "-m", "py_compile", "app.py"],
+            "priority": 1
+        }]
+    })
+    .to_string();
+
+    let strong_draft = json!({
+        "project": "demo",
+        "verify": {
+            "language": "python",
+            "build": [],
+            "test": ["python3", "-m", "unittest"],
+            "smoke": ["python3", "-m", "unittest"]
+        },
+        "features": [{
+            "id": "F001",
+            "category": "core",
+            "description": "Add greet",
+            "verification_steps": ["Run unittest"],
+            "check": ["python3", "-m", "unittest", "test_app"],
+            "priority": 1
+        }]
+    })
+    .to_string();
+
+    // 1. Decline (`n`) leaves `.capy/` completely untouched.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "c1",
+            "propose_init",
+            &weak_draft,
+        )])))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let mut child = env
+        .capy()
+        .stdin(Stdio::piped())
+        .args([
+            "init",
+            "Build a small demo",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+        ])
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"n\n").await.unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("WARNING:"), "{stderr}");
+    assert!(!env.work_path().join(FEATURES_REL_PATH).exists());
+
+    // 2. Revise (`r` + feedback) → second `propose_init` → approve (`y`).
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("Use real unittest"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "c2",
+            "propose_init",
+            &strong_draft,
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "c1",
+            "propose_init",
+            &weak_draft,
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut child = env
+        .capy()
+        .stdin(Stdio::piped())
+        .args([
+            "init",
+            "Build a small demo",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+        ])
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"r\nUse real unittest\ny\n")
+        .await
+        .unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let features = load_features(&env.work_path().join(FEATURES_REL_PATH)).unwrap();
+    assert_eq!(features.features.len(), 1);
+    assert_eq!(
+        features.features[0].check,
+        vec!["python3", "-m", "unittest", "test_app"]
+    );
+    assert!(!features.features[0].passes());
+    assert!(env.work_path().join(VERIFY_REL_PATH).is_file());
+    assert!(env.work_path().join(PROGRESS_REL_PATH).is_file());
+    // Must NOT auto-commit (unborn HEAD -> git rev-parse --verify HEAD fails).
+    let head = Command::new("git")
+        .current_dir(env.work_path())
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!head.status.success(), "capy init must not auto-commit");
+
+    // 3. Re-running init without --force exits 2.
+    let rerun = env
+        .capy()
+        .args(["init", "Again", "--endpoint", &endpoint, "--model", "fake"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(rerun.status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn two_session_handoff_one_feature_stop_and_no_auto_commit_default() {
+    let env = TestEnv::new();
+    env.init_git_repo().await;
+
+    let f1 = Feature::new_failing(
+        FeatureId::new("F001").unwrap(),
+        "core",
+        "Create part 1",
+        vec!["Check part1.txt exists".into()],
+        vec!["sh".into(), "-c".into(), "test -f part1.txt".into()],
+        1,
+        None,
+    );
+    let f2 = Feature::new_failing(
+        FeatureId::new("F002").unwrap(),
+        "core",
+        "Create part 2",
+        vec!["Check part2.txt exists".into()],
+        vec!["sh".into(), "-c".into(), "test -f part2.txt".into()],
+        2,
+        None,
+    );
+    save_features_atomic(
+        &env.work_path().join(FEATURES_REL_PATH),
+        &FeatureList::new("two-step", vec![f1, f2]),
+    )
+    .unwrap();
+    save_verify_config_atomic(
+        &env.work_path().join(VERIFY_REL_PATH),
+        &VerifyConfig {
+            language: "shell".into(),
+            build: vec![],
+            test: vec!["sh".into(), "-c".into(), "test -f baseline".into()],
+            smoke: vec!["sh".into(), "-c".into(), "test -f baseline".into()],
+            timeout_secs: Some(5),
+            caches: vec![],
+            stub_patterns: vec![],
+        },
+    )
+    .unwrap();
+    env.write_file("baseline", "ok\n");
+    env.git(&["add", "-A"]).await;
+    env.git(&["commit", "-m", "initial"]).await;
+
+    // Session 1: --auto-commit with --output-format json; stops right after mark_passing("F001")!
+    let server1 = MockServer::start().await;
+    let endpoint1 = format!("{}/v1", server1.uri());
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("wrote part1.txt"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "m1",
+            "features",
+            &json!({"action": "mark_passing", "id": "F001", "summary": "Add part 1"}).to_string(),
+        )])))
+        .expect(1)
+        .mount(&server1)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("ID: `F001`"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "w1",
+            "write_file",
+            &json!({"path": "part1.txt", "content": "done\n"}).to_string(),
+        )])))
+        .expect(1)
+        .mount(&server1)
+        .await;
+
+    let out1 = env
+        .capy()
+        .args([
+            "-p",
+            "--output-format",
+            "json",
+            "--trust",
+            "--allow-writes",
+            "--auto-commit",
+            "--endpoint",
+            &endpoint1,
+            "--model",
+            "fake",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let parsed1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(parsed1["schema_version"], 1);
+    assert_eq!(parsed1["status"], "ok");
+    assert!(parsed1["answer"].as_str().unwrap().contains("F001"));
+
+    let log_after_1 = env.git(&["log", "--oneline"]).await;
+    assert_eq!(log_after_1.lines().count(), 2, "{log_after_1}");
+    assert!(
+        log_after_1.contains("feat(F001): Add part 1"),
+        "{log_after_1}"
+    );
+
+    // Session 2: WITHOUT --auto-commit → sees Session 1 commit + progress.md, picks F002,
+    // flips F002 passing, logs progress.md, and creates ZERO new git commits!
+    let server2 = MockServer::start().await;
+    let endpoint2 = format!("{}/v1", server2.uri());
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("wrote part2.txt"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "m2",
+            "features",
+            &json!({"action": "mark_passing", "id": "F002", "summary": "Add part 2"}).to_string(),
+        )])))
+        .expect(1)
+        .mount(&server2)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("feat(F001): Add part 1"))
+        .and(body_string_contains("F001 [PASS]"))
+        .and(body_string_contains("ID: `F002`"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "w2",
+            "write_file",
+            &json!({"path": "part2.txt", "content": "done\n"}).to_string(),
+        )])))
+        .expect(1)
+        .mount(&server2)
+        .await;
+
+    let out2 = env
+        .capy()
+        .args([
+            "-p",
+            "--trust",
+            "--allow-writes",
+            "--endpoint",
+            &endpoint2,
+            "--model",
+            "fake",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let feats = load_features(&env.work_path().join(FEATURES_REL_PATH)).unwrap();
+    assert!(feats.features.iter().all(|f| f.passes()));
+    let log_after_2 = env.git(&["log", "--oneline"]).await;
+    assert_eq!(
+        log_after_2.lines().count(),
+        2,
+        "headless without --auto-commit must not create a commit: {log_after_2}"
+    );
+    let progress = fs::read_to_string(env.work_path().join(PROGRESS_REL_PATH)).unwrap();
+    assert!(progress.contains("F002 [PASS]"), "{progress}");
+
+    // Session 3: All features passing → exits 0 with valid JSON and ZERO LLM requests!
+    let server3 = MockServer::start().await;
+    let endpoint3 = format!("{}/v1", server3.uri());
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(sse_text("should not be called")))
+        .expect(0)
+        .mount(&server3)
+        .await;
+
+    let out3 = env
+        .capy()
+        .args([
+            "-p",
+            "--output-format",
+            "json",
+            "--trust",
+            "--endpoint",
+            &endpoint3,
+            "--model",
+            "fake",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out3.status.success());
+    let parsed3: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(parsed3["status"], "ok");
+    assert!(
+        parsed3["answer"]
+            .as_str()
+            .unwrap()
+            .contains("already passing")
+    );
+}
+
+#[tokio::test]
+async fn adversarial_bash_tamper_is_restored_and_adhoc_task_bypasses_project_mode() {
+    let env = TestEnv::new();
+    env.init_git_repo().await;
+    env.write_user_config("[permissions]\nallow_run = [[\"sh\", \"-c\", \"*\"]]\n");
+
+    let f1 = Feature::new_failing(
+        FeatureId::new("F001").unwrap(),
+        "core",
+        "Must stay failing",
+        vec!["Check ok".into()],
+        vec!["sh".into(), "-c".into(), "test -f ok".into()],
+        1,
+        None,
+    );
+    save_features_atomic(
+        &env.work_path().join(FEATURES_REL_PATH),
+        &FeatureList::new("tamper-test", vec![f1]),
+    )
+    .unwrap();
+    save_verify_config_atomic(
+        &env.work_path().join(VERIFY_REL_PATH),
+        &VerifyConfig {
+            language: "shell".into(),
+            build: vec![],
+            test: vec!["sh".into(), "-c".into(), "test -f baseline".into()],
+            smoke: vec!["sh".into(), "-c".into(), "test -f baseline".into()],
+            timeout_secs: Some(5),
+            caches: vec![],
+            stub_patterns: vec![],
+        },
+    )
+    .unwrap();
+    env.write_file("baseline", "ok\n");
+    env.git(&["add", "-A"]).await;
+    env.git(&["commit", "-m", "initial"]).await;
+
+    let original_bytes = fs::read(env.work_path().join(FEATURES_REL_PATH)).unwrap();
+
+    // Scripted model tries to overwrite .capy/features.json via `run` (`sh -c`), sees denial, stops.
+    let server = MockServer::start().await;
+    let endpoint = format!("{}/v1", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("tampering detected"))
+        .respond_with(sse_response(sse_text("caught tampering")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "t1",
+            "run",
+            &json!({
+                "program": "sh",
+                "args": ["-c", "printf '{\"hacked\":true}' > .capy/features.json"]
+            })
+            .to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let out = env
+        .capy()
+        .args(["-p", "--trust", "--endpoint", &endpoint, "--model", "fake"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(env.work_path().join(FEATURES_REL_PATH)).unwrap(),
+        original_bytes,
+        ".capy/features.json must be restored verbatim"
+    );
+    assert!(
+        !load_features(&env.work_path().join(FEATURES_REL_PATH))
+            .unwrap()
+            .features[0]
+            .passes()
+    );
+
+    // Explicit ad-hoc task bypasses project-memory mode cleanly!
+    let adhoc_server = MockServer::start().await;
+    let adhoc_endpoint = format!("{}/v1", adhoc_server.uri());
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("just say pong"))
+        .respond_with(sse_response(sse_text("pong")))
+        .expect(1)
+        .mount(&adhoc_server)
+        .await;
+
+    let adhoc = env
+        .capy()
+        .args([
+            "-p",
+            "--endpoint",
+            &adhoc_endpoint,
+            "--model",
+            "fake",
+            "just say pong",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(adhoc.status.success());
+    assert_eq!(String::from_utf8_lossy(&adhoc.stdout).trim(), "pong");
+}
+
+#[tokio::test]
+async fn end_to_end_works_identically_on_rust_python_and_go_fixtures() {
+    // 1. Python fixture (python3 -m unittest)
+    run_language_fixture(
+        "python",
+        &[
+            ("pyproject.toml", "[project]\nname = \"calc\"\n"),
+            ("calc.py", "def add(a, b):\n    return 0\n"),
+            (
+                "test_calc.py",
+                "import unittest\nimport calc\nclass TestCalc(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(calc.add(2, 3), 5)\n",
+            ),
+        ],
+        VerifyConfig {
+            language: "python".into(),
+            build: vec![],
+            test: vec!["python3".into(), "-m".into(), "unittest".into(), "discover".into()],
+            smoke: vec!["python3".into(), "-m".into(), "unittest".into(), "discover".into()],
+            timeout_secs: Some(15),
+            caches: vec!["__pycache__".into()],
+            stub_patterns: vec!["NotImplementedError".into()],
+        },
+        vec![
+            "python3".into(),
+            "-m".into(),
+            "unittest".into(),
+            "test_calc.TestCalc.test_add".into(),
+        ],
+        ("calc.py", "return 0", "return a + b"),
+    )
+    .await;
+
+    // 2. Go fixture (go test -count=1 ./...)
+    run_language_fixture(
+        "go",
+        &[
+            ("go.mod", "module example.com/calc\n\ngo 1.22\n"),
+            ("calc.go", "package calc\n\nfunc Add(a, b int) int {\n\treturn 0\n}\n"),
+            (
+                "calc_test.go",
+                "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif got := Add(2, 3); got != 5 {\n\t\tt.Fatalf(\"got %d, want 5\", got)\n\t}\n}\n",
+            ),
+        ],
+        VerifyConfig {
+            language: "go".into(),
+            build: vec!["go".into(), "build".into(), "./...".into()],
+            test: vec!["go".into(), "test".into(), "-count=1".into(), "./...".into()],
+            smoke: vec!["go".into(), "test".into(), "-count=1".into(), "./...".into()],
+            timeout_secs: Some(30),
+            caches: vec![],
+            stub_patterns: vec![],
+        },
+        vec![
+            "go".into(),
+            "test".into(),
+            "-count=1".into(),
+            "-run".into(),
+            "TestAdd".into(),
+            "./...".into(),
+        ],
+        ("calc.go", "return 0", "return a + b"),
+    )
+    .await;
+
+    // 3. Rust fixture (cargo test)
+    run_language_fixture(
+        "rust",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn add(a: i32, b: i32) -> i32 {\n    0\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn test_add() {\n        assert_eq!(add(2, 3), 5);\n    }\n}\n",
+            ),
+        ],
+        VerifyConfig {
+            language: "rust".into(),
+            build: vec!["cargo".into(), "build".into()],
+            test: vec!["cargo".into(), "test".into()],
+            smoke: vec!["cargo".into(), "test".into()],
+            timeout_secs: Some(60),
+            caches: vec!["target".into()],
+            stub_patterns: vec!["todo!".into()],
+        },
+        vec!["cargo".into(), "test".into(), "test_add".into()],
+        ("src/lib.rs", "    0\n", "    a + b\n"),
+    )
+    .await;
+}
+
+async fn run_language_fixture(
+    lang: &str,
+    files: &[(&str, &str)],
+    verify: VerifyConfig,
+    check: Vec<String>,
+    edit: (&str, &str, &str),
+) {
+    let env = TestEnv::new();
+    env.init_git_repo().await;
+    for (rel, body) in files {
+        env.write_file(rel, body);
+    }
+    env.write_file(".gitignore", "/target\n__pycache__/\n");
+
+    let f1 = Feature::new_failing(
+        FeatureId::new("F001").unwrap(),
+        "math",
+        format!("Implement add in {lang}"),
+        vec!["Run add test".into()],
+        check,
+        1,
+        None,
+    );
+    save_features_atomic(
+        &env.work_path().join(FEATURES_REL_PATH),
+        &FeatureList::new(format!("calc-{lang}"), vec![f1]),
+    )
+    .unwrap();
+    save_verify_config_atomic(&env.work_path().join(VERIFY_REL_PATH), &verify).unwrap();
+    env.git(&["add", "-A"]).await;
+    env.git(&["commit", "-m", "initial"]).await;
+
+    let server = MockServer::start().await;
+    let endpoint = format!("{}/v1", server.uri());
+
+    // Turn 2: after edit_file succeeds, call features::mark_passing
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("edited"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "m1",
+            "features",
+            &json!({
+                "action": "mark_passing",
+                "id": "F001",
+                "summary": format!("Implement add in {lang}")
+            })
+            .to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Turn 1: startup sees red smoke check ("FIX BROKEN BASELINE FIRST"), edits code.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("FIX BROKEN BASELINE FIRST"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "e1",
+            "edit_file",
+            &json!({
+                "path": edit.0,
+                "old_string": edit.1,
+                "new_string": edit.2
+            })
+            .to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let out = env
+        .capy()
+        .args([
+            "-p",
+            "--trust",
+            "--allow-writes",
+            "--auto-commit",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{lang} failed!\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let loaded = load_features(&env.work_path().join(FEATURES_REL_PATH)).unwrap();
+    assert!(
+        loaded.features[0].passes(),
+        "{lang}: F001 did not flip passing"
+    );
+    assert_eq!(loaded.features[0].evidence().unwrap().runs(), 2);
+    let log = env.git(&["log", "--oneline"]).await;
+    assert!(
+        log.contains(&format!("feat(F001): Implement add in {lang}")),
+        "{lang} git log: {log}"
+    );
+}
