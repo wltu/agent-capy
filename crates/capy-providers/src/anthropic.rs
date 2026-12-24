@@ -90,14 +90,14 @@ impl Provider for AnthropicProvider {
         &'a self,
         messages: &'a [Message],
         tools: &'a [ToolSpec],
-        _options: ChatOptions<'a>,
+        options: ChatOptions<'a>,
         sink: Option<mpsc::Sender<StreamEvent>>,
     ) -> ChatFuture<'a> {
-        Box::pin(self.chat_stream_inner(messages, tools, sink))
+        Box::pin(self.chat_stream_inner(messages, tools, options.temperature, sink))
     }
 
     fn dry_run_request(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
-        let payload = build_request(&self.model, self.max_tokens, messages, tools, true);
+        let payload = build_request(&self.model, self.max_tokens, messages, tools, true, None);
         serde_json::to_value(payload).expect("AnthropicRequest serialization should not fail")
     }
 }
@@ -121,9 +121,17 @@ impl AnthropicProvider {
         &self,
         messages: &[Message],
         tools: &[ToolSpec],
+        temperature: Option<f32>,
         sink: Option<mpsc::Sender<StreamEvent>>,
     ) -> Result<Reply, ProviderError> {
-        let payload = build_request(&self.model, self.max_tokens, messages, tools, true);
+        let payload = build_request(
+            &self.model,
+            self.max_tokens,
+            messages,
+            tools,
+            true,
+            temperature,
+        );
         let mut response = send_request(&self.client, &self.url, &self.api_key, &payload).await?;
 
         let mut parser = SseParser::new();
@@ -400,6 +408,8 @@ pub(crate) struct AnthropicRequest<'a> {
     messages: Vec<WireMessage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<WireTool<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
     stream: bool,
 }
 
@@ -464,6 +474,7 @@ pub(crate) fn build_request<'a>(
     messages: &'a [Message],
     tools: &'a [ToolSpec],
     stream: bool,
+    temperature: Option<f32>,
 ) -> AnthropicRequest<'a> {
     let mut system_parts = Vec::new();
     let mut wire_messages: Vec<WireMessage> = Vec::new();
@@ -534,6 +545,7 @@ pub(crate) fn build_request<'a>(
         system,
         messages: wire_messages,
         tools: wire_tools,
+        temperature,
         stream,
     }
 }
@@ -607,12 +619,25 @@ mod tests {
             &msgs,
             &tools,
             true,
+            None,
         ))
         .unwrap();
 
         assert_eq!(req["model"], "claude-sonnet-4-6");
         assert_eq!(req["max_tokens"], 4096);
         assert_eq!(req["stream"], true);
+        assert!(req.get("temperature").is_none());
+
+        let with_temp = serde_json::to_value(build_request(
+            "claude-sonnet-4-6",
+            4096,
+            &msgs,
+            &tools,
+            true,
+            Some(0.0),
+        ))
+        .unwrap();
+        assert_eq!(with_temp["temperature"], 0.0);
         assert_eq!(req["system"], "sys one\n\nsys two");
         assert_eq!(req["messages"].as_array().unwrap().len(), 1);
         assert_eq!(req["messages"][0]["role"], "user");
@@ -659,8 +684,15 @@ mod tests {
             },
         ];
 
-        let req = serde_json::to_value(build_request("claude-sonnet-4-6", 4096, &msgs, &[], false))
-            .unwrap();
+        let req = serde_json::to_value(build_request(
+            "claude-sonnet-4-6",
+            4096,
+            &msgs,
+            &[],
+            false,
+            None,
+        ))
+        .unwrap();
 
         let wire_msgs = req["messages"].as_array().unwrap();
         assert_eq!(wire_msgs.len(), 3);
@@ -707,8 +739,15 @@ mod tests {
             Message::User("try again".into()),
         ];
 
-        let req = serde_json::to_value(build_request("claude-sonnet-4-6", 2048, &msgs, &[], true))
-            .unwrap();
+        let req = serde_json::to_value(build_request(
+            "claude-sonnet-4-6",
+            2048,
+            &msgs,
+            &[],
+            true,
+            None,
+        ))
+        .unwrap();
         let wire_msgs = req["messages"].as_array().unwrap();
         assert_eq!(wire_msgs.len(), 3);
         assert_eq!(wire_msgs[1]["content"][0]["input"], json!({}));
@@ -946,7 +985,10 @@ mod tests {
             Message::System("You are capy.".into()),
             Message::User("Read Cargo.toml".into()),
         ];
-        let cfg = capy_core::agent::Config { max_turns: 5 };
+        let cfg = capy_core::agent::Config {
+            max_turns: 5,
+            temperature: None,
+        };
         let rt = capy_core::agent::Runtime {
             provider: &provider,
             config: &cfg,

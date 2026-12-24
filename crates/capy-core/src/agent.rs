@@ -125,6 +125,7 @@ pub enum TurnOutcome {
 // Settings for one run, fixed before it starts.
 pub struct Config {
     pub max_turns: u32,
+    pub temperature: Option<f32>,
 }
 
 // Shared, immutable services for agent runs.
@@ -449,7 +450,10 @@ async fn run_inner(
 ) -> TurnOutcome {
     let Runtime {
         provider,
-        config: Config { max_turns },
+        config: Config {
+            max_turns,
+            temperature,
+        },
         registry,
     } = rt;
     let TurnState {
@@ -615,8 +619,12 @@ async fn run_inner(
         let sent_msg_count = history.len();
         let (stx, srx) = mpsc::channel(64);
         // say what already happened: earlier commands' effects remain
+        let options = ChatOptions {
+            reasoning_effort: None,
+            temperature: *temperature,
+        };
         let (reply_res, receiver_closed) = tokio::join!(
-            provider.chat_stream(history, &specs, ChatOptions::default(), Some(stx)),
+            provider.chat_stream(history, &specs, options, Some(stx)),
             forward_stream(srx, &events),
         );
         if receiver_closed {
@@ -859,6 +867,7 @@ async fn run_stage2_summary(
             &[],
             ChatOptions {
                 reasoning_effort: effort,
+                temperature: None,
             },
             None,
         ),
@@ -1550,7 +1559,10 @@ mod tests {
         let mut registry = tools::Registry::new();
         registry.register(EchoTool::boxed());
         let mut policy = policy::Policy::default().with_override("echo", policy::Decision::Allow);
-        let config = Config { max_turns: 5 };
+        let config = Config {
+            max_turns: 5,
+            temperature: None,
+        };
         let mut history = vec![Message::User("say hello".into())];
         let (tx, mut rx) = mpsc::channel(32);
 

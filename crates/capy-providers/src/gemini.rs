@@ -96,25 +96,14 @@ impl Provider for GeminiProvider {
         &'a self,
         messages: &'a [Message],
         tools: &'a [ToolSpec],
-        _options: ChatOptions<'a>,
+        options: ChatOptions<'a>,
         sink: Option<mpsc::Sender<StreamEvent>>,
     ) -> ChatFuture<'a> {
-        Box::pin(async move {
-            chat_stream_inner(
-                &self.client,
-                &self.url,
-                &self.api_key,
-                self.max_output_tokens,
-                messages,
-                tools,
-                sink,
-            )
-            .await
-        })
+        Box::pin(self.chat_stream_inner(messages, tools, options.temperature, sink))
     }
 
     fn dry_run_request(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
-        let payload = build_request(self.max_output_tokens, messages, tools);
+        let payload = build_request(self.max_output_tokens, None, messages, tools);
         serde_json::to_value(payload).expect("GeminiRequest serialization should not fail")
     }
 }
@@ -159,6 +148,8 @@ struct FunctionDeclaration<'a> {
 #[serde(rename_all = "camelCase")]
 struct GenerationConfig {
     max_output_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
 }
 
 fn parse_args_object(raw: &str) -> Value {
@@ -183,6 +174,7 @@ fn push_parts(contents: &mut Vec<Content>, role: &'static str, parts: Vec<Value>
 
 fn build_request<'a>(
     max_output_tokens: u32,
+    temperature: Option<f32>,
     messages: &'a [Message],
     tools: &'a [ToolSpec],
 ) -> GeminiRequest<'a> {
@@ -283,7 +275,10 @@ fn build_request<'a>(
         system_instruction,
         contents,
         tools,
-        generation_config: GenerationConfig { max_output_tokens },
+        generation_config: GenerationConfig {
+            max_output_tokens,
+            temperature,
+        },
     }
 }
 
@@ -469,47 +464,70 @@ async fn process_sse_data(
     Ok(false)
 }
 
-async fn chat_stream_inner(
-    client: &reqwest::Client,
-    url: &str,
-    api_key: &str,
-    max_output_tokens: u32,
-    messages: &[Message],
-    tools: &[ToolSpec],
-    sink: Option<mpsc::Sender<StreamEvent>>,
-) -> Result<Reply, ProviderError> {
-    let payload = build_request(max_output_tokens, messages, tools);
-    let mut response = send_request(client, url, api_key, &payload).await?;
+impl GeminiProvider {
+    async fn chat_stream_inner(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        temperature: Option<f32>,
+        sink: Option<mpsc::Sender<StreamEvent>>,
+    ) -> Result<Reply, ProviderError> {
+        let payload = build_request(self.max_output_tokens, temperature, messages, tools);
+        let mut response = send_request(&self.client, &self.url, &self.api_key, &payload).await?;
 
-    let mut parser = SseParser::new();
-    let mut text = String::new();
-    let mut reasoning_bytes = 0usize;
-    let mut tool_calls: Vec<ToolCall> = Vec::new();
-    let mut usage: Option<(u32, u32)> = None;
-    let mut saw_done = false;
-    let mut stopped_early = false;
+        let mut parser = SseParser::new();
+        let mut text = String::new();
+        let mut reasoning_bytes = 0usize;
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut usage: Option<(u32, u32)> = None;
+        let mut saw_done = false;
+        let mut stopped_early = false;
 
-    'outer: while let Some(bytes) =
-        response
-            .chunk()
-            .await
-            .map_err(|source| ProviderError::StreamRead {
-                provider: PROVIDER_DISPLAY_NAME,
-                progress: StreamProgress {
-                    text_bytes: text.len(),
-                    reasoning_bytes,
-                    tool_calls: tool_calls.len(),
-                },
-                source: Box::new(source),
+        'outer: while let Some(bytes) =
+            response
+                .chunk()
+                .await
+                .map_err(|source| ProviderError::StreamRead {
+                    provider: PROVIDER_DISPLAY_NAME,
+                    progress: StreamProgress {
+                        text_bytes: text.len(),
+                        reasoning_bytes,
+                        tool_calls: tool_calls.len(),
+                    },
+                    source: Box::new(source),
+                })?
+        {
+            parser.push_bytes(&bytes);
+            while let Some(ev) = parser.next_event(StreamProgress {
+                text_bytes: text.len(),
+                reasoning_bytes,
+                tool_calls: tool_calls.len(),
+            })? {
+                if process_sse_data(
+                    &ev.data,
+                    &mut text,
+                    &mut reasoning_bytes,
+                    &mut tool_calls,
+                    &mut usage,
+                    &mut saw_done,
+                    &sink,
+                )
+                .await?
+                {
+                    stopped_early = true;
+                    break 'outer;
+                }
+            }
+        }
+
+        if !stopped_early
+            && let Some(ev) = parser.finish(StreamProgress {
+                text_bytes: text.len(),
+                reasoning_bytes,
+                tool_calls: tool_calls.len(),
             })?
-    {
-        parser.push_bytes(&bytes);
-        while let Some(ev) = parser.next_event(StreamProgress {
-            text_bytes: text.len(),
-            reasoning_bytes,
-            tool_calls: tool_calls.len(),
-        })? {
-            if process_sse_data(
+        {
+            let _ = process_sse_data(
                 &ev.data,
                 &mut text,
                 &mut reasoning_bytes,
@@ -518,48 +536,25 @@ async fn chat_stream_inner(
                 &mut saw_done,
                 &sink,
             )
-            .await?
-            {
-                stopped_early = true;
-                break 'outer;
-            }
+            .await?;
         }
-    }
 
-    if !stopped_early
-        && let Some(ev) = parser.finish(StreamProgress {
-            text_bytes: text.len(),
-            reasoning_bytes,
-            tool_calls: tool_calls.len(),
-        })?
-    {
-        let _ = process_sse_data(
-            &ev.data,
-            &mut text,
-            &mut reasoning_bytes,
-            &mut tool_calls,
-            &mut usage,
-            &mut saw_done,
-            &sink,
-        )
-        .await?;
-    }
+        if !stopped_early && !saw_done {
+            return Err(ProviderError::StreamDropped {
+                progress: StreamProgress {
+                    text_bytes: text.len(),
+                    reasoning_bytes,
+                    tool_calls: tool_calls.len(),
+                },
+            });
+        }
 
-    if !stopped_early && !saw_done {
-        return Err(ProviderError::StreamDropped {
-            progress: StreamProgress {
-                text_bytes: text.len(),
-                reasoning_bytes,
-                tool_calls: tool_calls.len(),
-            },
-        });
+        Ok(Reply {
+            text: (!text.is_empty()).then_some(text),
+            tool_calls,
+            usage,
+        })
     }
-
-    Ok(Reply {
-        text: (!text.is_empty()).then_some(text),
-        tool_calls,
-        usage,
-    })
 }
 
 fn status_hint(status: u16) -> &'static str {
@@ -658,9 +653,13 @@ mod tests {
             parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
         }];
 
-        let req = serde_json::to_value(build_request(4096, &msgs, &tools)).unwrap();
+        let req = serde_json::to_value(build_request(4096, None, &msgs, &tools)).unwrap();
         assert_eq!(req["systemInstruction"]["parts"][0]["text"], "be concise");
         assert_eq!(req["generationConfig"]["maxOutputTokens"], 4096);
+        assert!(req["generationConfig"].get("temperature").is_none());
+
+        let req_temp = serde_json::to_value(build_request(4096, Some(0.0), &msgs, &tools)).unwrap();
+        assert_eq!(req_temp["generationConfig"]["temperature"], 0.0);
         assert_eq!(
             req["tools"][0]["functionDeclarations"][0]["name"],
             "read_file"
@@ -803,7 +802,10 @@ mod tests {
             Message::System("You are capy.".into()),
             Message::User("Read Cargo.toml".into()),
         ];
-        let cfg = capy_core::agent::Config { max_turns: 5 };
+        let cfg = capy_core::agent::Config {
+            max_turns: 5,
+            temperature: None,
+        };
         let rt = capy_core::agent::Runtime {
             provider: &provider,
             config: &cfg,

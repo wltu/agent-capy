@@ -111,12 +111,28 @@ struct Args {
     #[arg(long)]
     allow_writes: bool,
 
+    /// Sampling temperature forwarded to the provider (0.0..=2.0)
+    #[arg(long, value_parser = parse_temperature)]
+    temperature: Option<f32>,
+
     /// Output format in headless (-p) mode: text, json, or stream-json
     #[arg(long, value_enum, default_value_t = headless::OutputFormat::Text)]
     output_format: headless::OutputFormat,
 
     /// The task for capy, e.g. "what does this repo do?" (omit to start the REPL)
     task: Option<String>,
+}
+
+fn parse_temperature(raw: &str) -> Result<f32, String> {
+    let val: f32 = raw.parse().map_err(|_| {
+        format!("invalid temperature `{raw}` (expected a number between 0.0 and 2.0)")
+    })?;
+    if !val.is_finite() || !(0.0..=2.0).contains(&val) {
+        return Err(format!(
+            "temperature must be between 0.0 and 2.0, got {val}"
+        ));
+    }
+    Ok(val)
 }
 
 fn resolve_headless_task(
@@ -424,6 +440,7 @@ async fn run_cli(
     let price = app_config.price_for(provider.model());
     let config = agent::Config {
         max_turns: app_config.max_turns,
+        temperature: args.temperature,
     };
     let show_reasoning = app_config.show_reasoning;
 

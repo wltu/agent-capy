@@ -115,7 +115,10 @@ async fn run_at(
     max_turns: u32,
 ) -> Result<String, AgentError> {
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns };
+    let config = Config {
+        max_turns,
+        temperature: None,
+    };
     let mut history = vec![Message::User("task".into())];
     let mut policy = policy::Policy::default();
     let (tx, mut rx) = mpsc::channel(64);
@@ -595,7 +598,10 @@ async fn collect_run(
     approve: impl Fn(&str) -> bool,
 ) -> (Result<(), AgentError>, Vec<RecordedEvent>, Vec<Value>) {
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns };
+    let config = Config {
+        max_turns,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut history = vec![Message::User("task".into())];
     let mut policy = policy::Policy::default();
@@ -845,7 +851,10 @@ async fn dropped_approval_responder_defaults_to_deny() {
     ])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 10 };
+    let config = Config {
+        max_turns: 10,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let (tx, mut rx) = mpsc::channel(64);
 
@@ -897,7 +906,10 @@ async fn closed_event_receiver_stops_agent_cleanly_without_running_tools() {
     ])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 10 };
+    let config = Config {
+        max_turns: 10,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let (tx, mut rx) = mpsc::channel(64);
 
@@ -977,7 +989,10 @@ async fn streaming_plain_fixture_emits_deltas_usage_and_turn_done() {
     )])
     .await;
     let provider = OllamaProvider::with_url(url, "qwen3.8-27b");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let (tx, mut rx) = mpsc::channel(256);
 
@@ -1033,7 +1048,10 @@ async fn streaming_receiver_drop_stops_cleanly() {
     )])
     .await;
     let provider = OllamaProvider::with_url(url, "qwen3.8-27b");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let (tx, mut rx) = mpsc::channel(16);
 
@@ -1061,7 +1079,10 @@ async fn streaming_mid_stream_drop_reports_turn_and_partial_progress() {
     )])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let (tx, mut rx) = mpsc::channel(16);
 
@@ -1334,7 +1355,10 @@ async fn streaming_receiver_drop_on_tool_call_started_skips_execution() {
     )])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let (tx, mut rx) = mpsc::channel(16);
 
@@ -1372,7 +1396,10 @@ async fn multi_turn_shares_history_across_runs() {
     ])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut history = vec![Message::User("read Cargo.toml".into())];
     let mut policy = policy::Policy::default();
@@ -1423,7 +1450,10 @@ async fn cancel_mid_stream_stubs_assistant_and_next_turn_succeeds() {
     )
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut history = vec![Message::User("explain everything".into())];
     let mut policy = policy::Policy::default();
@@ -1523,7 +1553,10 @@ async fn cancel_during_slow_bash_kills_child_and_repairs_history() {
     ])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut history = vec![Message::User("run slow command".into())];
     let mut policy = policy::Policy::default();
@@ -1651,7 +1684,10 @@ async fn cancel_while_awaiting_approval_skips_tool_and_records_phase() {
     ])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut history = vec![Message::User("run three".into())];
     let mut policy = policy::Policy::default();
@@ -1772,7 +1808,10 @@ async fn error_in_run_cancellable_pops_dangling_user() {
     ])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut history = vec![
         Message::System("sys".into()),
@@ -1849,7 +1888,10 @@ async fn approval_cancel_decision_returns_cancelled_and_repairs_history() {
     )])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut history = vec![Message::User("run it".into())];
     let mut policy = policy::Policy::default();
@@ -1923,7 +1965,10 @@ async fn denied_tool_never_asks_never_runs_and_is_not_counted() {
     ])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut policy = policy::Policy::default().with_override(
         "bash",
@@ -1988,7 +2033,10 @@ async fn denied_tool_never_asks_never_runs_and_is_not_counted() {
     ])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let mut policy = policy::Policy::default().with_override(
         "bash",
         policy::Decision::Deny("shell execution disabled".into()),
@@ -2030,7 +2078,10 @@ async fn read_only_tool_set_to_ask_prompts_and_honors_decline() {
     ])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut policy = policy::Policy::default().with_override("read_file", policy::Decision::Ask);
     let mut history = vec![Message::User("read Cargo.toml".into())];
@@ -2105,7 +2156,10 @@ async fn approve_session_allows_identical_run_without_reprompting() {
     ])
     .await;
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 10 };
+    let config = Config {
+        max_turns: 10,
+        temperature: None,
+    };
     let mut registry = tools::Registry::new();
     registry.register(RunTool::boxed(DEFAULT_TIMEOUT));
     let mut policy = policy::Policy::default();
@@ -2162,7 +2216,10 @@ async fn session_writer_logs_full_tool_turn_in_order() {
     let mut writer = SessionWriter::create_in(&tmp, std::path::Path::new("."), "fake").unwrap();
 
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut policy = policy::Policy::default();
     let mut history = vec![Message::User("read Cargo.toml".into())];
@@ -2239,7 +2296,10 @@ async fn context_warning_emits_when_bulky_tool_output_crosses_threshold() {
     let (url, _) = fake_ollama(vec![(200, r1.to_string()), (200, r2.to_string())]).await;
 
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut policy = policy::Policy::default();
     let mut history = vec![Message::User("read Cargo.toml".into())];
@@ -2330,7 +2390,10 @@ async fn stage1_compaction_elides_old_tool_result_while_preserving_jsonl() {
         PathGuard::default_for(&project).unwrap(),
     ));
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 6 };
+    let config = Config {
+        max_turns: 6,
+        temperature: None,
+    };
     let mut policy = policy::Policy::default();
     let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
     let mut history = vec![
@@ -2430,7 +2493,10 @@ async fn stage2_compaction_summarizes_tool_lessly_persists_checkpoint_and_replay
     .await;
 
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 5 };
+    let config = Config {
+        max_turns: 5,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut policy = policy::Policy::default();
     let mut writer = SessionWriter::create_in(&data_dir, &project, "fake").unwrap();
@@ -2564,7 +2630,10 @@ async fn stage2_loop_guard_never_summarizes_twice_on_same_turn() {
     .await;
 
     let provider = OllamaProvider::with_url(url, "fake");
-    let config = Config { max_turns: 3 };
+    let config = Config {
+        max_turns: 3,
+        temperature: None,
+    };
     let registry = default_registry(DEFAULT_TIMEOUT);
     let mut policy = policy::Policy::default();
     let filler = "long message ".repeat(100);
