@@ -2,6 +2,9 @@ pub mod features;
 pub mod features_tool;
 pub mod git;
 pub mod guard;
+pub mod init;
+pub mod shutdown;
+pub mod startup;
 pub mod trust;
 pub mod verify;
 
