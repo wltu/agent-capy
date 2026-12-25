@@ -29,6 +29,8 @@ pub enum SessionEndReason {
     EarlyWrapUp,
     MaxResets,
     EvalFailed,
+    BudgetExceeded,
+    Stalled,
     ModelStopped,
     MaxTurns,
     Cancelled,
@@ -43,6 +45,8 @@ impl SessionEndReason {
             Self::EarlyWrapUp => "early_wrap_up",
             Self::MaxResets => "max_resets",
             Self::EvalFailed => "eval_failed",
+            Self::BudgetExceeded => "budget_exceeded",
+            Self::Stalled => "stalled",
             Self::ModelStopped => "stopped",
             Self::MaxTurns => "max_turns",
             Self::Cancelled => "cancelled",
@@ -126,13 +130,15 @@ where
                 | SessionEndReason::EarlyWrapUp
                 | SessionEndReason::MaxResets
                 | SessionEndReason::EvalFailed
+                | SessionEndReason::BudgetExceeded
+                | SessionEndReason::Stalled
         );
     if !changed {
         return Ok(ShutdownOutcome::NoChanges);
     }
 
     let diff_stat = git::diff_stat(&ctx.project_root).await?;
-    let suggested_message = build_commit_message(ctx, outcome);
+    let suggested_message = build_commit_message(ctx, outcome, end_reason);
     let entry = build_progress_entry(ctx, outcome, end_reason, &diff_stat, &restored_tampered);
 
     append_progress_entry(&ctx.project_root.join(PROGRESS_REL_PATH), &entry)?;
@@ -197,7 +203,22 @@ where
     }
 }
 
-fn build_commit_message(ctx: &StartupContext, outcome: &SessionFeatureOutcome) -> String {
+fn build_commit_message(
+    ctx: &StartupContext,
+    outcome: &SessionFeatureOutcome,
+    end_reason: SessionEndReason,
+) -> String {
+    if !outcome.passed {
+        match end_reason {
+            SessionEndReason::BudgetExceeded => {
+                return build_wip_commit_message(&ctx.picked_feature.id, "paused at budget limit");
+            }
+            SessionEndReason::Cancelled => {
+                return build_wip_commit_message(&ctx.picked_feature.id, "paused by user cancel");
+            }
+            _ => {}
+        }
+    }
     let prefix = if outcome.passed { "feat" } else { "wip" };
     let raw_summary = outcome
         .summary
@@ -205,6 +226,39 @@ fn build_commit_message(ctx: &StartupContext, outcome: &SessionFeatureOutcome) -
         .unwrap_or(&ctx.picked_feature.description);
     let clean = sanitize_one_line(raw_summary, MAX_COMMIT_SUMMARY_CHARS);
     format!("{prefix}({}): {clean}", ctx.picked_feature.id)
+}
+
+pub fn build_feat_commit_message(feature_id: &crate::features::FeatureId, summary: &str) -> String {
+    let clean = sanitize_one_line(summary, MAX_COMMIT_SUMMARY_CHARS);
+    format!("feat({feature_id}): {clean}")
+}
+
+pub fn build_wip_commit_message(feature_id: &crate::features::FeatureId, reason: &str) -> String {
+    let clean = sanitize_one_line(reason, MAX_COMMIT_SUMMARY_CHARS);
+    format!("wip({feature_id}): {clean}")
+}
+
+/// Appends a standalone run-controller note (such as a skipped/stalled feature) to
+/// `.capy/progress.md` and refreshes `ProtectedFiles`.
+pub fn append_run_progress_note(
+    project_root: &Path,
+    guard: Option<&Arc<Mutex<ProtectedFiles>>>,
+    feature_id: &crate::features::FeatureId,
+    badge: &str,
+    reason: &str,
+) -> Result<(), HarnessError> {
+    let ts = capy_core::session::utc_now_rfc3339();
+    let entry = format!(
+        "\n## {ts} — {feature_id} [{badge}]\n- Reason: {}\n",
+        reason.trim()
+    );
+    append_progress_entry(&project_root.join(PROGRESS_REL_PATH), &entry)?;
+    if let Some(g) = guard {
+        g.lock()
+            .expect("protected files mutex poisoned")
+            .refresh_path(PROGRESS_REL_PATH)?;
+    }
+    Ok(())
 }
 
 fn sanitize_one_line(raw: &str, max_chars: usize) -> String {

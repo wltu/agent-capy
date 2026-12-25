@@ -1,0 +1,80 @@
+---
+source: crates/capy-harness/src/report.rs
+expression: report
+---
+{
+  "schema_version": 1,
+  "run_id": "run-2026-12-25-stalled",
+  "goal": "Build demo CLI",
+  "started_at": "2026-12-25T02:00:00Z",
+  "finished_at": "2026-12-25T02:20:00Z",
+  "elapsed_secs": 1200,
+  "stop_reason": {
+    "kind": "stalled",
+    "reason": "1 feature(s) skipped: F002 (failed 3 attempts)"
+  },
+  "resume_count": 1,
+  "summary": {
+    "passed_features": 1,
+    "skipped_features": 1,
+    "pending_features": 1,
+    "total_features": 3,
+    "total_sessions": 0,
+    "total_resets": 2,
+    "prompt_tokens": 90000,
+    "completion_tokens": 10000,
+    "total_tokens": 100000,
+    "features_per_hour": 3.0,
+    "features_per_million_tokens": 10.0
+  },
+  "features": [
+    {
+      "id": "F001",
+      "priority": 1,
+      "description": "Add item to store",
+      "status": "passed",
+      "attempts": 1,
+      "resets": 0,
+      "notes": "Add command passing"
+    },
+    {
+      "id": "F002",
+      "priority": 2,
+      "description": "List items | sorted",
+      "status": "skipped",
+      "attempts": 3,
+      "resets": 2,
+      "notes": "failed 3 attempts (identical error) (patch: .capy/sprints/002-F002/failed.patch)"
+    },
+    {
+      "id": "F003",
+      "priority": 3,
+      "description": "Delete item by id",
+      "status": "pending",
+      "attempts": 0,
+      "resets": 0
+    }
+  ],
+  "eval_verdicts": [
+    {
+      "feature_id": "F002",
+      "sprint": 2,
+      "passed": false,
+      "summary": "C2 sorting tie-breaker failed",
+      "recorded_at": "2026-12-25T02:15:00Z"
+    }
+  ],
+  "flaky_checks": [
+    {
+      "feature_id": "F002",
+      "check_command": [
+        "cargo",
+        "test",
+        "list"
+      ],
+      "observed_at": "2026-12-25T02:12:00Z",
+      "detail": "passed run 1, failed run 2"
+    }
+  ],
+  "sessions": []
+}

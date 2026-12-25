@@ -1,6 +1,8 @@
 use crate::HarnessError;
-use crate::features::{hex_encode, sha256_hex};
+use crate::features::{FEATURES_REL_PATH, hex_encode, sha256_hex};
+use crate::guard::{PROGRESS_REL_PATH, RUN_STATE_REL_PATH, SPEC_REL_PATH};
 use crate::handoff::HANDOFF_REL_PATH;
+use crate::verify::VERIFY_REL_PATH;
 use capy_tools::{ExecOutput, exec_in_dir};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -179,14 +181,17 @@ pub async fn status_short(root: &Path) -> Result<String, HarnessError> {
     Ok(out.stdout.trim_end().to_string())
 }
 
-/// Returns concise `git status --short` output excluding ephemeral `.capy/handoff.json`
-/// and `.capy/sprints/` so shutdown never prompts or fails trying to commit ephemeral files.
+/// Returns concise `git status --short` output excluding ephemeral `.capy/` runtime files
+/// (`.capy/handoff.json`, `.capy/sprints/`, `.capy/run.json`, `.capy/reports/`) so shutdown
+/// never prompts or fails trying to commit ephemeral files.
 pub async fn committable_status_short(root: &Path) -> Result<String, HarnessError> {
     if !is_git_repo(root).await? {
         return Ok(String::new());
     }
     let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
     let exclude_sprints = ":(exclude).capy/sprints";
+    let exclude_run = format!(":(exclude){RUN_STATE_REL_PATH}");
+    let exclude_reports = ":(exclude).capy/reports";
     let out = run_git(
         root,
         &[
@@ -196,6 +201,8 @@ pub async fn committable_status_short(root: &Path) -> Result<String, HarnessErro
             ".",
             &exclude_handoff,
             exclude_sprints,
+            &exclude_run,
+            exclude_reports,
         ],
     )
     .await?;
@@ -206,6 +213,23 @@ pub async fn committable_status_short(root: &Path) -> Result<String, HarnessErro
         )));
     }
     Ok(out.stdout.trim_end().to_string())
+}
+
+/// Returns the full `HEAD` commit SHA, or `Ok(None)` for non-git dirs or unborn HEADs (0 commits).
+pub async fn head_commit(root: &Path) -> Result<Option<String>, HarnessError> {
+    if !is_git_repo(root).await? {
+        return Ok(None);
+    }
+    let out = run_git(root, &["rev-parse", "HEAD"]).await?;
+    if !out.success() {
+        return Ok(None);
+    }
+    let sha = out.stdout.trim();
+    if sha.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(sha.to_string()))
+    }
 }
 
 /// Returns machine-readable `git status --porcelain=v1 -uall` output without truncation.
@@ -286,6 +310,7 @@ pub async fn diff_stat(root: &Path) -> Result<String, HarnessError> {
 }
 
 const SPRINTS_REL_DIR: &str = ".capy/sprints";
+const REPORTS_REL_DIR: &str = ".capy/reports";
 const MAX_UNTRACKED_DIFF_FILE_BYTES: u64 = 512 * 1024;
 const MAX_UNIFIED_DIFF_BYTES: usize = 2 * 1024 * 1024;
 
@@ -294,7 +319,12 @@ fn is_excluded_path(rel: &str, exclude_all_capy: bool) -> bool {
     if exclude_all_capy {
         norm == ".capy" || norm.starts_with(".capy/")
     } else {
-        norm == HANDOFF_REL_PATH || norm == SPRINTS_REL_DIR || norm.starts_with(".capy/sprints/")
+        norm == HANDOFF_REL_PATH
+            || norm == RUN_STATE_REL_PATH
+            || norm == SPRINTS_REL_DIR
+            || norm.starts_with(".capy/sprints/")
+            || norm == REPORTS_REL_DIR
+            || norm.starts_with(".capy/reports/")
     }
 }
 
@@ -333,6 +363,8 @@ async fn working_tree_fingerprint_inner(
 
     let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
     let exclude_sprints = format!(":(exclude){SPRINTS_REL_DIR}");
+    let exclude_run = format!(":(exclude){RUN_STATE_REL_PATH}");
+    let exclude_reports = format!(":(exclude){REPORTS_REL_DIR}");
     let exclude_capy = ":(exclude).capy";
 
     let status_args: Vec<&str> = if exclude_all_capy {
@@ -355,12 +387,22 @@ async fn working_tree_fingerprint_inner(
             ".",
             &exclude_handoff,
             &exclude_sprints,
+            &exclude_run,
+            &exclude_reports,
         ]
     };
     let diff_args: Vec<&str> = if exclude_all_capy {
         vec!["diff", "--", ".", exclude_capy]
     } else {
-        vec!["diff", "--", ".", &exclude_handoff, &exclude_sprints]
+        vec![
+            "diff",
+            "--",
+            ".",
+            &exclude_handoff,
+            &exclude_sprints,
+            &exclude_run,
+            &exclude_reports,
+        ]
     };
     let cached_args: Vec<&str> = if exclude_all_capy {
         vec!["diff", "--cached", "--", ".", exclude_capy]
@@ -372,6 +414,8 @@ async fn working_tree_fingerprint_inner(
             ".",
             &exclude_handoff,
             &exclude_sprints,
+            &exclude_run,
+            &exclude_reports,
         ]
     };
 
@@ -459,6 +503,11 @@ pub async fn unified_diff(root: &Path) -> Result<String, HarnessError> {
         }
     }
 
+    append_untracked_diffs(root, &mut combined).await?;
+    Ok(combined)
+}
+
+async fn append_untracked_diffs(root: &Path, combined: &mut String) -> Result<(), HarnessError> {
     let (status, stdout, stderr) =
         run_git_untruncated(root, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
     if !status.success() {
@@ -501,11 +550,10 @@ pub async fn unified_diff(root: &Path) -> Result<String, HarnessError> {
             }
         }
     }
-
-    Ok(combined)
+    Ok(())
 }
 
-/// Stages all non-ignored changes except ephemeral `.capy/handoff.json` and `.capy/sprints/`
+/// Stages all non-ignored changes except ephemeral `.capy/` runtime files
 /// and commits with `message`, returning the short commit hash.
 pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessError> {
     if message.trim().is_empty() {
@@ -515,9 +563,20 @@ pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessErr
     }
     let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
     let exclude_sprints = ":(exclude).capy/sprints";
+    let exclude_run = format!(":(exclude){RUN_STATE_REL_PATH}");
+    let exclude_reports = ":(exclude).capy/reports";
     let add = run_git(
         root,
-        &["add", "-A", "--", ".", &exclude_handoff, exclude_sprints],
+        &[
+            "add",
+            "-A",
+            "--",
+            ".",
+            &exclude_handoff,
+            exclude_sprints,
+            &exclude_run,
+            exclude_reports,
+        ],
     )
     .await?;
     if !add.success() {
@@ -537,6 +596,96 @@ pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessErr
     }
     let rev = run_git(root, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(rev.stdout.trim().to_string())
+}
+
+/// Saves a unified diff from `base_commit` (plus untracked non-`.capy/` files) to `patch_path`.
+/// Returns `Ok(true)` if non-empty diff content was written.
+pub async fn save_failed_patch(
+    root: &Path,
+    base_commit: &str,
+    patch_path: &Path,
+) -> Result<bool, HarnessError> {
+    if !is_git_repo(root).await? {
+        return Ok(false);
+    }
+    let (status, stdout, stderr) = run_git_untruncated(
+        root,
+        &[
+            "diff",
+            "--no-color",
+            base_commit,
+            "--",
+            ".",
+            ":(exclude).capy",
+        ],
+    )
+    .await?;
+    if !status.success() {
+        return Err(HarnessError::Git(format!(
+            "git diff {base_commit} failed: {stderr}"
+        )));
+    }
+    let mut combined = String::from_utf8_lossy(&stdout).into_owned();
+    if !combined.is_empty() && !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+
+    append_untracked_diffs(root, &mut combined).await?;
+
+    if combined.trim().is_empty() {
+        return Ok(false);
+    }
+    capy_tools::write_atomic(patch_path, combined.as_bytes())?;
+    Ok(true)
+}
+
+/// Rolls tracked and untracked changes (including any WIP commits made since `target_commit`)
+/// back to `target_commit`, preserving `.capy/` harness state and progress logs.
+pub async fn rollback_to_commit(root: &Path, target_commit: &str) -> Result<(), HarnessError> {
+    if !is_git_repo(root).await? {
+        return Ok(());
+    }
+    let verify_ref = format!("{target_commit}^{{commit}}");
+    let verify = run_git(root, &["rev-parse", "--verify", &verify_ref]).await?;
+    if !verify.success() {
+        return Err(HarnessError::Git(format!(
+            "cannot rollback: invalid commit `{target_commit}`: {}",
+            verify.stderr.trim()
+        )));
+    }
+
+    // Preserve tracked harness memory files across `git reset --hard`.
+    let preserved_paths = [
+        PROGRESS_REL_PATH,
+        FEATURES_REL_PATH,
+        VERIFY_REL_PATH,
+        SPEC_REL_PATH,
+    ];
+    let saved_files: Vec<(&str, Vec<u8>)> = preserved_paths
+        .iter()
+        .filter_map(|&rel| fs::read(root.join(rel)).ok().map(|bytes| (rel, bytes)))
+        .collect();
+
+    let reset = run_git(root, &["reset", "--hard", target_commit]).await?;
+    if !reset.success() {
+        return Err(HarnessError::Git(format!(
+            "git reset --hard {target_commit} failed: {}",
+            reset.stderr.trim()
+        )));
+    }
+
+    let clean = run_git(root, &["clean", "-fd", "--exclude=.capy"]).await?;
+    if !clean.success() {
+        return Err(HarnessError::Git(format!(
+            "git clean -fd failed: {}",
+            clean.stderr.trim()
+        )));
+    }
+
+    for (rel, bytes) in saved_files {
+        capy_tools::write_atomic(&root.join(rel), &bytes)?;
+    }
+    Ok(())
 }
 
 fn non_git_fingerprint(
@@ -783,5 +932,63 @@ mod tests {
         fs::write(plain_dir.path().join("app.bin"), [0u8, 1, 2, 254]).unwrap();
         let nfp3 = non_capy_tree_fingerprint(plain_dir.path()).await.unwrap();
         assert_ne!(nfp1, nfp3);
+    }
+
+    #[tokio::test]
+    async fn save_failed_patch_and_rollback_preserve_capy_files() {
+        let dir = TempDir::new().unwrap();
+        init_repo(dir.path()).await;
+        fs::write(dir.path().join("lib.rs"), "pub fn good() -> i32 { 1 }\n").unwrap();
+        capy_tools::write_atomic(&dir.path().join(PROGRESS_REL_PATH), b"# Progress\n- init\n")
+            .unwrap();
+        commit_all(dir.path(), "init").await.unwrap();
+        let c1 = head_commit(dir.path()).await.unwrap().unwrap();
+
+        // Simulate a stalled feature making a WIP commit + broken untracked file + harness files.
+        fs::write(dir.path().join("lib.rs"), "pub fn broken( {}\n").unwrap();
+        capy_tools::write_atomic(
+            &dir.path().join(PROGRESS_REL_PATH),
+            b"# Progress\n- init\n- wip\n",
+        )
+        .unwrap();
+        commit_all(dir.path(), "wip(F001): partial").await.unwrap();
+        fs::write(dir.path().join("stray.rs"), "broken untracked\n").unwrap();
+        capy_tools::write_atomic(&dir.path().join(RUN_STATE_REL_PATH), b"{\"run\":1}\n").unwrap();
+        capy_tools::write_atomic(&dir.path().join(".capy/reports/run-1.md"), b"# Report\n")
+            .unwrap();
+
+        // Ephemeral run.json and reports/ are excluded from committable_status_short.
+        let status = committable_status_short(dir.path()).await.unwrap();
+        assert!(status.contains("stray.rs"), "{status}");
+        assert!(!status.contains("run.json"), "{status}");
+        assert!(!status.contains("run-1.md"), "{status}");
+
+        let patch_path = dir.path().join(".capy/sprints/001-F001/failed.patch");
+        assert!(
+            save_failed_patch(dir.path(), &c1, &patch_path)
+                .await
+                .unwrap()
+        );
+        let patch = fs::read_to_string(&patch_path).unwrap();
+        assert!(patch.contains("broken"), "{patch}");
+        assert!(patch.contains("stray.rs"), "{patch}");
+
+        rollback_to_commit(dir.path(), &c1).await.unwrap();
+        assert_eq!(
+            head_commit(dir.path()).await.unwrap().as_deref(),
+            Some(c1.as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+            "pub fn good() -> i32 { 1 }\n"
+        );
+        assert!(!dir.path().join("stray.rs").exists());
+        assert!(dir.path().join(RUN_STATE_REL_PATH).is_file());
+        assert!(patch_path.is_file());
+        assert!(
+            fs::read_to_string(dir.path().join(PROGRESS_REL_PATH))
+                .unwrap()
+                .contains("- wip")
+        );
     }
 }

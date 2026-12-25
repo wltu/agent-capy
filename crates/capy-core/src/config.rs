@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
 const DEFAULT_ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1";
@@ -12,6 +13,11 @@ const DEFAULT_MAX_TURNS: u32 = 20;
 pub const DEFAULT_MAX_RESETS: u32 = 5;
 pub const DEFAULT_MAX_CONTRACT_ROUNDS: u32 = 3;
 pub const DEFAULT_MAX_EVAL_ROUNDS: u32 = 3;
+pub const DEFAULT_RUN_MAX_DURATION_SECS: u64 = 3_600;
+pub const MAX_ATTENDED_RUN_DURATION_SECS: u64 = 14_400;
+pub const DEFAULT_FEATURE_MAX_DURATION_SECS: u64 = 900;
+pub const DEFAULT_MAX_FEATURE_ATTEMPTS: u32 = 3;
+pub const DEFAULT_MAX_CONSECUTIVE_SKIPS: u32 = 3;
 const DEFAULT_SHOW_REASONING: bool = true;
 const DEFAULT_LOAD_AGENTS_MD: bool = true;
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
@@ -32,6 +38,74 @@ fn default_max_contract_rounds() -> u32 {
 
 fn default_max_eval_rounds() -> u32 {
     DEFAULT_MAX_EVAL_ROUNDS
+}
+
+fn default_run_max_duration_secs() -> u64 {
+    DEFAULT_RUN_MAX_DURATION_SECS
+}
+
+fn default_feature_max_duration_secs() -> u64 {
+    DEFAULT_FEATURE_MAX_DURATION_SECS
+}
+
+fn default_max_feature_attempts() -> u32 {
+    DEFAULT_MAX_FEATURE_ATTEMPTS
+}
+
+fn default_max_consecutive_skips() -> u32 {
+    DEFAULT_MAX_CONSECUTIVE_SKIPS
+}
+
+/// Parses human-readable durations such as `"90s"`, `"15m"`, `"1h"`, `"2h30m"`, or `"1h5m10s"`.
+pub fn parse_duration_human(raw: &str) -> Result<Duration, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("duration must not be empty (expected e.g. 30s, 15m, 1h, 2h30m)".into());
+    }
+    let mut total_secs: u64 = 0;
+    let mut num_buf = String::new();
+    let mut saw_unit = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+            continue;
+        }
+        let mult: u64 = match ch {
+            's' | 'S' => 1,
+            'm' | 'M' => 60,
+            'h' | 'H' => 3_600,
+            _ => {
+                return Err(format!(
+                    "invalid duration `{raw}`: unexpected character `{ch}` (use s, m, or h, e.g. 15m, 1h30m)"
+                ));
+            }
+        };
+        if num_buf.is_empty() {
+            return Err(format!(
+                "invalid duration `{raw}`: missing number before `{ch}`"
+            ));
+        }
+        let val: u64 = num_buf
+            .parse()
+            .map_err(|_| format!("invalid duration `{raw}`: number overflow"))?;
+        num_buf.clear();
+        let added = val
+            .checked_mul(mult)
+            .ok_or_else(|| format!("invalid duration `{raw}`: duration overflow"))?;
+        total_secs = total_secs
+            .checked_add(added)
+            .ok_or_else(|| format!("invalid duration `{raw}`: duration overflow"))?;
+        saw_unit = true;
+    }
+    if !num_buf.is_empty() || !saw_unit {
+        return Err(format!(
+            "invalid duration `{raw}`: include a unit suffix (s, m, or h, e.g. 30s, 15m, 1h)"
+        ));
+    }
+    if total_secs == 0 {
+        return Err(format!("duration `{raw}` must be greater than 0"));
+    }
+    Ok(Duration::from_secs(total_secs))
 }
 
 fn default_reserve_output_tokens(context_window: u32) -> u32 {
@@ -448,6 +522,81 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RunConfig {
+    #[serde(default = "default_run_max_duration_secs")]
+    pub max_duration_secs: u64,
+    #[serde(default = "default_feature_max_duration_secs")]
+    pub max_feature_duration_secs: u64,
+    pub max_tokens: Option<u64>,
+    pub max_feature_tokens: Option<u64>,
+    pub max_cost_usd: Option<f64>,
+    #[serde(default = "default_max_feature_attempts")]
+    pub max_feature_attempts: u32,
+    #[serde(default = "default_max_consecutive_skips")]
+    pub max_consecutive_skips: u32,
+    pub notify: bool,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            max_duration_secs: DEFAULT_RUN_MAX_DURATION_SECS,
+            max_feature_duration_secs: DEFAULT_FEATURE_MAX_DURATION_SECS,
+            max_tokens: None,
+            max_feature_tokens: None,
+            max_cost_usd: None,
+            max_feature_attempts: DEFAULT_MAX_FEATURE_ATTEMPTS,
+            max_consecutive_skips: DEFAULT_MAX_CONSECUTIVE_SKIPS,
+            notify: false,
+        }
+    }
+}
+
+/// Sparse `[run]` layer for config/CLI merging without clobbering unset values.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartialRunConfig {
+    pub max_duration_secs: Option<u64>,
+    pub max_feature_duration_secs: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_feature_tokens: Option<u64>,
+    pub max_cost_usd: Option<f64>,
+    pub max_feature_attempts: Option<u32>,
+    pub max_consecutive_skips: Option<u32>,
+    pub notify: Option<bool>,
+}
+
+impl RunConfig {
+    pub fn merge(&mut self, other: PartialRunConfig) {
+        if let Some(v) = other.max_duration_secs {
+            self.max_duration_secs = v;
+        }
+        if let Some(v) = other.max_feature_duration_secs {
+            self.max_feature_duration_secs = v;
+        }
+        if let Some(v) = other.max_tokens {
+            self.max_tokens = Some(v);
+        }
+        if let Some(v) = other.max_feature_tokens {
+            self.max_feature_tokens = Some(v);
+        }
+        if let Some(v) = other.max_cost_usd {
+            self.max_cost_usd = Some(v);
+        }
+        if let Some(v) = other.max_feature_attempts {
+            self.max_feature_attempts = v;
+        }
+        if let Some(v) = other.max_consecutive_skips {
+            self.max_consecutive_skips = v;
+        }
+        if let Some(v) = other.notify {
+            self.notify = v;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub provider: ProviderKind,
@@ -457,6 +606,7 @@ pub struct AppConfig {
     pub profiles: BTreeMap<String, ModelProfile>,
     pub roles: RolesConfig,
     pub v2: V2Config,
+    pub run: RunConfig,
     pub endpoint: String,
     pub model: Option<String>,
     pub max_turns: u32,
@@ -482,6 +632,7 @@ impl Default for AppConfig {
             profiles: BTreeMap::new(),
             roles: RolesConfig::default(),
             v2: V2Config::default(),
+            run: RunConfig::default(),
             endpoint: DEFAULT_ENDPOINT.to_string(),
             model: None,
             max_turns: DEFAULT_MAX_TURNS,
@@ -510,6 +661,7 @@ pub struct PartialConfig {
     pub profiles: Option<BTreeMap<String, ModelProfile>>,
     pub roles: Option<RolesConfig>,
     pub v2: Option<PartialV2Config>,
+    pub run: Option<PartialRunConfig>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub max_turns: Option<u32>,
@@ -546,6 +698,9 @@ impl AppConfig {
         }
         if let Some(v2) = layer.v2 {
             self.v2.merge(v2);
+        }
+        if let Some(run) = layer.run {
+            self.run.merge(run);
         }
         if let Some(endpoint) = layer.endpoint {
             self.endpoint = endpoint;
@@ -870,6 +1025,43 @@ impl AppConfig {
                 "v2.max_eval_rounds must be at least 1".into(),
             ));
         }
+        if self.run.max_duration_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "run.max_duration_secs must be at least 1".into(),
+            ));
+        }
+        if self.run.max_feature_duration_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "run.max_feature_duration_secs must be at least 1".into(),
+            ));
+        }
+        if self.run.max_tokens == Some(0) {
+            return Err(ConfigError::Invalid(
+                "run.max_tokens must be at least 1".into(),
+            ));
+        }
+        if self.run.max_feature_tokens == Some(0) {
+            return Err(ConfigError::Invalid(
+                "run.max_feature_tokens must be at least 1".into(),
+            ));
+        }
+        if let Some(cost) = self.run.max_cost_usd
+            && (!cost.is_finite() || cost <= 0.0)
+        {
+            return Err(ConfigError::Invalid(
+                "run.max_cost_usd must be finite and greater than 0".into(),
+            ));
+        }
+        if self.run.max_feature_attempts == 0 {
+            return Err(ConfigError::Invalid(
+                "run.max_feature_attempts must be at least 1".into(),
+            ));
+        }
+        if self.run.max_consecutive_skips == 0 {
+            return Err(ConfigError::Invalid(
+                "run.max_consecutive_skips must be at least 1".into(),
+            ));
+        }
         for role_kind in [RoleKind::Planner, RoleKind::Generator, RoleKind::Evaluator] {
             let role_name = role_kind.as_str();
             let role_cfg = self.roles.get(role_kind);
@@ -1127,11 +1319,12 @@ fn load_with_requirement(
         if layer.profiles.is_some()
             || layer.roles.is_some()
             || layer.v2.is_some()
+            || layer.run.is_some()
             || layer.context_strategy.is_some()
             || layer.max_resets.is_some()
         {
             return Err(ConfigError::Invalid(format!(
-                "{}: `profiles`, `roles`, `v2`, `context_strategy`, and `max_resets` can only be set in user config or via CLI flags",
+                "{}: `profiles`, `roles`, `v2`, `run`, `context_strategy`, and `max_resets` can only be set in user config or via CLI flags",
                 path.display()
             )));
         }
@@ -2005,5 +2198,64 @@ temperature = 0.1
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn run_config_parsing_validation_repo_rejection_and_duration_parser() {
+        assert_eq!(
+            parse_duration_human("30s").unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_duration_human("15m").unwrap(),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            parse_duration_human("1h").unwrap(),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            parse_duration_human("2h30m15s").unwrap(),
+            Duration::from_secs(9015)
+        );
+        assert!(parse_duration_human("").is_err());
+        assert!(parse_duration_human("0s").is_err());
+        assert!(parse_duration_human("45").is_err());
+        assert!(parse_duration_human("10d").is_err());
+
+        let dir = TempDir::new("run-cfg");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "qwen3:27b"
+
+[run]
+max_duration_secs = 7200
+max_feature_duration_secs = 600
+max_tokens = 1000000
+max_feature_tokens = 200000
+max_cost_usd = 2.5
+max_feature_attempts = 4
+max_consecutive_skips = 2
+notify = true
+"#,
+        );
+        let loaded = load_from(Some(&user), None).unwrap();
+        loaded.config.validate().unwrap();
+        assert_eq!(loaded.config.run.max_duration_secs, 7200);
+        assert_eq!(loaded.config.run.max_feature_duration_secs, 600);
+        assert_eq!(loaded.config.run.max_tokens, Some(1_000_000));
+        assert_eq!(loaded.config.run.max_feature_tokens, Some(200_000));
+        assert_eq!(loaded.config.run.max_cost_usd, Some(2.5));
+        assert_eq!(loaded.config.run.max_feature_attempts, 4);
+        assert_eq!(loaded.config.run.max_consecutive_skips, 2);
+        assert!(loaded.config.run.notify);
+
+        // Project config cannot set [run].
+        let bad_proj = dir.write("proj_run.toml", "[run]\nmax_duration_secs = 99999\n");
+        assert!(matches!(
+            load_from(Some(&user), Some(&bad_proj)),
+            Err(ConfigError::Invalid(_))
+        ));
     }
 }

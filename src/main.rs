@@ -260,6 +260,7 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         profiles: None,
         roles,
         v2,
+        run: None,
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
         max_turns: args.max_turns,

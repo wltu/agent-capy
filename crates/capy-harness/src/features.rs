@@ -304,10 +304,21 @@ impl FeatureList {
     /// Picks the highest-priority (lowest `priority` number) failing feature,
     /// breaking ties by list order.
     pub fn pick_next(&self) -> Option<&Feature> {
+        self.pick_next_excluding(&HashSet::new())
+    }
+
+    /// Picks the highest-priority failing feature not in `excluded`, breaking ties by list order.
+    pub fn pick_next_excluding(&self, excluded: &HashSet<FeatureId>) -> Option<&Feature> {
         self.features
             .iter()
-            .filter(|f| !f.passes())
+            .filter(|f| !f.passes() && !excluded.contains(&f.id))
             .min_by_key(|f| f.priority)
+    }
+
+    /// Returns `(passing_count, total_count)`.
+    pub fn counts(&self) -> (usize, usize) {
+        let passing = self.features.iter().filter(|f| f.passes()).count();
+        (passing, self.features.len())
     }
 
     pub fn get(&self, id: &FeatureId) -> Option<&Feature> {

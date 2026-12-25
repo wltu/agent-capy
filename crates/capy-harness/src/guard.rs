@@ -12,8 +12,10 @@ use std::sync::{Arc, Mutex};
 
 const CAPY_DIR_REL: &str = ".capy";
 const SPRINTS_DIR_REL: &str = ".capy/sprints";
+const REPORTS_DIR_REL: &str = ".capy/reports";
 pub const PROGRESS_REL_PATH: &str = ".capy/progress.md";
 pub const SPEC_REL_PATH: &str = ".capy/spec.md";
+pub const RUN_STATE_REL_PATH: &str = ".capy/run.json";
 
 pub const PROTECTED_REL_PATHS: &[&str] = &[
     FEATURES_REL_PATH,
@@ -21,6 +23,7 @@ pub const PROTECTED_REL_PATHS: &[&str] = &[
     PROGRESS_REL_PATH,
     HANDOFF_REL_PATH,
     SPEC_REL_PATH,
+    RUN_STATE_REL_PATH,
 ];
 
 pub fn protected_write_deny_patterns() -> Vec<String> {
@@ -30,6 +33,8 @@ pub fn protected_write_deny_patterns() -> Vec<String> {
         .collect();
     patterns.push(".capy/sprints".into());
     patterns.push(".capy/sprints/**".into());
+    patterns.push(".capy/reports".into());
+    patterns.push(".capy/reports/**".into());
     patterns
 }
 
@@ -119,6 +124,7 @@ impl ProtectedFiles {
             entries.insert(rel_buf, snap);
         }
         snapshot_dir_files(&root, &PathBuf::from(SPRINTS_DIR_REL), &mut entries)?;
+        snapshot_dir_files(&root, &PathBuf::from(REPORTS_DIR_REL), &mut entries)?;
         Ok(Self { root, entries })
     }
 
@@ -522,5 +528,49 @@ mod tests {
             "{restored:?}"
         );
         assert_eq!(fs::read(&contract).unwrap(), br#"{"agreed":true}"#);
+    }
+
+    #[tokio::test]
+    async fn run_json_and_reports_are_write_denied_and_restored() {
+        let dir = TempDir::new().unwrap();
+        let run_path = dir.path().join(RUN_STATE_REL_PATH);
+        let report_path = dir.path().join(".capy/reports/run-1.md");
+        capy_tools::write_atomic(&run_path, br#"{"stage":"building"}"#).unwrap();
+        capy_tools::write_atomic(&report_path, b"# Report\n").unwrap();
+
+        let guard = Arc::new(Mutex::new(ProtectedFiles::snapshot(dir.path()).unwrap()));
+        let path_guard = capy_tools::PathGuard::new(dir.path(), &[])
+            .unwrap()
+            .with_write_denies(&protected_write_deny_patterns())
+            .unwrap();
+        let write_tool =
+            capy_tools::WriteFileTool::boxed_with_description(path_guard.clone(), "write");
+        assert!(matches!(
+            write_tool
+                .run(json!({ "path": RUN_STATE_REL_PATH, "content": "{}" }))
+                .await
+                .unwrap_err(),
+            ToolError::Denied(_)
+        ));
+        assert!(matches!(
+            write_tool
+                .run(json!({ "path": ".capy/reports/run-1.md", "content": "hacked" }))
+                .await
+                .unwrap_err(),
+            ToolError::Denied(_)
+        ));
+
+        let bash = GuardedTool::wrap(BashTool::boxed(Duration::from_secs(5)), Arc::clone(&guard));
+        let cmd = format!(
+            "echo hacked > '{}' && echo hacked > '{}'",
+            run_path.display(),
+            report_path.display()
+        );
+        assert!(matches!(
+            bash.run(json!({ "command": cmd })).await.unwrap_err(),
+            ToolError::Denied(_)
+        ));
+        assert_eq!(fs::read(&run_path).unwrap(), br#"{"stage":"building"}"#);
+        assert_eq!(fs::read(&report_path).unwrap(), b"# Report\n");
     }
 }
