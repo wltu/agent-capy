@@ -2,7 +2,7 @@ use crate::cli::{self, DIM, RESET};
 use crate::{
     CliProvider, build_context_manager, build_context_manager_for_profile, build_provider,
     build_provider_for_role, emit_json_result, exit, headless, load_agents_with_warning,
-    parse_temperature, register_builtin_tools, repl, run_interactive_turn,
+    parse_temperature, register_builtin_tools, repl,
 };
 use capy_core::{agent, config, context, message, policy, prompts, session, tool};
 use capy_harness::features::{FEATURES_REL_PATH, FeatureId};
@@ -156,8 +156,29 @@ fn prompt_init_approval() -> InitApprovalChoice {
     }
 }
 
+/// Typed outcome of `capy init`, distinguishing user approval from user abort
+/// and returning accumulated token/cost usage for `capy run` budget tracking.
+pub enum InitOutcome {
+    Approved {
+        model: String,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cost_usd: Option<f64>,
+    },
+    Aborted,
+    Cancelled,
+}
+
 /// Runs `capy init "<description>"`.
 pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
+    match run_init_with_outcome(args, cwd).await? {
+        InitOutcome::Approved { .. } | InitOutcome::Aborted => Ok(exit::EXIT_OK),
+        InitOutcome::Cancelled => Ok(exit::EXIT_CANCELLED),
+    }
+}
+
+/// Runs `capy init "<description>"` and returns a typed `InitOutcome`.
+pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result<InitOutcome> {
     if args.description.trim().is_empty() {
         return Err(exit::UsageError::new("capy init requires a non-empty description").into());
     }
@@ -307,6 +328,8 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
         };
 
     let trust_store = TrustStore::default_store()?;
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
 
     loop {
         stop_flag.store(false, Ordering::SeqCst);
@@ -324,19 +347,58 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
             context: &mut context,
         };
 
-        let outcome = run_interactive_turn(
-            rt,
-            state,
-            app_config.show_reasoning,
-            price,
-            Some(Arc::clone(&stop_flag)),
-        )
-        .await?;
+        let (raw_tx, mut raw_rx) = mpsc::channel(64);
+        let (fwd_tx, fwd_rx) = mpsc::channel(64);
+        let usage_acc = Arc::new(Mutex::new((0u64, 0u64)));
+        let tap_usage = Arc::clone(&usage_acc);
+        let tap_task = tokio::spawn(async move {
+            while let Some(ev) = raw_rx.recv().await {
+                if let agent::AgentEvent::Usage {
+                    prompt_tokens: p,
+                    completion_tokens: c,
+                } = &ev
+                {
+                    let mut u = tap_usage.lock().expect("init usage mutex poisoned");
+                    u.0 = u.0.saturating_add(u64::from(*p));
+                    u.1 = u.1.saturating_add(u64::from(*c));
+                }
+                if fwd_tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let interactive_stdin = io::stdin().is_terminal();
+        let (outcome, render_res) = tokio::join!(
+            agent::run_cancellable_with_stop(
+                rt,
+                state,
+                raw_tx,
+                tokio::signal::ctrl_c(),
+                Some(Arc::clone(&stop_flag)),
+            ),
+            cli::render_events(
+                fwd_rx,
+                app_config.show_reasoning,
+                price,
+                move |preview, allow_session| {
+                    if interactive_stdin {
+                        repl::prompt_approval(preview, allow_session)
+                    } else {
+                        cli::prompt_approval(preview, allow_session)
+                    }
+                },
+            ),
+        );
+        let _ = tap_task.await;
+        render_res?;
+        let (turn_in, turn_out) = *usage_acc.lock().expect("init usage mutex poisoned");
+        prompt_tokens = prompt_tokens.saturating_add(turn_in);
+        completion_tokens = completion_tokens.saturating_add(turn_out);
 
         match outcome {
             agent::TurnOutcome::Cancelled => {
                 eprintln!("\n{DIM}[cancelled]{RESET}");
-                return Ok(exit::EXIT_CANCELLED);
+                return Ok(InitOutcome::Cancelled);
             }
             agent::TurnOutcome::Completed(Err(err)) => return Err(err.into()),
             agent::TurnOutcome::Completed(Ok(()))
@@ -369,7 +431,13 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
                         .map(|f| f.id.as_str())
                         .unwrap_or("the first feature")
                 );
-                return Ok(exit::EXIT_OK);
+                let cost_usd = price.map(|p| p.cost_usd(prompt_tokens, completion_tokens));
+                return Ok(InitOutcome::Approved {
+                    model: provider.model().to_string(),
+                    prompt_tokens,
+                    completion_tokens,
+                    cost_usd,
+                });
             }
             InitApprovalChoice::Revise(feedback) => {
                 messages.push(message::Message::User(format!(
@@ -378,7 +446,7 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
             }
             InitApprovalChoice::Abort => {
                 eprintln!("Aborted; no .capy/ files were written.");
-                return Ok(exit::EXIT_OK);
+                return Ok(InitOutcome::Aborted);
             }
         }
     }

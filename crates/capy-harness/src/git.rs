@@ -561,29 +561,29 @@ pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessErr
             "commit message must not be empty".into(),
         ));
     }
-    let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
-    let exclude_sprints = ":(exclude).capy/sprints";
-    let exclude_run = format!(":(exclude){RUN_STATE_REL_PATH}");
-    let exclude_reports = ":(exclude).capy/reports";
-    let add = run_git(
-        root,
-        &[
-            "add",
-            "-A",
-            "--",
-            ".",
-            &exclude_handoff,
-            exclude_sprints,
-            &exclude_run,
-            exclude_reports,
-        ],
-    )
-    .await?;
+    let add = run_git(root, &["add", "-A"]).await?;
     if !add.success() {
         return Err(HarnessError::Git(format!(
             "git add -A failed: {}",
             add.stderr.trim()
         )));
+    }
+    // Unstage ephemeral runtime files even when they are not in `.gitignore`.
+    let ephemeral = [
+        HANDOFF_REL_PATH,
+        SPRINTS_REL_DIR,
+        RUN_STATE_REL_PATH,
+        REPORTS_REL_DIR,
+    ];
+    let has_head = head_commit(root).await?.is_some();
+    if has_head {
+        let mut args = vec!["reset", "-q", "HEAD", "--"];
+        args.extend_from_slice(&ephemeral);
+        let _ = run_git(root, &args).await?;
+    } else {
+        let mut args = vec!["rm", "--cached", "-q", "-r", "--ignore-unmatch", "--"];
+        args.extend_from_slice(&ephemeral);
+        let _ = run_git(root, &args).await?;
     }
     let commit = run_git(root, &["commit", "-m", message]).await?;
     if !commit.success() {

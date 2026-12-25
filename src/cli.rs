@@ -1,5 +1,7 @@
 use capy_core::agent::{AgentEvent, ApprovalDecision};
 use capy_core::config::{ModelPrice, format_usd};
+use capy_harness::report::format_elapsed;
+use capy_harness::runner::RunEvent;
 use std::io::{self, IsTerminal, Write};
 use tokio::sync::mpsc;
 
@@ -9,6 +11,103 @@ pub const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const CYAN: &str = "\x1b[36m";
 pub const RESET: &str = "\x1b[0m";
+
+pub async fn render_run_events(mut rx: mpsc::Receiver<RunEvent>) {
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            RunEvent::RunStarted {
+                run_id,
+                goal,
+                total_features,
+            } => {
+                eprintln!(
+                    "{CYAN}▶ capy run {run_id}{RESET} {DIM}({total_features} feature(s): {goal}){RESET}"
+                );
+            }
+            RunEvent::StageChanged { stage } => {
+                eprintln!("{DIM}→ stage: {}{RESET}", stage.as_str());
+            }
+            RunEvent::FeaturePicked {
+                id,
+                description,
+                attempt,
+            } => {
+                eprintln!("{CYAN}★ feature {id}{RESET} (attempt {attempt}): {description}");
+            }
+            RunEvent::RoleStarted {
+                role,
+                model,
+                session_id,
+            } => {
+                eprintln!(
+                    "{DIM}→ role [{}] {model} (session {session_id}){RESET}",
+                    role.as_str()
+                );
+            }
+            RunEvent::ResetTriggered { count, reason } => {
+                eprintln!("{DIM}↻ context reset #{count} ({reason}){RESET}");
+            }
+            RunEvent::EvaluatorVerdict {
+                feature_id,
+                sprint,
+                passed,
+                summary,
+            } => {
+                let badge = if passed {
+                    format!("{GREEN}PASS{RESET}")
+                } else {
+                    format!("{RED}FAIL{RESET}")
+                };
+                eprintln!("  evaluator sprint #{sprint} {feature_id}: {badge} — {summary}");
+            }
+            RunEvent::FeaturePassed {
+                id,
+                passing_count,
+                total_count,
+            } => {
+                eprintln!("{GREEN}✓ {id} passed{RESET} ({passing_count}/{total_count})");
+            }
+            RunEvent::FeatureSkipped { id, reason } => {
+                eprintln!("{RED}↷ {id} skipped{RESET}: {reason}");
+            }
+            RunEvent::FlakyCheckDetected { feature_id, detail } => {
+                eprintln!("{DIM}⚠ flaky check on {feature_id}: {detail}{RESET}");
+            }
+            RunEvent::BudgetUpdated {
+                elapsed_secs,
+                max_secs,
+                tokens_used,
+                max_tokens,
+                cost_usd,
+            } => {
+                let tok_str = match max_tokens {
+                    Some(max) => format!("{tokens_used}/{max} tok"),
+                    None => format!("{tokens_used} tok"),
+                };
+                let cost_str = cost_usd
+                    .map(|c| format!(", {}", format_usd(c)))
+                    .unwrap_or_default();
+                eprintln!(
+                    "{DIM}  budget: {} / {}, {tok_str}{cost_str}{RESET}",
+                    format_elapsed(elapsed_secs),
+                    format_elapsed(max_secs)
+                );
+            }
+            RunEvent::RunFinished {
+                stop_reason,
+                report_path,
+            } => {
+                let rep = report_path
+                    .map(|p| format!(" (report: {})", p.display()))
+                    .unwrap_or_default();
+                eprintln!(
+                    "{DIM}■ run finished: {}{rep}{RESET}",
+                    stop_reason.display_summary()
+                );
+            }
+        }
+    }
+}
 
 pub async fn render_events(
     rx: mpsc::Receiver<AgentEvent>,

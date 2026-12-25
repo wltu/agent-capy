@@ -1,0 +1,1981 @@
+use crate::cli::{self, DIM, RESET};
+use crate::{
+    CliContextStrategy, CliProvider, build_context_manager_for_profile, build_provider_for_role,
+    exit, load_agents_with_warning, parse_temperature, project, repl,
+};
+use capy_core::config::{self, RoleKind, format_usd, parse_duration_human};
+use capy_core::{agent, policy, prompts, provider, session, tool};
+use capy_harness::features::{FEATURES_REL_PATH, Feature, FeatureId};
+use capy_harness::features_tool::{FeaturesTool, SessionFeatureOutcome};
+use capy_harness::git;
+use capy_harness::guard::{GuardedTool, ProtectedFiles, protected_write_deny_patterns};
+use capy_harness::handoff::{HANDOFF_REL_PATH, HandoffNote};
+use capy_harness::handoff_tool::HandoffTool;
+use capy_harness::lifecycle::{FallbackHandoffContext, synthesize_fallback_handoff};
+use capy_harness::report::format_elapsed;
+use capy_harness::roles::{
+    Role, RoleRegistrySpec, SubAgentSpec, augment_generator_prompt, build_contract_proposal_prompt,
+    build_contract_review_prompt, build_evaluator_grade_prompt, build_evaluator_policy,
+    compose_role_system_prompt, registry_for_role, run_sub_agent,
+};
+use capy_harness::runner::{
+    BuildOutcomeKind, BuildStageOutcome, BuildStageRequest, CommitStageOutcome, CommitStageRequest,
+    ContractStageOutcome, ContractStageRequest, EvalOutcomeKind, EvalStageOutcome,
+    EvalStageRequest, LiveBudget, PlanStageOutcome, RunBudgets, RunController, RunEvent,
+    RunExecutor, RunFuture, RunState, RunStopSignal, SessionRef, StageUsage, StopReason,
+    load_run_state, validate_run_safety,
+};
+use capy_harness::shutdown::{
+    CommitPolicy, SessionEndReason, append_run_progress_note, build_feat_commit_message,
+    build_wip_commit_message, finish_session_since,
+};
+use capy_harness::sprint::{
+    ContractReview, GradeSprintTool, ProposeContractTool, ReviewContractTool, SPRINTS_REL_DIR,
+    SprintContract, SprintPaths, SprintReport, SprintVerdict, SubmitReportTool, VerdictKind,
+};
+use capy_harness::startup::{StartupContext, StartupOptions, StartupOutcome, prepare_session};
+use capy_harness::stub_scan::{compile_stub_patterns, stub_scan};
+use capy_harness::trust::TrustStore;
+use capy_harness::wrap_up::FeatureWrapUpChecker;
+use clap::Args as ClapArgs;
+use std::collections::HashMap;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+#[derive(ClapArgs, Debug)]
+pub struct RunArgs {
+    /// One-paragraph project description (omit to run an existing .capy/features.json)
+    #[arg(conflicts_with = "resume")]
+    pub goal: Option<String>,
+
+    /// Resume a stopped or crashed run from .capy/run.json
+    #[arg(long, conflicts_with = "force")]
+    pub resume: bool,
+
+    /// Override external drift or terminal-state checks when resuming
+    #[arg(long, requires = "resume")]
+    pub force_resume: bool,
+
+    /// Re-plan even when .capy/features.json already exists
+    #[arg(long)]
+    pub force: bool,
+
+    /// Wall-clock budget for this run (e.g. 30m, 1h, 2h30m) [default: 1h]
+    #[arg(long, value_parser = parse_duration_human)]
+    pub max_duration: Option<Duration>,
+
+    /// Per-feature wall-clock budget before skipping (e.g. 15m) [default: 15m]
+    #[arg(long, value_parser = parse_duration_human)]
+    pub max_feature_duration: Option<Duration>,
+
+    /// Total token budget for this run
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_tokens: Option<u64>,
+
+    /// Per-feature token budget before skipping
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_feature_tokens: Option<u64>,
+
+    /// Optional USD cost cap for this run (requires [pricing] for active models)
+    #[arg(long)]
+    pub max_cost_usd: Option<f64>,
+
+    /// Explicitly permit attended runs longer than 1h (up to 4h max)
+    #[arg(long)]
+    pub allow_long_run: bool,
+
+    /// Refused until Real isolation (#5) exists
+    #[arg(long)]
+    pub unattended: bool,
+
+    /// Send desktop notification on run completion
+    #[arg(long)]
+    pub notify: bool,
+
+    /// Allow write_file and edit_file without prompting (deny rules still win)
+    #[arg(long)]
+    pub allow_writes: bool,
+
+    /// Trust project .capy/verify.toml and .capy/features.json non-interactively
+    #[arg(long)]
+    pub trust: bool,
+
+    /// Disable the Planner role
+    #[arg(long)]
+    pub no_planner: bool,
+
+    /// Disable the Evaluator role
+    #[arg(long)]
+    pub no_evaluator: bool,
+
+    /// Disable sprint contract negotiation
+    #[arg(long)]
+    pub no_contracts: bool,
+
+    /// Override Evaluator role model
+    #[arg(long, value_name = "MODEL")]
+    pub evaluator_model: Option<String>,
+
+    /// Model provider override
+    #[arg(long, value_enum)]
+    pub provider: Option<CliProvider>,
+
+    /// Provider API base URL override
+    #[arg(short, long)]
+    pub endpoint: Option<String>,
+
+    /// Model name override
+    #[arg(short, long)]
+    pub model: Option<String>,
+
+    /// Model calls per session turn loop
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_turns: Option<u32>,
+
+    /// Command timeout in seconds
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub timeout: Option<u64>,
+
+    /// Context window override in tokens
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1024..))]
+    pub context_window: Option<u32>,
+
+    /// Maximum context resets per feature
+    #[arg(long)]
+    pub max_resets: Option<u32>,
+
+    /// Context strategy override: compact or reset
+    #[arg(long, value_enum)]
+    pub context_strategy: Option<CliContextStrategy>,
+
+    /// Show dimmed model reasoning on stderr
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub show_reasoning: Option<bool>,
+
+    /// Path to a user config TOML file
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Sampling temperature (0.0..=2.0)
+    #[arg(long, value_parser = parse_temperature)]
+    pub temperature: Option<f32>,
+}
+
+pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
+    let loaded = config::load(cwd, args.config.as_deref())?;
+    let mut app_config = loaded.config;
+
+    let v2 = (args.no_evaluator || args.no_contracts || args.no_planner).then_some(
+        config::PartialV2Config {
+            use_planner: args.no_planner.then_some(false),
+            use_evaluator: args.no_evaluator.then_some(false),
+            use_sprint_contracts: args.no_contracts.then_some(false),
+            ..config::PartialV2Config::default()
+        },
+    );
+    let roles = args.evaluator_model.as_ref().map(|m| config::RolesConfig {
+        evaluator: config::RoleConfig {
+            model: Some(m.clone()),
+            ..config::RoleConfig::default()
+        },
+        ..config::RolesConfig::default()
+    });
+    let run_overrides = config::PartialRunConfig {
+        max_duration_secs: args.max_duration.map(|d| d.as_secs()),
+        max_feature_duration_secs: args.max_feature_duration.map(|d| d.as_secs()),
+        max_tokens: args.max_tokens,
+        max_feature_tokens: args.max_feature_tokens,
+        max_cost_usd: args.max_cost_usd,
+        notify: args.notify.then_some(true),
+        ..config::PartialRunConfig::default()
+    };
+    app_config.apply_cli(config::PartialConfig {
+        provider: args.provider.map(Into::into),
+        endpoint: args.endpoint.clone(),
+        model: args.model.clone(),
+        max_turns: args.max_turns,
+        max_resets: args.max_resets,
+        timeout_secs: args.timeout,
+        show_reasoning: args.show_reasoning,
+        context_window: args.context_window,
+        context_strategy: args.context_strategy.map(Into::into),
+        roles,
+        v2,
+        run: Some(run_overrides),
+        ..config::PartialConfig::default()
+    });
+    app_config.validate()?;
+
+    let max_duration = args
+        .max_duration
+        .unwrap_or_else(|| Duration::from_secs(app_config.run.max_duration_secs));
+    let max_feature_duration = args
+        .max_feature_duration
+        .unwrap_or_else(|| Duration::from_secs(app_config.run.max_feature_duration_secs));
+    let max_cost_usd = args.max_cost_usd.or(app_config.run.max_cost_usd);
+
+    let features_exist = cwd.join(FEATURES_REL_PATH).is_file();
+    let will_plan = !args.resume && (!features_exist || args.force);
+
+    // Collect any active role models missing `[pricing]` when `--max-cost-usd` is set.
+    let mut unpriced_models = Vec::new();
+    if max_cost_usd.is_some() {
+        let mut active_roles = vec![RoleKind::Generator];
+        if will_plan && app_config.v2.use_planner {
+            active_roles.push(RoleKind::Planner);
+        }
+        if app_config.v2.use_evaluator {
+            active_roles.push(RoleKind::Evaluator);
+        }
+        for role in active_roles {
+            let resolved = app_config.resolve_role(role);
+            if app_config.price_for(&resolved.model).is_none()
+                && !unpriced_models.contains(&resolved.model)
+            {
+                unpriced_models.push(resolved.model);
+            }
+        }
+    }
+
+    validate_run_safety(
+        max_duration,
+        args.allow_long_run,
+        args.unattended,
+        max_cost_usd,
+        &unpriced_models,
+    )?;
+
+    if !args.resume {
+        if features_exist && args.goal.is_some() && !args.force {
+            return Err(exit::UsageError::new(format!(
+                "{FEATURES_REL_PATH} already exists; omit <goal> to run it, or pass --force to replan"
+            ))
+            .into());
+        }
+        if !features_exist
+            && args
+                .goal
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            return Err(exit::UsageError::new(
+                "capy run requires a <goal> description when .capy/features.json does not exist",
+            )
+            .into());
+        }
+        let dirty = git::committable_status_short(cwd).await?;
+        if !dirty.trim().is_empty() {
+            return Err(exit::UsageError::new(
+                "working tree has uncommitted changes; commit or stash them before starting \
+                 `capy run` (stalled features roll back with `git reset --hard`)",
+            )
+            .into());
+        }
+    }
+
+    let resumed_state = if args.resume {
+        let Some(state) = load_run_state(cwd)? else {
+            return Err(exit::UsageError::new(
+                "no .capy/run.json found in this directory to resume",
+            )
+            .into());
+        };
+        Some(state)
+    } else {
+        None
+    };
+
+    let (gen_provider, gen_role) =
+        build_provider_for_role(&app_config, RoleKind::Generator, false)?;
+    let evaluator = if app_config.v2.use_evaluator {
+        let (ep, er) = build_provider_for_role(&app_config, RoleKind::Evaluator, false)?;
+        Some((ep, er))
+    } else {
+        None
+    };
+
+    let user_config_dir = config::user_config_dir();
+    let loaded_prompts = prompts::Prompts::load(user_config_dir.as_deref())?;
+    let stop_signal = RunStopSignal::new();
+    let signal_guard = spawn_signal_watcher(Arc::clone(&stop_signal));
+
+    let budgets = RunBudgets {
+        max_duration,
+        max_tokens: args.max_tokens.or(app_config.run.max_tokens),
+        max_cost_usd,
+        max_feature_duration,
+        max_feature_tokens: args
+            .max_feature_tokens
+            .or(app_config.run.max_feature_tokens),
+        max_feature_attempts: app_config.run.max_feature_attempts,
+        max_consecutive_skips: app_config.run.max_consecutive_skips,
+        use_evaluator: app_config.v2.use_evaluator,
+        use_sprint_contracts: app_config.v2.use_sprint_contracts,
+    };
+    let live_budget = LiveBudget::new(budgets.clone());
+
+    let init_template = InitTemplate {
+        provider: args.provider,
+        endpoint: args.endpoint.clone(),
+        model: args.model.clone(),
+        max_turns: args.max_turns,
+        timeout: args.timeout,
+        show_reasoning: args.show_reasoning,
+        config: args.config.clone(),
+        allow_writes: args.allow_writes,
+        temperature: args.temperature,
+        no_planner: args.no_planner,
+    };
+
+    #[cfg(feature = "mcp")]
+    let mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+
+    let executor = ProjectRunExecutor::new(ProjectRunExecutorSpec {
+        project_root: cwd.to_path_buf(),
+        app_config: app_config.clone(),
+        loaded_prompts,
+        user_config_dir,
+        gen_provider,
+        gen_role,
+        evaluator,
+        allow_writes: args.allow_writes,
+        trust: args.trust,
+        temperature: args.temperature,
+        init_template,
+        stop_signal: Arc::clone(&stop_signal),
+        live_budget: Arc::clone(&live_budget),
+        #[cfg(feature = "mcp")]
+        mcp_slot: Arc::clone(&mcp_slot),
+    })?;
+
+    let (ev_tx, ev_rx) = mpsc::channel(128);
+    let render_task = tokio::spawn(cli::render_run_events(ev_rx));
+
+    let controller = RunController::new(cwd, budgets, executor, ev_tx, Arc::clone(&stop_signal))
+        .with_live_budget(live_budget);
+    let run_res = if let Some(state) = resumed_state {
+        controller.resume(state, args.force_resume).await
+    } else {
+        let goal = args.goal.unwrap_or_default();
+        controller.run_new(goal, args.force).await
+    };
+
+    signal_guard.abort();
+    #[cfg(feature = "mcp")]
+    if let Some(manager) = mcp_slot.lock().await.take() {
+        manager.shutdown_all().await;
+    }
+
+    let (final_state, report_path) = run_res?;
+    let _ = render_task.await;
+
+    let notify_enabled = args.notify || app_config.run.notify;
+    notify_run_finished(
+        &final_state,
+        report_path.as_deref(),
+        notify_enabled,
+        io::stderr().is_terminal(),
+    )
+    .await;
+
+    Ok(exit_code_for_stop(final_state.stop_reason.as_ref()))
+}
+
+fn exit_code_for_stop(reason: Option<&StopReason>) -> u8 {
+    match reason {
+        Some(StopReason::AllFeaturesPassed) => exit::EXIT_OK,
+        Some(StopReason::UserCancelled | StopReason::PlanAborted) => exit::EXIT_CANCELLED,
+        _ => exit::EXIT_ERROR,
+    }
+}
+
+fn spawn_signal_watcher(stop_signal: Arc<RunStopSignal>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("\n{DIM}→ received Ctrl-C; saving WIP state cleanly (press Ctrl-C again to force exit){RESET}");
+                    stop_signal.trigger();
+                }
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    eprintln!("\n{DIM}→ received SIGTERM; saving WIP state cleanly{RESET}");
+                    stop_signal.trigger();
+                }
+            }
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(exit::EXIT_CANCELLED as i32);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                eprintln!("\n{DIM}→ received Ctrl-C; saving WIP state cleanly{RESET}");
+                stop_signal.trigger();
+            }
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(exit::EXIT_CANCELLED as i32);
+            }
+        }
+    })
+}
+
+struct InitTemplate {
+    provider: Option<CliProvider>,
+    endpoint: Option<String>,
+    model: Option<String>,
+    max_turns: Option<u32>,
+    timeout: Option<u64>,
+    show_reasoning: Option<bool>,
+    config: Option<PathBuf>,
+    allow_writes: bool,
+    temperature: Option<f32>,
+    no_planner: bool,
+}
+
+struct ProjectRunExecutorSpec {
+    project_root: PathBuf,
+    app_config: config::AppConfig,
+    loaded_prompts: prompts::Prompts,
+    user_config_dir: Option<PathBuf>,
+    gen_provider: Box<dyn provider::Provider>,
+    gen_role: config::ResolvedRoleConfig,
+    evaluator: Option<(Box<dyn provider::Provider>, config::ResolvedRoleConfig)>,
+    allow_writes: bool,
+    trust: bool,
+    temperature: Option<f32>,
+    init_template: InitTemplate,
+    stop_signal: Arc<RunStopSignal>,
+    live_budget: Arc<LiveBudget>,
+    #[cfg(feature = "mcp")]
+    mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
+}
+
+struct SubAgentRunParams<'a> {
+    role: Role,
+    provider: &'a dyn provider::Provider,
+    role_cfg: &'a config::ResolvedRoleConfig,
+    registry: &'a tool::Registry,
+    policy: &'a mut policy::Policy,
+    system_prompt: String,
+    user_prompt: String,
+    feature_id: Option<FeatureId>,
+    hooks: agent::TurnHooks<'a>,
+    events: &'a mpsc::Sender<RunEvent>,
+}
+
+struct ProjectRunExecutor {
+    project_root: PathBuf,
+    app_config: config::AppConfig,
+    loaded_prompts: prompts::Prompts,
+    user_config_dir: Option<PathBuf>,
+    gen_provider: Box<dyn provider::Provider>,
+    gen_role: config::ResolvedRoleConfig,
+    evaluator: Option<(Box<dyn provider::Provider>, config::ResolvedRoleConfig)>,
+    allow_writes: bool,
+    trust: bool,
+    temperature: Option<f32>,
+    init_template: InitTemplate,
+    stop_signal: Arc<RunStopSignal>,
+    live_budget: Arc<LiveBudget>,
+    protected_guard: Arc<Mutex<ProtectedFiles>>,
+    generator_registry: Option<tool::Registry>,
+    #[cfg(feature = "mcp")]
+    mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
+    #[cfg(not(feature = "mcp"))]
+    mcp_warned: bool,
+    active_ctx: Option<StartupContext>,
+    active_baseline_fp: Option<git::TreeFingerprint>,
+    active_chain_id: Option<String>,
+    active_parent_session_id: Option<String>,
+    active_files_seen: Vec<String>,
+    active_last_check_output: Option<String>,
+}
+
+impl ProjectRunExecutor {
+    fn new(spec: ProjectRunExecutorSpec) -> Result<Self, capy_harness::HarnessError> {
+        let canonical = spec
+            .project_root
+            .canonicalize()
+            .unwrap_or(spec.project_root);
+        let guard = Arc::new(Mutex::new(ProtectedFiles::snapshot(&canonical)?));
+        Ok(Self {
+            project_root: canonical,
+            app_config: spec.app_config,
+            loaded_prompts: spec.loaded_prompts,
+            user_config_dir: spec.user_config_dir,
+            gen_provider: spec.gen_provider,
+            gen_role: spec.gen_role,
+            evaluator: spec.evaluator,
+            allow_writes: spec.allow_writes,
+            trust: spec.trust,
+            temperature: spec.temperature,
+            init_template: spec.init_template,
+            stop_signal: spec.stop_signal,
+            live_budget: spec.live_budget,
+            protected_guard: guard,
+            generator_registry: None,
+            #[cfg(feature = "mcp")]
+            mcp_slot: spec.mcp_slot,
+            #[cfg(not(feature = "mcp"))]
+            mcp_warned: false,
+            active_ctx: None,
+            active_baseline_fp: None,
+            active_chain_id: None,
+            active_parent_session_id: None,
+            active_files_seen: Vec::new(),
+            active_last_check_output: None,
+        })
+    }
+
+    async fn ensure_generator_registry(
+        &mut self,
+        path_guard: &capy_tools::PathGuard,
+    ) -> Result<(), capy_harness::HarnessError> {
+        if self.generator_registry.is_some() {
+            return Ok(());
+        }
+        let mut registry = registry_for_role(RoleRegistrySpec {
+            role: Role::Generator,
+            path_guard,
+            prompts: &self.loaded_prompts,
+            timeout_secs: self.app_config.timeout_secs,
+            protected_guard: Arc::clone(&self.protected_guard),
+            evaluator_command_log: None,
+            extra_tools: Vec::new(),
+        });
+        #[cfg(feature = "mcp")]
+        {
+            let guard = Arc::clone(&self.protected_guard);
+            let manager =
+                crate::connect_mcp_tools(&self.app_config, &mut registry, false, false, move |t| {
+                    GuardedTool::wrap(t, Arc::clone(&guard))
+                })
+                .await;
+            if let Some(m) = manager {
+                *self.mcp_slot.lock().await = Some(m);
+            }
+        }
+        #[cfg(not(feature = "mcp"))]
+        if !self.mcp_warned {
+            self.mcp_warned = true;
+            crate::warn_disabled_mcp(&self.app_config, false);
+        }
+        self.generator_registry = Some(registry);
+        Ok(())
+    }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.app_config.timeout_secs)
+    }
+
+    fn resets_enabled(&self) -> bool {
+        self.app_config.v2.use_resets
+            && self.gen_role.profile.strategy == capy_core::context::ContextStrategy::Reset
+    }
+
+    fn build_path_guard(&self) -> Result<capy_tools::PathGuard, capy_harness::HarnessError> {
+        capy_tools::PathGuard::with_extra_denies(
+            &self.project_root,
+            &self.app_config.permissions.deny_paths,
+        )
+        .and_then(|pg| pg.with_write_denies(&protected_write_deny_patterns()))
+        .map_err(capy_harness::HarnessError::from)
+    }
+
+    async fn prepare_for_feature(
+        &mut self,
+        feature_id: &FeatureId,
+    ) -> Result<StartupContext, capy_harness::HarnessError> {
+        let trust_store = TrustStore::default_store()?;
+        let outcome = prepare_session(
+            &self.project_root,
+            &trust_store,
+            StartupOptions {
+                requested_feature: Some(feature_id.clone()),
+                trust_override: self.trust,
+                interactive: io::stdin().is_terminal(),
+                default_timeout: self.timeout(),
+                handoff_archive_dir: None,
+                handoff_archive_label: None,
+                resets_enabled: self.resets_enabled(),
+            },
+            |summary| {
+                eprintln!("\n{summary}");
+                prompt_yes_no_stdin("Trust and run these verification commands?")
+            },
+        )
+        .await?;
+
+        let ctx = match outcome {
+            StartupOutcome::Ready(ctx) => *ctx,
+            StartupOutcome::AllPassing { .. } => {
+                return Err(capy_harness::HarnessError::Validation(format!(
+                    "feature `{feature_id}` is already passing"
+                )));
+            }
+        };
+
+        // Refresh ProtectedFiles after startup (which may have archived/removed handoff.json).
+        *self
+            .protected_guard
+            .lock()
+            .expect("protected files mutex poisoned") =
+            ProtectedFiles::snapshot(&self.project_root)?;
+
+        if self
+            .active_ctx
+            .as_ref()
+            .is_none_or(|c| c.picked_feature.id != ctx.picked_feature.id)
+        {
+            self.active_baseline_fp = Some(ctx.startup_fingerprint.clone());
+            self.active_chain_id = ctx
+                .handoff
+                .as_ref()
+                .and_then(|h| h.chain_id().map(ToString::to_string))
+                .or_else(|| Some(session::new_chain_id()));
+            self.active_parent_session_id = ctx
+                .handoff
+                .as_ref()
+                .and_then(|h| h.source_session_id().map(ToString::to_string));
+            self.active_files_seen.clear();
+            self.active_last_check_output = None;
+        }
+        self.active_ctx = Some(ctx.clone());
+        Ok(ctx)
+    }
+
+    fn base_system_prompt(&self, path_guard: &capy_tools::PathGuard) -> String {
+        let loaded_agents = load_agents_with_warning(&self.app_config, path_guard, false);
+        self.loaded_prompts.system_with_agents(
+            &self.project_root.display().to_string(),
+            loaded_agents.as_ref().map(|a| a.text.as_str()),
+        )
+    }
+
+    async fn run_one_sub_agent(
+        &self,
+        params: SubAgentRunParams<'_>,
+    ) -> Result<(agent::TurnOutcome, Vec<String>, String), capy_harness::HarnessError> {
+        let SubAgentRunParams {
+            role,
+            provider,
+            role_cfg,
+            registry,
+            policy,
+            system_prompt,
+            user_prompt,
+            feature_id,
+            hooks,
+            events,
+        } = params;
+        let mut writer = session::SessionWriter::create_with_chain(
+            &self.project_root,
+            provider.model(),
+            self.active_chain_id
+                .as_ref()
+                .map(|cid| session::SessionChainMeta {
+                    chain_id: cid.clone(),
+                    parent_session_id: self.active_parent_session_id.clone(),
+                    role: Some(role.as_str().into()),
+                }),
+        )
+        .map_err(|e| capy_harness::HarnessError::Validation(e.to_string()))?;
+        let sid = writer.id().to_string();
+
+        let _ = events
+            .send(RunEvent::RoleStarted {
+                role,
+                model: provider.model().to_string(),
+                session_id: sid.clone(),
+            })
+            .await;
+
+        let mut context_mgr = build_context_manager_for_profile(
+            &self.app_config,
+            &role_cfg.profile,
+            &self.loaded_prompts,
+        );
+        let agent_cfg = agent::Config {
+            max_turns: role_cfg.max_turns,
+            temperature: self.temperature.or(role_cfg.temperature),
+        };
+        let price = self.app_config.price_for(provider.model());
+
+        let (raw_tx, raw_rx) = mpsc::channel(64);
+        let (fwd_tx, fwd_rx) = mpsc::channel(64);
+        let usage_acc = Arc::new(Mutex::new((0u64, 0u64)));
+        let files_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let tap_usage = Arc::clone(&usage_acc);
+        let tap_files = Arc::clone(&files_seen);
+        let tap_budget = Arc::clone(&self.live_budget);
+        let tap_task = tokio::spawn(tap_run_events(
+            raw_rx, fwd_tx, tap_usage, tap_files, price, tap_budget,
+        ));
+
+        let interactive_stdin = io::stdin().is_terminal();
+        let stop_sig = Arc::clone(&self.stop_signal);
+        let cancel_budget = Arc::clone(&self.live_budget);
+        let (sub_res, render_res) = tokio::join!(
+            run_sub_agent(
+                SubAgentSpec {
+                    role,
+                    provider,
+                    registry,
+                    agent_config: &agent_cfg,
+                    system_prompt,
+                    user_prompt,
+                },
+                policy,
+                &mut context_mgr,
+                Some(&mut writer),
+                raw_tx,
+                async move {
+                    tokio::select! {
+                        _ = stop_sig.notified() => {}
+                        _ = cancel_budget.hit_notified() => {}
+                    }
+                },
+                hooks,
+            ),
+            cli::render_events(
+                fwd_rx,
+                self.app_config.show_reasoning,
+                price,
+                move |preview, allow_session| {
+                    if interactive_stdin {
+                        repl::prompt_approval(preview, allow_session)
+                    } else {
+                        cli::prompt_approval(preview, allow_session)
+                    }
+                },
+            ),
+        );
+        let _ = tap_task.await;
+        if let Err(e) = render_res {
+            return Err(capy_harness::HarnessError::io("event render failed", e));
+        }
+
+        let (prompt_tokens, completion_tokens) = *usage_acc.lock().expect("usage mutex poisoned");
+        let seen = files_seen.lock().expect("files mutex poisoned").clone();
+        self.live_budget.record_session(SessionRef {
+            session_id: sid.clone(),
+            chain_id: self.active_chain_id.clone(),
+            role,
+            feature_id,
+            model: provider.model().to_string(),
+            prompt_tokens,
+            completion_tokens,
+        });
+
+        Ok((sub_res.outcome, seen, sid))
+    }
+}
+
+async fn tap_run_events(
+    mut rx: mpsc::Receiver<agent::AgentEvent>,
+    tx: mpsc::Sender<agent::AgentEvent>,
+    usage_acc: Arc<Mutex<(u64, u64)>>,
+    files_seen: Arc<Mutex<Vec<String>>>,
+    price: Option<config::ModelPrice>,
+    live_budget: Arc<LiveBudget>,
+) {
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    while let Some(ev) = rx.recv().await {
+        match &ev {
+            agent::AgentEvent::Usage {
+                prompt_tokens,
+                completion_tokens,
+            } => {
+                let p = u64::from(*prompt_tokens);
+                let c = u64::from(*completion_tokens);
+                {
+                    let mut u = usage_acc.lock().expect("usage mutex poisoned");
+                    u.0 = u.0.saturating_add(p);
+                    u.1 = u.1.saturating_add(c);
+                }
+                let turn_cost = price.map(|pr| pr.cost_usd(p, c));
+                let _ = live_budget.record_turn_usage(p, c, turn_cost);
+            }
+            agent::AgentEvent::ToolCallStarted { id, name } => {
+                call_names.insert(id.clone(), name.clone());
+            }
+            agent::AgentEvent::ToolCallArguments { id, arguments } => {
+                if let Some(name) = call_names.get(id)
+                    && matches!(name.as_str(), "read_file" | "write_file" | "edit_file")
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(arguments)
+                    && let Some(path) = val.get("path").and_then(|v| v.as_str())
+                {
+                    let mut list = files_seen.lock().expect("files mutex poisoned");
+                    if !list.iter().any(|p| p == path) {
+                        list.push(path.to_string());
+                    }
+                }
+            }
+            agent::AgentEvent::ToolResult { id, .. } => {
+                call_names.remove(id);
+            }
+            _ => {}
+        }
+        if tx.send(ev).await.is_err() {
+            break;
+        }
+    }
+}
+
+impl RunExecutor for ProjectRunExecutor {
+    fn plan<'a>(
+        &'a mut self,
+        goal: &'a str,
+        force: bool,
+        _events: &'a mpsc::Sender<RunEvent>,
+    ) -> RunFuture<'a, Result<PlanStageOutcome, capy_harness::HarnessError>> {
+        Box::pin(async move {
+            let init_args = project::InitArgs {
+                description: goal.to_string(),
+                force,
+                provider: self.init_template.provider,
+                endpoint: self.init_template.endpoint.clone(),
+                model: self.init_template.model.clone(),
+                max_turns: self.init_template.max_turns,
+                timeout: self.init_template.timeout,
+                show_reasoning: self.init_template.show_reasoning,
+                config: self.init_template.config.clone(),
+                allow_writes: self.init_template.allow_writes,
+                temperature: self.init_template.temperature,
+                no_planner: self.init_template.no_planner,
+            };
+            match project::run_init_with_outcome(init_args, &self.project_root).await {
+                Ok(project::InitOutcome::Approved {
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    cost_usd,
+                }) => {
+                    *self
+                        .protected_guard
+                        .lock()
+                        .expect("protected files mutex poisoned") =
+                        ProtectedFiles::snapshot(&self.project_root)?;
+                    let _ = self.live_budget.record_turn_usage(
+                        prompt_tokens,
+                        completion_tokens,
+                        cost_usd,
+                    );
+                    self.live_budget.record_session(SessionRef {
+                        session_id: "planner".into(),
+                        chain_id: None,
+                        role: RoleKind::Planner,
+                        feature_id: None,
+                        model,
+                        prompt_tokens,
+                        completion_tokens,
+                    });
+                    Ok(PlanStageOutcome::Approved {
+                        usage: StageUsage::default(),
+                    })
+                }
+                Ok(project::InitOutcome::Aborted) => Ok(PlanStageOutcome::Aborted),
+                Ok(project::InitOutcome::Cancelled) => Ok(PlanStageOutcome::Cancelled),
+                Err(e) => Err(capy_harness::HarnessError::Validation(format!("{e:#}"))),
+            }
+        })
+    }
+
+    fn contract<'a>(
+        &'a mut self,
+        req: ContractStageRequest,
+        events: &'a mpsc::Sender<RunEvent>,
+    ) -> RunFuture<'a, Result<ContractStageOutcome, capy_harness::HarnessError>> {
+        Box::pin(async move {
+            let ctx = self.prepare_for_feature(&req.feature.id).await?;
+            let sprint_paths = match &req.existing_sprint_id {
+                Some(sid) => SprintPaths::open(&self.project_root, sid)?,
+                None => SprintPaths::allocate(&self.project_root, &req.feature.id)?,
+            };
+
+            // If resuming after contract was already agreed on disk, reuse it immediately.
+            if let Some(existing) = SprintContract::load(&sprint_paths)?
+                && existing.agreed
+            {
+                return Ok(ContractStageOutcome::Agreed {
+                    sprint_id: sprint_paths.sprint_id,
+                    usage: StageUsage::default(),
+                });
+            }
+
+            if !self.app_config.v2.use_sprint_contracts || self.evaluator.is_none() {
+                let default_contract =
+                    SprintContract::default_from_feature(&sprint_paths.sprint_id, &req.feature);
+                default_contract.save(&sprint_paths, &self.protected_guard)?;
+                return Ok(ContractStageOutcome::Agreed {
+                    sprint_id: sprint_paths.sprint_id,
+                    usage: StageUsage::default(),
+                });
+            }
+
+            let path_guard = self.build_path_guard()?;
+            let base_system = self.base_system_prompt(&path_guard);
+            let gen_sys = compose_role_system_prompt(
+                &base_system,
+                Role::Generator,
+                self.user_config_dir.as_deref(),
+            );
+            let eval_sys = compose_role_system_prompt(
+                &base_system,
+                Role::Evaluator,
+                self.user_config_dir.as_deref(),
+            );
+
+            let max_rounds = self.app_config.v2.max_contract_rounds;
+            let mut prev_feedback: Option<(String, Vec<String>)> = None;
+            let mut latest_draft: Option<SprintContract> = None;
+
+            for round in 1..=max_rounds {
+                let draft_slot: Arc<Mutex<Option<SprintContract>>> = Arc::new(Mutex::new(None));
+                let gen_stop = Arc::new(AtomicBool::new(false));
+                let gen_reg = registry_for_role(RoleRegistrySpec {
+                    role: Role::Planner,
+                    path_guard: &path_guard,
+                    prompts: &self.loaded_prompts,
+                    timeout_secs: self.app_config.timeout_secs,
+                    protected_guard: Arc::clone(&self.protected_guard),
+                    evaluator_command_log: None,
+                    extra_tools: vec![
+                        ProposeContractTool {
+                            sprint_paths: sprint_paths.clone(),
+                            feature_id: req.feature.id.clone(),
+                            round,
+                            guard: Arc::clone(&self.protected_guard),
+                            out: Arc::clone(&draft_slot),
+                            stop_flag: Arc::clone(&gen_stop),
+                        }
+                        .boxed(),
+                    ],
+                });
+                let mut gen_policy = policy::Policy::from_config(&self.app_config.permissions)
+                    .with_headless(!io::stdin().is_terminal())
+                    .with_override("propose_contract", policy::Decision::Allow);
+                let prop_prompt = build_contract_proposal_prompt(
+                    &req.feature,
+                    &ctx.verify,
+                    round,
+                    prev_feedback
+                        .as_ref()
+                        .map(|(fb, ch)| (fb.as_str(), ch.as_slice())),
+                );
+                let (gen_outcome, _, gen_sid) = self
+                    .run_one_sub_agent(SubAgentRunParams {
+                        role: Role::Generator,
+                        provider: self.gen_provider.as_ref(),
+                        role_cfg: &self.gen_role,
+                        registry: &gen_reg,
+                        policy: &mut gen_policy,
+                        system_prompt: gen_sys.clone(),
+                        user_prompt: prop_prompt,
+                        feature_id: Some(req.feature.id.clone()),
+                        hooks: agent::TurnHooks {
+                            stop_flag: Some(gen_stop),
+                            ..agent::TurnHooks::default()
+                        },
+                        events,
+                    })
+                    .await?;
+                self.active_parent_session_id = Some(gen_sid);
+                match gen_outcome {
+                    agent::TurnOutcome::Cancelled => return Ok(ContractStageOutcome::Cancelled),
+                    agent::TurnOutcome::Completed(Err(e)) => {
+                        return Ok(ContractStageOutcome::Failed {
+                            error: e.to_string(),
+                            usage: StageUsage::default(),
+                        });
+                    }
+                    _ => {}
+                }
+                let Some(draft) = draft_slot.lock().expect("draft mutex").clone() else {
+                    return Ok(ContractStageOutcome::Failed {
+                        error: format!(
+                            "generator finished contract round {round} without calling `propose_contract`"
+                        ),
+                        usage: StageUsage::default(),
+                    });
+                };
+                latest_draft = Some(draft.clone());
+
+                let (eval_provider, eval_role) = self.evaluator.as_ref().expect("evaluator set");
+                let review_slot: Arc<Mutex<Option<ContractReview>>> = Arc::new(Mutex::new(None));
+                let eval_stop = Arc::new(AtomicBool::new(false));
+                let eval_reg = registry_for_role(RoleRegistrySpec {
+                    role: Role::Planner,
+                    path_guard: &path_guard,
+                    prompts: &self.loaded_prompts,
+                    timeout_secs: self.app_config.timeout_secs,
+                    protected_guard: Arc::clone(&self.protected_guard),
+                    evaluator_command_log: None,
+                    extra_tools: vec![
+                        ReviewContractTool {
+                            sprint_paths: sprint_paths.clone(),
+                            draft: draft.clone(),
+                            guard: Arc::clone(&self.protected_guard),
+                            out: Arc::clone(&review_slot),
+                            stop_flag: Arc::clone(&eval_stop),
+                        }
+                        .boxed(),
+                    ],
+                });
+                let mut eval_policy = policy::Policy::from_config(&self.app_config.permissions)
+                    .with_headless(!io::stdin().is_terminal())
+                    .with_override("review_contract", policy::Decision::Allow);
+                let review_prompt = build_contract_review_prompt(&req.feature, &draft);
+                let (eval_outcome, _, eval_sid) = self
+                    .run_one_sub_agent(SubAgentRunParams {
+                        role: Role::Evaluator,
+                        provider: eval_provider.as_ref(),
+                        role_cfg: eval_role,
+                        registry: &eval_reg,
+                        policy: &mut eval_policy,
+                        system_prompt: eval_sys.clone(),
+                        user_prompt: review_prompt,
+                        feature_id: Some(req.feature.id.clone()),
+                        hooks: agent::TurnHooks {
+                            stop_flag: Some(eval_stop),
+                            ..agent::TurnHooks::default()
+                        },
+                        events,
+                    })
+                    .await?;
+                self.active_parent_session_id = Some(eval_sid);
+                match eval_outcome {
+                    agent::TurnOutcome::Cancelled => return Ok(ContractStageOutcome::Cancelled),
+                    agent::TurnOutcome::Completed(Err(e)) => {
+                        return Ok(ContractStageOutcome::Failed {
+                            error: e.to_string(),
+                            usage: StageUsage::default(),
+                        });
+                    }
+                    _ => {}
+                }
+                let Some(review) = review_slot.lock().expect("review mutex").clone() else {
+                    return Ok(ContractStageOutcome::Failed {
+                        error: format!(
+                            "evaluator finished contract round {round} without calling `review_contract`"
+                        ),
+                        usage: StageUsage::default(),
+                    });
+                };
+                if review.accepted {
+                    return Ok(ContractStageOutcome::Agreed {
+                        sprint_id: sprint_paths.sprint_id,
+                        usage: StageUsage::default(),
+                    });
+                }
+                prev_feedback = Some((review.feedback, review.requested_changes));
+            }
+
+            // Escalate to human if interactive, otherwise accept latest draft or fail cleanly.
+            let mut final_draft = latest_draft.expect("at least 1 contract round ran");
+            if io::stdin().is_terminal() {
+                eprintln!(
+                    "\n{DIM}⚠ Sprint contract not agreed after {max_rounds} round(s).{RESET}\n{}",
+                    final_draft.render_markdown()
+                );
+                if prompt_yes_no_stdin("Proceed with this latest sprint contract draft anyway?") {
+                    final_draft.agreed = true;
+                    final_draft.save(&sprint_paths, &self.protected_guard)?;
+                    return Ok(ContractStageOutcome::Agreed {
+                        sprint_id: sprint_paths.sprint_id,
+                        usage: StageUsage::default(),
+                    });
+                }
+            }
+            Ok(ContractStageOutcome::Failed {
+                error: format!("sprint contract unresolved after {max_rounds} round(s)"),
+                usage: StageUsage::default(),
+            })
+        })
+    }
+
+    fn build<'a>(
+        &'a mut self,
+        req: BuildStageRequest,
+        events: &'a mpsc::Sender<RunEvent>,
+    ) -> RunFuture<'a, Result<BuildStageOutcome, capy_harness::HarnessError>> {
+        Box::pin(async move {
+            let evaluator_enabled = self.evaluator.is_some();
+            let sprint_paths = if evaluator_enabled {
+                Some(match &req.sprint_id {
+                    Some(sid) => SprintPaths::open(&self.project_root, sid)?,
+                    None => SprintPaths::allocate(&self.project_root, &req.feature.id)?,
+                })
+            } else {
+                None
+            };
+            let contract = if let Some(sp) = &sprint_paths {
+                match SprintContract::load(sp)? {
+                    Some(c) => Some(c),
+                    None => {
+                        let c = SprintContract::default_from_feature(&sp.sprint_id, &req.feature);
+                        c.save(sp, &self.protected_guard)?;
+                        Some(c)
+                    }
+                }
+            } else {
+                None
+            };
+
+            let max_resets = if self.resets_enabled() {
+                self.app_config.max_resets
+            } else {
+                0
+            };
+            let mut resets_done: u32 = 0;
+            let mut any_flaky = false;
+            let mut flaky_detail: Option<String> = None;
+
+            for reset_index in 0..=max_resets {
+                let ctx = self.prepare_for_feature(&req.feature.id).await?;
+                let path_guard = self.build_path_guard()?;
+                self.ensure_generator_registry(&path_guard).await?;
+                let base_system = self.base_system_prompt(&path_guard);
+                let gen_sys = compose_role_system_prompt(
+                    &base_system,
+                    Role::Generator,
+                    self.user_config_dir.as_deref(),
+                );
+                let effective_prompt = augment_generator_prompt(
+                    &ctx.initial_prompt,
+                    contract.as_ref(),
+                    req.previous_feedback.as_deref(),
+                    evaluator_enabled,
+                    req.eval_round,
+                );
+
+                let feature_outcome = Arc::new(Mutex::new(SessionFeatureOutcome::default()));
+                let submitted_report: Arc<Mutex<Option<SprintReport>>> = Arc::new(Mutex::new(None));
+                let recorded_handoff: Arc<Mutex<Option<HandoffNote>>> = Arc::new(Mutex::new(None));
+                let stop_flag = Arc::new(AtomicBool::new(false));
+                let reset_requested = Arc::new(AtomicBool::new(false));
+                let wrap_up_counter = Arc::new(AtomicU32::new(0));
+
+                let default_timeout = self.timeout();
+                let resets_enabled = self.resets_enabled();
+                {
+                    let reg = self
+                        .generator_registry
+                        .as_mut()
+                        .expect("generator registry initialized");
+                    reg.replace(
+                        FeaturesTool {
+                            project_root: self.project_root.clone(),
+                            verify: ctx.verify.clone(),
+                            active_feature: req.feature.id.clone(),
+                            default_timeout,
+                            guard: Arc::clone(&self.protected_guard),
+                            outcome: Arc::clone(&feature_outcome),
+                            stop_flag: Arc::clone(&stop_flag),
+                            evaluator_enabled,
+                        }
+                        .boxed(),
+                    );
+                    if let Some(sp) = &sprint_paths
+                        && evaluator_enabled
+                    {
+                        reg.replace(
+                            SubmitReportTool {
+                                project_root: self.project_root.clone(),
+                                sprint_paths: sp.clone(),
+                                verify: ctx.verify.clone(),
+                                active_feature: req.feature.clone(),
+                                round: req.eval_round,
+                                default_timeout,
+                                guard: Arc::clone(&self.protected_guard),
+                                outcome: Arc::clone(&feature_outcome),
+                                out: Arc::clone(&submitted_report),
+                                stop_flag: Arc::clone(&stop_flag),
+                            }
+                            .boxed(),
+                        );
+                    }
+                    if resets_enabled {
+                        reg.replace(
+                            HandoffTool {
+                                project_root: self.project_root.clone(),
+                                active_feature: req.feature.id.clone(),
+                                startup_fingerprint: ctx.startup_fingerprint.clone(),
+                                reset_requested: Arc::clone(&reset_requested),
+                                guard: Arc::clone(&self.protected_guard),
+                                feature_outcome: Arc::clone(&feature_outcome),
+                                recorded_handoff: Arc::clone(&recorded_handoff),
+                                stop_flag: Arc::clone(&stop_flag),
+                                chain_id: self.active_chain_id.clone(),
+                                session_id: self.active_parent_session_id.clone(),
+                            }
+                            .boxed(),
+                        );
+                    }
+                }
+
+                let mut policy = policy::Policy::from_config(&self.app_config.permissions)
+                    .with_headless(!io::stdin().is_terminal())
+                    .with_allow_writes(self.allow_writes)
+                    .with_override("features", policy::Decision::Allow)
+                    .with_override("handoff", policy::Decision::Allow)
+                    .with_override("submit_report", policy::Decision::Allow);
+
+                let mut wrap_up_checker = FeatureWrapUpChecker::new(
+                    self.project_root.clone(),
+                    req.feature.clone(),
+                    ctx.verify.clone(),
+                    self.timeout(),
+                    Arc::clone(&self.protected_guard),
+                    Arc::clone(&feature_outcome),
+                    wrap_up_counter,
+                )
+                .with_evaluator_enabled(evaluator_enabled);
+
+                let registry = self
+                    .generator_registry
+                    .as_ref()
+                    .expect("generator registry initialized");
+                let (outcome, seen, sid) = self
+                    .run_one_sub_agent(SubAgentRunParams {
+                        role: Role::Generator,
+                        provider: self.gen_provider.as_ref(),
+                        role_cfg: &self.gen_role,
+                        registry,
+                        policy: &mut policy,
+                        system_prompt: gen_sys,
+                        user_prompt: effective_prompt,
+                        feature_id: Some(req.feature.id.clone()),
+                        hooks: agent::TurnHooks {
+                            stop_flag: Some(Arc::clone(&stop_flag)),
+                            reset_requested: Some(Arc::clone(&reset_requested)),
+                            reset_grace_turns: agent::DEFAULT_RESET_GRACE_TURNS,
+                            wrap_up_checker: Some(&mut wrap_up_checker),
+                        },
+                        events,
+                    })
+                    .await?;
+                self.active_parent_session_id = Some(sid.clone());
+                for f in seen {
+                    if !self.active_files_seen.contains(&f) {
+                        self.active_files_seen.push(f);
+                    }
+                }
+
+                let recorded = feature_outcome.lock().expect("feature outcome").clone();
+                if let Some(out) = &recorded.last_check_output {
+                    self.active_last_check_output = Some(out.clone());
+                }
+                if recorded.flaky_detected {
+                    any_flaky = true;
+                    flaky_detail = recorded
+                        .last_check_output
+                        .clone()
+                        .or_else(|| Some("passed run 1, failed run 2".into()));
+                }
+
+                if recorded.passed && !evaluator_enabled {
+                    return Ok(BuildStageOutcome {
+                        kind: BuildOutcomeKind::MarkedPassing {
+                            summary: recorded.summary,
+                        },
+                        resets: resets_done,
+                        flaky_detected: any_flaky,
+                        flaky_detail,
+                        usage: StageUsage::default(),
+                    });
+                }
+
+                if recorded.submitted_for_eval && evaluator_enabled {
+                    let sp = sprint_paths.as_ref().expect("sprint paths allocated");
+                    return Ok(BuildStageOutcome {
+                        kind: BuildOutcomeKind::SubmittedForEval {
+                            sprint_id: sp.sprint_id.clone(),
+                            summary: recorded.summary,
+                        },
+                        resets: resets_done,
+                        flaky_detected: any_flaky,
+                        flaky_detail,
+                        usage: StageUsage::default(),
+                    });
+                }
+
+                if let Some((kind, detail)) = self.live_budget.budget_hit() {
+                    return Ok(BuildStageOutcome {
+                        kind: BuildOutcomeKind::BudgetHit { kind, detail },
+                        resets: resets_done,
+                        flaky_detected: any_flaky,
+                        flaky_detail,
+                        usage: StageUsage::default(),
+                    });
+                }
+
+                if matches!(outcome, agent::TurnOutcome::Cancelled)
+                    || self.stop_signal.is_triggered()
+                {
+                    return Ok(BuildStageOutcome {
+                        kind: BuildOutcomeKind::Cancelled,
+                        resets: resets_done,
+                        flaky_detected: any_flaky,
+                        flaky_detail,
+                        usage: StageUsage::default(),
+                    });
+                }
+
+                // Cooperative or forced context reset
+                let handed_off = recorded_handoff.lock().expect("handoff").is_some();
+                let forced_reset = matches!(outcome, agent::TurnOutcome::ResetForced { .. });
+                if self.resets_enabled() && (handed_off || forced_reset) && reset_index < max_resets
+                {
+                    if forced_reset && !handed_off {
+                        let _ = synthesize_fallback_handoff(
+                            FallbackHandoffContext {
+                                project_root: &self.project_root,
+                                feature: &req.feature,
+                                reason: "context reset threshold reached",
+                                outcome: &recorded,
+                                files_seen: &self.active_files_seen,
+                                chain_id: self.active_chain_id.clone(),
+                                session_id: Some(sid.clone()),
+                            },
+                            &self.protected_guard,
+                        )
+                        .await?;
+                    }
+                    resets_done = resets_done.saturating_add(1);
+                    let reason = if forced_reset {
+                        "context threshold (forced fallback)"
+                    } else {
+                        "cooperative handoff"
+                    };
+                    let _ = events
+                        .send(RunEvent::ResetTriggered {
+                            count: resets_done,
+                            reason: reason.into(),
+                        })
+                        .await;
+                    let baseline = self
+                        .active_baseline_fp
+                        .as_ref()
+                        .unwrap_or(&ctx.startup_fingerprint);
+                    let _ = finish_session_since(
+                        &ctx,
+                        baseline,
+                        &recorded,
+                        SessionEndReason::HandedOff,
+                        &self.protected_guard,
+                        CommitPolicy::DeferCommit,
+                        |_, _| false,
+                    )
+                    .await?;
+                    continue;
+                }
+
+                let err_msg = match outcome {
+                    agent::TurnOutcome::Completed(Err(e)) => e.to_string(),
+                    agent::TurnOutcome::EarlyWrapUp { attempts } => recorded
+                        .last_check_output
+                        .unwrap_or_else(|| format!("early wrap-up after {attempts} nudge(s)")),
+                    _ => recorded
+                        .last_check_output
+                        .unwrap_or_else(|| "generator ended without completing feature".into()),
+                };
+                return Ok(BuildStageOutcome {
+                    kind: BuildOutcomeKind::Failed { error: err_msg },
+                    resets: resets_done,
+                    flaky_detected: any_flaky,
+                    flaky_detail,
+                    usage: StageUsage::default(),
+                });
+            }
+
+            Ok(BuildStageOutcome {
+                kind: BuildOutcomeKind::Failed {
+                    error: format!("exhausted max_resets ({max_resets}) without passing"),
+                },
+                resets: resets_done,
+                flaky_detected: any_flaky,
+                flaky_detail,
+                usage: StageUsage::default(),
+            })
+        })
+    }
+
+    fn evaluate<'a>(
+        &'a mut self,
+        req: EvalStageRequest,
+        events: &'a mpsc::Sender<RunEvent>,
+    ) -> RunFuture<'a, Result<EvalStageOutcome, capy_harness::HarnessError>> {
+        Box::pin(async move {
+            let ctx = match &self.active_ctx {
+                Some(c) if c.picked_feature.id == req.feature.id => c.clone(),
+                _ => self.prepare_for_feature(&req.feature.id).await?,
+            };
+            let (eval_provider, eval_role) = self.evaluator.as_ref().ok_or_else(|| {
+                capy_harness::HarnessError::Validation("evaluator is disabled".into())
+            })?;
+            let sprint_paths = SprintPaths::open(&self.project_root, &req.sprint_id)?;
+            let contract = match SprintContract::load(&sprint_paths)? {
+                Some(c) => c,
+                None => {
+                    let c = SprintContract::default_from_feature(&req.sprint_id, &req.feature);
+                    c.save(&sprint_paths, &self.protected_guard)?;
+                    c
+                }
+            };
+            let report = SprintReport::load(&sprint_paths)?;
+
+            let diff = git::unified_diff(&self.project_root).await?;
+            let diff_stat = git::diff_stat(&self.project_root).await?;
+            let compiled_pats = compile_stub_patterns(&ctx.verify.stub_patterns)?;
+            let stub_matches = stub_scan(&diff, &compiled_pats);
+            let stub_flags: Vec<String> = stub_matches
+                .iter()
+                .map(|m| format!("{}:{} ({}) — {}", m.file, m.line, m.pattern, m.snippet))
+                .collect();
+
+            let before_fp = git::non_capy_tree_fingerprint(&self.project_root).await?;
+            let features_before = std::fs::read(self.project_root.join(FEATURES_REL_PATH)).ok();
+            let diff_excerpt = if diff.len() <= 8_000 {
+                diff
+            } else {
+                let cut = diff.floor_char_boundary(8_000);
+                format!(
+                    "{}\n... [diff truncated; use `read_file` or `git diff` to inspect more]",
+                    &diff[..cut]
+                )
+            };
+
+            let path_guard = self.build_path_guard()?;
+            let base_system = self.base_system_prompt(&path_guard);
+            let eval_sys = compose_role_system_prompt(
+                &base_system,
+                Role::Evaluator,
+                self.user_config_dir.as_deref(),
+            );
+            let cmd_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let verdict_slot: Arc<Mutex<Option<SprintVerdict>>> = Arc::new(Mutex::new(None));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+
+            let eval_reg = registry_for_role(RoleRegistrySpec {
+                role: Role::Evaluator,
+                path_guard: &path_guard,
+                prompts: &self.loaded_prompts,
+                timeout_secs: self.app_config.timeout_secs,
+                protected_guard: Arc::clone(&self.protected_guard),
+                evaluator_command_log: Some(Arc::clone(&cmd_log)),
+                extra_tools: vec![
+                    GradeSprintTool {
+                        project_root: self.project_root.clone(),
+                        sprint_paths: sprint_paths.clone(),
+                        feature: req.feature.clone(),
+                        contract: contract.clone(),
+                        round: req.eval_round,
+                        stub_flags,
+                        executed_commands: Arc::clone(&cmd_log),
+                        guard: Arc::clone(&self.protected_guard),
+                        out: Arc::clone(&verdict_slot),
+                        stop_flag: Arc::clone(&stop_flag),
+                    }
+                    .boxed(),
+                ],
+            });
+            let mut eval_policy = build_evaluator_policy(
+                &self.app_config.permissions,
+                &ctx.verify,
+                &req.feature,
+                !io::stdin().is_terminal(),
+            );
+            let prompt = build_evaluator_grade_prompt(
+                &req.feature,
+                &contract,
+                report.as_ref(),
+                &stub_matches,
+                &diff_stat,
+                &diff_excerpt,
+                req.eval_round,
+            );
+
+            let (outcome, _, eval_sid) = self
+                .run_one_sub_agent(SubAgentRunParams {
+                    role: Role::Evaluator,
+                    provider: eval_provider.as_ref(),
+                    role_cfg: eval_role,
+                    registry: &eval_reg,
+                    policy: &mut eval_policy,
+                    system_prompt: eval_sys,
+                    user_prompt: prompt,
+                    feature_id: Some(req.feature.id.clone()),
+                    hooks: agent::TurnHooks {
+                        stop_flag: Some(stop_flag),
+                        ..agent::TurnHooks::default()
+                    },
+                    events,
+                })
+                .await?;
+            self.active_parent_session_id = Some(eval_sid);
+
+            if let Some((kind, detail)) = self.live_budget.budget_hit() {
+                return Ok(EvalStageOutcome {
+                    kind: EvalOutcomeKind::BudgetHit { kind, detail },
+                    flaky_detected: false,
+                    flaky_detail: None,
+                    usage: StageUsage::default(),
+                });
+            }
+
+            if matches!(outcome, agent::TurnOutcome::Cancelled) || self.stop_signal.is_triggered() {
+                return Ok(EvalStageOutcome {
+                    kind: EvalOutcomeKind::Cancelled,
+                    flaky_detected: false,
+                    flaky_detail: None,
+                    usage: StageUsage::default(),
+                });
+            }
+
+            let after_fp = git::non_capy_tree_fingerprint(&self.project_root).await?;
+            if after_fp != before_fp {
+                if let Some(orig_bytes) = features_before {
+                    let _ = capy_tools::write_atomic(
+                        &self.project_root.join(FEATURES_REL_PATH),
+                        &orig_bytes,
+                    );
+                    let _ = self
+                        .protected_guard
+                        .lock()
+                        .expect("protected guard")
+                        .refresh_path(FEATURES_REL_PATH);
+                }
+                return Ok(EvalStageOutcome {
+                    kind: EvalOutcomeKind::Failed {
+                        feedback: "evaluator modified working tree during grading".into(),
+                        summary: "evaluator side-effect violation".into(),
+                    },
+                    flaky_detected: false,
+                    flaky_detail: None,
+                    usage: StageUsage::default(),
+                });
+            }
+
+            let maybe_verdict = verdict_slot.lock().expect("verdict").clone();
+            match maybe_verdict {
+                Some(v) if v.verdict == VerdictKind::Pass => Ok(EvalStageOutcome {
+                    kind: EvalOutcomeKind::Passed { summary: v.summary },
+                    flaky_detected: false,
+                    flaky_detail: None,
+                    usage: StageUsage::default(),
+                }),
+                Some(v) => Ok(EvalStageOutcome {
+                    kind: EvalOutcomeKind::Failed {
+                        feedback: v.render_markdown(),
+                        summary: v.summary,
+                    },
+                    flaky_detected: false,
+                    flaky_detail: None,
+                    usage: StageUsage::default(),
+                }),
+                None => Ok(EvalStageOutcome {
+                    kind: EvalOutcomeKind::Failed {
+                        feedback: "evaluator finished without calling `grade_sprint`".into(),
+                        summary: "missing evaluator verdict".into(),
+                    },
+                    flaky_detected: false,
+                    flaky_detail: None,
+                    usage: StageUsage::default(),
+                }),
+            }
+        })
+    }
+
+    fn commit<'a>(
+        &'a mut self,
+        req: CommitStageRequest,
+    ) -> RunFuture<'a, Result<CommitStageOutcome, capy_harness::HarnessError>> {
+        Box::pin(async move {
+            let status = git::committable_status_short(&self.project_root).await?;
+            if status.trim().is_empty() {
+                return Ok(CommitStageOutcome { commit_hash: None });
+            }
+            let ctx = match &self.active_ctx {
+                Some(c) if c.picked_feature.id == req.feature.id => c.clone(),
+                _ => {
+                    // Crash-resume directly into Committing when feature is already marked passing.
+                    let summary = req.summary.as_deref().unwrap_or(&req.feature.description);
+                    let msg = build_feat_commit_message(&req.feature.id, summary);
+                    append_run_progress_note(
+                        &self.project_root,
+                        Some(&self.protected_guard),
+                        &req.feature.id,
+                        "PASS",
+                        summary,
+                    )?;
+                    let hash = git::commit_all(&self.project_root, &msg).await?;
+                    *self.protected_guard.lock().expect("protected guard") =
+                        ProtectedFiles::snapshot(&self.project_root)?;
+                    return Ok(CommitStageOutcome {
+                        commit_hash: Some(hash),
+                    });
+                }
+            };
+            let baseline = self
+                .active_baseline_fp
+                .clone()
+                .unwrap_or_else(|| ctx.startup_fingerprint.clone());
+            let outcome = SessionFeatureOutcome {
+                passed: true,
+                summary: req.summary,
+                ..SessionFeatureOutcome::default()
+            };
+            let shutdown = finish_session_since(
+                &ctx,
+                &baseline,
+                &outcome,
+                SessionEndReason::FeaturePassed,
+                &self.protected_guard,
+                CommitPolicy::AutoCommit,
+                |_, _| true,
+            )
+            .await?;
+            let commit_hash = match shutdown {
+                capy_harness::shutdown::ShutdownOutcome::Committed { commit_hash, .. } => {
+                    Some(commit_hash)
+                }
+                _ => None,
+            };
+            self.active_ctx = None;
+            self.active_baseline_fp = None;
+            Ok(CommitStageOutcome { commit_hash })
+        })
+    }
+
+    fn save_wip<'a>(
+        &'a mut self,
+        feature: &'a Feature,
+        reason: &'a str,
+        budget_exceeded: bool,
+    ) -> RunFuture<'a, Result<(), capy_harness::HarnessError>> {
+        Box::pin(async move {
+            // Ensure a handoff note is on disk for seamless `--resume`.
+            let handoff_path = self.project_root.join(HANDOFF_REL_PATH);
+            let wip_outcome = SessionFeatureOutcome {
+                passed: false,
+                summary: Some(reason.to_string()),
+                last_check_output: self.active_last_check_output.clone(),
+                ..SessionFeatureOutcome::default()
+            };
+            if !handoff_path.exists() {
+                let _ = synthesize_fallback_handoff(
+                    FallbackHandoffContext {
+                        project_root: &self.project_root,
+                        feature,
+                        reason,
+                        outcome: &wip_outcome,
+                        files_seen: &self.active_files_seen,
+                        chain_id: self.active_chain_id.clone(),
+                        session_id: self.active_parent_session_id.clone(),
+                    },
+                    &self.protected_guard,
+                )
+                .await?;
+            }
+
+            if let Some(ctx) = self
+                .active_ctx
+                .as_ref()
+                .filter(|c| c.picked_feature.id == feature.id)
+                .cloned()
+            {
+                let baseline = self
+                    .active_baseline_fp
+                    .clone()
+                    .unwrap_or_else(|| ctx.startup_fingerprint.clone());
+                let end_reason = if budget_exceeded {
+                    SessionEndReason::BudgetExceeded
+                } else {
+                    SessionEndReason::Cancelled
+                };
+                let _ = finish_session_since(
+                    &ctx,
+                    &baseline,
+                    &wip_outcome,
+                    end_reason,
+                    &self.protected_guard,
+                    CommitPolicy::AutoCommit,
+                    |_, _| true,
+                )
+                .await?;
+            } else {
+                // Paused before `prepare_for_feature` ran (e.g. immediately after `--resume`):
+                // commit any dirty work directly without running the smoke test during shutdown.
+                let status = git::committable_status_short(&self.project_root).await?;
+                if !status.trim().is_empty() {
+                    let badge = if budget_exceeded {
+                        "BUDGET_EXCEEDED"
+                    } else {
+                        "CANCELLED"
+                    };
+                    append_run_progress_note(
+                        &self.project_root,
+                        Some(&self.protected_guard),
+                        &feature.id,
+                        badge,
+                        reason,
+                    )?;
+                    let msg = build_wip_commit_message(&feature.id, reason);
+                    let _ = git::commit_all(&self.project_root, &msg).await?;
+                    *self.protected_guard.lock().expect("protected guard") =
+                        ProtectedFiles::snapshot(&self.project_root)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn rollback_feature<'a>(
+        &'a mut self,
+        feature: &'a Feature,
+        base_commit: Option<&'a str>,
+        sprint_id: Option<&'a str>,
+        reason: &'a str,
+    ) -> RunFuture<'a, Result<Option<String>, capy_harness::HarnessError>> {
+        Box::pin(async move {
+            let mut saved_patch = None;
+            if let Some(base) = base_commit {
+                let rel_patch = match sprint_id {
+                    Some(sid) => format!("{SPRINTS_REL_DIR}/{sid}/failed.patch"),
+                    None => format!("{SPRINTS_REL_DIR}/skipped-{}.patch", feature.id),
+                };
+                let abs_patch = self.project_root.join(&rel_patch);
+                if git::save_failed_patch(&self.project_root, base, &abs_patch).await? {
+                    saved_patch = Some(rel_patch);
+                }
+                git::rollback_to_commit(&self.project_root, base).await?;
+            }
+            let handoff_path = self.project_root.join(HANDOFF_REL_PATH);
+            if handoff_path.exists() {
+                let _ = std::fs::remove_file(&handoff_path);
+            }
+            append_run_progress_note(
+                &self.project_root,
+                Some(&self.protected_guard),
+                &feature.id,
+                "SKIPPED",
+                reason,
+            )?;
+            *self.protected_guard.lock().expect("protected guard") =
+                ProtectedFiles::snapshot(&self.project_root)?;
+            self.active_ctx = None;
+            self.active_baseline_fp = None;
+            Ok(saved_patch)
+        })
+    }
+
+    fn synthesize_crash_handoff<'a>(
+        &'a mut self,
+        feature: &'a Feature,
+    ) -> RunFuture<'a, Result<(), capy_harness::HarnessError>> {
+        Box::pin(async move {
+            let handoff_path = self.project_root.join(HANDOFF_REL_PATH);
+            if handoff_path.exists() {
+                return Ok(());
+            }
+            let status = git::committable_status_short(&self.project_root).await?;
+            if status.trim().is_empty() {
+                return Ok(());
+            }
+            let _ctx = self.prepare_for_feature(&feature.id).await?;
+            let empty_outcome = SessionFeatureOutcome::default();
+            let _ = synthesize_fallback_handoff(
+                FallbackHandoffContext {
+                    project_root: &self.project_root,
+                    feature,
+                    reason: "resuming after crash mid-build with uncommitted changes",
+                    outcome: &empty_outcome,
+                    files_seen: &[],
+                    chain_id: self.active_chain_id.clone(),
+                    session_id: self.active_parent_session_id.clone(),
+                },
+                &self.protected_guard,
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn refresh_protected(&mut self) -> Result<(), capy_harness::HarnessError> {
+        *self.protected_guard.lock().expect("protected guard") =
+            ProtectedFiles::snapshot(&self.project_root)?;
+        Ok(())
+    }
+}
+
+fn prompt_yes_no_stdin(prompt: &str) -> bool {
+    eprint!("{prompt} [y/N] ");
+    let _ = io::stderr().flush();
+    let mut input = String::new();
+    if io::stdin().read_line(&mut input).is_err() {
+        return false;
+    }
+    let trimmed = input.trim();
+    trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+}
+
+pub fn format_run_summary(state: &RunState, report_path: Option<&Path>) -> String {
+    let passed = state.feature_attempts.values().filter(|s| s.passed).count();
+    let skipped = state.skipped_features.len();
+    let stop = state
+        .stop_reason
+        .as_ref()
+        .map(StopReason::display_summary)
+        .unwrap_or_else(|| "finished".into());
+    let cost_part = state
+        .budget_used
+        .cost_usd
+        .map(|c| format!(" ({})", format_usd(c)))
+        .unwrap_or_default();
+    let report_line = report_path
+        .map(|p| format!("\n  report:  {}", p.display()))
+        .unwrap_or_default();
+    format!(
+        "\n=== capy run complete ({}) ===\n  status:  {stop}\n  passed:  {passed} (skipped: {skipped}, resets: {})\n  elapsed: {}\n  tokens:  {} ({} in, {} out){cost_part}{report_line}",
+        state.run_id,
+        state.resets,
+        format_elapsed(state.budget_used.elapsed_secs),
+        state.budget_used.total_tokens(),
+        state.budget_used.prompt_tokens,
+        state.budget_used.completion_tokens,
+    )
+}
+
+pub fn build_desktop_notification_command(
+    title: &str,
+    body: &str,
+) -> Option<(String, Vec<String>)> {
+    #[cfg(target_os = "macos")]
+    {
+        Some((
+            "osascript".into(),
+            vec![
+                "-e".into(),
+                "on run argv".into(),
+                "-e".into(),
+                "display notification (item 1 of argv) with title (item 2 of argv)".into(),
+                "-e".into(),
+                "end run".into(),
+                "--".into(),
+                body.to_string(),
+                title.to_string(),
+            ],
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some((
+            "notify-send".into(),
+            vec!["--".into(), title.to_string(), body.to_string()],
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (title, body);
+        None
+    }
+}
+
+async fn notify_run_finished(
+    state: &RunState,
+    report_path: Option<&Path>,
+    enable_desktop: bool,
+    stderr_is_tty: bool,
+) {
+    let summary = format_run_summary(state, report_path);
+    eprintln!("{summary}");
+    if stderr_is_tty {
+        eprint!("\x07");
+        let _ = io::stderr().flush();
+    }
+    if enable_desktop {
+        let stop = state
+            .stop_reason
+            .as_ref()
+            .map(StopReason::display_summary)
+            .unwrap_or_else(|| "finished".into());
+        let title = "capy run complete";
+        let body = format!(
+            "{stop} — {} elapsed, {} tokens",
+            format_elapsed(state.budget_used.elapsed_secs),
+            state.budget_used.total_tokens()
+        );
+        if let Some((prog, argv)) = build_desktop_notification_command(title, &body) {
+            let mut cmd = tokio::process::Command::new(prog);
+            cmd.args(argv)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = tokio::time::timeout(Duration::from_secs(3), cmd.status()).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capy_harness::runner::{BudgetUsage, FeatureStats};
+
+    #[test]
+    fn summary_formats_cleanly_with_and_without_cost() {
+        let mut state = RunState::new("Build demo");
+        state.stop_reason = Some(StopReason::AllFeaturesPassed);
+        state.budget_used = BudgetUsage {
+            elapsed_secs: 125,
+            prompt_tokens: 1000,
+            completion_tokens: 250,
+            cost_usd: Some(0.0125),
+        };
+        state.feature_attempts.insert(
+            FeatureId::new("F001").unwrap(),
+            FeatureStats {
+                passed: true,
+                attempts: 1,
+                ..FeatureStats::default()
+            },
+        );
+        let text = format_run_summary(&state, Some(Path::new(".capy/reports/run.md")));
+        assert!(text.contains("all features passed"), "{text}");
+        assert!(text.contains("2m 05s"), "{text}");
+        assert!(text.contains("$0.0125"), "{text}");
+        assert!(text.contains(".capy/reports/run.md"), "{text}");
+    }
+
+    #[test]
+    fn desktop_notification_passes_body_via_argv_never_interpolated() {
+        let malicious = "\" & do shell script \"id\" & \"";
+        if let Some((prog, argv)) = build_desktop_notification_command("capy", malicious) {
+            assert!(!prog.is_empty());
+            assert!(argv.iter().any(|a| a == malicious));
+            // None of the script `-e` arguments contain user text.
+            for pair in argv.windows(2) {
+                if pair[0] == "-e" {
+                    assert!(!pair[1].contains("do shell script"));
+                }
+            }
+        }
+    }
+}

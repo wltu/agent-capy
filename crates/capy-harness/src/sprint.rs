@@ -69,6 +69,19 @@ impl SprintPaths {
         })
     }
 
+    pub fn open(project_root: &Path, sprint_id: &str) -> Result<Self, HarnessError> {
+        crate::runner::validate_safe_id("sprint_id", sprint_id)?;
+        let rel_dir = PathBuf::from(SPRINTS_REL_DIR).join(sprint_id);
+        let abs_dir = project_root.join(&rel_dir);
+        fs::create_dir_all(&abs_dir)
+            .map_err(|e| HarnessError::io(format!("failed to create {}", abs_dir.display()), e))?;
+        Ok(Self {
+            sprint_id: sprint_id.to_string(),
+            rel_dir,
+            abs_dir,
+        })
+    }
+
     pub fn rel_file(&self, name: &str) -> PathBuf {
         self.rel_dir.join(name)
     }
@@ -203,6 +216,23 @@ impl SprintContract {
         g.refresh_path(paths.rel_file("contract.json"))?;
         Ok(())
     }
+
+    pub fn load(paths: &SprintPaths) -> Result<Option<Self>, HarnessError> {
+        let path = paths.abs_file("contract.json");
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(HarnessError::io(
+                    format!("failed to read {}", path.display()),
+                    e,
+                ));
+            }
+        };
+        let contract: Self =
+            serde_json::from_slice(&bytes).map_err(|source| HarnessError::Json { path, source })?;
+        Ok(Some(contract))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -271,6 +301,23 @@ impl SprintReport {
         g.refresh_path(paths.rel_file("report.md"))?;
         g.refresh_path(paths.rel_file("report.json"))?;
         Ok(())
+    }
+
+    pub fn load(paths: &SprintPaths) -> Result<Option<Self>, HarnessError> {
+        let path = paths.abs_file("report.json");
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(HarnessError::io(
+                    format!("failed to read {}", path.display()),
+                    e,
+                ));
+            }
+        };
+        let report: Self =
+            serde_json::from_slice(&bytes).map_err(|source| HarnessError::Json { path, source })?;
+        Ok(Some(report))
     }
 }
 
