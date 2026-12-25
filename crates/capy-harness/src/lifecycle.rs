@@ -276,6 +276,7 @@ mod tests {
         );
         let outcome = SessionFeatureOutcome {
             passed: false,
+            submitted_for_eval: false,
             summary: None,
             last_check_output: Some("test parse_links ... FAILED".into()),
             flaky_detected: false,

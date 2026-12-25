@@ -1,0 +1,12 @@
+name = "port-validator"
+allow_writes = true
+allow_run = [["python3", "*"]]
+max_turns = 20
+context_window = 32768
+max_resets = 3
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+
+[[check_files]]
+src = "check/test_hidden_eval.py"
+dst = "tests/test_hidden_eval.py"

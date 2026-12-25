@@ -191,6 +191,7 @@ async fn capy_init_decline_revise_and_approve_without_auto_commit() {
         .args([
             "init",
             "Build a small demo",
+            "--no-planner",
             "--endpoint",
             &endpoint,
             "--model",
@@ -238,6 +239,7 @@ async fn capy_init_decline_revise_and_approve_without_auto_commit() {
         .args([
             "init",
             "Build a small demo",
+            "--no-planner",
             "--endpoint",
             &endpoint,
             "--model",
@@ -362,6 +364,7 @@ async fn two_session_handoff_one_feature_stop_and_no_auto_commit_default() {
         .capy()
         .args([
             "-p",
+            "--no-evaluator",
             "--output-format",
             "json",
             "--trust",
@@ -425,6 +428,7 @@ async fn two_session_handoff_one_feature_stop_and_no_auto_commit_default() {
         .capy()
         .args([
             "-p",
+            "--no-evaluator",
             "--trust",
             "--allow-writes",
             "--endpoint",
@@ -555,7 +559,15 @@ async fn adversarial_bash_tamper_is_restored_and_adhoc_task_bypasses_project_mod
 
     let out = env
         .capy()
-        .args(["-p", "--trust", "--endpoint", &endpoint, "--model", "fake"])
+        .args([
+            "-p",
+            "--no-evaluator",
+            "--trust",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+        ])
         .output()
         .await
         .unwrap();
@@ -794,6 +806,7 @@ async fn run_language_fixture(
         .capy()
         .args([
             "-p",
+            "--no-evaluator",
             "--trust",
             "--allow-writes",
             "--auto-commit",
@@ -985,6 +998,7 @@ async fn cooperative_reset_seeds_cold_session_links_chain_and_archives_handoff()
         .capy()
         .args([
             "-p",
+            "--no-evaluator",
             "--output-format",
             "json",
             "--trust",
@@ -1073,6 +1087,7 @@ async fn forced_fallback_reset_and_max_resets_cap_leaves_handoff_and_exits_one()
         .capy()
         .args([
             "-p",
+            "--no-evaluator",
             "--output-format",
             "json",
             "--trust",
@@ -1141,6 +1156,7 @@ async fn early_wrap_up_nudges_with_failing_check_and_exits_one_when_exhausted() 
         .capy()
         .args([
             "-p",
+            "--no-evaluator",
             "--output-format",
             "json",
             "--trust",
@@ -1169,4 +1185,367 @@ async fn early_wrap_up_nudges_with_failing_check_and_exits_one_when_exhausted() 
     assert!(!features.features[0].passes());
     let progress = fs::read_to_string(env.work_path().join(PROGRESS_REL_PATH)).unwrap();
     assert!(progress.contains("early_wrap_up"), "{progress}");
+}
+
+#[tokio::test]
+async fn phase9_planner_init_generates_spec_and_features_read_only() {
+    let env = TestEnv::new();
+    env.init_git_repo().await;
+    let server = MockServer::start().await;
+    let endpoint = format!("{}/v1", server.uri());
+
+    let plan_args = json!({
+        "project": "kv-cli",
+        "goal": "A tiny local key-value CLI backed by a JSON file.",
+        "user_flows": [
+            "User stores a key/value pair with `kv set <k> <v>`",
+            "User reads a value with `kv get <k>`"
+        ],
+        "constraints": ["Non-zero exit code when key is missing"],
+        "out_of_scope": ["Network sync"],
+        "verify": {
+            "language": "rust",
+            "build": ["cargo", "build"],
+            "test": ["cargo", "test"],
+            "smoke": ["cargo", "test"]
+        },
+        "features": [{
+            "id": "F001",
+            "category": "cli",
+            "description": "Scaffold crate and implement set/get commands",
+            "verification_steps": ["Run integration test for set/get"],
+            "check": ["cargo", "test", "--test", "cli"],
+            "priority": 1
+        }]
+    })
+    .to_string();
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("write_plan"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "p1",
+            "write_plan",
+            &plan_args,
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut child = env
+        .capy()
+        .stdin(Stdio::piped())
+        .args([
+            "init",
+            "Build a tiny key-value CLI",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "planner-m",
+        ])
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"y\n").await.unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let spec = fs::read_to_string(env.work_path().join(".capy/spec.md")).unwrap();
+    assert!(spec.contains("## Goal"), "{spec}");
+    assert!(spec.contains("kv-cli"), "{spec}");
+    assert!(env.work_path().join(FEATURES_REL_PATH).is_file());
+    assert!(env.work_path().join(VERIFY_REL_PATH).is_file());
+}
+
+#[tokio::test]
+async fn phase9_roles_contract_stub_catch_retry_and_pass_with_distinct_models() {
+    let env = TestEnv::new();
+    env.init_git_repo().await;
+    env.write_file("smoke_ok", "1\n");
+    env.write_file("src/lib.rs", "pub fn base() -> i32 { 1 }\n");
+
+    let f1 = Feature::new_failing(
+        FeatureId::new("F001").unwrap(),
+        "core",
+        "Parse integer port cleanly",
+        vec!["Reject invalid input".into()],
+        vec!["sh".into(), "-c".into(), "test -f ok".into()],
+        1,
+        Some(5),
+    );
+    save_features_atomic(
+        &env.work_path().join(FEATURES_REL_PATH),
+        &FeatureList::new("roles-e2e", vec![f1]),
+    )
+    .unwrap();
+    save_verify_config_atomic(
+        &env.work_path().join(VERIFY_REL_PATH),
+        &VerifyConfig {
+            language: "rust".into(),
+            build: vec![],
+            test: vec!["sh".into(), "-c".into(), "test -f ok".into()],
+            smoke: vec!["sh".into(), "-c".into(), "test -f smoke_ok".into()],
+            timeout_secs: Some(5),
+            caches: vec![],
+            stub_patterns: vec![r"todo!\s*\(".into()],
+        },
+    )
+    .unwrap();
+    env.git(&["add", "-A"]).await;
+    env.git(&["commit", "-m", "initial"]).await;
+
+    let server = MockServer::start().await;
+    let endpoint = format!("{}/v1", server.uri());
+
+    // Mount more specific matchers FIRST (wiremock checks in registration order).
+
+    // 6. Evaluator Round 2: after running `git diff`, grades PASS!
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"eval-big\""))
+        .and(body_string_contains(
+            "Evaluate Sprint Implementation (Round 2)",
+        ))
+        .and(body_string_contains("s.parse::<u16>()"))
+        .and(body_string_contains("\"role\":\"tool\""))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "ev2_grade",
+            "grade_sprint",
+            &json!({
+                "verdict": "pass",
+                "summary": "Stub removed and parser handles all inputs cleanly",
+                "criteria": [{
+                    "criterion_id": "C1",
+                    "passed": true,
+                    "command": "git diff src/lib.rs",
+                    "evidence": "Verified s.parse::<u16>() with zero todo!() stubs"
+                }]
+            })
+            .to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 5. Evaluator Round 2 first turn: runs `git diff src/lib.rs`.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"eval-big\""))
+        .and(body_string_contains(
+            "Evaluate Sprint Implementation (Round 2)",
+        ))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "ev2_run",
+            "run",
+            &json!({"program": "git", "args": ["diff", "src/lib.rs"]}).to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 4b. Generator Round 2 turn 2: after writing clean src/lib.rs, submits report.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"gen-small\""))
+        .and(body_string_contains("Evaluator Feedback From Round 1"))
+        .and(body_string_contains("wrote src/lib.rs"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "g2_sub",
+            "submit_report",
+            &json!({"summary": "Removed todo!() stub and implemented real port parsing"})
+                .to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 4a. Generator Round 2 turn 1 (fresh session seeded with Round 1 feedback.md): fixes stub.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"gen-small\""))
+        .and(body_string_contains("Evaluator Feedback From Round 1"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "g2_fix",
+            "write_file",
+            &json!({
+                "path": "src/lib.rs",
+                "content": "pub fn parse_port(s: &str) -> Result<u16, String> { s.parse::<u16>().map_err(|e| e.to_string()) }\n"
+            })
+            .to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 3b. Evaluator Round 1 turn 2: after running `git diff`, rejects stubbed implementation!
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"eval-big\""))
+        .and(body_string_contains("AUTOMATIC STUB DETECTION RED FLAGS"))
+        .and(body_string_contains("\"role\":\"tool\""))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "ev1_grade",
+            "grade_sprint",
+            &json!({
+                "verdict": "fail",
+                "summary": "Caught todo!() stub in src/lib.rs",
+                "criteria": [{
+                    "criterion_id": "C1",
+                    "passed": false,
+                    "command": "git diff src/lib.rs",
+                    "evidence": "src/lib.rs contains todo!(\"stub\")"
+                }]
+            })
+            .to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 3a. Evaluator Round 1 turn 1 (sees AUTOMATIC STUB DETECTION RED FLAGS): runs `git diff src/lib.rs`.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"eval-big\""))
+        .and(body_string_contains("AUTOMATIC STUB DETECTION RED FLAGS"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "ev1_run",
+            "run",
+            &json!({"program": "git", "args": ["diff", "src/lib.rs"]}).to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 2b. Generator Round 1 turn 2: after writing stub + ok marker, calls submit_report.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"gen-small\""))
+        .and(body_string_contains("Agreed Sprint Contract"))
+        .and(body_string_contains("wrote src/lib.rs"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "g1_sub",
+            "submit_report",
+            &json!({"summary": "Initial parse_port implementation"}).to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 2a. Generator Round 1 turn 1: writes stubbed `todo!("stub")` + `ok` marker.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"gen-small\""))
+        .and(body_string_contains("Agreed Sprint Contract"))
+        .respond_with(sse_response(sse_tool_calls(&[
+            (
+                "g1_w1",
+                "write_file",
+                &json!({
+                    "path": "src/lib.rs",
+                    "content": "pub fn parse_port(_s: &str) -> Result<u16, String> { todo!(\"stub\") }\n"
+                })
+                .to_string(),
+            ),
+            (
+                "g1_w2",
+                "write_file",
+                &json!({ "path": "ok", "content": "1\n" }).to_string(),
+            ),
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 1b. Evaluator reviews and accepts contract on round 1!
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"eval-big\""))
+        .and(body_string_contains("Review Sprint Contract Draft"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "rc1",
+            "review_contract",
+            &json!({ "accepted": true, "feedback": "Contract looks solid" }).to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 1a. Generator proposes contract on round 1!
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"gen-small\""))
+        .and(body_string_contains("Sprint Contract Negotiation"))
+        .respond_with(sse_response(sse_tool_calls(&[(
+            "pc1",
+            "propose_contract",
+            &json!({
+                "summary": "Implement integer port parser",
+                "criteria": [{
+                    "id": "C1",
+                    "description": "Valid and invalid ports handled with zero stubs",
+                    "check_command": ["sh", "-c", "test -f ok"]
+                }]
+            })
+            .to_string(),
+        )])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let out = env
+        .capy()
+        .args([
+            "-p",
+            "--output-format",
+            "json",
+            "--trust",
+            "--allow-writes",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "gen-small",
+            "--evaluator-model",
+            "eval-big",
+        ])
+        .output()
+        .await
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "phase 9 roles e2e failed!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let res: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(res["evaluator_enabled"], true, "{res}");
+    assert_eq!(res["evaluator_model"], "eval-big", "{res}");
+    assert_eq!(res["eval_rounds"], 2, "{res}");
+
+    let features = load_features(&env.work_path().join(FEATURES_REL_PATH)).unwrap();
+    assert!(features.features[0].passes());
+    assert!(
+        env.work_path()
+            .join(".capy/sprints/001-F001/contract.md")
+            .is_file()
+    );
+    assert!(
+        env.work_path()
+            .join(".capy/sprints/001-F001/report.md")
+            .is_file()
+    );
+    assert!(
+        env.work_path()
+            .join(".capy/sprints/001-F001/feedback.md")
+            .is_file()
+    );
+    assert!(
+        env.work_path()
+            .join(".capy/sprints/001-F001/verdict.json")
+            .is_file()
+    );
 }

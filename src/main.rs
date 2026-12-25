@@ -170,6 +170,22 @@ struct Args {
     #[arg(long)]
     auto_commit: bool,
 
+    /// Disable the Evaluator sub-agent role (overrides `[v2] use_evaluator`)
+    #[arg(long)]
+    no_evaluator: bool,
+
+    /// Disable Generator–Evaluator sprint contract negotiation (overrides `[v2] use_sprint_contracts`)
+    #[arg(long)]
+    no_contracts: bool,
+
+    /// Disable the Planner sub-agent role (overrides `[v2] use_planner`)
+    #[arg(long)]
+    no_planner: bool,
+
+    /// Override the Evaluator role model (overrides `[roles.evaluator].model`)
+    #[arg(long, value_name = "MODEL")]
+    evaluator_model: Option<String>,
+
     /// The task for capy, e.g. "what does this repo do?" (omit to start project mode or REPL)
     task: Option<String>,
 }
@@ -221,13 +237,29 @@ fn resolve_headless_task(
 }
 
 fn cli_overrides(args: &Args) -> config::PartialConfig {
+    let v2 = (args.no_evaluator || args.no_contracts || args.no_planner).then_some(
+        config::PartialV2Config {
+            use_planner: args.no_planner.then_some(false),
+            use_evaluator: args.no_evaluator.then_some(false),
+            use_sprint_contracts: args.no_contracts.then_some(false),
+            ..config::PartialV2Config::default()
+        },
+    );
+    let roles = args.evaluator_model.as_ref().map(|m| config::RolesConfig {
+        evaluator: config::RoleConfig {
+            model: Some(m.clone()),
+            ..config::RoleConfig::default()
+        },
+        ..config::RolesConfig::default()
+    });
     config::PartialConfig {
         provider: args.provider.map(Into::into),
         providers: None,
         pricing: None,
         mcp_servers: None,
         profiles: None,
-        v2: None,
+        roles,
+        v2,
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
         max_turns: args.max_turns,
@@ -253,8 +285,33 @@ pub(crate) fn build_provider(
         .to_string();
     let endpoint = app_config.resolved_endpoint();
     let max_tokens = app_config.resolved_max_tokens();
+    build_provider_from_parts(app_config.provider, endpoint, model, max_tokens, dry_run)
+}
 
-    match app_config.provider {
+pub(crate) fn build_provider_for_role(
+    app_config: &config::AppConfig,
+    role: config::RoleKind,
+    dry_run: bool,
+) -> anyhow::Result<(Box<dyn provider::Provider>, config::ResolvedRoleConfig)> {
+    let resolved = app_config.resolve_role(role);
+    let provider = build_provider_from_parts(
+        resolved.provider,
+        &resolved.endpoint,
+        resolved.model.clone(),
+        resolved.max_tokens,
+        dry_run,
+    )?;
+    Ok((provider, resolved))
+}
+
+fn build_provider_from_parts(
+    provider_kind: config::ProviderKind,
+    endpoint: &str,
+    model: String,
+    max_tokens: u32,
+    dry_run: bool,
+) -> anyhow::Result<Box<dyn provider::Provider>> {
+    match provider_kind {
         config::ProviderKind::Ollama => Ok(Box::new(ollama::OllamaProvider::new(endpoint, model))),
         #[cfg(feature = "openai")]
         config::ProviderKind::OpenAi => {
@@ -348,8 +405,13 @@ fn print_sessions(cwd: &Path, chain_filter: Option<&str>) -> anyhow::Result<()> 
                 .unwrap_or_else(|| "root".into());
             let prompt = s.first_prompt.as_deref().unwrap_or("(empty)");
             let turn_word = if s.turns == 1 { "turn" } else { "turns" };
+            let role_badge = s
+                .role
+                .as_deref()
+                .map(|r| format!(" [{r}]"))
+                .unwrap_or_default();
             println!(
-                "  #{:<2} {}  {}  {:>2} {:<5}  {}  ({parent})  {}",
+                "  #{:<2} {}  {}  {:>2} {:<5}  {}{role_badge}  ({parent})  {}",
                 idx + 1,
                 session::short_id_str(&s.id),
                 ts,
@@ -405,8 +467,13 @@ fn print_sessions(cwd: &Path, chain_filter: Option<&str>) -> anyhow::Result<()> 
                 ))
             })
             .unwrap_or_default();
+        let role_badge = s
+            .role
+            .as_deref()
+            .map(|r| format!(" [{r}]"))
+            .unwrap_or_default();
         println!(
-            "{}  {}  {:>2} {:<5}  {}{chain_badge}  {}",
+            "{}  {}  {:>2} {:<5}  {}{role_badge}{chain_badge}  {}",
             session::short_id_str(&s.id),
             ts,
             s.turns,
@@ -476,15 +543,18 @@ pub(crate) fn register_builtin_tools(
     wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
 ) {
     let timeout = Duration::from_secs(timeout_secs);
+    let root = guard.root().to_path_buf();
     registry.register(tools::ReadFileTool::boxed_with_description(
         guard.clone(),
         loaded_prompts.tool("read_file", timeout_secs),
     ));
-    registry.register(wrap_cmd(tools::RunTool::boxed_with_description(
+    registry.register(wrap_cmd(tools::RunTool::boxed_in_dir(
+        root.clone(),
         timeout,
         loaded_prompts.tool("run", timeout_secs),
     )));
-    registry.register(wrap_cmd(tools::BashTool::boxed_with_description(
+    registry.register(wrap_cmd(tools::BashTool::boxed_in_dir(
+        root,
         timeout,
         loaded_prompts.tool("bash", timeout_secs),
     )));
@@ -548,13 +618,12 @@ pub(crate) fn build_context_manager(
     .with_strategy(context::ContextStrategy::Compact)
 }
 
-pub(crate) fn build_project_context_manager(
+pub(crate) fn build_context_manager_for_profile(
     app_config: &config::AppConfig,
-    model: &str,
+    profile: &config::ResolvedProfile,
     loaded_prompts: &prompts::Prompts,
-) -> (context::ContextManager, config::ResolvedProfile) {
-    let profile = app_config.resolve_profile(model);
-    let cm = context::ContextManager::new(context::ContextBudget {
+) -> context::ContextManager {
+    context::ContextManager::new(context::ContextBudget {
         context_window: profile.context_window,
         reserve_output_tokens: profile.reserve_output_tokens,
         compact_threshold_pct: app_config.compact_threshold_pct,
@@ -562,8 +631,7 @@ pub(crate) fn build_project_context_manager(
     .with_compact_prompt(loaded_prompts.compact().to_string())
     .with_strategy(profile.strategy)
     .with_reset_threshold_pct(profile.reset_threshold_pct)
-    .with_reset_max_turns(profile.reset_max_turns);
-    (cm, profile)
+    .with_reset_max_turns(profile.reset_max_turns)
 }
 
 #[cfg(feature = "mcp")]
@@ -740,7 +808,10 @@ fn resolve_project_mode(
         || args.trust
         || args.auto_commit
         || args.context_strategy.is_some()
-        || args.max_resets.is_some();
+        || args.max_resets.is_some()
+        || args.no_evaluator
+        || args.no_contracts
+        || args.evaluator_model.is_some();
     let resuming = args.r#continue || args.resume.is_some();
 
     let mut piped_task = None;
@@ -1128,12 +1199,23 @@ async fn run_cli(
             }
             app_config.validate()?;
             let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
-            let provider = build_provider(&app_config, false)?;
+            let (gen_provider, gen_role) =
+                build_provider_for_role(&app_config, config::RoleKind::Generator, false)?;
+            let eval_role_pair = if app_config.v2.use_evaluator {
+                Some(build_provider_for_role(
+                    &app_config,
+                    config::RoleKind::Evaluator,
+                    false,
+                )?)
+            } else {
+                None
+            };
             return project::run_project_session(
                 &cwd_path,
                 &app_config,
                 &loaded_prompts,
-                &*provider,
+                (&*gen_provider, &gen_role),
+                eval_role_pair.as_ref().map(|(p, r)| (p.as_ref(), r)),
                 project::ProjectSessionOptions {
                     requested_feature: args.feature.clone(),
                     trust_override: args.trust,
@@ -1538,6 +1620,50 @@ mod tests {
             resolve_project_mode(&ok, true, true, &b""[..]).unwrap(),
             ProjectModeDecision::Project
         );
+    }
+
+    #[test]
+    fn role_ablation_flags_and_per_role_provider_factory_work() {
+        let parsed = Args::try_parse_from([
+            "capy",
+            "-p",
+            "--no-evaluator",
+            "--no-contracts",
+            "--no-planner",
+            "--evaluator-model",
+            "qwen3:70b",
+            "--model",
+            "qwen3:27b",
+        ])
+        .unwrap();
+        let mut cfg = config::AppConfig::default();
+        cfg.apply_cli(cli_overrides(&parsed));
+        cfg.validate().unwrap();
+
+        assert!(!cfg.v2.use_evaluator);
+        assert!(!cfg.v2.use_sprint_contracts);
+        assert!(!cfg.v2.use_planner);
+
+        let (gen_prov, gen_role) =
+            build_provider_for_role(&cfg, config::RoleKind::Generator, true).unwrap();
+        let (eval_prov, eval_role) =
+            build_provider_for_role(&cfg, config::RoleKind::Evaluator, true).unwrap();
+        assert_eq!(gen_prov.model(), "qwen3:27b");
+        assert_eq!(gen_role.model, "qwen3:27b");
+        assert_eq!(eval_prov.model(), "qwen3:70b");
+        assert_eq!(eval_role.model, "qwen3:70b");
+
+        #[cfg(feature = "anthropic")]
+        {
+            cfg.roles.evaluator.provider = Some(config::ProviderKind::Anthropic);
+            cfg.roles.evaluator.model = Some("claude-sonnet-4-5".into());
+            cfg.validate().unwrap();
+            let (cloud_eval, cloud_role) =
+                build_provider_for_role(&cfg, config::RoleKind::Evaluator, true).unwrap();
+            assert_eq!(cloud_eval.name(), "anthropic");
+            assert_eq!(cloud_eval.model(), "claude-sonnet-4-5");
+            assert_eq!(cloud_role.provider, config::ProviderKind::Anthropic);
+        }
     }
 
     #[cfg(not(feature = "openai"))]

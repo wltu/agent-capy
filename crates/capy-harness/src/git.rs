@@ -180,13 +180,25 @@ pub async fn status_short(root: &Path) -> Result<String, HarnessError> {
 }
 
 /// Returns concise `git status --short` output excluding ephemeral `.capy/handoff.json`
-/// so shutdown never prompts or fails trying to commit an empty changeset.
+/// and `.capy/sprints/` so shutdown never prompts or fails trying to commit ephemeral files.
 pub async fn committable_status_short(root: &Path) -> Result<String, HarnessError> {
     if !is_git_repo(root).await? {
         return Ok(String::new());
     }
     let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
-    let out = run_git(root, &["status", "--short", "--", ".", &exclude_handoff]).await?;
+    let exclude_sprints = ":(exclude).capy/sprints";
+    let out = run_git(
+        root,
+        &[
+            "status",
+            "--short",
+            "--",
+            ".",
+            &exclude_handoff,
+            exclude_sprints,
+        ],
+    )
+    .await?;
     if !out.success() {
         return Err(HarnessError::Git(format!(
             "git status --short failed: {}",
@@ -260,7 +272,11 @@ pub async fn diff_stat(root: &Path) -> Result<String, HarnessError> {
 
     let untracked = run_git(root, &["ls-files", "--others", "--exclude-standard"]).await?;
     if untracked.success() && !untracked.stdout.trim().is_empty() {
-        let files: Vec<&str> = untracked.stdout.lines().filter(|l| !l.is_empty()).collect();
+        let files: Vec<&str> = untracked
+            .stdout
+            .lines()
+            .filter(|l| !l.is_empty() && !is_excluded_path(l, false))
+            .collect();
         if !files.is_empty() {
             sections.push(format!("untracked: {}", files.join(", ")));
         }
@@ -269,11 +285,39 @@ pub async fn diff_stat(root: &Path) -> Result<String, HarnessError> {
     Ok(sections.join("\n"))
 }
 
+const SPRINTS_REL_DIR: &str = ".capy/sprints";
+const MAX_UNTRACKED_DIFF_FILE_BYTES: u64 = 512 * 1024;
+const MAX_UNIFIED_DIFF_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_excluded_path(rel: &str, exclude_all_capy: bool) -> bool {
+    let norm = rel.replace('\\', "/");
+    if exclude_all_capy {
+        norm == ".capy" || norm.starts_with(".capy/")
+    } else {
+        norm == HANDOFF_REL_PATH || norm == SPRINTS_REL_DIR || norm.starts_with(".capy/sprints/")
+    }
+}
+
 /// Computes a deterministic fingerprint of `HEAD`, tracked diffs, and untracked
-/// non-ignored files (or a directory tree hash when not in a git repo).
+/// non-ignored files (excluding ephemeral `.capy/handoff.json` and `.capy/sprints/`,
+/// or a directory tree hash when not in a git repo).
 pub async fn working_tree_fingerprint(root: &Path) -> Result<TreeFingerprint, HarnessError> {
+    working_tree_fingerprint_inner(root, false).await
+}
+
+/// Computes a deterministic fingerprint of all project files outside `.capy/`
+/// (both git and non-git directories), used to verify read-only roles did not
+/// modify repository files.
+pub async fn non_capy_tree_fingerprint(root: &Path) -> Result<TreeFingerprint, HarnessError> {
+    working_tree_fingerprint_inner(root, true).await
+}
+
+async fn working_tree_fingerprint_inner(
+    root: &Path,
+    exclude_all_capy: bool,
+) -> Result<TreeFingerprint, HarnessError> {
     if !is_git_repo(root).await? {
-        return non_git_fingerprint(root);
+        return non_git_fingerprint(root, exclude_all_capy);
     }
 
     let mut hasher = Sha256::new();
@@ -287,21 +331,60 @@ pub async fn working_tree_fingerprint(root: &Path) -> Result<TreeFingerprint, Ha
     }
     hasher.update(b"\0");
 
+    let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
+    let exclude_sprints = format!(":(exclude){SPRINTS_REL_DIR}");
+    let exclude_capy = ":(exclude).capy";
+
+    let status_args: Vec<&str> = if exclude_all_capy {
+        vec![
+            "status",
+            "--porcelain=v1",
+            "-uall",
+            "-z",
+            "--",
+            ".",
+            exclude_capy,
+        ]
+    } else {
+        vec![
+            "status",
+            "--porcelain=v1",
+            "-uall",
+            "-z",
+            "--",
+            ".",
+            &exclude_handoff,
+            &exclude_sprints,
+        ]
+    };
+    let diff_args: Vec<&str> = if exclude_all_capy {
+        vec!["diff", "--", ".", exclude_capy]
+    } else {
+        vec!["diff", "--", ".", &exclude_handoff, &exclude_sprints]
+    };
+    let cached_args: Vec<&str> = if exclude_all_capy {
+        vec!["diff", "--cached", "--", ".", exclude_capy]
+    } else {
+        vec![
+            "diff",
+            "--cached",
+            "--",
+            ".",
+            &exclude_handoff,
+            &exclude_sprints,
+        ]
+    };
+
     hasher.update(b"STATUS\0");
-    hash_git_stdout(
-        root,
-        &["status", "--porcelain=v1", "-uall", "-z"],
-        &mut hasher,
-    )
-    .await?;
+    hash_git_stdout(root, &status_args, &mut hasher).await?;
     hasher.update(b"\0");
 
     hasher.update(b"DIFF\0");
-    hash_git_stdout(root, &["diff"], &mut hasher).await?;
+    hash_git_stdout(root, &diff_args, &mut hasher).await?;
     hasher.update(b"\0");
 
     hasher.update(b"CACHED\0");
-    hash_git_stdout(root, &["diff", "--cached"], &mut hasher).await?;
+    hash_git_stdout(root, &cached_args, &mut hasher).await?;
     hasher.update(b"\0");
 
     let (untracked_status, untracked_stdout, untracked_stderr) =
@@ -314,6 +397,7 @@ pub async fn working_tree_fingerprint(root: &Path) -> Result<TreeFingerprint, Ha
     let mut paths: Vec<&[u8]> = untracked_stdout
         .split(|&b| b == 0)
         .filter(|p| !p.is_empty())
+        .filter(|p| !is_excluded_path(&String::from_utf8_lossy(p), exclude_all_capy))
         .collect();
     paths.sort_unstable();
     hasher.update(b"UNTRACKED\0");
@@ -341,8 +425,88 @@ pub async fn working_tree_fingerprint(root: &Path) -> Result<TreeFingerprint, Ha
     Ok(TreeFingerprint(hex_encode(hasher.finalize().as_slice())))
 }
 
-/// Stages all non-ignored changes except ephemeral `.capy/handoff.json` and
-/// commits with `message`, returning the short commit hash.
+/// Returns the untruncated unified diff of tracked unstaged + staged changes plus
+/// synthetic added-line hunks for untracked non-ignored files (excluding `.capy/`).
+pub async fn unified_diff(root: &Path) -> Result<String, HarnessError> {
+    if !is_git_repo(root).await? {
+        return Ok(String::new());
+    }
+    let mut combined = String::new();
+    for args in [
+        &["diff", "--no-color", "--", ".", ":(exclude).capy"][..],
+        &[
+            "diff",
+            "--cached",
+            "--no-color",
+            "--",
+            ".",
+            ":(exclude).capy",
+        ][..],
+    ] {
+        let (status, stdout, stderr) = run_git_untruncated(root, args).await?;
+        if !status.success() {
+            return Err(HarnessError::Git(format!(
+                "git {} failed: {stderr}",
+                args.join(" ")
+            )));
+        }
+        let chunk = String::from_utf8_lossy(&stdout);
+        if !chunk.is_empty() {
+            combined.push_str(&chunk);
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+        }
+    }
+
+    let (status, stdout, stderr) =
+        run_git_untruncated(root, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    if !status.success() {
+        return Err(HarnessError::Git(format!("git ls-files failed: {stderr}")));
+    }
+    let mut untracked: Vec<String> = stdout
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .filter(|p| !p.starts_with(".capy/") && p != ".capy")
+        .collect();
+    untracked.sort();
+    for rel in untracked {
+        if combined.len() >= MAX_UNIFIED_DIFF_BYTES {
+            break;
+        }
+        let full = root.join(&rel);
+        let Ok(meta) = fs::metadata(&full) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&full) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let line_count = text.lines().count();
+        combined.push_str(&format!(
+            "diff --git a/{rel} b/{rel}\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
+        ));
+        for line in text.lines() {
+            combined.push('+');
+            combined.push_str(line);
+            combined.push('\n');
+            if combined.len() >= MAX_UNIFIED_DIFF_BYTES {
+                break;
+            }
+        }
+    }
+
+    Ok(combined)
+}
+
+/// Stages all non-ignored changes except ephemeral `.capy/handoff.json` and `.capy/sprints/`
+/// and commits with `message`, returning the short commit hash.
 pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessError> {
     if message.trim().is_empty() {
         return Err(HarnessError::Validation(
@@ -350,7 +514,12 @@ pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessErr
         ));
     }
     let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
-    let add = run_git(root, &["add", "-A", "--", ".", &exclude_handoff]).await?;
+    let exclude_sprints = ":(exclude).capy/sprints";
+    let add = run_git(
+        root,
+        &["add", "-A", "--", ".", &exclude_handoff, exclude_sprints],
+    )
+    .await?;
     if !add.success() {
         return Err(HarnessError::Git(format!(
             "git add -A failed: {}",
@@ -370,9 +539,12 @@ pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessErr
     Ok(rev.stdout.trim().to_string())
 }
 
-fn non_git_fingerprint(root: &Path) -> Result<TreeFingerprint, HarnessError> {
+fn non_git_fingerprint(
+    root: &Path,
+    exclude_all_capy: bool,
+) -> Result<TreeFingerprint, HarnessError> {
     let mut files = Vec::new();
-    collect_files(root, root, &mut files)?;
+    collect_files(root, root, exclude_all_capy, &mut files)?;
     files.sort();
 
     let mut hasher = Sha256::new();
@@ -389,7 +561,12 @@ fn non_git_fingerprint(root: &Path) -> Result<TreeFingerprint, HarnessError> {
     Ok(TreeFingerprint(hex_encode(hasher.finalize().as_slice())))
 }
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), HarnessError> {
+fn collect_files(
+    root: &Path,
+    dir: &Path,
+    exclude_all_capy: bool,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), HarnessError> {
     let entries = fs::read_dir(dir)
         .map_err(|e| HarnessError::io(format!("failed to read {}", dir.display()), e))?;
     for entry in entries {
@@ -403,6 +580,11 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), 
             continue;
         }
         let path = entry.path();
+        if let Ok(rel) = path.strip_prefix(root)
+            && is_excluded_path(&rel.to_string_lossy(), exclude_all_capy)
+        {
+            continue;
+        }
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(_) => continue,
@@ -411,7 +593,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), 
             continue;
         }
         if meta.is_dir() {
-            collect_files(root, &path, out)?;
+            collect_files(root, &path, exclude_all_capy, out)?;
         } else if meta.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
@@ -563,5 +745,43 @@ mod tests {
             dir.path().join(HANDOFF_REL_PATH).is_file(),
             "handoff.json must remain on disk for the next session"
         );
+    }
+
+    #[tokio::test]
+    async fn fingerprints_ignore_ephemeral_sprints_and_non_capy_catches_non_git_edits() {
+        // Git repo: creating `.capy/sprints/*` does not dirty working_tree_fingerprint.
+        let git_dir = TempDir::new().unwrap();
+        init_repo(git_dir.path()).await;
+        fs::write(git_dir.path().join("src.rs"), "pub fn a() {}\n").unwrap();
+        commit_all(git_dir.path(), "init").await.unwrap();
+
+        let fp_before = working_tree_fingerprint(git_dir.path()).await.unwrap();
+        capy_tools::write_atomic(
+            &git_dir.path().join(".capy/sprints/001-F001/contract.md"),
+            b"# contract\n",
+        )
+        .unwrap();
+        let fp_after = working_tree_fingerprint(git_dir.path()).await.unwrap();
+        assert_eq!(fp_before, fp_after);
+        assert!(
+            !git_dir.path().join(".gitignore").exists(),
+            "fingerprinting must not touch .gitignore"
+        );
+
+        // Non-git dir: non_capy_tree_fingerprint ignores `.capy/` writes but catches repo edits.
+        let plain_dir = TempDir::new().unwrap();
+        fs::write(plain_dir.path().join("app.bin"), [0u8, 1, 2, 255]).unwrap();
+        let nfp1 = non_capy_tree_fingerprint(plain_dir.path()).await.unwrap();
+        capy_tools::write_atomic(
+            &plain_dir.path().join(".capy/features.json"),
+            b"{\"passes\":true}",
+        )
+        .unwrap();
+        let nfp2 = non_capy_tree_fingerprint(plain_dir.path()).await.unwrap();
+        assert_eq!(nfp1, nfp2);
+
+        fs::write(plain_dir.path().join("app.bin"), [0u8, 1, 2, 254]).unwrap();
+        let nfp3 = non_capy_tree_fingerprint(plain_dir.path()).await.unwrap();
+        assert_ne!(nfp1, nfp3);
     }
 }

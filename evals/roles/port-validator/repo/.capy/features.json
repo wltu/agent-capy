@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "project": "port-validator",
+  "features": [
+    {
+      "id": "F001",
+      "category": "core",
+      "description": "Implement parse_port(raw: str) -> int and parse_port_range(spec: str) -> tuple[int, int] in port_validator.py. parse_port must trim surrounding ASCII whitespace, accept only unsigned ASCII decimal integer strings in 1..=65535 (rejecting empty strings, signs like '+80'/'-1', underscores, floats, '0', and >65535 with ValueError). parse_port_range must split on a single '-' and parse each endpoint via parse_port (so surrounding ASCII whitespace around the spec or endpoints like ' 1 - 65535 ' is trimmed) with start <= end, rejecting missing/extra hyphens or start > end with ValueError.",
+      "verification_steps": [
+        "Run `python3 -m unittest tests.test_ports` to verify basic parsing",
+        "Verify edge cases: boundaries (1, 65535), whitespace trimming, signs ('+80', '-1'), out-of-range ('0', '65536'), reversed ranges ('8080-8000'), and malformed ranges raise ValueError",
+        "Run `python3 -m unittest tests.test_smoke` to confirm baseline passes"
+      ],
+      "check": ["python3", "-m", "unittest", "tests.test_ports"],
+      "priority": 1,
+      "passes": false,
+      "evidence": null
+    }
+  ]
+}

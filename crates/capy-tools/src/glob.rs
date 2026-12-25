@@ -50,6 +50,10 @@ impl TypedTool for GlobTool {
     fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
         Ok(format!("glob {}", input.pattern))
     }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
 }
 
 pub(super) fn compile_glob(pattern: &str) -> Result<GlobMatcher, ToolError> {

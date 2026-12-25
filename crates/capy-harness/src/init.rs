@@ -2,7 +2,7 @@ use crate::HarnessError;
 use crate::features::{
     FEATURES_REL_PATH, Feature, FeatureId, FeatureList, compile_only_warning, save_features_atomic,
 };
-use crate::guard::PROGRESS_REL_PATH;
+use crate::guard::{PROGRESS_REL_PATH, SPEC_REL_PATH};
 use crate::trust::{TrustStore, project_trust_hash};
 use crate::verify::{
     Detection, VERIFY_REL_PATH, VerifyConfig, detect_language, save_verify_config_atomic,
@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const INIT_INSTRUCTIONS: &str = include_str!("../prompts/init.md");
+const MAX_SPEC_BYTES: usize = 8_000;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -50,11 +51,34 @@ pub struct ProposeInitArgs {
     pub features: Vec<ProposedFeature>,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WritePlanArgs {
+    /// Short project name
+    pub project: String,
+    /// Concise high-level goal of the project (user-facing, no code snippets)
+    pub goal: String,
+    /// Key user-visible workflows / behaviors the software must support
+    pub user_flows: Vec<String>,
+    /// High-level constraints (language, storage, CLI/API conventions, error handling)
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    /// Explicit non-goals / out-of-scope items so scope stays focused
+    #[serde(default)]
+    pub out_of_scope: Vec<String>,
+    /// Verification commands for `.capy/verify.toml`
+    pub verify: VerifyConfig,
+    /// Ordered list of initial features (all initialized with passes=false)
+    pub features: Vec<ProposedFeature>,
+}
+
 /// Validated initialization draft held in memory until the user approves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitDraft {
     pub verify: VerifyConfig,
     pub features: FeatureList,
+    /// High-level user-facing `.capy/spec.md` produced by the Planner role (when `use_planner = true`).
+    pub spec_md: Option<String>,
 }
 
 impl InitDraft {
@@ -78,7 +102,122 @@ impl InitDraft {
         Ok(Self {
             verify: args.verify,
             features: list,
+            spec_md: None,
         })
+    }
+
+    pub fn from_plan_args(args: WritePlanArgs) -> Result<Self, HarnessError> {
+        if args.goal.trim().is_empty() {
+            return Err(HarnessError::Validation(
+                "write_plan `goal` must not be empty".into(),
+            ));
+        }
+        if args.user_flows.is_empty() || args.user_flows.iter().all(|f| f.trim().is_empty()) {
+            return Err(HarnessError::Validation(
+                "write_plan requires at least one concrete entry in `user_flows`".into(),
+            ));
+        }
+        let spec_md = render_spec_markdown(&args);
+        if spec_md.contains("```") {
+            return Err(HarnessError::Validation(
+                "write_plan spec must stay high-level and user-facing (remove fenced code blocks ``` from goal/user_flows/constraints/out_of_scope)".into(),
+            ));
+        }
+        if spec_md.len() > MAX_SPEC_BYTES {
+            return Err(HarnessError::Validation(format!(
+                "write_plan spec is too long ({} bytes > {MAX_SPEC_BYTES} byte limit); keep the spec high-level without implementation blueprints",
+                spec_md.len()
+            )));
+        }
+        let mut draft = Self::from_args(ProposeInitArgs {
+            project: args.project,
+            verify: args.verify,
+            features: args.features,
+        })?;
+        draft.spec_md = Some(spec_md);
+        Ok(draft)
+    }
+}
+
+fn render_spec_markdown(args: &WritePlanArgs) -> String {
+    let mut out = format!(
+        "# Spec: {}\n\n## Goal\n{}\n\n## User Flows\n",
+        args.project.trim(),
+        args.goal.trim()
+    );
+    for flow in &args.user_flows {
+        let trimmed = flow.trim();
+        if !trimmed.is_empty() {
+            out.push_str(&format!("- {trimmed}\n"));
+        }
+    }
+    if !args.constraints.is_empty() {
+        out.push_str("\n## Constraints\n");
+        for item in &args.constraints {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                out.push_str(&format!("- {trimmed}\n"));
+            }
+        }
+    }
+    if !args.out_of_scope.is_empty() {
+        out.push_str("\n## Out of Scope\n");
+        for item in &args.out_of_scope {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                out.push_str(&format!("- {trimmed}\n"));
+            }
+        }
+    }
+    out
+}
+
+/// Tool exposed exclusively to the Planner role during `capy init` (when `use_planner = true`)
+/// to produce a validated high-level `.capy/spec.md`, `.capy/verify.toml`, and `.capy/features.json`
+/// for one-shot human approval.
+pub struct WritePlanTool {
+    draft: Arc<Mutex<Option<InitDraft>>>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl WritePlanTool {
+    pub fn boxed(
+        draft: Arc<Mutex<Option<InitDraft>>>,
+        stop_flag: Arc<AtomicBool>,
+    ) -> Box<dyn Tool> {
+        let description = "Submit the high-level project spec (`.capy/spec.md`), verification config \
+             (`.capy/verify.toml`), and ordered feature list (`.capy/features.json`) for user review \
+             and approval. Rejects fenced code blocks and oversized implementation blueprints.";
+        Box::new(Typed::new(
+            "write_plan",
+            description,
+            Self { draft, stop_flag },
+        ))
+    }
+}
+
+impl TypedTool for WritePlanTool {
+    type Input = WritePlanArgs;
+
+    fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let validated = InitDraft::from_plan_args(input)
+                .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+            let count = validated.features.features.len();
+            *self.draft.lock().expect("plan draft mutex poisoned") = Some(validated);
+            self.stop_flag.store(true, Ordering::SeqCst);
+            Ok(format!(
+                "Plan accepted (spec + {count} feature(s)) and queued for user approval."
+            ))
+        })
+    }
+
+    fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
+        Ok(format!(
+            "write_plan {} ({} features)",
+            input.project,
+            input.features.len()
+        ))
     }
 }
 
@@ -196,6 +335,64 @@ pub fn build_init_prompt_for_unit(
     )
 }
 
+/// Builds the Planner role user prompt for `capy init "<description>"` when `use_planner = true`.
+pub fn build_planner_prompt_for_unit(
+    root: &Path,
+    description: &str,
+    unit_size: WorkUnitSize,
+) -> String {
+    let detection_note = match detect_language(root) {
+        Detection::Detected(lang, cfg) => format!(
+            "Detected project language: `{lang}`\n\
+             Suggested defaults:\n\
+             - build: {:?}\n\
+             - test: {:?}\n\
+             - smoke: {:?}\n",
+            cfg.build, cfg.test, cfg.smoke
+        ),
+        Detection::Ambiguous(langs) => {
+            let names: Vec<&str> = langs.iter().map(|l| l.as_str()).collect();
+            format!(
+                "Detected multiple language markers at project root ({}). \
+                 Inspect the repo (read-only) and specify explicit `verify` commands in `write_plan`.",
+                names.join(", ")
+            )
+        }
+        Detection::Unknown => {
+            "Empty or uninitialized repository (no language marker at root). Do NOT try to create \
+             starter files — make minimal project scaffolding Feature `F001` for the Generator, and \
+             specify explicit `verify` commands in `write_plan`."
+                .into()
+        }
+    };
+
+    let sizing_guidance = match unit_size {
+        WorkUnitSize::Small => {
+            "Target work unit size: `small`. Decompose into tightly scoped single-concern features \
+             (~1–3 file edits each) verifiable by one focused command."
+        }
+        WorkUnitSize::Medium => {
+            "Target work unit size: `medium`. Decompose into standard cohesive user-visible features, \
+             each verifiable by one clear end-to-end check."
+        }
+        WorkUnitSize::Large => {
+            "Target work unit size: `large`. Cohesive multi-step capabilities per feature are acceptable \
+             as long as each feature remains independently verifiable."
+        }
+    };
+
+    format!(
+        "## Project root\n{}\n\n\
+         ## Environment detection\n{detection_note}\n\
+         ## Feature scoping (`unit_size`)\n{sizing_guidance}\n\n\
+         ## User project description\n{}\n\n\
+         Inspect any existing files using `glob`/`grep`/`read_file`, then call `write_plan` with a \
+         high-level user-facing spec (no fenced code blocks) and ordered features.\n",
+        root.display(),
+        description.trim()
+    )
+}
+
 /// Renders every verify command and every feature check clearly for human
 /// approval, highlighting compile-only checks with a visible warning.
 pub fn render_approval_summary(draft: &InitDraft) -> String {
@@ -204,6 +401,9 @@ pub fn render_approval_summary(draft: &InitDraft) -> String {
         "=== Proposed project memory: {} ===\n\n",
         draft.features.project
     ));
+    if let Some(spec) = &draft.spec_md {
+        out.push_str(&format!("High-level spec ({SPEC_REL_PATH}):\n{spec}\n"));
+    }
 
     out.push_str(&format!("Verification config ({VERIFY_REL_PATH}):\n"));
     out.push_str(&format!("  language: {}\n", draft.verify.language));
@@ -273,6 +473,10 @@ pub fn write_init_files(
 
     save_verify_config_atomic(&verify_path, &draft.verify)?;
     save_features_atomic(&features_path, &draft.features)?;
+    if let Some(spec) = &draft.spec_md {
+        let spec_path = root.join(SPEC_REL_PATH);
+        capy_tools::write_atomic(&spec_path, spec.as_bytes())?;
+    }
 
     let ts = capy_core::session::utc_now_rfc3339();
     let progress = format!(
@@ -391,5 +595,86 @@ mod tests {
         let verify_bytes = fs::read(proj.path().join(VERIFY_REL_PATH)).unwrap();
         let hash = project_trust_hash(&verify_bytes, &loaded_features);
         assert!(trust.is_trusted(proj.path(), &hash).unwrap());
+    }
+
+    #[tokio::test]
+    async fn write_plan_enforces_high_level_spec_and_writes_spec_md() {
+        let proj = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let trust = TrustStore::at_path(data.path().join("trusted.json"));
+
+        let draft_slot = Arc::new(Mutex::new(None));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tool = WritePlanTool::boxed(Arc::clone(&draft_slot), Arc::clone(&stop_flag));
+
+        // Rejects fenced code blocks in spec fields.
+        let fenced_err = tool
+            .run(json!({
+                "project": "todo",
+                "goal": "A CLI todo manager\n```rust\nstruct Todo {}\n```",
+                "user_flows": ["User adds a task via `todo add`"],
+                "verify": {
+                    "language": "rust",
+                    "build": ["cargo", "build"],
+                    "test": ["cargo", "test"],
+                    "smoke": ["cargo", "test"]
+                },
+                "features": [{
+                    "id": "F001",
+                    "category": "cli",
+                    "description": "Add task",
+                    "check": ["cargo", "test", "add"],
+                    "priority": 1
+                }]
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            fenced_err.to_string().contains("fenced code blocks"),
+            "{fenced_err}"
+        );
+        assert!(!stop_flag.load(Ordering::SeqCst));
+
+        // Accepts clean high-level plan and writes .capy/spec.md alongside features + verify.
+        let ok = tool
+            .run(json!({
+                "project": "todo",
+                "goal": "A fast command-line todo list persisted locally in JSON.",
+                "user_flows": [
+                    "Add a task with a title and priority",
+                    "List open tasks sorted by priority",
+                    "Mark a task done by ID"
+                ],
+                "constraints": ["Single binary, deterministic exit codes"],
+                "out_of_scope": ["Cloud sync or web UI"],
+                "verify": {
+                    "language": "rust",
+                    "build": ["cargo", "build"],
+                    "test": ["cargo", "test"],
+                    "smoke": ["cargo", "test"]
+                },
+                "features": [{
+                    "id": "F001",
+                    "category": "cli",
+                    "description": "Scaffold crate and add-task command",
+                    "verification_steps": ["Run add and verify task appears in list"],
+                    "check": ["cargo", "test", "add"],
+                    "priority": 1
+                }]
+            }))
+            .await
+            .unwrap();
+        assert!(ok.contains("spec + 1 feature(s)"), "{ok}");
+        assert!(stop_flag.load(Ordering::SeqCst));
+
+        let draft = draft_slot.lock().unwrap().clone().unwrap();
+        assert!(draft.spec_md.as_deref().unwrap().contains("## User Flows"));
+        let summary = render_approval_summary(&draft);
+        assert!(summary.contains(SPEC_REL_PATH), "{summary}");
+
+        write_init_files(proj.path(), &draft, &trust).unwrap();
+        assert!(proj.path().join(SPEC_REL_PATH).is_file());
+        assert!(proj.path().join(FEATURES_REL_PATH).is_file());
+        assert!(proj.path().join(VERIFY_REL_PATH).is_file());
     }
 }

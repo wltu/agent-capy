@@ -15,10 +15,11 @@ use std::time::Duration;
 const EVIDENCE_SNIPPET_MAX_BYTES: usize = 500;
 const REQUIRED_PASS_RUNS: u8 = 2;
 
-/// Outcome recorded by `FeaturesTool` during a single-feature session.
+/// Outcome recorded by `FeaturesTool` / `SubmitReportTool` during a single-feature session.
 #[derive(Debug, Default, Clone)]
 pub struct SessionFeatureOutcome {
     pub passed: bool,
+    pub submitted_for_eval: bool,
     pub summary: Option<String>,
     pub last_check_output: Option<String>,
     pub flaky_detected: bool,
@@ -55,6 +56,7 @@ pub struct FeaturesTool {
     pub guard: Arc<Mutex<ProtectedFiles>>,
     pub outcome: Arc<Mutex<SessionFeatureOutcome>>,
     pub stop_flag: Arc<AtomicBool>,
+    pub evaluator_enabled: bool,
 }
 
 impl FeaturesTool {
@@ -132,6 +134,15 @@ impl FeaturesTool {
         id_raw: Option<String>,
         summary: Option<String>,
     ) -> Result<String, ToolError> {
+        if self.evaluator_enabled {
+            return Ok(format!(
+                "Evaluator gating is enabled (`[v2] use_evaluator = true`): Generator cannot flip \
+                 `passes=true` directly via `features(action=\"mark_passing\")`. Call \
+                 `submit_report(summary=\"...\", checks_run=[...])` instead to run 2x + smoke \
+                 verification and submit `{}` to the Evaluator.",
+                self.active_feature
+            ));
+        }
         let id_str = id_raw.ok_or_else(|| {
             ToolError::InvalidInput("`mark_passing` requires `id` (e.g. \"F001\")".into())
         })?;
@@ -168,16 +179,22 @@ impl FeaturesTool {
             .map(Duration::from_secs)
             .unwrap_or(self.default_timeout);
 
-        // Run the feature check back-to-back to catch flaky tests.
-        let mut last_run = None;
-        for run in 1..=REQUIRED_PASS_RUNS {
-            let exec_res = run_argv(&self.project_root, &check_argv, check_timeout).await;
-            self.verify_protected()?;
-            let out = exec_res?;
-            if !out.success() {
-                let flaky = run > 1;
-                let label = format!("check (run {run}/{REQUIRED_PASS_RUNS})");
-                let formatted = format_exec_failure(&label, &check_argv, &out);
+        let last_run = match verify_feature_and_smoke(
+            &self.project_root,
+            &check_argv,
+            check_timeout,
+            &self.verify.smoke,
+            smoke_timeout,
+            &self.guard,
+        )
+        .await?
+        {
+            FeatureVerification::Passed { last_run } => last_run,
+            FeatureVerification::CheckFailed {
+                run,
+                flaky,
+                formatted,
+            } => {
                 self.record_failure(formatted.clone(), flaky);
                 return if flaky {
                     Ok(format!(
@@ -190,24 +207,14 @@ impl FeaturesTool {
                     ))
                 };
             }
-            last_run = Some(out);
-        }
-        let last_run = last_run.expect("REQUIRED_PASS_RUNS >= 1");
-
-        // Verify project smoke check so implementing this feature didn't break the baseline.
-        if !self.verify.smoke.is_empty() {
-            let smoke_res = run_argv(&self.project_root, &self.verify.smoke, smoke_timeout).await;
-            self.verify_protected()?;
-            let smoke = smoke_res?;
-            if !smoke.success() {
-                let formatted = format_exec_failure("smoke check", &self.verify.smoke, &smoke);
+            FeatureVerification::SmokeFailed { formatted } => {
                 self.record_failure(formatted.clone(), false);
                 return Ok(format!(
                     "Feature `{id}` check passed {REQUIRED_PASS_RUNS}/{REQUIRED_PASS_RUNS}, but project smoke check FAILED (passes remains false). \
                      Fix the broken baseline before calling mark_passing again.\n{formatted}"
                 ));
             }
-        }
+        };
 
         let snippet = make_output_snippet(&last_run);
         let evidence = PassingEvidence::new(
@@ -283,6 +290,63 @@ impl TypedTool for FeaturesTool {
     }
 }
 
+pub(crate) enum FeatureVerification {
+    Passed {
+        last_run: ExecOutput,
+    },
+    CheckFailed {
+        run: u8,
+        flaky: bool,
+        formatted: String,
+    },
+    SmokeFailed {
+        formatted: String,
+    },
+}
+
+/// Runs the feature check command `REQUIRED_PASS_RUNS` times back-to-back (to catch
+/// flaky tests) followed by the optional project smoke check, verifying protected files
+/// after every command invocation.
+pub(crate) async fn verify_feature_and_smoke(
+    project_root: &Path,
+    check_argv: &[String],
+    check_timeout: Duration,
+    smoke_argv: &[String],
+    smoke_timeout: Duration,
+    guard: &Mutex<ProtectedFiles>,
+) -> Result<FeatureVerification, ToolError> {
+    let mut last_run = None;
+    for run in 1..=REQUIRED_PASS_RUNS {
+        let exec_res = run_argv(project_root, check_argv, check_timeout).await;
+        crate::guard::verify_or_denied(guard)?;
+        let out = exec_res?;
+        if !out.success() {
+            let flaky = run > 1;
+            let label = format!("check (run {run}/{REQUIRED_PASS_RUNS})");
+            let formatted = format_exec_failure(&label, check_argv, &out);
+            return Ok(FeatureVerification::CheckFailed {
+                run,
+                flaky,
+                formatted,
+            });
+        }
+        last_run = Some(out);
+    }
+    let last_run = last_run.expect("REQUIRED_PASS_RUNS >= 1");
+
+    if !smoke_argv.is_empty() {
+        let smoke_res = run_argv(project_root, smoke_argv, smoke_timeout).await;
+        crate::guard::verify_or_denied(guard)?;
+        let smoke = smoke_res?;
+        if !smoke.success() {
+            let formatted = format_exec_failure("smoke check", smoke_argv, &smoke);
+            return Ok(FeatureVerification::SmokeFailed { formatted });
+        }
+    }
+
+    Ok(FeatureVerification::Passed { last_run })
+}
+
 async fn run_argv(cwd: &Path, argv: &[String], timeout: Duration) -> Result<ExecOutput, ToolError> {
     let (program, args) = argv
         .split_first()
@@ -299,6 +363,16 @@ fn format_exec_failure(label: &str, argv: &[String], out: &ExecOutput) -> String
     )
 }
 
+pub(crate) fn truncate_snippet(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        trimmed.to_string()
+    } else {
+        let cut = trimmed.floor_char_boundary(max_bytes);
+        format!("{}…", &trimmed[..cut])
+    }
+}
+
 fn make_output_snippet(out: &ExecOutput) -> String {
     let raw = if !out.stdout.trim().is_empty() {
         out.stdout.trim()
@@ -307,12 +381,7 @@ fn make_output_snippet(out: &ExecOutput) -> String {
     } else {
         "(no output)"
     };
-    if raw.len() <= EVIDENCE_SNIPPET_MAX_BYTES {
-        raw.to_string()
-    } else {
-        let cut = raw.floor_char_boundary(EVIDENCE_SNIPPET_MAX_BYTES);
-        format!("{}…", &raw[..cut])
-    }
+    truncate_snippet(raw, EVIDENCE_SNIPPET_MAX_BYTES)
 }
 
 #[cfg(test)]
@@ -377,6 +446,7 @@ mod tests {
             guard: Arc::clone(&guard),
             outcome: Arc::clone(&outcome),
             stop_flag: Arc::clone(&stop_flag),
+            evaluator_enabled: false,
         }
         .boxed();
         Fixture {

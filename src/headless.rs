@@ -90,6 +90,12 @@ pub struct JsonResult {
     pub reorientation_tokens: u64,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub early_wrap_ups: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator_model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub eval_rounds: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -152,6 +158,12 @@ pub enum StreamJsonEvent {
         check_passed: bool,
         summary: String,
     },
+    RolePhase {
+        role: String,
+        phase: String,
+        round: u32,
+        model: String,
+    },
     TurnDone,
     Result(JsonResult),
 }
@@ -175,11 +187,27 @@ pub struct HeadlessCollector {
     reorientation_turns: u32,
     reorientation_tokens: u64,
     early_wrap_ups: u32,
+    evaluator_enabled: Option<bool>,
+    evaluator_model: Option<String>,
+    eval_rounds: u32,
 }
 
 impl HeadlessCollector {
     pub fn set_chain_id(&mut self, chain_id: Option<String>) {
         self.chain_id = chain_id;
+    }
+
+    pub fn set_role_metadata(
+        &mut self,
+        evaluator_enabled: Option<bool>,
+        evaluator_model: Option<String>,
+    ) {
+        self.evaluator_enabled = evaluator_enabled;
+        self.evaluator_model = evaluator_model;
+    }
+
+    pub fn record_eval_round(&mut self) {
+        self.eval_rounds = self.eval_rounds.saturating_add(1);
     }
 
     pub fn begin_reset_session(&mut self) {
@@ -339,6 +367,9 @@ impl HeadlessCollector {
             reorientation_turns: self.reorientation_turns,
             reorientation_tokens: self.reorientation_tokens,
             early_wrap_ups: self.early_wrap_ups,
+            evaluator_enabled: self.evaluator_enabled,
+            evaluator_model: self.evaluator_model,
+            eval_rounds: self.eval_rounds,
         }
     }
 }
@@ -409,6 +440,9 @@ pub fn startup_error_result(
         reorientation_turns: 0,
         reorientation_tokens: 0,
         early_wrap_ups: 0,
+        evaluator_enabled: None,
+        evaluator_model: None,
+        eval_rounds: 0,
     }
 }
 

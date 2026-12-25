@@ -119,6 +119,11 @@ pub trait TypedTool {
     type Input: DeserializeOwned + JsonSchema;
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a>;
     fn preview(&self, input: &Self::Input) -> Result<String, ToolError>;
+    /// Whether this tool is strictly read-only and safe to run concurrently
+    /// alongside other read-only calls in the same assistant turn.
+    fn is_read_only(&self) -> bool {
+        false
+    }
 }
 
 pub trait Tool: Send + Sync {
@@ -129,6 +134,10 @@ pub trait Tool: Send + Sync {
     /// Concise description of the action shown when asking the user to approve.
     /// An Err here means the input is unusable (nothing to ask about).
     fn preview(&self, input: &Value) -> Result<String, ToolError>;
+    /// Whether this tool is strictly read-only and safe to execute in parallel.
+    fn is_read_only(&self) -> bool {
+        false
+    }
 }
 
 impl<T> Tool for Typed<T>
@@ -153,6 +162,10 @@ where
     fn preview(&self, input: &Value) -> Result<String, ToolError> {
         let input: T::Input = parse_args(&self.spec, input)?;
         self.inner.preview(&input)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
     }
 }
 

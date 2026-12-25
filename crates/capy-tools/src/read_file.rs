@@ -35,6 +35,10 @@ impl TypedTool for ReadFileTool {
     fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
         Ok(format!("read {}", input.path))
     }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
