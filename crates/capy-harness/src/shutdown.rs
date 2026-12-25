@@ -28,6 +28,7 @@ pub enum SessionEndReason {
     HandedOff,
     EarlyWrapUp,
     MaxResets,
+    EvalFailed,
     ModelStopped,
     MaxTurns,
     Cancelled,
@@ -41,6 +42,7 @@ impl SessionEndReason {
             Self::HandedOff => "handed_off",
             Self::EarlyWrapUp => "early_wrap_up",
             Self::MaxResets => "max_resets",
+            Self::EvalFailed => "eval_failed",
             Self::ModelStopped => "stopped",
             Self::MaxTurns => "max_turns",
             Self::Cancelled => "cancelled",
@@ -123,6 +125,7 @@ where
             SessionEndReason::HandedOff
                 | SessionEndReason::EarlyWrapUp
                 | SessionEndReason::MaxResets
+                | SessionEndReason::EvalFailed
         );
     if !changed {
         return Ok(ShutdownOutcome::NoChanges);
@@ -403,6 +406,7 @@ mod tests {
 
         let outcome = SessionFeatureOutcome {
             passed: true,
+            submitted_for_eval: false,
             summary: Some("Add hello greeting".into()),
             last_check_output: Some("ok".into()),
             flaky_detected: false,
@@ -535,6 +539,7 @@ mod tests {
         let guard = Arc::new(Mutex::new(ProtectedFiles::snapshot(dir.path()).unwrap()));
         let outcome = SessionFeatureOutcome {
             passed: true,
+            submitted_for_eval: false,
             summary: Some("Already works".into()),
             last_check_output: Some("ok".into()),
             flaky_detected: false,

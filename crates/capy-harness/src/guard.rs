@@ -11,20 +11,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const CAPY_DIR_REL: &str = ".capy";
+const SPRINTS_DIR_REL: &str = ".capy/sprints";
 pub const PROGRESS_REL_PATH: &str = ".capy/progress.md";
+pub const SPEC_REL_PATH: &str = ".capy/spec.md";
 
 pub const PROTECTED_REL_PATHS: &[&str] = &[
     FEATURES_REL_PATH,
     VERIFY_REL_PATH,
     PROGRESS_REL_PATH,
     HANDOFF_REL_PATH,
+    SPEC_REL_PATH,
 ];
 
 pub fn protected_write_deny_patterns() -> Vec<String> {
-    PROTECTED_REL_PATHS
+    let mut patterns: Vec<String> = PROTECTED_REL_PATHS
         .iter()
         .map(|s| (*s).to_string())
-        .collect()
+        .collect();
+    patterns.push(".capy/sprints".into());
+    patterns.push(".capy/sprints/**".into());
+    patterns
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +118,7 @@ impl ProtectedFiles {
             let snap = FileSnapshot::capture(&root.join(&rel_buf))?;
             entries.insert(rel_buf, snap);
         }
+        snapshot_dir_files(&root, &PathBuf::from(SPRINTS_DIR_REL), &mut entries)?;
         Ok(Self { root, entries })
     }
 
@@ -194,6 +201,59 @@ impl ProtectedFiles {
     }
 }
 
+fn snapshot_dir_files(
+    root: &Path,
+    rel_dir: &Path,
+    entries: &mut BTreeMap<PathBuf, FileSnapshot>,
+) -> Result<(), HarnessError> {
+    let abs_dir = root.join(rel_dir);
+    match fs::symlink_metadata(&abs_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(HarnessError::Validation(format!(
+                "protected harness directory {} must not be a symlink",
+                abs_dir.display()
+            )));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(HarnessError::Validation(format!(
+                "protected harness path {} is not a directory",
+                abs_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(HarnessError::io(
+                format!("failed to stat {}", abs_dir.display()),
+                e,
+            ));
+        }
+    }
+    for entry in fs::read_dir(&abs_dir)
+        .map_err(|e| HarnessError::io(format!("failed to read {}", abs_dir.display()), e))?
+    {
+        let entry = entry
+            .map_err(|e| HarnessError::io(format!("failed to read {}", abs_dir.display()), e))?;
+        let rel_child = rel_dir.join(entry.file_name());
+        let abs_child = root.join(&rel_child);
+        let meta = fs::symlink_metadata(&abs_child)
+            .map_err(|e| HarnessError::io(format!("failed to stat {}", abs_child.display()), e))?;
+        if meta.file_type().is_symlink() {
+            return Err(HarnessError::Validation(format!(
+                "protected harness path {} must not be a symlink",
+                abs_child.display()
+            )));
+        }
+        if meta.is_dir() {
+            snapshot_dir_files(root, &rel_child, entries)?;
+        } else if meta.is_file() {
+            let snap = FileSnapshot::capture(&abs_child)?;
+            entries.insert(rel_child, snap);
+        }
+    }
+    Ok(())
+}
+
 /// Verifies `ProtectedFiles`, restoring any tampered paths and returning a
 /// `ToolError::Denied` naming every restored file.
 pub(crate) fn verify_or_denied(guard: &Mutex<ProtectedFiles>) -> Result<(), ToolError> {
@@ -239,6 +299,10 @@ impl Tool for GuardedTool {
 
     fn preview(&self, input: &Value) -> Result<String, ToolError> {
         self.inner.preview(input)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
     }
 
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
@@ -439,5 +503,24 @@ mod tests {
             .refresh_path(HANDOFF_REL_PATH)
             .unwrap();
         assert!(guard.lock().unwrap().verify_and_restore().is_ok());
+    }
+
+    #[test]
+    fn snapshot_preserves_and_restores_sprint_files_across_resnapshot() {
+        let dir = TempDir::new().unwrap();
+        let contract = dir.path().join(".capy/sprints/001-F001/contract.json");
+        capy_tools::write_atomic(&contract, br#"{"agreed":true}"#).unwrap();
+
+        let guard = ProtectedFiles::snapshot(dir.path()).unwrap();
+        fs::write(&contract, br#"{"agreed":false,"hacked":true}"#).unwrap();
+
+        let restored = guard.verify_and_restore().unwrap_err();
+        assert!(
+            restored
+                .iter()
+                .any(|p| p == Path::new(".capy/sprints/001-F001/contract.json")),
+            "{restored:?}"
+        );
+        assert_eq!(fs::read(&contract).unwrap(), br#"{"agreed":true}"#);
     }
 }

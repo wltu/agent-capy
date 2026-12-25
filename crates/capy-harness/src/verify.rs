@@ -48,6 +48,18 @@ impl VerifyConfig {
                 "verify.toml `timeout_secs` must be >= 1".into(),
             ));
         }
+        for pat in &self.stub_patterns {
+            if pat.trim().is_empty() {
+                return Err(HarnessError::Validation(
+                    "verify.toml `stub_patterns` entries must not be empty".into(),
+                ));
+            }
+            regex::Regex::new(pat).map_err(|e| {
+                HarnessError::Validation(format!(
+                    "verify.toml invalid regex in `stub_patterns` (`{pat}`): {e}"
+                ))
+            })?;
+        }
         Ok(())
     }
 }
@@ -81,7 +93,11 @@ impl DetectedLanguage {
                 smoke: vec!["cargo".into(), "test".into(), "--no-fail-fast".into()],
                 timeout_secs: None,
                 caches: vec!["target".into()],
-                stub_patterns: vec!["todo!".into(), "unimplemented!".into()],
+                stub_patterns: vec![
+                    r"todo!\s*\(".into(),
+                    r"unimplemented!\s*\(".into(),
+                    r#"panic!\s*\(\s*"not implemented"#.into(),
+                ],
             },
             Self::Go => VerifyConfig {
                 language: "go".into(),
@@ -100,7 +116,10 @@ impl DetectedLanguage {
                 ],
                 timeout_secs: None,
                 caches: vec![],
-                stub_patterns: vec!["panic(\"not implemented".into(), "panic(\"TODO".into()],
+                stub_patterns: vec![
+                    r#"panic\(\s*"not implemented"#.into(),
+                    r#"panic\(\s*"TODO"#.into(),
+                ],
             },
             Self::Python => {
                 let uses_pytest = fs::read_to_string(root.join("pyproject.toml"))
@@ -123,7 +142,10 @@ impl DetectedLanguage {
                     smoke: cmd,
                     timeout_secs: None,
                     caches: vec!["__pycache__".into(), ".venv".into(), ".pytest_cache".into()],
-                    stub_patterns: vec!["NotImplementedError".into()],
+                    stub_patterns: vec![
+                        r"\braise\s+NotImplementedError\b".into(),
+                        r"^\s*pass\s*#\s*TODO\b".into(),
+                    ],
                 }
             }
             Self::Node => VerifyConfig {
@@ -133,7 +155,7 @@ impl DetectedLanguage {
                 smoke: vec!["npm".into(), "test".into()],
                 timeout_secs: None,
                 caches: vec!["node_modules".into()],
-                stub_patterns: vec!["throw new Error(\"not implemented".into()],
+                stub_patterns: vec![r#"throw\s+new\s+Error\(\s*["']not implemented"#.into()],
             },
             Self::Cpp => {
                 let uses_meson =
@@ -166,7 +188,7 @@ impl DetectedLanguage {
                     smoke: test,
                     timeout_secs: None,
                     caches: vec!["build".into()],
-                    stub_patterns: vec!["std::logic_error(\"not implemented".into()],
+                    stub_patterns: vec![r#"std::logic_error\(\s*"not implemented"#.into()],
                 }
             }
         }

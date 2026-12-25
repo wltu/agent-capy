@@ -23,6 +23,7 @@ pub struct FeatureWrapUpChecker {
     pub guard: Arc<Mutex<ProtectedFiles>>,
     pub outcome: Arc<Mutex<SessionFeatureOutcome>>,
     pub wrap_up_counter: Arc<AtomicU32>,
+    pub evaluator_enabled: bool,
     attempts: u8,
 }
 
@@ -44,22 +45,26 @@ impl FeatureWrapUpChecker {
             guard,
             outcome,
             wrap_up_counter,
+            evaluator_enabled: false,
             attempts: 0,
         }
     }
 
+    pub fn with_evaluator_enabled(mut self, enabled: bool) -> Self {
+        self.evaluator_enabled = enabled;
+        self
+    }
+
     async fn check_wrap_up(&mut self) -> WrapUpCheckResult {
-        if self
-            .outcome
-            .lock()
-            .expect("feature outcome mutex poisoned")
-            .passed
         {
-            return WrapUpCheckResult {
-                action: WrapUpAction::Allow,
-                session_event: None,
-                agent_event: None,
-            };
+            let o = self.outcome.lock().expect("feature outcome mutex poisoned");
+            if o.passed || (self.evaluator_enabled && o.submitted_for_eval) {
+                return WrapUpCheckResult {
+                    action: WrapUpAction::Allow,
+                    session_event: None,
+                    agent_event: None,
+                };
+            }
         }
 
         self.attempts = self.attempts.saturating_add(1);
@@ -126,20 +131,26 @@ impl FeatureWrapUpChecker {
             summary,
         });
 
+        let submit_hint = if self.evaluator_enabled {
+            "call `submit_report(summary=\"...\", checks_run=[...])` now so the harness can run 2x + smoke verification and hand off to the Evaluator"
+        } else {
+            "call `features(action=\"mark_passing\", id=\"<id>\", summary=\"...\")` now so the harness can run 2x + smoke verification and complete the session"
+        };
+        let submit_hint = submit_hint.replace("<id>", &feature_id);
+
         let action = if attempt > MAX_WRAP_UP_NUDGES {
             WrapUpAction::Reject { attempts: attempt }
         } else if check_passed {
             WrapUpAction::ContinueWithFeedback(format!(
-                "[HARNESS NOTICE] Feature `{feature_id}` is still marked `passes: false` in `.capy/features.json`. \
-                 Its check command currently passes — call `features(action=\"mark_passing\", id=\"{feature_id}\", summary=\"...\")` \
-                 now so the harness can run 2x + smoke verification and complete the session."
+                "[HARNESS NOTICE] Feature `{feature_id}` is still not submitted/passing. \
+                 Its check command currently passes — {submit_hint}."
             ))
         } else {
             WrapUpAction::ContinueWithFeedback(format!(
                 "[HARNESS NOTICE] Early wrap-up detected (nudge {attempt}/{MAX_WRAP_UP_NUDGES}): \
                  feature `{feature_id}` is NOT done because its check command still fails:\n\n\
                  ```\n{}\n```\n\n\
-                 Fix the remaining failure and call `features(action=\"mark_passing\", id=\"{feature_id}\")` once passing, \
+                 Fix the remaining failure and {submit_hint}, \
                  or call `handoff` if you need a fresh context window.",
                 output_text.trim_end()
             ))
