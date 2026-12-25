@@ -1,11 +1,13 @@
-use super::exec::exec_command;
+use super::exec::exec_command_in;
 use super::{Tool, ToolError, ToolFuture, Typed, TypedTool};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub struct RunTool {
     timeout: Duration,
+    cwd: Option<PathBuf>,
 }
 
 impl RunTool {
@@ -20,7 +22,26 @@ impl RunTool {
         timeout: Duration,
         description: impl Into<String>,
     ) -> Box<dyn Tool> {
-        Box::new(Typed::new("run", description, RunTool { timeout }))
+        Box::new(Typed::new(
+            "run",
+            description,
+            RunTool { timeout, cwd: None },
+        ))
+    }
+
+    pub fn boxed_in_dir(
+        cwd: PathBuf,
+        timeout: Duration,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new(
+            "run",
+            description,
+            RunTool {
+                timeout,
+                cwd: Some(cwd),
+            },
+        ))
     }
 }
 
@@ -28,7 +49,15 @@ impl TypedTool for RunTool {
     type Input = RunArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
-        Box::pin(async move { exec_command(&input.program, &input.args, self.timeout).await })
+        Box::pin(async move {
+            exec_command_in(
+                self.cwd.as_deref(),
+                &input.program,
+                &input.args,
+                self.timeout,
+            )
+            .await
+        })
     }
 
     fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
@@ -191,6 +220,18 @@ mod tests {
         assert!(
             ws_msg.contains("cargo test") && ws_msg.contains("\"args\""),
             "{ws_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn boxed_in_dir_runs_command_inside_target_directory() {
+        let tree = crate::tests::TempTree::new("run_boxed_in_dir");
+        let tool = RunTool::boxed_in_dir(tree.root.clone(), DEFAULT_TIMEOUT, "run");
+        let out = tool.run(json!({ "program": "pwd" })).await.unwrap();
+        let expected = tree.root.to_string_lossy();
+        assert!(
+            out.contains(expected.as_ref()),
+            "expected pwd in {expected}, got: {out}"
         );
     }
 }

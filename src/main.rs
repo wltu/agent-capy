@@ -543,15 +543,18 @@ pub(crate) fn register_builtin_tools(
     wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
 ) {
     let timeout = Duration::from_secs(timeout_secs);
+    let root = guard.root().to_path_buf();
     registry.register(tools::ReadFileTool::boxed_with_description(
         guard.clone(),
         loaded_prompts.tool("read_file", timeout_secs),
     ));
-    registry.register(wrap_cmd(tools::RunTool::boxed_with_description(
+    registry.register(wrap_cmd(tools::RunTool::boxed_in_dir(
+        root.clone(),
         timeout,
         loaded_prompts.tool("run", timeout_secs),
     )));
-    registry.register(wrap_cmd(tools::BashTool::boxed_with_description(
+    registry.register(wrap_cmd(tools::BashTool::boxed_in_dir(
+        root,
         timeout,
         loaded_prompts.tool("bash", timeout_secs),
     )));

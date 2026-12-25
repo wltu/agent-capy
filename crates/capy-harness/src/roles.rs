@@ -105,6 +105,7 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
             // Strictly read-only + plan output tools only.
         }
         Role::Generator => {
+            let root = spec.path_guard.root().to_path_buf();
             registry.register(WriteFileTool::boxed_with_description(
                 spec.path_guard.clone(),
                 spec.prompts.tool("write_file", spec.timeout_secs),
@@ -114,30 +115,28 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
                 spec.prompts.tool("edit_file", spec.timeout_secs),
             ));
             registry.register(GuardedTool::wrap(
-                RunTool::boxed_with_description(
+                RunTool::boxed_in_dir(
+                    root.clone(),
                     timeout,
                     spec.prompts.tool("run", spec.timeout_secs),
                 ),
                 Arc::clone(&spec.protected_guard),
             ));
             registry.register(GuardedTool::wrap(
-                BashTool::boxed_with_description(
-                    timeout,
-                    spec.prompts.tool("bash", spec.timeout_secs),
-                ),
+                BashTool::boxed_in_dir(root, timeout, spec.prompts.tool("bash", spec.timeout_secs)),
                 Arc::clone(&spec.protected_guard),
             ));
         }
         Role::Evaluator => {
             // Tests and inspects, never edits code directly (zero write_file / edit_file).
-            let mut run_tool: Box<dyn Tool> = RunTool::boxed_with_description(
+            let root = spec.path_guard.root().to_path_buf();
+            let mut run_tool: Box<dyn Tool> = RunTool::boxed_in_dir(
+                root.clone(),
                 timeout,
                 spec.prompts.tool("run", spec.timeout_secs),
             );
-            let mut bash_tool: Box<dyn Tool> = BashTool::boxed_with_description(
-                timeout,
-                spec.prompts.tool("bash", spec.timeout_secs),
-            );
+            let mut bash_tool: Box<dyn Tool> =
+                BashTool::boxed_in_dir(root, timeout, spec.prompts.tool("bash", spec.timeout_secs));
             if let Some(cmd_log) = spec.evaluator_command_log {
                 run_tool = CommandLogTool::wrap(run_tool, Arc::clone(&cmd_log));
                 bash_tool = CommandLogTool::wrap(bash_tool, cmd_log);
@@ -564,5 +563,46 @@ mod tests {
             ),
             Decision::Deny(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn registry_for_role_runs_commands_in_path_guard_root() {
+        let dir = TempDir::new().unwrap();
+        let path_guard = PathGuard::default_for(dir.path()).unwrap();
+        let expected = path_guard.root().to_string_lossy().into_owned();
+        let protected = Arc::new(Mutex::new(ProtectedFiles::snapshot(dir.path()).unwrap()));
+        let prompts = Prompts::builtin();
+
+        for role in [Role::Generator, Role::Evaluator] {
+            let reg = registry_for_role(RoleRegistrySpec {
+                role,
+                path_guard: &path_guard,
+                prompts: &prompts,
+                timeout_secs: 10,
+                protected_guard: Arc::clone(&protected),
+                evaluator_command_log: None,
+                extra_tools: vec![],
+            });
+            let run_out = reg
+                .get("run")
+                .unwrap()
+                .run(serde_json::json!({ "program": "pwd" }))
+                .await
+                .unwrap();
+            assert!(
+                run_out.contains(&expected),
+                "{role:?} run pwd expected {expected}, got: {run_out}"
+            );
+            let bash_out = reg
+                .get("bash")
+                .unwrap()
+                .run(serde_json::json!({ "command": "pwd" }))
+                .await
+                .unwrap();
+            assert!(
+                bash_out.contains(&expected),
+                "{role:?} bash pwd expected {expected}, got: {bash_out}"
+            );
+        }
     }
 }

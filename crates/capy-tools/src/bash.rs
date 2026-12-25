@@ -1,11 +1,13 @@
-use super::exec::exec_command;
+use super::exec::exec_command_in;
 use super::{Tool, ToolError, ToolFuture, Typed, TypedTool};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub struct BashTool {
     timeout: Duration,
+    cwd: Option<PathBuf>,
 }
 
 impl BashTool {
@@ -20,7 +22,26 @@ impl BashTool {
         timeout: Duration,
         description: impl Into<String>,
     ) -> Box<dyn Tool> {
-        Box::new(Typed::new("bash", description, BashTool { timeout }))
+        Box::new(Typed::new(
+            "bash",
+            description,
+            BashTool { timeout, cwd: None },
+        ))
+    }
+
+    pub fn boxed_in_dir(
+        cwd: PathBuf,
+        timeout: Duration,
+        description: impl Into<String>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new(
+            "bash",
+            description,
+            BashTool {
+                timeout,
+                cwd: Some(cwd),
+            },
+        ))
     }
 }
 
@@ -28,7 +49,9 @@ impl TypedTool for BashTool {
     type Input = BashArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
-        Box::pin(async move { run_command(&input.command, self.timeout).await })
+        Box::pin(
+            async move { run_command_in(self.cwd.as_deref(), &input.command, self.timeout).await },
+        )
     }
 
     // The command itself is what the user approves.
@@ -49,9 +72,18 @@ pub struct BashArgs {
     command: String,
 }
 
+#[cfg(test)]
 async fn run_command(cmd: &str, timeout: Duration) -> Result<String, ToolError> {
+    run_command_in(None, cmd, timeout).await
+}
+
+async fn run_command_in(
+    cwd: Option<&Path>,
+    cmd: &str,
+    timeout: Duration,
+) -> Result<String, ToolError> {
     let args = ["-c".to_string(), cmd.to_string()];
-    exec_command("bash", &args, timeout).await
+    exec_command_in(cwd, "bash", &args, timeout).await
 }
 
 #[cfg(test)]
@@ -198,5 +230,17 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("\n    indented"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn boxed_in_dir_runs_command_inside_target_directory() {
+        let tree = crate::tests::TempTree::new("bash_boxed_in_dir");
+        let tool = BashTool::boxed_in_dir(tree.root.clone(), ENOUGH, "bash");
+        let out = tool.run(json!({ "command": "pwd" })).await.unwrap();
+        let expected = tree.root.to_string_lossy();
+        assert!(
+            out.contains(expected.as_ref()),
+            "expected pwd in {expected}, got: {out}"
+        );
     }
 }

@@ -114,12 +114,22 @@ pub async fn exec_in_dir(
     exec_with_cwd(Some(cwd), program, args, timeout).await
 }
 
+#[cfg(test)]
 pub(super) async fn exec_command(
     program: &str,
     args: &[String],
     timeout: Duration,
 ) -> Result<String, ToolError> {
-    exec_with_cwd(None, program, args, timeout)
+    exec_command_in(None, program, args, timeout).await
+}
+
+pub(super) async fn exec_command_in(
+    cwd: Option<&Path>,
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<String, ToolError> {
+    exec_with_cwd(cwd, program, args, timeout)
         .await
         .map(|out| out.format_for_tool())
 }
