@@ -308,9 +308,10 @@ pub fn build_contract_proposal_prompt(
         out.push_str("\nAddress every requested amendment and call `propose_contract` again.\n");
     } else {
         out.push_str(
-            "\nInspect relevant files if needed, then call `propose_contract` with concrete \
-             criterion IDs (`C1`, `C2`, ...) covering both happy paths and edge cases, each paired \
-             with a real external verification command.\n",
+            "\nInspect relevant files if needed, then call `propose_contract` with **2 to 4** \
+             concise, high-signal criteria (`C1`, `C2`, ...) covering happy paths, edge cases, \
+             and baseline smoke checks. Prefer clean test-runner commands (e.g. `cargo test ...`, \
+             `python3 -m unittest ...`) over long inline scripts.\n",
         );
     }
     out
@@ -327,7 +328,7 @@ pub fn build_contract_review_prompt(feature: &Feature, draft: &SprintContract) -
          Verify that:\n\
          1. Criteria test real user-visible behavior (not just compilation or trivial checks).\n\
          2. Edge cases and error handling implied by the feature are covered.\n\
-         3. Verification commands are concrete and runnable.\n\n\
+         3. Verification commands are concrete, runnable, and concise (2–4 criteria using real test commands; do not demand micro-splitting into 8+ criteria).\n\n\
          Call `review_contract` to either accept (`accepted: true`) or request specific amendments (`accepted: false`).\n",
         draft.round,
         feature.id,
