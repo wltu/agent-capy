@@ -604,6 +604,7 @@ impl ChainState {
         )?
         .with_write_denies(&protected_write_deny_patterns())?;
 
+        #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut registry = registry_for_role(RoleRegistrySpec {
             role: Role::Generator,
             path_guard: &path_guard,
