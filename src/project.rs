@@ -1,26 +1,37 @@
 use crate::cli::{self, DIM, RESET};
 use crate::{
-    CliProvider, build_context_manager, build_project_context_manager, build_provider,
-    emit_json_result, exit, headless, load_agents_with_warning, parse_temperature,
-    register_builtin_tools, repl, run_interactive_turn,
+    CliProvider, build_context_manager, build_context_manager_for_profile, build_provider,
+    build_provider_for_role, emit_json_result, exit, headless, load_agents_with_warning,
+    parse_temperature, register_builtin_tools, repl, run_interactive_turn,
 };
 use capy_core::{agent, config, context, message, policy, prompts, session, tool};
 use capy_harness::features::{FEATURES_REL_PATH, FeatureId};
 use capy_harness::features_tool::{FeaturesTool, SessionFeatureOutcome};
+use capy_harness::git;
 use capy_harness::guard::{GuardedTool, ProtectedFiles, protected_write_deny_patterns};
 use capy_harness::handoff::HandoffNote;
 use capy_harness::handoff_tool::HandoffTool;
 use capy_harness::init::{
-    InitDraft, ProposeInitTool, build_init_prompt_for_unit, render_approval_summary,
-    write_init_files,
+    InitDraft, ProposeInitTool, WritePlanTool, build_init_prompt_for_unit,
+    build_planner_prompt_for_unit, render_approval_summary, write_init_files,
 };
 use capy_harness::lifecycle::{
     FallbackHandoffContext, SessionOutcome, SessionPhase, synthesize_fallback_handoff,
 };
+use capy_harness::roles::{
+    Role, RoleRegistrySpec, SubAgentSpec, augment_generator_prompt, build_contract_proposal_prompt,
+    build_contract_review_prompt, build_evaluator_grade_prompt, build_evaluator_policy,
+    compose_role_system_prompt, registry_for_role, run_sub_agent,
+};
 use capy_harness::shutdown::{
     CommitPolicy, SessionEndReason, ShutdownOutcome, finish_session_since,
 };
+use capy_harness::sprint::{
+    ContractReview, GradeSprintTool, ProposeContractTool, ReviewContractTool, SprintContract,
+    SprintPaths, SprintReport, SprintVerdict, SubmitReportTool, VerdictKind,
+};
 use capy_harness::startup::{StartupContext, StartupOptions, StartupOutcome, prepare_session};
+use capy_harness::stub_scan::{compile_stub_patterns, stub_scan};
 use capy_harness::trust::TrustStore;
 use capy_harness::wrap_up::FeatureWrapUpChecker;
 use clap::Args as ClapArgs;
@@ -76,6 +87,10 @@ pub struct InitArgs {
     /// Sampling temperature forwarded to the provider (0.0..=2.0)
     #[arg(long, value_parser = parse_temperature)]
     pub temperature: Option<f32>,
+
+    /// Disable the read-only Planner role (falls back to Phase 7 scaffolding init)
+    #[arg(long)]
+    pub no_planner: bool,
 }
 
 pub struct ProjectSessionOptions {
@@ -163,11 +178,16 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
         max_turns: args.max_turns,
         timeout_secs: args.timeout,
         show_reasoning: args.show_reasoning,
+        v2: args.no_planner.then_some(config::PartialV2Config {
+            use_planner: Some(false),
+            ..config::PartialV2Config::default()
+        }),
         ..config::PartialConfig::default()
     });
     app_config.validate()?;
 
-    let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+    let user_cfg_dir = config::user_config_dir();
+    let loaded_prompts = prompts::Prompts::load(user_cfg_dir.as_deref())?;
     let path_guard =
         capy_tools::PathGuard::with_extra_denies(cwd, &app_config.permissions.deny_paths)?
             .with_write_denies(&protected_write_deny_patterns())?;
@@ -175,46 +195,116 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
 
     let draft_slot: Arc<Mutex<Option<InitDraft>>> = Arc::new(Mutex::new(None));
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let use_planner = app_config.v2.use_planner;
 
-    let mut registry = tool::Registry::new();
-    register_builtin_tools(
-        &mut registry,
-        &path_guard,
-        &loaded_prompts,
-        app_config.timeout_secs,
-        |t| GuardedTool::wrap(t, Arc::clone(&protected_guard)),
-    );
-    registry.register(ProposeInitTool::boxed(
-        Arc::clone(&draft_slot),
-        Arc::clone(&stop_flag),
-    ));
+    let (provider, registry, mut policy, mut messages, mut context, agent_config, price, tool_name) =
+        if use_planner {
+            let (planner_provider, planner_role) =
+                build_provider_for_role(&app_config, config::RoleKind::Planner, false)?;
+            eprintln!(
+                "{DIM}[planner] {} ({}){RESET}",
+                planner_provider.model(),
+                planner_provider.name()
+            );
+            let registry = registry_for_role(RoleRegistrySpec {
+                role: Role::Planner,
+                path_guard: &path_guard,
+                prompts: &loaded_prompts,
+                timeout_secs: app_config.timeout_secs,
+                protected_guard: Arc::clone(&protected_guard),
+                evaluator_command_log: None,
+                extra_tools: vec![WritePlanTool::boxed(
+                    Arc::clone(&draft_slot),
+                    Arc::clone(&stop_flag),
+                )],
+            });
+            let loaded_agents = load_agents_with_warning(&app_config, &path_guard, false);
+            let base_system = loaded_prompts.system_with_agents(
+                &cwd.display().to_string(),
+                loaded_agents.as_ref().map(|a| a.text.as_str()),
+            );
+            let system_prompt =
+                compose_role_system_prompt(&base_system, Role::Planner, user_cfg_dir.as_deref());
+            let messages = vec![
+                message::Message::System(system_prompt),
+                message::Message::User(build_planner_prompt_for_unit(
+                    cwd,
+                    &args.description,
+                    planner_role.profile.unit_size,
+                )),
+            ];
+            let context = build_context_manager_for_profile(
+                &app_config,
+                &planner_role.profile,
+                &loaded_prompts,
+            );
+            let agent_config = agent::Config {
+                max_turns: planner_role.max_turns,
+                temperature: args.temperature.or(planner_role.temperature),
+            };
+            let price = app_config.price_for(planner_provider.model());
+            let policy = policy::Policy::from_config(&app_config.permissions)
+                .with_override("write_plan", policy::Decision::Allow);
+            (
+                planner_provider,
+                registry,
+                policy,
+                messages,
+                context,
+                agent_config,
+                price,
+                "write_plan",
+            )
+        } else {
+            let mut registry = tool::Registry::new();
+            register_builtin_tools(
+                &mut registry,
+                &path_guard,
+                &loaded_prompts,
+                app_config.timeout_secs,
+                |t| GuardedTool::wrap(t, Arc::clone(&protected_guard)),
+            );
+            registry.register(ProposeInitTool::boxed(
+                Arc::clone(&draft_slot),
+                Arc::clone(&stop_flag),
+            ));
 
-    let provider = build_provider(&app_config, false)?;
-    let profile = app_config.resolve_profile(provider.model());
-    let price = app_config.price_for(provider.model());
-    let agent_config = agent::Config {
-        max_turns: app_config.max_turns,
-        temperature: args.temperature,
-    };
+            let provider = build_provider(&app_config, false)?;
+            let profile = app_config.resolve_profile(provider.model());
+            let price = app_config.price_for(provider.model());
+            let agent_config = agent::Config {
+                max_turns: app_config.max_turns,
+                temperature: args.temperature,
+            };
 
-    let loaded_agents = load_agents_with_warning(&app_config, &path_guard, false);
-    let system_prompt = loaded_prompts.system_with_agents(
-        &cwd.display().to_string(),
-        loaded_agents.as_ref().map(|a| a.text.as_str()),
-    );
-    let mut messages = vec![
-        message::Message::System(system_prompt),
-        message::Message::User(build_init_prompt_for_unit(
-            cwd,
-            &args.description,
-            profile.unit_size,
-        )),
-    ];
-    let mut context = build_context_manager(&app_config, &loaded_prompts);
-
-    let mut policy = policy::Policy::from_config(&app_config.permissions)
-        .with_allow_writes(args.allow_writes)
-        .with_override("propose_init", policy::Decision::Allow);
+            let loaded_agents = load_agents_with_warning(&app_config, &path_guard, false);
+            let system_prompt = loaded_prompts.system_with_agents(
+                &cwd.display().to_string(),
+                loaded_agents.as_ref().map(|a| a.text.as_str()),
+            );
+            let messages = vec![
+                message::Message::System(system_prompt),
+                message::Message::User(build_init_prompt_for_unit(
+                    cwd,
+                    &args.description,
+                    profile.unit_size,
+                )),
+            ];
+            let context = build_context_manager(&app_config, &loaded_prompts);
+            let policy = policy::Policy::from_config(&app_config.permissions)
+                .with_allow_writes(args.allow_writes)
+                .with_override("propose_init", policy::Decision::Allow);
+            (
+                provider,
+                registry,
+                policy,
+                messages,
+                context,
+                agent_config,
+                price,
+                "propose_init",
+            )
+        };
 
     let trust_store = TrustStore::default_store()?;
 
@@ -257,7 +347,7 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
         let maybe_draft = draft_slot.lock().expect("init draft lock").clone();
         let Some(draft) = maybe_draft else {
             return Err(anyhow::anyhow!(
-                "the model finished without calling `propose_init`; no .capy/ files were written"
+                "the model finished without calling `{tool_name}`; no .capy/ files were written"
             ));
         };
 
@@ -265,8 +355,13 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
         match prompt_init_approval() {
             InitApprovalChoice::Approve => {
                 write_init_files(cwd, &draft, &trust_store)?;
+                let wrote_list = if draft.spec_md.is_some() {
+                    ".capy/{spec.md,features.json,verify.toml,progress.md}"
+                } else {
+                    ".capy/{features.json,verify.toml,progress.md}"
+                };
                 eprintln!(
-                    "Wrote .capy/{{features.json,verify.toml,progress.md}} and recorded project trust.\n\
+                    "Wrote {wrote_list} and recorded project trust.\n\
                      Review and commit when ready, then run `capy` to start `{}`.",
                     draft
                         .features
@@ -278,7 +373,7 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
             }
             InitApprovalChoice::Revise(feedback) => {
                 messages.push(message::Message::User(format!(
-                    "Please revise your `propose_init` draft based on this feedback and call `propose_init` again:\n{feedback}"
+                    "Please revise your `{tool_name}` draft based on this feedback and call `{tool_name}` again:\n{feedback}"
                 )));
             }
             InitApprovalChoice::Abort => {
@@ -315,6 +410,9 @@ fn emit_all_passing(
             reorientation_turns: 0,
             reorientation_tokens: 0,
             early_wrap_ups: 0,
+            evaluator_enabled: None,
+            evaluator_model: None,
+            eval_rounds: 0,
         };
         emit_json_result(opts.output_format, res, emitted_json)?;
     } else {
@@ -441,8 +539,13 @@ async fn tap_files_seen(
 struct ChainEnv<'a> {
     app_config: &'a config::AppConfig,
     loaded_prompts: &'a prompts::Prompts,
+    user_config_dir: Option<PathBuf>,
     provider: &'a dyn capy_core::provider::Provider,
-    profile: config::ResolvedProfile,
+    role_config: &'a config::ResolvedRoleConfig,
+    evaluator: Option<(
+        &'a dyn capy_core::provider::Provider,
+        &'a config::ResolvedRoleConfig,
+    )>,
     price: Option<config::ModelPrice>,
     opts: ProjectSessionOptions,
     timeout: Duration,
@@ -469,6 +572,7 @@ struct ChainState {
 struct AttemptResult {
     outcome: agent::TurnOutcome,
     recorded: SessionFeatureOutcome,
+    submitted_report: Option<SprintReport>,
     maybe_handoff: Option<HandoffNote>,
     reset_was_requested: bool,
     files_seen: Vec<String>,
@@ -500,14 +604,15 @@ impl ChainState {
         )?
         .with_write_denies(&protected_write_deny_patterns())?;
 
-        let mut registry = tool::Registry::new();
-        register_builtin_tools(
-            &mut registry,
-            &path_guard,
-            env.loaded_prompts,
-            env.app_config.timeout_secs,
-            |t| GuardedTool::wrap(t, Arc::clone(&guard)),
-        );
+        let mut registry = registry_for_role(RoleRegistrySpec {
+            role: Role::Generator,
+            path_guard: &path_guard,
+            prompts: env.loaded_prompts,
+            timeout_secs: env.app_config.timeout_secs,
+            protected_guard: Arc::clone(&guard),
+            evaluator_command_log: None,
+            extra_tools: Vec::new(),
+        });
 
         #[cfg(feature = "mcp")]
         {
@@ -544,15 +649,22 @@ fn log_startup_banner(env: &ChainEnv<'_>, ctx: &StartupContext) {
         Some(_) => "smoke: FAIL (fix baseline first)",
         None => "smoke: none",
     };
-    let strat_badge = match env.profile.strategy {
+    let strat_badge = match env.role_config.profile.strategy {
         context::ContextStrategy::Reset => {
-            format!("reset @ {}%", env.profile.reset_threshold_pct)
+            format!("reset @ {}%", env.role_config.profile.reset_threshold_pct)
         }
         context::ContextStrategy::Compact => "compact".into(),
     };
+    let eval_badge = match env.evaluator {
+        Some((ev, _)) => format!(" · evaluator: {}", ev.model()),
+        None => " · evaluator: off".into(),
+    };
     eprintln!(
-        "{DIM}→ project `{}` · feature {} (P{}) · {smoke_badge} · {strat_badge}{RESET}",
-        ctx.features.project, ctx.picked_feature.id, ctx.picked_feature.priority
+        "{DIM}→ [generator] {} · project `{}` · feature {} (P{}) · {smoke_badge} · {strat_badge}{eval_badge}{RESET}",
+        env.provider.model(),
+        ctx.features.project,
+        ctx.picked_feature.id,
+        ctx.picked_feature.priority
     );
     if let Some(archived) = &ctx.archived_handoff_path
         && ctx.handoff.is_some()
@@ -564,16 +676,662 @@ fn log_startup_banner(env: &ChainEnv<'_>, ctx: &StartupContext) {
     }
 }
 
+fn emit_role_phase(
+    env: &ChainEnv<'_>,
+    role: Role,
+    phase: &str,
+    round: u32,
+    model: &str,
+) -> anyhow::Result<()> {
+    if !env.quiet_banners {
+        eprintln!(
+            "{DIM}[{}] {phase} (round {round}) · {model}{RESET}",
+            role.as_str()
+        );
+    }
+    if env.opts.print && env.opts.output_format == headless::OutputFormat::StreamJson {
+        headless::write_stream_event(&headless::StreamJsonEvent::RolePhase {
+            role: role.as_str().to_string(),
+            phase: phase.to_string(),
+            round,
+            model: model.to_string(),
+        })?;
+    }
+    Ok(())
+}
+
+struct RoleRenderParams<'a> {
+    spec: SubAgentSpec<'a>,
+    policy: &'a mut policy::Policy,
+    context_mgr: &'a mut context::ContextManager,
+    session_writer: &'a mut session::SessionWriter,
+    price: Option<config::ModelPrice>,
+    meta: &'a headless::RunMeta,
+    emit_session_start: bool,
+    hooks: agent::TurnHooks<'a>,
+}
+
+async fn run_role_render_loop(
+    env: &ChainEnv<'_>,
+    state: &mut ChainState,
+    params: RoleRenderParams<'_>,
+) -> anyhow::Result<capy_harness::roles::SubAgentResult> {
+    let RoleRenderParams {
+        spec,
+        policy,
+        context_mgr,
+        session_writer,
+        price,
+        meta,
+        emit_session_start,
+        hooks,
+    } = params;
+    let (tx, rx) = mpsc::channel(64);
+    if env.opts.print {
+        let run = run_sub_agent(
+            spec,
+            policy,
+            context_mgr,
+            Some(session_writer),
+            tx,
+            tokio::signal::ctrl_c(),
+            hooks,
+        );
+        let render = async {
+            match env.opts.output_format {
+                headless::OutputFormat::Text => {
+                    headless::render_text_into(rx, price, &mut state.collector).await
+                }
+                headless::OutputFormat::Json => {
+                    headless::collect_json_into(rx, price, &mut state.collector).await
+                }
+                headless::OutputFormat::StreamJson => {
+                    headless::render_stream_json_into(
+                        rx,
+                        meta,
+                        price,
+                        emit_session_start,
+                        &mut state.collector,
+                    )
+                    .await
+                }
+            }
+        };
+        let (res, render_res) = tokio::join!(run, render);
+        render_res?;
+        Ok(res)
+    } else {
+        let interactive_stdin = std::io::stdin().is_terminal();
+        let (res, render_res) = tokio::join!(
+            run_sub_agent(
+                spec,
+                policy,
+                context_mgr,
+                Some(session_writer),
+                tx,
+                tokio::signal::ctrl_c(),
+                hooks,
+            ),
+            cli::render_events(
+                rx,
+                env.app_config.show_reasoning,
+                price,
+                move |preview, allow_session| {
+                    if interactive_stdin {
+                        repl::prompt_approval(preview, allow_session)
+                    } else {
+                        cli::prompt_approval(preview, allow_session)
+                    }
+                },
+            ),
+        );
+        render_res?;
+        Ok(res)
+    }
+}
+
+enum ContractOutcome {
+    Agreed(SprintContract),
+    Cancelled,
+}
+
+async fn negotiate_sprint_contract(
+    env: &ChainEnv<'_>,
+    state: &mut ChainState,
+    ctx: &StartupContext,
+    sprint_paths: &SprintPaths,
+    protected_guard: &Arc<Mutex<ProtectedFiles>>,
+    stream_started: &mut bool,
+) -> anyhow::Result<ContractOutcome> {
+    let (eval_provider, eval_role) = env.evaluator.expect("evaluator configured for contract");
+    if !env.app_config.v2.use_sprint_contracts {
+        let default_contract =
+            SprintContract::default_from_feature(&sprint_paths.sprint_id, &ctx.picked_feature);
+        default_contract.save(sprint_paths, protected_guard)?;
+        return Ok(ContractOutcome::Agreed(default_contract));
+    }
+
+    let path_guard = state
+        .path_guard
+        .as_ref()
+        .expect("path_guard initialized")
+        .clone();
+    let loaded_agents = load_agents_with_warning(env.app_config, &path_guard, env.quiet_warnings);
+    let base_system = env.loaded_prompts.system_with_agents(
+        &ctx.project_root.display().to_string(),
+        loaded_agents.as_ref().map(|a| a.text.as_str()),
+    );
+    let gen_sys = compose_role_system_prompt(
+        &base_system,
+        Role::Generator,
+        env.user_config_dir.as_deref(),
+    );
+    let eval_sys = compose_role_system_prompt(
+        &base_system,
+        Role::Evaluator,
+        env.user_config_dir.as_deref(),
+    );
+
+    let max_rounds = env.app_config.v2.max_contract_rounds;
+    let mut prev_feedback: Option<(String, Vec<String>)> = None;
+    let mut latest_draft: Option<SprintContract> = None;
+
+    for round in 1..=max_rounds {
+        // 1. Generator proposes contract (read-only + propose_contract)
+        emit_role_phase(
+            env,
+            Role::Generator,
+            "sprint contract proposal",
+            round,
+            env.provider.model(),
+        )?;
+        let draft_slot: Arc<Mutex<Option<SprintContract>>> = Arc::new(Mutex::new(None));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let gen_reg = registry_for_role(RoleRegistrySpec {
+            role: Role::Planner, // read-only search + propose_contract only during contract phase
+            path_guard: &path_guard,
+            prompts: env.loaded_prompts,
+            timeout_secs: env.app_config.timeout_secs,
+            protected_guard: Arc::clone(protected_guard),
+            evaluator_command_log: None,
+            extra_tools: vec![
+                ProposeContractTool {
+                    sprint_paths: sprint_paths.clone(),
+                    feature_id: ctx.picked_feature.id.clone(),
+                    round,
+                    guard: Arc::clone(protected_guard),
+                    out: Arc::clone(&draft_slot),
+                    stop_flag: Arc::clone(&stop_flag),
+                }
+                .boxed(),
+            ],
+        });
+        let mut gen_session = session::SessionWriter::create_with_chain(
+            &ctx.project_root,
+            env.provider.model(),
+            state
+                .chain_id
+                .as_ref()
+                .map(|cid| session::SessionChainMeta {
+                    chain_id: cid.clone(),
+                    parent_session_id: state.parent_session_id.clone(),
+                    role: Some(Role::Generator.as_str().into()),
+                }),
+        )?
+        .with_quiet(env.quiet_warnings);
+        let gen_sid = gen_session.id().to_string();
+        let gen_meta = headless::RunMeta {
+            session_id: Some(gen_sid.clone()),
+            provider: env.provider.name().to_string(),
+            model: env.provider.model().to_string(),
+        };
+        let mut gen_policy = policy::Policy::from_config(&env.app_config.permissions)
+            .with_headless(env.opts.print)
+            .with_override("propose_contract", policy::Decision::Allow);
+        let mut gen_ctx = build_context_manager_for_profile(
+            env.app_config,
+            &env.role_config.profile,
+            env.loaded_prompts,
+        );
+        let gen_cfg = agent::Config {
+            max_turns: env.role_config.max_turns,
+            temperature: env.opts.temperature.or(env.role_config.temperature),
+        };
+        let prop_prompt = build_contract_proposal_prompt(
+            &ctx.picked_feature,
+            &ctx.verify,
+            round,
+            prev_feedback
+                .as_ref()
+                .map(|(fb, ch)| (fb.as_str(), ch.as_slice())),
+        );
+        let emit_start = !*stream_started;
+        *stream_started = true;
+        let gen_res = run_role_render_loop(
+            env,
+            state,
+            RoleRenderParams {
+                spec: SubAgentSpec {
+                    role: Role::Generator,
+                    provider: env.provider,
+                    registry: &gen_reg,
+                    agent_config: &gen_cfg,
+                    system_prompt: gen_sys.clone(),
+                    user_prompt: prop_prompt,
+                },
+                policy: &mut gen_policy,
+                context_mgr: &mut gen_ctx,
+                session_writer: &mut gen_session,
+                price: env.price,
+                meta: &gen_meta,
+                emit_session_start: emit_start,
+                hooks: agent::TurnHooks {
+                    stop_flag: Some(stop_flag),
+                    ..agent::TurnHooks::default()
+                },
+            },
+        )
+        .await?;
+        state.parent_session_id = Some(gen_sid);
+        match gen_res.outcome {
+            agent::TurnOutcome::Cancelled => {
+                return Ok(ContractOutcome::Cancelled);
+            }
+            agent::TurnOutcome::Completed(Err(e)) => return Err(e.into()),
+            _ => {}
+        }
+        let draft = draft_slot
+            .lock()
+            .expect("contract draft mutex")
+            .clone()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "generator finished contract round {round} without calling `propose_contract`"
+                )
+            })?;
+        latest_draft = Some(draft.clone());
+
+        // 2. Evaluator reviews contract (read-only + review_contract)
+        emit_role_phase(
+            env,
+            Role::Evaluator,
+            "sprint contract review",
+            round,
+            eval_provider.model(),
+        )?;
+        let review_slot: Arc<Mutex<Option<ContractReview>>> = Arc::new(Mutex::new(None));
+        let eval_stop = Arc::new(AtomicBool::new(false));
+        let eval_reg = registry_for_role(RoleRegistrySpec {
+            role: Role::Planner, // read-only search + review_contract only during contract review
+            path_guard: &path_guard,
+            prompts: env.loaded_prompts,
+            timeout_secs: env.app_config.timeout_secs,
+            protected_guard: Arc::clone(protected_guard),
+            evaluator_command_log: None,
+            extra_tools: vec![
+                ReviewContractTool {
+                    sprint_paths: sprint_paths.clone(),
+                    draft: draft.clone(),
+                    guard: Arc::clone(protected_guard),
+                    out: Arc::clone(&review_slot),
+                    stop_flag: Arc::clone(&eval_stop),
+                }
+                .boxed(),
+            ],
+        });
+        let mut eval_session = session::SessionWriter::create_with_chain(
+            &ctx.project_root,
+            eval_provider.model(),
+            state
+                .chain_id
+                .as_ref()
+                .map(|cid| session::SessionChainMeta {
+                    chain_id: cid.clone(),
+                    parent_session_id: state.parent_session_id.clone(),
+                    role: Some(Role::Evaluator.as_str().into()),
+                }),
+        )?
+        .with_quiet(env.quiet_warnings);
+        let eval_sid = eval_session.id().to_string();
+        let eval_meta = headless::RunMeta {
+            session_id: Some(eval_sid.clone()),
+            provider: eval_provider.name().to_string(),
+            model: eval_provider.model().to_string(),
+        };
+        let mut eval_policy = policy::Policy::from_config(&env.app_config.permissions)
+            .with_headless(env.opts.print)
+            .with_override("review_contract", policy::Decision::Allow);
+        let mut eval_ctx = build_context_manager_for_profile(
+            env.app_config,
+            &eval_role.profile,
+            env.loaded_prompts,
+        );
+        let eval_cfg = agent::Config {
+            max_turns: eval_role.max_turns,
+            temperature: eval_role.temperature.or(env.opts.temperature),
+        };
+        let eval_price = env.app_config.price_for(eval_provider.model());
+        let review_prompt = build_contract_review_prompt(&ctx.picked_feature, &draft);
+        let eval_res = run_role_render_loop(
+            env,
+            state,
+            RoleRenderParams {
+                spec: SubAgentSpec {
+                    role: Role::Evaluator,
+                    provider: eval_provider,
+                    registry: &eval_reg,
+                    agent_config: &eval_cfg,
+                    system_prompt: eval_sys.clone(),
+                    user_prompt: review_prompt,
+                },
+                policy: &mut eval_policy,
+                context_mgr: &mut eval_ctx,
+                session_writer: &mut eval_session,
+                price: eval_price,
+                meta: &eval_meta,
+                emit_session_start: false,
+                hooks: agent::TurnHooks {
+                    stop_flag: Some(eval_stop),
+                    ..agent::TurnHooks::default()
+                },
+            },
+        )
+        .await?;
+        state.parent_session_id = Some(eval_sid);
+        match eval_res.outcome {
+            agent::TurnOutcome::Cancelled => {
+                return Ok(ContractOutcome::Cancelled);
+            }
+            agent::TurnOutcome::Completed(Err(e)) => return Err(e.into()),
+            _ => {}
+        }
+        let review = review_slot
+            .lock()
+            .expect("contract review mutex")
+            .clone()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "evaluator finished contract round {round} without calling `review_contract`"
+                )
+            })?;
+
+        if review.accepted {
+            let mut agreed = draft;
+            agreed.agreed = true;
+            return Ok(ContractOutcome::Agreed(agreed));
+        }
+
+        prev_feedback = Some((review.feedback, review.requested_changes));
+    }
+
+    // Round cap reached without agreement.
+    let mut final_draft = latest_draft.expect("at least 1 contract round ran");
+    if env.opts.print {
+        return Err(anyhow::anyhow!(
+            "sprint contract unresolved after {max_rounds} round(s) (headless mode fails fast; \
+             last evaluator feedback: {})",
+            prev_feedback
+                .as_ref()
+                .map(|(fb, _)| fb.as_str())
+                .unwrap_or("(none)")
+        ));
+    }
+
+    eprintln!(
+        "\n{DIM}⚠ Sprint contract not agreed after {max_rounds} round(s).{RESET}\n{}",
+        final_draft.render_markdown()
+    );
+    if let Some((fb, changes)) = &prev_feedback {
+        eprintln!("Latest Evaluator feedback: {fb}");
+        for ch in changes {
+            eprintln!("  - {ch}");
+        }
+    }
+    if prompt_yes_no("Proceed with this latest sprint contract draft anyway?") {
+        final_draft.agreed = true;
+        final_draft.save(sprint_paths, protected_guard)?;
+        Ok(ContractOutcome::Agreed(final_draft))
+    } else {
+        Err(anyhow::anyhow!(
+            "aborted by user after sprint contract round cap ({max_rounds})"
+        ))
+    }
+}
+
+struct EvalGradeParams<'a> {
+    sprint_paths: &'a SprintPaths,
+    contract: &'a SprintContract,
+    report: Option<&'a SprintReport>,
+    protected_guard: &'a Arc<Mutex<ProtectedFiles>>,
+    eval_round: u32,
+}
+
+async fn run_evaluator_grade(
+    env: &ChainEnv<'_>,
+    state: &mut ChainState,
+    ctx: &StartupContext,
+    params: EvalGradeParams<'_>,
+) -> anyhow::Result<(Option<SprintVerdict>, bool, bool)> {
+    let EvalGradeParams {
+        sprint_paths,
+        contract,
+        report,
+        protected_guard,
+        eval_round,
+    } = params;
+    let (eval_provider, eval_role) = env.evaluator.expect("evaluator configured for grading");
+    let diff = git::unified_diff(&ctx.project_root).await?;
+    let diff_stat = git::diff_stat(&ctx.project_root).await?;
+    let compiled_pats = compile_stub_patterns(&ctx.verify.stub_patterns)?;
+    let stub_matches = stub_scan(&diff, &compiled_pats);
+    let stub_flags: Vec<String> = stub_matches
+        .iter()
+        .map(|m| format!("{}:{} ({}) — {}", m.file, m.line, m.pattern, m.snippet))
+        .collect();
+
+    if !stub_matches.is_empty() && !env.quiet_banners {
+        eprintln!(
+            "{DIM}[evaluator] stub_scan flagged {} potential stub(s) in diff{RESET}",
+            stub_matches.len()
+        );
+    }
+
+    let before_fp = git::non_capy_tree_fingerprint(&ctx.project_root).await?;
+    let features_before = std::fs::read(ctx.project_root.join(FEATURES_REL_PATH)).ok();
+    let diff_excerpt = if diff.len() <= 8_000 {
+        diff
+    } else {
+        let cut = diff.floor_char_boundary(8_000);
+        format!(
+            "{}\n... [diff truncated; use `read_file` or `git diff` to inspect more]",
+            &diff[..cut]
+        )
+    };
+
+    let path_guard = state
+        .path_guard
+        .as_ref()
+        .expect("path_guard initialized")
+        .clone();
+    let loaded_agents = load_agents_with_warning(env.app_config, &path_guard, env.quiet_warnings);
+    let base_system = env.loaded_prompts.system_with_agents(
+        &ctx.project_root.display().to_string(),
+        loaded_agents.as_ref().map(|a| a.text.as_str()),
+    );
+    let eval_sys = compose_role_system_prompt(
+        &base_system,
+        Role::Evaluator,
+        env.user_config_dir.as_deref(),
+    );
+
+    let cmd_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let verdict_slot: Arc<Mutex<Option<SprintVerdict>>> = Arc::new(Mutex::new(None));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let eval_reg = registry_for_role(RoleRegistrySpec {
+        role: Role::Evaluator,
+        path_guard: &path_guard,
+        prompts: env.loaded_prompts,
+        timeout_secs: env.app_config.timeout_secs,
+        protected_guard: Arc::clone(protected_guard),
+        evaluator_command_log: Some(Arc::clone(&cmd_log)),
+        extra_tools: vec![
+            GradeSprintTool {
+                project_root: ctx.project_root.clone(),
+                sprint_paths: sprint_paths.clone(),
+                feature: ctx.picked_feature.clone(),
+                contract: contract.clone(),
+                round: eval_round,
+                stub_flags,
+                executed_commands: Arc::clone(&cmd_log),
+                guard: Arc::clone(protected_guard),
+                out: Arc::clone(&verdict_slot),
+                stop_flag: Arc::clone(&stop_flag),
+            }
+            .boxed(),
+        ],
+    });
+
+    let mut eval_session = session::SessionWriter::create_with_chain(
+        &ctx.project_root,
+        eval_provider.model(),
+        state
+            .chain_id
+            .as_ref()
+            .map(|cid| session::SessionChainMeta {
+                chain_id: cid.clone(),
+                parent_session_id: state.parent_session_id.clone(),
+                role: Some(Role::Evaluator.as_str().into()),
+            }),
+    )?
+    .with_quiet(env.quiet_warnings);
+    let eval_sid = eval_session.id().to_string();
+    let eval_meta = headless::RunMeta {
+        session_id: Some(eval_sid.clone()),
+        provider: eval_provider.name().to_string(),
+        model: eval_provider.model().to_string(),
+    };
+    let mut eval_policy = build_evaluator_policy(
+        &env.app_config.permissions,
+        &ctx.verify,
+        &ctx.picked_feature,
+        env.opts.print,
+    );
+    let mut eval_ctx =
+        build_context_manager_for_profile(env.app_config, &eval_role.profile, env.loaded_prompts);
+    let eval_cfg = agent::Config {
+        max_turns: eval_role.max_turns,
+        temperature: eval_role.temperature.or(env.opts.temperature),
+    };
+    let eval_price = env.app_config.price_for(eval_provider.model());
+    let prompt = build_evaluator_grade_prompt(
+        &ctx.picked_feature,
+        contract,
+        report,
+        &stub_matches,
+        &diff_stat,
+        &diff_excerpt,
+        eval_round,
+    );
+
+    emit_role_phase(
+        env,
+        Role::Evaluator,
+        "grading sprint",
+        eval_round,
+        eval_provider.model(),
+    )?;
+    state.collector.record_eval_round();
+
+    let eval_res = run_role_render_loop(
+        env,
+        state,
+        RoleRenderParams {
+            spec: SubAgentSpec {
+                role: Role::Evaluator,
+                provider: eval_provider,
+                registry: &eval_reg,
+                agent_config: &eval_cfg,
+                system_prompt: eval_sys,
+                user_prompt: prompt,
+            },
+            policy: &mut eval_policy,
+            context_mgr: &mut eval_ctx,
+            session_writer: &mut eval_session,
+            price: eval_price,
+            meta: &eval_meta,
+            emit_session_start: false,
+            hooks: agent::TurnHooks {
+                stop_flag: Some(stop_flag),
+                ..agent::TurnHooks::default()
+            },
+        },
+    )
+    .await?;
+    state.parent_session_id = Some(eval_sid);
+
+    let cancelled = matches!(eval_res.outcome, agent::TurnOutcome::Cancelled);
+    if let agent::TurnOutcome::Completed(Err(e)) = eval_res.outcome {
+        return Err(e.into());
+    }
+
+    // Side-effect guard: verify Evaluator didn't modify any non-`.capy/` repo files via bash/run.
+    let verdict = verdict_slot.lock().expect("verdict mutex").clone();
+    let after_fp = git::non_capy_tree_fingerprint(&ctx.project_root).await?;
+    let dirtied_tree = after_fp != before_fp;
+    if dirtied_tree {
+        if let Some(orig_bytes) = features_before {
+            let _ =
+                capy_tools::write_atomic(&ctx.project_root.join(FEATURES_REL_PATH), &orig_bytes);
+            let _ = protected_guard
+                .lock()
+                .expect("protected files mutex poisoned")
+                .refresh_path(FEATURES_REL_PATH);
+        }
+        if !env.quiet_warnings {
+            eprintln!(
+                "{DIM}warning: evaluator modified working tree during grading; invalidating round{RESET}"
+            );
+        }
+    }
+
+    Ok((verdict, cancelled, dirtied_tree))
+}
+
+struct AttemptParams<'a> {
+    reset_index: u32,
+    eval_round: u32,
+    sprint_paths: Option<&'a SprintPaths>,
+    contract: Option<&'a SprintContract>,
+    previous_feedback: Option<&'a str>,
+}
+
 async fn run_chain_attempt(
     env: &ChainEnv<'_>,
     state: &mut ChainState,
     ctx: &StartupContext,
-    reset_index: u32,
+    params: AttemptParams<'_>,
+    stream_started: &mut bool,
 ) -> anyhow::Result<AttemptResult> {
+    let AttemptParams {
+        reset_index,
+        eval_round,
+        sprint_paths,
+        contract,
+        previous_feedback,
+    } = params;
     let phase = SessionPhase::start();
     let protected_guard = state
         .prepare_guards_and_registry(env, &ctx.project_root)
         .await?;
+    let evaluator_enabled = env.evaluator.is_some();
+
+    let effective_prompt = augment_generator_prompt(
+        &ctx.initial_prompt,
+        contract,
+        previous_feedback,
+        evaluator_enabled,
+        eval_round,
+    );
 
     let mut session_writer = session::SessionWriter::create_with_chain(
         &ctx.project_root,
@@ -584,12 +1342,13 @@ async fn run_chain_attempt(
             .map(|cid| session::SessionChainMeta {
                 chain_id: cid.clone(),
                 parent_session_id: state.parent_session_id.clone(),
+                role: Some(Role::Generator.as_str().into()),
             }),
     )?
     .with_quiet(env.quiet_warnings);
     let session_id = session_writer.id().to_string();
     session_writer.append_or_warn(&session::SessionEvent::UserMessage {
-        text: ctx.initial_prompt.clone(),
+        text: effective_prompt.clone(),
         ts: session::utc_now_rfc3339(),
     });
 
@@ -609,6 +1368,7 @@ async fn run_chain_attempt(
     }
 
     let feature_outcome = Arc::new(Mutex::new(SessionFeatureOutcome::default()));
+    let submitted_report: Arc<Mutex<Option<SprintReport>>> = Arc::new(Mutex::new(None));
     let recorded_handoff: Arc<Mutex<Option<HandoffNote>>> = Arc::new(Mutex::new(None));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let reset_requested = Arc::new(AtomicBool::new(false));
@@ -624,9 +1384,29 @@ async fn run_chain_attempt(
             guard: Arc::clone(&protected_guard),
             outcome: Arc::clone(&feature_outcome),
             stop_flag: Arc::clone(&stop_flag),
+            evaluator_enabled,
         }
         .boxed(),
     );
+    if let Some(sp) = sprint_paths
+        && evaluator_enabled
+    {
+        registry.replace(
+            SubmitReportTool {
+                project_root: ctx.project_root.clone(),
+                sprint_paths: sp.clone(),
+                verify: ctx.verify.clone(),
+                active_feature: ctx.picked_feature.clone(),
+                round: eval_round,
+                default_timeout: env.timeout,
+                guard: Arc::clone(&protected_guard),
+                outcome: Arc::clone(&feature_outcome),
+                out: Arc::clone(&submitted_report),
+                stop_flag: Arc::clone(&stop_flag),
+            }
+            .boxed(),
+        );
+    }
     if env.resets_enabled {
         registry.replace(
             HandoffTool {
@@ -645,28 +1425,41 @@ async fn run_chain_attempt(
         );
     }
 
-    let path_guard = state.path_guard.as_ref().expect("path_guard initialized");
-    let loaded_agents = load_agents_with_warning(env.app_config, path_guard, env.quiet_warnings);
-    let system_prompt = env.loaded_prompts.system_with_agents(
+    let path_guard = state
+        .path_guard
+        .as_ref()
+        .expect("path_guard initialized")
+        .clone();
+    let loaded_agents = load_agents_with_warning(env.app_config, &path_guard, env.quiet_warnings);
+    let base_system = env.loaded_prompts.system_with_agents(
         &ctx.project_root.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
+    );
+    let system_prompt = compose_role_system_prompt(
+        &base_system,
+        Role::Generator,
+        env.user_config_dir.as_deref(),
     );
 
     let mut messages = vec![
         message::Message::System(system_prompt),
-        message::Message::User(ctx.initial_prompt.clone()),
+        message::Message::User(effective_prompt),
     ];
-    let (mut context_mgr, _) =
-        build_project_context_manager(env.app_config, env.provider.model(), env.loaded_prompts);
+    let mut context_mgr = build_context_manager_for_profile(
+        env.app_config,
+        &env.role_config.profile,
+        env.loaded_prompts,
+    );
     let agent_config = agent::Config {
-        max_turns: env.app_config.max_turns,
-        temperature: env.opts.temperature,
+        max_turns: env.role_config.max_turns,
+        temperature: env.opts.temperature.or(env.role_config.temperature),
     };
     let mut policy = policy::Policy::from_config(&env.app_config.permissions)
         .with_headless(env.opts.print)
         .with_allow_writes(env.opts.allow_writes)
         .with_override("features", policy::Decision::Allow)
-        .with_override("handoff", policy::Decision::Allow);
+        .with_override("handoff", policy::Decision::Allow)
+        .with_override("submit_report", policy::Decision::Allow);
 
     let mut wrap_up_checker = FeatureWrapUpChecker::new(
         ctx.project_root.clone(),
@@ -676,7 +1469,8 @@ async fn run_chain_attempt(
         Arc::clone(&protected_guard),
         Arc::clone(&feature_outcome),
         Arc::clone(&state.wrap_up_counter),
-    );
+    )
+    .with_evaluator_enabled(evaluator_enabled);
 
     let phase = phase.begin_work()?;
 
@@ -707,6 +1501,9 @@ async fn run_chain_attempt(
         model: env.provider.model().to_string(),
     };
 
+    let emit_start = !*stream_started;
+    *stream_started = true;
+
     let outcome = if env.opts.print {
         let run = agent::run_cancellable_with_hooks(
             rt,
@@ -728,7 +1525,7 @@ async fn run_chain_attempt(
                         fwd_rx,
                         &meta,
                         env.price,
-                        reset_index == 0,
+                        emit_start,
                         &mut state.collector,
                     )
                     .await
@@ -771,6 +1568,10 @@ async fn run_chain_attempt(
         .lock()
         .expect("feature outcome mutex poisoned")
         .clone();
+    let submitted = submitted_report
+        .lock()
+        .expect("submitted report mutex poisoned")
+        .clone();
     let maybe_handoff = recorded_handoff
         .lock()
         .expect("recorded handoff mutex poisoned")
@@ -783,6 +1584,7 @@ async fn run_chain_attempt(
     Ok(AttemptResult {
         outcome,
         recorded,
+        submitted_report: submitted,
         maybe_handoff,
         reset_was_requested: reset_requested.load(Ordering::SeqCst),
         files_seen: seen,
@@ -860,28 +1662,38 @@ async fn handle_terminal_outcome(
     }
 }
 
-/// Runs a project-memory session chain for one feature (startup → guarded agent loop
-/// → optional in-process resets via `.capy/handoff.json` → shutdown).
+/// Runs a project-memory session chain for one feature (startup → optional sprint
+/// contract → guarded Generator loop + in-process resets → optional Evaluator grading
+/// loop up to `max_eval_rounds` → shutdown).
 pub async fn run_project_session(
     cwd: &Path,
     app_config: &config::AppConfig,
     loaded_prompts: &prompts::Prompts,
-    provider: &dyn capy_core::provider::Provider,
+    generator: (
+        &dyn capy_core::provider::Provider,
+        &config::ResolvedRoleConfig,
+    ),
+    evaluator: Option<(
+        &dyn capy_core::provider::Provider,
+        &config::ResolvedRoleConfig,
+    )>,
     opts: ProjectSessionOptions,
     emitted_json: &mut bool,
 ) -> anyhow::Result<u8> {
-    let profile = app_config.resolve_profile(provider.model());
+    let (provider, role_config) = generator;
     let env = ChainEnv {
         app_config,
         loaded_prompts,
+        user_config_dir: config::user_config_dir(),
         provider,
+        role_config,
+        evaluator,
         price: app_config.price_for(provider.model()),
         timeout: Duration::from_secs(app_config.timeout_secs),
-        resets_enabled: profile.strategy == context::ContextStrategy::Reset,
+        resets_enabled: role_config.profile.strategy == context::ContextStrategy::Reset,
         max_resets: app_config.max_resets,
         quiet_banners: opts.print,
         quiet_warnings: opts.output_format.is_json(),
-        profile,
         opts,
     };
 
@@ -906,185 +1718,415 @@ pub async fn run_project_session(
         #[cfg(feature = "mcp")]
         mcp_manager: None,
     };
+    state.collector.set_role_metadata(
+        Some(env.evaluator.is_some()),
+        env.evaluator.map(|(p, _)| p.model().to_string()),
+    );
+
+    let max_eval_rounds = if env.evaluator.is_some() {
+        env.app_config.v2.max_eval_rounds
+    } else {
+        1
+    };
 
     let run_result: anyhow::Result<u8> = async {
-        for reset_index in 0..=env.max_resets {
-            let startup_outcome = prepare_session(
-                cwd,
-                &trust_store,
-                StartupOptions {
-                    requested_feature: state.locked_feature.clone(),
-                    trust_override: env.opts.trust_override || reset_index > 0,
-                    interactive: !env.opts.print,
-                    default_timeout: env.timeout,
-                    handoff_archive_dir: None,
-                    handoff_archive_label: Some(format!(
-                        "consumed-r{reset_index}-{}",
-                        session::utc_now_rfc3339()
-                    )),
-                    resets_enabled: env.resets_enabled,
-                },
-                |summary| {
-                    eprintln!("\n{summary}");
-                    prompt_yes_no("Approve and trust these verification commands?")
-                },
-            )
-            .await?;
+        let mut sprint_paths: Option<SprintPaths> = None;
+        let mut agreed_contract: Option<SprintContract> = None;
+        let mut previous_eval_feedback: Option<String> = None;
+        let mut stream_started = false;
+        let mut total_resets = 0u32;
 
-            let ctx = match startup_outcome {
-                StartupOutcome::AllPassing { project, total } => {
-                    return emit_all_passing(&project, total, env.provider, &env.opts, emitted_json);
-                }
-                StartupOutcome::Ready(ctx) => ctx,
-            };
-
-            if state.locked_feature.is_none() {
-                state.locked_feature = Some(ctx.picked_feature.id.clone());
-            }
-            if state.chain_start_fingerprint.is_none() {
-                state.chain_start_fingerprint = Some(ctx.startup_fingerprint.clone());
-            }
-            if state.chain_id.is_none() {
-                state.chain_id = ctx
-                    .handoff
-                    .as_ref()
-                    .and_then(|h| h.chain_id().map(ToString::to_string))
-                    .or_else(|| Some(session::new_chain_id()));
-            }
-            if state.parent_session_id.is_none() {
-                state.parent_session_id = ctx
-                    .handoff
-                    .as_ref()
-                    .and_then(|h| h.source_session_id().map(ToString::to_string));
-            }
-            state.collector.set_chain_id(state.chain_id.clone());
-            log_startup_banner(&env, &ctx);
-
-            let mut attempt = run_chain_attempt(&env, &mut state, &ctx, reset_index).await?;
-            let protected_guard = state
-                .protected_guard
-                .as_ref()
-                .expect("protected_guard initialized");
-            let chain_baseline = state
-                .chain_start_fingerprint
-                .as_ref()
-                .expect("chain_start_fingerprint initialized");
-
-            // 1. Feature verified & passed → final shutdown + exit 0!
-            if attempt.recorded.passed {
-                let _done = attempt.phase.finish(SessionOutcome::FeaturePassed)?;
-                let shutdown = finish_project_session(
-                    &ctx,
-                    chain_baseline,
-                    &attempt.recorded,
-                    SessionEndReason::FeaturePassed,
-                    protected_guard,
-                    final_commit_policy(&env.opts),
+        for eval_round in 1..=max_eval_rounds {
+            for reset_index in 0..=env.max_resets {
+                let startup_outcome = prepare_session(
+                    cwd,
+                    &trust_store,
+                    StartupOptions {
+                        requested_feature: state.locked_feature.clone(),
+                        trust_override: env.opts.trust_override || total_resets > 0 || eval_round > 1,
+                        interactive: !env.opts.print,
+                        default_timeout: env.timeout,
+                        handoff_archive_dir: None,
+                        handoff_archive_label: Some(format!(
+                            "consumed-e{eval_round}-r{reset_index}-{}",
+                            session::utc_now_rfc3339()
+                        )),
+                        resets_enabled: env.resets_enabled,
+                    },
+                    |summary| {
+                        eprintln!("\n{summary}");
+                        prompt_yes_no("Approve and trust these verification commands?")
+                    },
                 )
                 .await?;
-                report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
-                if env.opts.print {
-                    let collector = std::mem::take(&mut state.collector);
-                    let result = collector.into_result(attempt.meta, headless::RunStatus::Ok, None, None);
-                    emit_json_result(env.opts.output_format, result, emitted_json)?;
-                }
-                return Ok(exit::EXIT_OK);
-            }
 
-            // 2. Cooperative handoff OR forced reset → synthesize fallback if forced, then chain!
-            let handoff_note: Option<HandoffNote> = match (&attempt.outcome, attempt.maybe_handoff.take()) {
-                (_, Some(note)) => Some(note),
-                (agent::TurnOutcome::ResetForced { reason }, None) => Some(
-                    synthesize_fallback_handoff(
-                        FallbackHandoffContext {
-                            project_root: &ctx.project_root,
-                            feature: &ctx.picked_feature,
-                            reason,
-                            outcome: &attempt.recorded,
-                            files_seen: &attempt.files_seen,
-                            chain_id: state.chain_id.clone(),
-                            session_id: Some(attempt.session_id.clone()),
-                        },
-                        protected_guard,
-                    )
-                    .await?,
-                ),
-                _ => None,
-            };
-
-            if let Some(note) = handoff_note {
-                let synthesized = note.synthesized_flag();
-                let phase = if attempt.reset_was_requested {
-                    attempt.phase.request_reset("reset trigger reached")?
-                } else {
-                    attempt.phase
+                let ctx = match startup_outcome {
+                    StartupOutcome::AllPassing { project, total } => {
+                        return emit_all_passing(
+                            &project,
+                            total,
+                            env.provider,
+                            &env.opts,
+                            emitted_json,
+                        );
+                    }
+                    StartupOutcome::Ready(ctx) => ctx,
                 };
-                let _done = phase.hand_off(note)?.complete_handoff()?;
 
-                attempt.session_writer.append_or_warn(&session::SessionEvent::Handoff {
-                    feature_id: ctx.picked_feature.id.as_str().to_string(),
-                    synthesized,
-                    ts: session::utc_now_rfc3339(),
-                });
+                if state.locked_feature.is_none() {
+                    state.locked_feature = Some(ctx.picked_feature.id.clone());
+                }
+                if state.chain_start_fingerprint.is_none() {
+                    state.chain_start_fingerprint = Some(ctx.startup_fingerprint.clone());
+                }
+                if state.chain_id.is_none() {
+                    state.chain_id = ctx
+                        .handoff
+                        .as_ref()
+                        .and_then(|h| h.chain_id().map(ToString::to_string))
+                        .or_else(|| Some(session::new_chain_id()));
+                }
+                if state.parent_session_id.is_none() {
+                    state.parent_session_id = ctx
+                        .handoff
+                        .as_ref()
+                        .and_then(|h| h.source_session_id().map(ToString::to_string));
+                }
+                state.collector.set_chain_id(state.chain_id.clone());
 
-                if reset_index < env.max_resets {
+                let protected_guard = state
+                    .prepare_guards_and_registry(&env, &ctx.project_root)
+                    .await?;
+
+                // Allocate sprint dir + negotiate sprint contract once before eval round 1.
+                if env.evaluator.is_some() && sprint_paths.is_none() {
+                    let sp = SprintPaths::allocate(&ctx.project_root, &ctx.picked_feature.id)?;
+                    let contract = match negotiate_sprint_contract(
+                        &env,
+                        &mut state,
+                        &ctx,
+                        &sp,
+                        &protected_guard,
+                        &mut stream_started,
+                    )
+                    .await?
+                    {
+                        ContractOutcome::Agreed(c) => c,
+                        ContractOutcome::Cancelled => {
+                            if env.opts.print {
+                                let collector = std::mem::take(&mut state.collector);
+                                let meta = headless::RunMeta {
+                                    session_id: state.parent_session_id.clone(),
+                                    provider: env.provider.name().to_string(),
+                                    model: env.provider.model().to_string(),
+                                };
+                                let result = collector.into_result(
+                                    meta,
+                                    headless::RunStatus::Cancelled,
+                                    Some("cancelled".into()),
+                                    None,
+                                );
+                                emit_json_result(env.opts.output_format, result, emitted_json)?;
+                            }
+                            return Ok(exit::EXIT_CANCELLED);
+                        }
+                    };
+                    sprint_paths = Some(sp);
+                    agreed_contract = Some(contract);
+                }
+
+                if reset_index == 0 {
+                    log_startup_banner(&env, &ctx);
+                    emit_role_phase(
+                        &env,
+                        Role::Generator,
+                        "implementing feature",
+                        eval_round,
+                        env.provider.model(),
+                    )?;
+                }
+
+                let mut attempt = run_chain_attempt(
+                    &env,
+                    &mut state,
+                    &ctx,
+                    AttemptParams {
+                        reset_index,
+                        eval_round,
+                        sprint_paths: sprint_paths.as_ref(),
+                        contract: agreed_contract.as_ref(),
+                        previous_feedback: previous_eval_feedback.as_deref(),
+                    },
+                    &mut stream_started,
+                )
+                .await?;
+                let protected_guard = state
+                    .protected_guard
+                    .as_ref()
+                    .expect("protected_guard initialized")
+                    .clone();
+                let chain_baseline = state
+                    .chain_start_fingerprint
+                    .as_ref()
+                    .expect("chain_start_fingerprint initialized")
+                    .clone();
+
+                // 1a. Evaluator disabled & feature passed → final shutdown + exit 0!
+                if attempt.recorded.passed && env.evaluator.is_none() {
+                    let _done = attempt.phase.finish(SessionOutcome::FeaturePassed)?;
                     let shutdown = finish_project_session(
                         &ctx,
-                        &ctx.startup_fingerprint,
+                        &chain_baseline,
                         &attempt.recorded,
-                        SessionEndReason::HandedOff,
-                        protected_guard,
-                        CommitPolicy::DeferCommit,
+                        SessionEndReason::FeaturePassed,
+                        &protected_guard,
+                        final_commit_policy(&env.opts),
                     )
                     .await?;
                     report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
-                    if !env.quiet_banners {
-                        let mode = if synthesized { "forced fallback" } else { "cooperative" };
-                        eprintln!(
-                            "{DIM}→ context reset {}/{max_resets} ({mode}); starting fresh session…{RESET}",
-                            reset_index + 1,
-                            max_resets = env.max_resets
+                    if env.opts.print {
+                        let collector = std::mem::take(&mut state.collector);
+                        let result = collector.into_result(
+                            attempt.meta,
+                            headless::RunStatus::Ok,
+                            None,
+                            None,
                         );
+                        emit_json_result(env.opts.output_format, result, emitted_json)?;
                     }
-                    state.collector.begin_reset_session();
-                    state.parent_session_id = Some(attempt.session_id);
-                    continue;
+                    return Ok(exit::EXIT_OK);
                 }
 
-                let shutdown = finish_project_session(
-                    &ctx,
-                    chain_baseline,
-                    &attempt.recorded,
-                    SessionEndReason::MaxResets,
-                    protected_guard,
-                    final_commit_policy(&env.opts),
-                )
-                .await?;
-                report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
-                let msg = format!(
-                    "reached max_resets limit ({}) on feature `{}`; \
-                     final handoff saved to .capy/handoff.json — run `capy` again to continue",
-                    env.max_resets, ctx.picked_feature.id
-                );
-                if !env.quiet_warnings {
-                    eprintln!("{DIM}⚠ {msg}{RESET}");
-                }
-                if env.opts.print {
-                    let collector = std::mem::take(&mut state.collector);
-                    let result = collector.into_result(
-                        attempt.meta,
-                        headless::RunStatus::Error,
-                        Some(msg),
-                        None,
+                // 1b. Evaluator enabled & Generator submitted report → run stub_scan + Evaluator!
+                if attempt.recorded.submitted_for_eval && env.evaluator.is_some() {
+                    state.parent_session_id = Some(attempt.session_id.clone());
+                    let sp = sprint_paths.as_ref().expect("sprint paths allocated");
+                    let contract = agreed_contract.as_ref().expect("contract agreed");
+                    let (maybe_verdict, eval_cancelled, dirtied_tree) = run_evaluator_grade(
+                        &env,
+                        &mut state,
+                        &ctx,
+                        EvalGradeParams {
+                            sprint_paths: sp,
+                            contract,
+                            report: attempt.submitted_report.as_ref(),
+                            protected_guard: &protected_guard,
+                            eval_round,
+                        },
+                    )
+                    .await?;
+
+                    if eval_cancelled {
+                        let _done = attempt.phase.finish(SessionOutcome::Stopped)?;
+                        let shutdown = finish_project_session(
+                            &ctx,
+                            &chain_baseline,
+                            &attempt.recorded,
+                            SessionEndReason::Cancelled,
+                            &protected_guard,
+                            final_commit_policy(&env.opts),
+                        )
+                        .await?;
+                        report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                        if env.opts.print {
+                            let collector = std::mem::take(&mut state.collector);
+                            let result = collector.into_result(
+                                attempt.meta,
+                                headless::RunStatus::Cancelled,
+                                Some("cancelled".into()),
+                                None,
+                            );
+                            emit_json_result(env.opts.output_format, result, emitted_json)?;
+                        }
+                        return Ok(exit::EXIT_CANCELLED);
+                    }
+
+                    if !dirtied_tree
+                        && let Some(verdict) = &maybe_verdict
+                        && verdict.verdict == VerdictKind::Pass
+                    {
+                        attempt.recorded.passed = true;
+                        let _done = attempt.phase.finish(SessionOutcome::FeaturePassed)?;
+                        let shutdown = finish_project_session(
+                            &ctx,
+                            &chain_baseline,
+                            &attempt.recorded,
+                            SessionEndReason::FeaturePassed,
+                            &protected_guard,
+                            final_commit_policy(&env.opts),
+                        )
+                        .await?;
+                        report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                        if env.opts.print {
+                            let collector = std::mem::take(&mut state.collector);
+                            let result = collector.into_result(
+                                attempt.meta,
+                                headless::RunStatus::Ok,
+                                None,
+                                None,
+                            );
+                            emit_json_result(env.opts.output_format, result, emitted_json)?;
+                        }
+                        return Ok(exit::EXIT_OK);
+                    }
+
+                    let feedback_md = if dirtied_tree {
+                        "Evaluator modified repository files during grading; round invalidated."
+                            .into()
+                    } else if let Some(v) = &maybe_verdict {
+                        v.render_markdown()
+                    } else {
+                        "Evaluator finished without calling `grade_sprint`.".into()
+                    };
+
+                    if eval_round < max_eval_rounds {
+                        if !env.quiet_banners {
+                            eprintln!(
+                                "{DIM}[evaluator] round {eval_round}/{max_eval_rounds} FAILED — launching fresh [generator] round {}…{RESET}",
+                                eval_round + 1
+                            );
+                        }
+                        previous_eval_feedback = Some(feedback_md);
+                        break; // break inner reset loop → start next eval_round with fresh Generator session!
+                    }
+
+                    // Exhausted max_eval_rounds: leave passes=false, preserve tree + feedback.md, exit non-zero.
+                    let _done = attempt.phase.finish(SessionOutcome::Stopped)?;
+                    let shutdown = finish_project_session(
+                        &ctx,
+                        &chain_baseline,
+                        &attempt.recorded,
+                        SessionEndReason::EvalFailed,
+                        &protected_guard,
+                        CommitPolicy::Skip,
+                    )
+                    .await?;
+                    report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                    let msg = format!(
+                        "evaluator rejected feature `{}` after {max_eval_rounds} round(s); \
+                         see {}/feedback.md for details",
+                        ctx.picked_feature.id,
+                        sp.rel_dir.display()
                     );
-                    emit_json_result(env.opts.output_format, result, emitted_json)?;
+                    if !env.quiet_warnings {
+                        eprintln!("{DIM}⚠ {msg}{RESET}");
+                    }
+                    if env.opts.print {
+                        let collector = std::mem::take(&mut state.collector);
+                        let result = collector.into_result(
+                            attempt.meta,
+                            headless::RunStatus::Error,
+                            Some(msg),
+                            None,
+                        );
+                        emit_json_result(env.opts.output_format, result, emitted_json)?;
+                    }
                     return Ok(exit::EXIT_ERROR);
                 }
-                return Ok(exit::EXIT_OK);
-            }
 
-            // 3. Terminal non-passing outcomes (EarlyWrapUp, Cancelled, MaxTurns, Error, Stopped).
-            return handle_terminal_outcome(&env, &mut state, &ctx, attempt, emitted_json).await;
+                // 2. Cooperative handoff OR forced reset → synthesize fallback if forced, then chain!
+                let handoff_note: Option<HandoffNote> =
+                    match (&attempt.outcome, attempt.maybe_handoff.take()) {
+                        (_, Some(note)) => Some(note),
+                        (agent::TurnOutcome::ResetForced { reason }, None) => Some(
+                            synthesize_fallback_handoff(
+                                FallbackHandoffContext {
+                                    project_root: &ctx.project_root,
+                                    feature: &ctx.picked_feature,
+                                    reason,
+                                    outcome: &attempt.recorded,
+                                    files_seen: &attempt.files_seen,
+                                    chain_id: state.chain_id.clone(),
+                                    session_id: Some(attempt.session_id.clone()),
+                                },
+                                &protected_guard,
+                            )
+                            .await?,
+                        ),
+                        _ => None,
+                    };
+
+                if let Some(note) = handoff_note {
+                    let synthesized = note.synthesized_flag();
+                    let phase = if attempt.reset_was_requested {
+                        attempt.phase.request_reset("reset trigger reached")?
+                    } else {
+                        attempt.phase
+                    };
+                    let _done = phase.hand_off(note)?.complete_handoff()?;
+
+                    attempt
+                        .session_writer
+                        .append_or_warn(&session::SessionEvent::Handoff {
+                            feature_id: ctx.picked_feature.id.as_str().to_string(),
+                            synthesized,
+                            ts: session::utc_now_rfc3339(),
+                        });
+
+                    if reset_index < env.max_resets {
+                        let shutdown = finish_project_session(
+                            &ctx,
+                            &ctx.startup_fingerprint,
+                            &attempt.recorded,
+                            SessionEndReason::HandedOff,
+                            &protected_guard,
+                            CommitPolicy::DeferCommit,
+                        )
+                        .await?;
+                        report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                        if !env.quiet_banners {
+                            let mode = if synthesized {
+                                "forced fallback"
+                            } else {
+                                "cooperative"
+                            };
+                            eprintln!(
+                                "{DIM}→ context reset {}/{max_resets} ({mode}); starting fresh session…{RESET}",
+                                reset_index + 1,
+                                max_resets = env.max_resets
+                            );
+                        }
+                        total_resets += 1;
+                        state.collector.begin_reset_session();
+                        state.parent_session_id = Some(attempt.session_id);
+                        continue;
+                    }
+
+                    let shutdown = finish_project_session(
+                        &ctx,
+                        &chain_baseline,
+                        &attempt.recorded,
+                        SessionEndReason::MaxResets,
+                        &protected_guard,
+                        final_commit_policy(&env.opts),
+                    )
+                    .await?;
+                    report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                    let msg = format!(
+                        "reached max_resets limit ({}) on feature `{}`; \
+                         final handoff saved to .capy/handoff.json — run `capy` again to continue",
+                        env.max_resets, ctx.picked_feature.id
+                    );
+                    if !env.quiet_warnings {
+                        eprintln!("{DIM}⚠ {msg}{RESET}");
+                    }
+                    if env.opts.print {
+                        let collector = std::mem::take(&mut state.collector);
+                        let result = collector.into_result(
+                            attempt.meta,
+                            headless::RunStatus::Error,
+                            Some(msg),
+                            None,
+                        );
+                        emit_json_result(env.opts.output_format, result, emitted_json)?;
+                        return Ok(exit::EXIT_ERROR);
+                    }
+                    return Ok(exit::EXIT_OK);
+                }
+
+                // 3. Terminal non-passing outcomes (EarlyWrapUp, Cancelled, MaxTurns, Error, Stopped).
+                return handle_terminal_outcome(&env, &mut state, &ctx, attempt, emitted_json).await;
+            }
         }
 
         Ok(exit::EXIT_ERROR)
