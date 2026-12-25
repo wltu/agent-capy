@@ -89,6 +89,22 @@ pub struct EvalArgs {
     /// Context window override in tokens for eval trials (overrides task.toml and user config)
     #[arg(long, value_parser = clap::value_parser!(u32).range(1024..))]
     pub context_window: Option<u32>,
+
+    /// Disable the Evaluator role during project-mode eval trials (for ablation evals)
+    #[arg(long)]
+    pub no_evaluator: bool,
+
+    /// Disable sprint contract negotiation during project-mode eval trials
+    #[arg(long)]
+    pub no_contracts: bool,
+
+    /// Disable the Planner role during eval trials
+    #[arg(long)]
+    pub no_planner: bool,
+
+    /// Override the Evaluator role model during project-mode eval trials
+    #[arg(long, value_name = "MODEL")]
+    pub evaluator_model: Option<String>,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -223,6 +239,12 @@ pub struct EvalHeader {
     pub context_strategy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_evaluator: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_sprint_contracts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator_model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -314,10 +336,27 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
 
     let loaded_cfg = config::load(cwd, args.config.as_deref())?;
     let mut app_config = loaded_cfg.config;
+    let v2_layer = (args.no_evaluator || args.no_contracts || args.no_planner).then_some(
+        config::PartialV2Config {
+            use_planner: args.no_planner.then_some(false),
+            use_evaluator: args.no_evaluator.then_some(false),
+            use_sprint_contracts: args.no_contracts.then_some(false),
+            ..config::PartialV2Config::default()
+        },
+    );
+    let roles_layer = args.evaluator_model.as_ref().map(|m| config::RolesConfig {
+        evaluator: config::RoleConfig {
+            model: Some(m.clone()),
+            ..config::RoleConfig::default()
+        },
+        ..config::RolesConfig::default()
+    });
     app_config.apply_cli(PartialConfig {
         provider: args.provider.map(Into::into),
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
+        v2: v2_layer,
+        roles: roles_layer,
         ..PartialConfig::default()
     });
     app_config.validate()?;
@@ -349,6 +388,10 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         CliContextStrategy::Compact => "compact".to_string(),
         CliContextStrategy::Reset => "reset".to_string(),
     });
+    let eval_role_model = app_config
+        .v2
+        .use_evaluator
+        .then(|| app_config.resolve_role(config::RoleKind::Evaluator).model);
     let header = EvalHeader {
         schema_version: EVAL_SCHEMA_VERSION,
         timestamp,
@@ -361,6 +404,9 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         response_format: false,
         context_strategy: strategy_label,
         context_window: args.context_window,
+        use_evaluator: Some(app_config.v2.use_evaluator),
+        use_sprint_contracts: Some(app_config.v2.use_sprint_contracts),
+        evaluator_model: eval_role_model,
     };
 
     let out_file = File::create(&out_path)
@@ -693,6 +739,18 @@ impl<'a> TrialRunner<'a> {
             }
             if let Some(mr) = task.manifest.max_resets {
                 cmd.arg("--max-resets").arg(mr.to_string());
+            }
+            if !self.app_config.v2.use_evaluator {
+                cmd.arg("--no-evaluator");
+            }
+            if !self.app_config.v2.use_sprint_contracts {
+                cmd.arg("--no-contracts");
+            }
+            if !self.app_config.v2.use_planner {
+                cmd.arg("--no-planner");
+            }
+            if let Some(em) = self.app_config.roles.evaluator.model.as_deref() {
+                cmd.arg("--evaluator-model").arg(em);
             }
         } else {
             cmd.arg(&task.manifest.prompt);
@@ -1135,7 +1193,8 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
             | StreamJsonEvent::Compacted { .. }
             | StreamJsonEvent::ResetRequested { .. }
             | StreamJsonEvent::SessionReset { .. }
-            | StreamJsonEvent::EarlyWrapUp { .. } => {}
+            | StreamJsonEvent::EarlyWrapUp { .. }
+            | StreamJsonEvent::RolePhase { .. } => {}
         }
     }
 
@@ -1368,6 +1427,9 @@ mod tests {
                 reorientation_turns: 0,
                 reorientation_tokens: 0,
                 early_wrap_ups: 0,
+                evaluator_enabled: None,
+                evaluator_model: None,
+                eval_rounds: 0,
             }),
         ];
 

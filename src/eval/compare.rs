@@ -424,6 +424,9 @@ mod tests {
             response_format: false,
             context_strategy: None,
             context_window: None,
+            use_evaluator: None,
+            use_sprint_contracts: None,
+            evaluator_model: None,
         }
     }
 
