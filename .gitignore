@@ -26,6 +26,7 @@ rustc-ice-*.txt
 # Project Specific
 /plan
 /evals/results/
+__pycache__/
+*.py[cod]
 .env
 .env.*
-.env

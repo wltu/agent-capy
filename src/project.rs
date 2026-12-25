@@ -1,25 +1,36 @@
-use crate::cli::{DIM, RESET};
+use crate::cli::{self, DIM, RESET};
 use crate::{
-    CliProvider, HeadlessTurnOptions, build_context_manager, build_provider, emit_headless_json,
-    exit, headless, load_agents_with_warning, open_session_writer, parse_temperature,
-    register_builtin_tools, run_headless_turn, run_interactive_turn,
+    CliProvider, build_context_manager, build_project_context_manager, build_provider,
+    emit_json_result, exit, headless, load_agents_with_warning, parse_temperature,
+    register_builtin_tools, repl, run_interactive_turn,
 };
-use capy_core::{agent, config, message, policy, prompts, session, tool};
+use capy_core::{agent, config, context, message, policy, prompts, session, tool};
 use capy_harness::features::{FEATURES_REL_PATH, FeatureId};
 use capy_harness::features_tool::{FeaturesTool, SessionFeatureOutcome};
 use capy_harness::guard::{GuardedTool, ProtectedFiles, protected_write_deny_patterns};
+use capy_harness::handoff::HandoffNote;
+use capy_harness::handoff_tool::HandoffTool;
 use capy_harness::init::{
-    InitDraft, ProposeInitTool, build_init_prompt, render_approval_summary, write_init_files,
+    InitDraft, ProposeInitTool, build_init_prompt_for_unit, render_approval_summary,
+    write_init_files,
 };
-use capy_harness::shutdown::{CommitPolicy, SessionEndReason, ShutdownOutcome, finish_session};
+use capy_harness::lifecycle::{
+    FallbackHandoffContext, SessionOutcome, SessionPhase, synthesize_fallback_handoff,
+};
+use capy_harness::shutdown::{
+    CommitPolicy, SessionEndReason, ShutdownOutcome, finish_session_since,
+};
 use capy_harness::startup::{StartupContext, StartupOptions, StartupOutcome, prepare_session};
 use capy_harness::trust::TrustStore;
+use capy_harness::wrap_up::FeatureWrapUpChecker;
 use clap::Args as ClapArgs;
+use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 #[derive(ClapArgs, Debug)]
 pub struct InitArgs {
@@ -147,19 +158,12 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
     let mut app_config = loaded.config;
     app_config.apply_cli(config::PartialConfig {
         provider: args.provider.map(Into::into),
-        providers: None,
-        pricing: None,
-        mcp_servers: None,
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
         max_turns: args.max_turns,
         timeout_secs: args.timeout,
         show_reasoning: args.show_reasoning,
-        load_agents_md: None,
-        context_window: None,
-        reserve_output_tokens: None,
-        compact_threshold_pct: None,
-        permissions: None,
+        ..config::PartialConfig::default()
     });
     app_config.validate()?;
 
@@ -186,6 +190,7 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
     ));
 
     let provider = build_provider(&app_config, false)?;
+    let profile = app_config.resolve_profile(provider.model());
     let price = app_config.price_for(provider.model());
     let agent_config = agent::Config {
         max_turns: app_config.max_turns,
@@ -199,7 +204,11 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
     );
     let mut messages = vec![
         message::Message::System(system_prompt),
-        message::Message::User(build_init_prompt(cwd, &args.description)),
+        message::Message::User(build_init_prompt_for_unit(
+            cwd,
+            &args.description,
+            profile.unit_size,
+        )),
     ];
     let mut context = build_context_manager(&app_config, &loaded_prompts);
 
@@ -240,7 +249,9 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
                 return Ok(exit::EXIT_CANCELLED);
             }
             agent::TurnOutcome::Completed(Err(err)) => return Err(err.into()),
-            agent::TurnOutcome::Completed(Ok(())) => {}
+            agent::TurnOutcome::Completed(Ok(()))
+            | agent::TurnOutcome::ResetForced { .. }
+            | agent::TurnOutcome::EarlyWrapUp { .. } => {}
         }
 
         let maybe_draft = draft_slot.lock().expect("init draft lock").clone();
@@ -299,13 +310,13 @@ fn emit_all_passing(
             usage: headless::UsageRecord::default(),
             error: None,
             malformed_kind: None,
+            chain_id: None,
+            resets: 0,
+            reorientation_turns: 0,
+            reorientation_tokens: 0,
+            early_wrap_ups: 0,
         };
-        match opts.output_format {
-            headless::OutputFormat::Json => headless::write_json_result(&res)?,
-            headless::OutputFormat::StreamJson => headless::write_stream_result(res)?,
-            headless::OutputFormat::Text => {}
-        }
-        *emitted_json = true;
+        emit_json_result(opts.output_format, res, emitted_json)?;
     } else {
         println!("{msg}");
     }
@@ -352,45 +363,17 @@ fn report_shutdown(shutdown: ShutdownOutcome, quiet_banners: bool, quiet_warning
     }
 }
 
-fn session_end_reason(
-    outcome: &agent::TurnOutcome,
-    recorded: &SessionFeatureOutcome,
-) -> SessionEndReason {
-    match outcome {
-        agent::TurnOutcome::Cancelled => SessionEndReason::Cancelled,
-        agent::TurnOutcome::Completed(Ok(())) => {
-            if recorded.passed {
-                SessionEndReason::FeaturePassed
-            } else {
-                SessionEndReason::ModelStopped
-            }
-        }
-        agent::TurnOutcome::Completed(Err(agent::AgentError::MaxTurns(_))) => {
-            SessionEndReason::MaxTurns
-        }
-        agent::TurnOutcome::Completed(Err(_)) => SessionEndReason::Error,
-    }
-}
-
 async fn finish_project_session(
     ctx: &StartupContext,
+    baseline_fingerprint: &capy_harness::git::TreeFingerprint,
     recorded: &SessionFeatureOutcome,
     end_reason: SessionEndReason,
     protected_guard: &Arc<Mutex<ProtectedFiles>>,
-    opts: &ProjectSessionOptions,
+    commit_policy: CommitPolicy,
 ) -> anyhow::Result<ShutdownOutcome> {
-    let commit_policy = if opts.print {
-        if opts.auto_commit {
-            CommitPolicy::AutoCommit
-        } else {
-            CommitPolicy::Skip
-        }
-    } else {
-        CommitPolicy::Prompt
-    };
-
-    Ok(finish_session(
+    Ok(finish_session_since(
         ctx,
+        baseline_fingerprint,
         recorded,
         end_reason,
         protected_guard,
@@ -407,7 +390,478 @@ async fn finish_project_session(
     .await?)
 }
 
-/// Runs a single-feature project-memory session (startup → guarded agent loop → shutdown).
+fn final_commit_policy(opts: &ProjectSessionOptions) -> CommitPolicy {
+    if opts.print {
+        if opts.auto_commit {
+            CommitPolicy::AutoCommit
+        } else {
+            CommitPolicy::Skip
+        }
+    } else {
+        CommitPolicy::Prompt
+    }
+}
+
+/// Taps an `AgentEvent` channel to record project-relative file paths read or edited
+/// during the session (used by the forced-reset fallback handoff synthesizer).
+async fn tap_files_seen(
+    mut rx: mpsc::Receiver<agent::AgentEvent>,
+    tx: mpsc::Sender<agent::AgentEvent>,
+    files_seen: Arc<Mutex<Vec<String>>>,
+) {
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    while let Some(ev) = rx.recv().await {
+        match &ev {
+            agent::AgentEvent::ToolCallStarted { id, name } => {
+                call_names.insert(id.clone(), name.clone());
+            }
+            agent::AgentEvent::ToolCallArguments { id, arguments } => {
+                if let Some(name) = call_names.get(id)
+                    && matches!(name.as_str(), "read_file" | "write_file" | "edit_file")
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(arguments)
+                    && let Some(path) = val.get("path").and_then(|v| v.as_str())
+                {
+                    let mut list = files_seen.lock().expect("files_seen mutex poisoned");
+                    if !list.iter().any(|p| p == path) {
+                        list.push(path.to_string());
+                    }
+                }
+            }
+            agent::AgentEvent::ToolResult { id, .. } => {
+                call_names.remove(id);
+            }
+            _ => {}
+        }
+        if tx.send(ev).await.is_err() {
+            break;
+        }
+    }
+}
+
+struct ChainEnv<'a> {
+    app_config: &'a config::AppConfig,
+    loaded_prompts: &'a prompts::Prompts,
+    provider: &'a dyn capy_core::provider::Provider,
+    profile: config::ResolvedProfile,
+    price: Option<config::ModelPrice>,
+    opts: ProjectSessionOptions,
+    timeout: Duration,
+    resets_enabled: bool,
+    max_resets: u32,
+    quiet_banners: bool,
+    quiet_warnings: bool,
+}
+
+struct ChainState {
+    locked_feature: Option<FeatureId>,
+    chain_id: Option<String>,
+    parent_session_id: Option<String>,
+    chain_start_fingerprint: Option<capy_harness::git::TreeFingerprint>,
+    collector: headless::HeadlessCollector,
+    wrap_up_counter: Arc<AtomicU32>,
+    protected_guard: Option<Arc<Mutex<ProtectedFiles>>>,
+    path_guard: Option<capy_tools::PathGuard>,
+    registry: Option<tool::Registry>,
+    #[cfg(feature = "mcp")]
+    mcp_manager: Option<capy_mcp::McpManager>,
+}
+
+struct AttemptResult {
+    outcome: agent::TurnOutcome,
+    recorded: SessionFeatureOutcome,
+    maybe_handoff: Option<HandoffNote>,
+    reset_was_requested: bool,
+    files_seen: Vec<String>,
+    session_id: String,
+    session_writer: session::SessionWriter,
+    meta: headless::RunMeta,
+    phase: SessionPhase,
+}
+
+impl ChainState {
+    /// Initializes `ProtectedFiles`, `PathGuard`, built-in tools, and MCP servers
+    /// once after the first `prepare_session` succeeds, then refreshes the snapshot
+    /// on subsequent reset iterations without re-spawning MCP servers.
+    async fn prepare_guards_and_registry(
+        &mut self,
+        env: &ChainEnv<'_>,
+        project_root: &Path,
+    ) -> anyhow::Result<Arc<Mutex<ProtectedFiles>>> {
+        let fresh_snapshot = ProtectedFiles::snapshot(project_root)?;
+        if let Some(guard) = &self.protected_guard {
+            *guard.lock().expect("protected files mutex poisoned") = fresh_snapshot;
+            return Ok(Arc::clone(guard));
+        }
+
+        let guard = Arc::new(Mutex::new(fresh_snapshot));
+        let path_guard = capy_tools::PathGuard::with_extra_denies(
+            project_root,
+            &env.app_config.permissions.deny_paths,
+        )?
+        .with_write_denies(&protected_write_deny_patterns())?;
+
+        let mut registry = tool::Registry::new();
+        register_builtin_tools(
+            &mut registry,
+            &path_guard,
+            env.loaded_prompts,
+            env.app_config.timeout_secs,
+            |t| GuardedTool::wrap(t, Arc::clone(&guard)),
+        );
+
+        #[cfg(feature = "mcp")]
+        {
+            self.mcp_manager = crate::connect_mcp_tools(
+                env.app_config,
+                &mut registry,
+                env.quiet_banners,
+                env.quiet_warnings,
+                |t| GuardedTool::wrap(t, Arc::clone(&guard)),
+            )
+            .await;
+        }
+        #[cfg(not(feature = "mcp"))]
+        crate::warn_disabled_mcp(env.app_config, env.quiet_warnings);
+
+        self.protected_guard = Some(Arc::clone(&guard));
+        self.path_guard = Some(path_guard);
+        self.registry = Some(registry);
+        Ok(guard)
+    }
+}
+
+fn log_startup_banner(env: &ChainEnv<'_>, ctx: &StartupContext) {
+    if !env.quiet_warnings {
+        for warning in &ctx.warnings {
+            eprintln!("{DIM}warning: {warning}{RESET}");
+        }
+    }
+    if env.quiet_banners {
+        return;
+    }
+    let smoke_badge = match &ctx.smoke {
+        Some(s) if s.passed => "smoke: PASS",
+        Some(_) => "smoke: FAIL (fix baseline first)",
+        None => "smoke: none",
+    };
+    let strat_badge = match env.profile.strategy {
+        context::ContextStrategy::Reset => {
+            format!("reset @ {}%", env.profile.reset_threshold_pct)
+        }
+        context::ContextStrategy::Compact => "compact".into(),
+    };
+    eprintln!(
+        "{DIM}→ project `{}` · feature {} (P{}) · {smoke_badge} · {strat_badge}{RESET}",
+        ctx.features.project, ctx.picked_feature.id, ctx.picked_feature.priority
+    );
+    if let Some(archived) = &ctx.archived_handoff_path
+        && ctx.handoff.is_some()
+    {
+        eprintln!(
+            "{DIM}→ continuing from handoff note (archived to {}){RESET}",
+            archived.display()
+        );
+    }
+}
+
+async fn run_chain_attempt(
+    env: &ChainEnv<'_>,
+    state: &mut ChainState,
+    ctx: &StartupContext,
+    reset_index: u32,
+) -> anyhow::Result<AttemptResult> {
+    let phase = SessionPhase::start();
+    let protected_guard = state
+        .prepare_guards_and_registry(env, &ctx.project_root)
+        .await?;
+
+    let mut session_writer = session::SessionWriter::create_with_chain(
+        &ctx.project_root,
+        env.provider.model(),
+        state
+            .chain_id
+            .as_ref()
+            .map(|cid| session::SessionChainMeta {
+                chain_id: cid.clone(),
+                parent_session_id: state.parent_session_id.clone(),
+            }),
+    )?
+    .with_quiet(env.quiet_warnings);
+    let session_id = session_writer.id().to_string();
+    session_writer.append_or_warn(&session::SessionEvent::UserMessage {
+        text: ctx.initial_prompt.clone(),
+        ts: session::utc_now_rfc3339(),
+    });
+
+    if reset_index > 0
+        && env.opts.print
+        && env.opts.output_format == headless::OutputFormat::StreamJson
+    {
+        let synthesized = ctx
+            .handoff
+            .as_ref()
+            .is_some_and(HandoffNote::synthesized_flag);
+        headless::write_stream_event(&headless::StreamJsonEvent::SessionReset {
+            next_session_id: session_id.clone(),
+            reset_index,
+            synthesized,
+        })?;
+    }
+
+    let feature_outcome = Arc::new(Mutex::new(SessionFeatureOutcome::default()));
+    let recorded_handoff: Arc<Mutex<Option<HandoffNote>>> = Arc::new(Mutex::new(None));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let reset_requested = Arc::new(AtomicBool::new(false));
+    let files_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let registry = state.registry.as_mut().expect("registry initialized");
+    registry.replace(
+        FeaturesTool {
+            project_root: ctx.project_root.clone(),
+            verify: ctx.verify.clone(),
+            active_feature: ctx.picked_feature.id.clone(),
+            default_timeout: env.timeout,
+            guard: Arc::clone(&protected_guard),
+            outcome: Arc::clone(&feature_outcome),
+            stop_flag: Arc::clone(&stop_flag),
+        }
+        .boxed(),
+    );
+    if env.resets_enabled {
+        registry.replace(
+            HandoffTool {
+                project_root: ctx.project_root.clone(),
+                active_feature: ctx.picked_feature.id.clone(),
+                startup_fingerprint: ctx.startup_fingerprint.clone(),
+                reset_requested: Arc::clone(&reset_requested),
+                guard: Arc::clone(&protected_guard),
+                feature_outcome: Arc::clone(&feature_outcome),
+                recorded_handoff: Arc::clone(&recorded_handoff),
+                stop_flag: Arc::clone(&stop_flag),
+                chain_id: state.chain_id.clone(),
+                session_id: Some(session_id.clone()),
+            }
+            .boxed(),
+        );
+    }
+
+    let path_guard = state.path_guard.as_ref().expect("path_guard initialized");
+    let loaded_agents = load_agents_with_warning(env.app_config, path_guard, env.quiet_warnings);
+    let system_prompt = env.loaded_prompts.system_with_agents(
+        &ctx.project_root.display().to_string(),
+        loaded_agents.as_ref().map(|a| a.text.as_str()),
+    );
+
+    let mut messages = vec![
+        message::Message::System(system_prompt),
+        message::Message::User(ctx.initial_prompt.clone()),
+    ];
+    let (mut context_mgr, _) =
+        build_project_context_manager(env.app_config, env.provider.model(), env.loaded_prompts);
+    let agent_config = agent::Config {
+        max_turns: env.app_config.max_turns,
+        temperature: env.opts.temperature,
+    };
+    let mut policy = policy::Policy::from_config(&env.app_config.permissions)
+        .with_headless(env.opts.print)
+        .with_allow_writes(env.opts.allow_writes)
+        .with_override("features", policy::Decision::Allow)
+        .with_override("handoff", policy::Decision::Allow);
+
+    let mut wrap_up_checker = FeatureWrapUpChecker::new(
+        ctx.project_root.clone(),
+        ctx.picked_feature.clone(),
+        ctx.verify.clone(),
+        env.timeout,
+        Arc::clone(&protected_guard),
+        Arc::clone(&feature_outcome),
+        Arc::clone(&state.wrap_up_counter),
+    );
+
+    let phase = phase.begin_work()?;
+
+    let (raw_tx, raw_rx) = mpsc::channel(64);
+    let (fwd_tx, fwd_rx) = mpsc::channel(64);
+    let tap_task = tokio::spawn(tap_files_seen(raw_rx, fwd_tx, Arc::clone(&files_seen)));
+
+    let rt = agent::Runtime {
+        provider: env.provider,
+        config: &agent_config,
+        registry: state.registry.as_ref().expect("registry initialized"),
+    };
+    let turn_state = agent::TurnState {
+        policy: &mut policy,
+        history: &mut messages,
+        session: Some(&mut session_writer),
+        context: &mut context_mgr,
+    };
+    let hooks = agent::TurnHooks {
+        stop_flag: Some(Arc::clone(&stop_flag)),
+        reset_requested: Some(Arc::clone(&reset_requested)),
+        reset_grace_turns: agent::DEFAULT_RESET_GRACE_TURNS,
+        wrap_up_checker: Some(&mut wrap_up_checker),
+    };
+    let meta = headless::RunMeta {
+        session_id: Some(session_id.clone()),
+        provider: env.provider.name().to_string(),
+        model: env.provider.model().to_string(),
+    };
+
+    let outcome = if env.opts.print {
+        let run = agent::run_cancellable_with_hooks(
+            rt,
+            turn_state,
+            raw_tx,
+            tokio::signal::ctrl_c(),
+            hooks,
+        );
+        let render = async {
+            match env.opts.output_format {
+                headless::OutputFormat::Text => {
+                    headless::render_text_into(fwd_rx, env.price, &mut state.collector).await
+                }
+                headless::OutputFormat::Json => {
+                    headless::collect_json_into(fwd_rx, env.price, &mut state.collector).await
+                }
+                headless::OutputFormat::StreamJson => {
+                    headless::render_stream_json_into(
+                        fwd_rx,
+                        &meta,
+                        env.price,
+                        reset_index == 0,
+                        &mut state.collector,
+                    )
+                    .await
+                }
+            }
+        };
+        let (outcome, render_res) = tokio::join!(run, render);
+        let _ = tap_task.await;
+        render_res?;
+        outcome
+    } else {
+        let interactive_stdin = std::io::stdin().is_terminal();
+        let (outcome, render_res) = tokio::join!(
+            agent::run_cancellable_with_hooks(
+                rt,
+                turn_state,
+                raw_tx,
+                tokio::signal::ctrl_c(),
+                hooks,
+            ),
+            cli::render_events(
+                fwd_rx,
+                env.app_config.show_reasoning,
+                env.price,
+                move |preview, allow_session| {
+                    if interactive_stdin {
+                        repl::prompt_approval(preview, allow_session)
+                    } else {
+                        cli::prompt_approval(preview, allow_session)
+                    }
+                },
+            ),
+        );
+        let _ = tap_task.await;
+        render_res?;
+        outcome
+    };
+
+    let recorded = feature_outcome
+        .lock()
+        .expect("feature outcome mutex poisoned")
+        .clone();
+    let maybe_handoff = recorded_handoff
+        .lock()
+        .expect("recorded handoff mutex poisoned")
+        .clone();
+    let seen = files_seen
+        .lock()
+        .expect("files_seen mutex poisoned")
+        .clone();
+
+    Ok(AttemptResult {
+        outcome,
+        recorded,
+        maybe_handoff,
+        reset_was_requested: reset_requested.load(Ordering::SeqCst),
+        files_seen: seen,
+        session_id,
+        session_writer,
+        meta,
+        phase,
+    })
+}
+
+async fn handle_terminal_outcome(
+    env: &ChainEnv<'_>,
+    state: &mut ChainState,
+    ctx: &StartupContext,
+    attempt: AttemptResult,
+    emitted_json: &mut bool,
+) -> anyhow::Result<u8> {
+    let protected_guard = state
+        .protected_guard
+        .as_ref()
+        .expect("protected_guard initialized");
+    let chain_baseline = state
+        .chain_start_fingerprint
+        .as_ref()
+        .expect("chain_start_fingerprint initialized");
+
+    let end_reason = match &attempt.outcome {
+        agent::TurnOutcome::EarlyWrapUp { .. } => SessionEndReason::EarlyWrapUp,
+        agent::TurnOutcome::Cancelled => SessionEndReason::Cancelled,
+        agent::TurnOutcome::Completed(Err(agent::AgentError::MaxTurns(_))) => {
+            SessionEndReason::MaxTurns
+        }
+        agent::TurnOutcome::Completed(Err(_)) | agent::TurnOutcome::ResetForced { .. } => {
+            SessionEndReason::Error
+        }
+        agent::TurnOutcome::Completed(Ok(())) => SessionEndReason::ModelStopped,
+    };
+    let phase_outcome = match &attempt.outcome {
+        agent::TurnOutcome::EarlyWrapUp { .. } => SessionOutcome::EarlyWrapUp,
+        _ => SessionOutcome::Stopped,
+    };
+    let _done = attempt.phase.finish(phase_outcome)?;
+
+    let shutdown = finish_project_session(
+        ctx,
+        chain_baseline,
+        &attempt.recorded,
+        end_reason,
+        protected_guard,
+        final_commit_policy(&env.opts),
+    )
+    .await?;
+    report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+
+    if env.opts.print {
+        let (status, error, malformed) = headless::outcome_status_and_error(&attempt.outcome);
+        let collector = std::mem::take(&mut state.collector);
+        let result = collector.into_result(attempt.meta, status, error, malformed);
+        emit_json_result(env.opts.output_format, result, emitted_json)?;
+    }
+
+    match attempt.outcome {
+        agent::TurnOutcome::Completed(res) => res.map(|()| exit::EXIT_OK).map_err(Into::into),
+        agent::TurnOutcome::Cancelled => Ok(exit::EXIT_CANCELLED),
+        agent::TurnOutcome::EarlyWrapUp { attempts } => {
+            if !env.quiet_warnings && !env.opts.print {
+                eprintln!(
+                    "{DIM}⚠ session ended with unresolved early wrap-up after {attempts} attempt(s) (`{}` still failing){RESET}",
+                    ctx.picked_feature.id
+                );
+            }
+            Ok(exit::EXIT_ERROR)
+        }
+        agent::TurnOutcome::ResetForced { .. } => Ok(exit::EXIT_ERROR),
+    }
+}
+
+/// Runs a project-memory session chain for one feature (startup → guarded agent loop
+/// → optional in-process resets via `.capy/handoff.json` → shutdown).
 pub async fn run_project_session(
     cwd: &Path,
     app_config: &config::AppConfig,
@@ -416,191 +870,229 @@ pub async fn run_project_session(
     opts: ProjectSessionOptions,
     emitted_json: &mut bool,
 ) -> anyhow::Result<u8> {
-    let price = app_config.price_for(provider.model());
-    let quiet_banners = opts.print;
-    let quiet_warnings = opts.output_format.is_json();
-    let timeout = Duration::from_secs(app_config.timeout_secs);
+    let profile = app_config.resolve_profile(provider.model());
+    let env = ChainEnv {
+        app_config,
+        loaded_prompts,
+        provider,
+        price: app_config.price_for(provider.model()),
+        timeout: Duration::from_secs(app_config.timeout_secs),
+        resets_enabled: profile.strategy == context::ContextStrategy::Reset,
+        max_resets: app_config.max_resets,
+        quiet_banners: opts.print,
+        quiet_warnings: opts.output_format.is_json(),
+        profile,
+        opts,
+    };
 
-    let requested_feature = opts
+    let locked_feature = env
+        .opts
         .requested_feature
         .as_deref()
         .map(FeatureId::new)
         .transpose()?;
-
     let trust_store = TrustStore::default_store()?;
-    let startup_outcome = prepare_session(
-        cwd,
-        &trust_store,
-        StartupOptions {
-            requested_feature,
-            trust_override: opts.trust_override,
-            interactive: !opts.print,
-            default_timeout: timeout,
-        },
-        |summary| {
-            eprintln!("\n{summary}");
-            prompt_yes_no("Approve and trust these verification commands?")
-        },
-    )
-    .await?;
 
-    let ctx = match startup_outcome {
-        StartupOutcome::AllPassing { project, total } => {
-            return emit_all_passing(&project, total, provider, &opts, emitted_json);
-        }
-        StartupOutcome::Ready(ctx) => ctx,
+    let mut state = ChainState {
+        locked_feature,
+        chain_id: None,
+        parent_session_id: None,
+        chain_start_fingerprint: None,
+        collector: headless::HeadlessCollector::default(),
+        wrap_up_counter: Arc::new(AtomicU32::new(0)),
+        protected_guard: None,
+        path_guard: None,
+        registry: None,
+        #[cfg(feature = "mcp")]
+        mcp_manager: None,
     };
 
-    if !quiet_banners {
-        let smoke_badge = match &ctx.smoke {
-            Some(s) if s.passed => "smoke: PASS",
-            Some(_) => "smoke: FAIL (fix baseline first)",
-            None => "smoke: none",
-        };
-        eprintln!(
-            "{DIM}→ project `{}` · active feature {} (P{}) · {smoke_badge}{RESET}",
-            ctx.features.project, ctx.picked_feature.id, ctx.picked_feature.priority
-        );
-    }
-
-    let protected_guard = Arc::new(Mutex::new(ProtectedFiles::snapshot(&ctx.project_root)?));
-    let feature_outcome = Arc::new(Mutex::new(SessionFeatureOutcome::default()));
-    let stop_flag = Arc::new(AtomicBool::new(false));
-
-    let path_guard = capy_tools::PathGuard::with_extra_denies(
-        &ctx.project_root,
-        &app_config.permissions.deny_paths,
-    )?
-    .with_write_denies(&protected_write_deny_patterns())?;
-
-    let mut registry = tool::Registry::new();
-    register_builtin_tools(
-        &mut registry,
-        &path_guard,
-        loaded_prompts,
-        app_config.timeout_secs,
-        |t| GuardedTool::wrap(t, Arc::clone(&protected_guard)),
-    );
-    registry.register(
-        FeaturesTool {
-            project_root: ctx.project_root.clone(),
-            verify: ctx.verify.clone(),
-            active_feature: ctx.picked_feature.id.clone(),
-            default_timeout: timeout,
-            guard: Arc::clone(&protected_guard),
-            outcome: Arc::clone(&feature_outcome),
-            stop_flag: Arc::clone(&stop_flag),
-        }
-        .boxed(),
-    );
-
-    #[cfg(feature = "mcp")]
-    let mcp_manager = crate::connect_mcp_tools(
-        app_config,
-        &mut registry,
-        quiet_banners,
-        quiet_warnings,
-        |t| GuardedTool::wrap(t, Arc::clone(&protected_guard)),
-    )
-    .await;
-
-    #[cfg(not(feature = "mcp"))]
-    crate::warn_disabled_mcp(app_config, quiet_warnings);
-
-    // Run inside an async block so `?` never bypasses `mcp_manager.shutdown_all()`.
     let run_result: anyhow::Result<u8> = async {
-        let loaded_agents = load_agents_with_warning(app_config, &path_guard, quiet_warnings);
-        let system_prompt = loaded_prompts.system_with_agents(
-            &ctx.project_root.display().to_string(),
-            loaded_agents.as_ref().map(|a| a.text.as_str()),
-        );
-
-        let mut session =
-            open_session_writer(None, &ctx.project_root, provider.model(), quiet_warnings)?;
-        session.append_or_warn(&session::SessionEvent::UserMessage {
-            text: ctx.initial_prompt.clone(),
-            ts: session::utc_now_rfc3339(),
-        });
-
-        let mut messages = vec![
-            message::Message::System(system_prompt),
-            message::Message::User(ctx.initial_prompt.clone()),
-        ];
-        let mut context = build_context_manager(app_config, loaded_prompts);
-        let agent_config = agent::Config {
-            max_turns: app_config.max_turns,
-            temperature: opts.temperature,
-        };
-        let mut policy = policy::Policy::from_config(&app_config.permissions)
-            .with_headless(opts.print)
-            .with_allow_writes(opts.allow_writes)
-            .with_override("features", policy::Decision::Allow);
-
-        let session_id = session.id().to_string();
-        let rt = agent::Runtime {
-            provider,
-            config: &agent_config,
-            registry: &registry,
-        };
-        let turn_state = agent::TurnState {
-            policy: &mut policy,
-            history: &mut messages,
-            session: Some(&mut session),
-            context: &mut context,
-        };
-
-        let (outcome, pending_json) = if opts.print {
-            let meta = headless::RunMeta {
-                session_id: Some(session_id),
-                provider: provider.name().to_string(),
-                model: provider.model().to_string(),
-            };
-            let (outcome, collector) = run_headless_turn(
-                rt,
-                turn_state,
-                &meta,
-                HeadlessTurnOptions {
-                    format: opts.output_format,
-                    price,
-                    stop_flag: Some(Arc::clone(&stop_flag)),
+        for reset_index in 0..=env.max_resets {
+            let startup_outcome = prepare_session(
+                cwd,
+                &trust_store,
+                StartupOptions {
+                    requested_feature: state.locked_feature.clone(),
+                    trust_override: env.opts.trust_override || reset_index > 0,
+                    interactive: !env.opts.print,
+                    default_timeout: env.timeout,
+                    handoff_archive_dir: None,
+                    handoff_archive_label: Some(format!(
+                        "consumed-r{reset_index}-{}",
+                        session::utc_now_rfc3339()
+                    )),
+                    resets_enabled: env.resets_enabled,
+                },
+                |summary| {
+                    eprintln!("\n{summary}");
+                    prompt_yes_no("Approve and trust these verification commands?")
                 },
             )
             .await?;
-            (outcome, Some((meta, collector)))
-        } else {
-            let outcome = run_interactive_turn(
-                rt,
-                turn_state,
-                app_config.show_reasoning,
-                price,
-                Some(Arc::clone(&stop_flag)),
-            )
-            .await?;
-            (outcome, None)
-        };
 
-        let recorded = feature_outcome
-            .lock()
-            .expect("feature outcome mutex poisoned")
-            .clone();
-        let end_reason = session_end_reason(&outcome, &recorded);
-        let shutdown =
-            finish_project_session(&ctx, &recorded, end_reason, &protected_guard, &opts).await?;
-        report_shutdown(shutdown, quiet_banners, quiet_warnings);
+            let ctx = match startup_outcome {
+                StartupOutcome::AllPassing { project, total } => {
+                    return emit_all_passing(&project, total, env.provider, &env.opts, emitted_json);
+                }
+                StartupOutcome::Ready(ctx) => ctx,
+            };
 
-        if let Some((meta, collector)) = pending_json {
-            emit_headless_json(opts.output_format, meta, &outcome, collector, emitted_json)?;
+            if state.locked_feature.is_none() {
+                state.locked_feature = Some(ctx.picked_feature.id.clone());
+            }
+            if state.chain_start_fingerprint.is_none() {
+                state.chain_start_fingerprint = Some(ctx.startup_fingerprint.clone());
+            }
+            if state.chain_id.is_none() {
+                state.chain_id = ctx
+                    .handoff
+                    .as_ref()
+                    .and_then(|h| h.chain_id().map(ToString::to_string))
+                    .or_else(|| Some(session::new_chain_id()));
+            }
+            if state.parent_session_id.is_none() {
+                state.parent_session_id = ctx
+                    .handoff
+                    .as_ref()
+                    .and_then(|h| h.source_session_id().map(ToString::to_string));
+            }
+            state.collector.set_chain_id(state.chain_id.clone());
+            log_startup_banner(&env, &ctx);
+
+            let mut attempt = run_chain_attempt(&env, &mut state, &ctx, reset_index).await?;
+            let protected_guard = state
+                .protected_guard
+                .as_ref()
+                .expect("protected_guard initialized");
+            let chain_baseline = state
+                .chain_start_fingerprint
+                .as_ref()
+                .expect("chain_start_fingerprint initialized");
+
+            // 1. Feature verified & passed → final shutdown + exit 0!
+            if attempt.recorded.passed {
+                let _done = attempt.phase.finish(SessionOutcome::FeaturePassed)?;
+                let shutdown = finish_project_session(
+                    &ctx,
+                    chain_baseline,
+                    &attempt.recorded,
+                    SessionEndReason::FeaturePassed,
+                    protected_guard,
+                    final_commit_policy(&env.opts),
+                )
+                .await?;
+                report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                if env.opts.print {
+                    let collector = std::mem::take(&mut state.collector);
+                    let result = collector.into_result(attempt.meta, headless::RunStatus::Ok, None, None);
+                    emit_json_result(env.opts.output_format, result, emitted_json)?;
+                }
+                return Ok(exit::EXIT_OK);
+            }
+
+            // 2. Cooperative handoff OR forced reset → synthesize fallback if forced, then chain!
+            let handoff_note: Option<HandoffNote> = match (&attempt.outcome, attempt.maybe_handoff.take()) {
+                (_, Some(note)) => Some(note),
+                (agent::TurnOutcome::ResetForced { reason }, None) => Some(
+                    synthesize_fallback_handoff(
+                        FallbackHandoffContext {
+                            project_root: &ctx.project_root,
+                            feature: &ctx.picked_feature,
+                            reason,
+                            outcome: &attempt.recorded,
+                            files_seen: &attempt.files_seen,
+                            chain_id: state.chain_id.clone(),
+                            session_id: Some(attempt.session_id.clone()),
+                        },
+                        protected_guard,
+                    )
+                    .await?,
+                ),
+                _ => None,
+            };
+
+            if let Some(note) = handoff_note {
+                let synthesized = note.synthesized_flag();
+                let phase = if attempt.reset_was_requested {
+                    attempt.phase.request_reset("reset trigger reached")?
+                } else {
+                    attempt.phase
+                };
+                let _done = phase.hand_off(note)?.complete_handoff()?;
+
+                attempt.session_writer.append_or_warn(&session::SessionEvent::Handoff {
+                    feature_id: ctx.picked_feature.id.as_str().to_string(),
+                    synthesized,
+                    ts: session::utc_now_rfc3339(),
+                });
+
+                if reset_index < env.max_resets {
+                    let shutdown = finish_project_session(
+                        &ctx,
+                        &ctx.startup_fingerprint,
+                        &attempt.recorded,
+                        SessionEndReason::HandedOff,
+                        protected_guard,
+                        CommitPolicy::DeferCommit,
+                    )
+                    .await?;
+                    report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                    if !env.quiet_banners {
+                        let mode = if synthesized { "forced fallback" } else { "cooperative" };
+                        eprintln!(
+                            "{DIM}→ context reset {}/{max_resets} ({mode}); starting fresh session…{RESET}",
+                            reset_index + 1,
+                            max_resets = env.max_resets
+                        );
+                    }
+                    state.collector.begin_reset_session();
+                    state.parent_session_id = Some(attempt.session_id);
+                    continue;
+                }
+
+                let shutdown = finish_project_session(
+                    &ctx,
+                    chain_baseline,
+                    &attempt.recorded,
+                    SessionEndReason::MaxResets,
+                    protected_guard,
+                    final_commit_policy(&env.opts),
+                )
+                .await?;
+                report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                let msg = format!(
+                    "reached max_resets limit ({}) on feature `{}`; \
+                     final handoff saved to .capy/handoff.json — run `capy` again to continue",
+                    env.max_resets, ctx.picked_feature.id
+                );
+                if !env.quiet_warnings {
+                    eprintln!("{DIM}⚠ {msg}{RESET}");
+                }
+                if env.opts.print {
+                    let collector = std::mem::take(&mut state.collector);
+                    let result = collector.into_result(
+                        attempt.meta,
+                        headless::RunStatus::Error,
+                        Some(msg),
+                        None,
+                    );
+                    emit_json_result(env.opts.output_format, result, emitted_json)?;
+                    return Ok(exit::EXIT_ERROR);
+                }
+                return Ok(exit::EXIT_OK);
+            }
+
+            // 3. Terminal non-passing outcomes (EarlyWrapUp, Cancelled, MaxTurns, Error, Stopped).
+            return handle_terminal_outcome(&env, &mut state, &ctx, attempt, emitted_json).await;
         }
 
-        match outcome {
-            agent::TurnOutcome::Completed(res) => res.map(|()| exit::EXIT_OK).map_err(Into::into),
-            agent::TurnOutcome::Cancelled => Ok(exit::EXIT_CANCELLED),
-        }
+        Ok(exit::EXIT_ERROR)
     }
     .await;
 
     #[cfg(feature = "mcp")]
-    if let Some(manager) = mcp_manager {
+    if let Some(manager) = state.mcp_manager {
         manager.shutdown_all().await;
     }
 

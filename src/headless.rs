@@ -8,6 +8,14 @@ use tokio::sync::mpsc;
 
 pub const OUTPUT_SCHEMA_VERSION: u32 = 1;
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum OutputFormat {
     #[default]
@@ -72,6 +80,16 @@ pub struct JsonResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub malformed_kind: Option<MalformedKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub resets: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub reorientation_turns: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reorientation_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub early_wrap_ups: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +137,21 @@ pub enum StreamJsonEvent {
         stage: u8,
         summary: String,
     },
+    ResetRequested {
+        reason: String,
+        turns_remaining: u8,
+    },
+    SessionReset {
+        next_session_id: String,
+        reset_index: u32,
+        synthesized: bool,
+    },
+    EarlyWrapUp {
+        feature_id: String,
+        attempt: u8,
+        check_passed: bool,
+        summary: String,
+    },
     TurnDone,
     Result(JsonResult),
 }
@@ -128,13 +161,50 @@ pub struct HeadlessCollector {
     answer: String,
     tool_calls: Vec<ToolCallRecord>,
     pending_args: HashMap<String, String>,
+    pending_names: HashMap<String, String>,
     usage: UsageRecord,
     in_tool_batch: bool,
     needs_answer_sep: bool,
     observed_turns: u32,
+    chain_id: Option<String>,
+    resets: u32,
+    reorienting: bool,
+    turn_has_activity: bool,
+    turn_productive: bool,
+    turn_tokens: u64,
+    reorientation_turns: u32,
+    reorientation_tokens: u64,
+    early_wrap_ups: u32,
 }
 
 impl HeadlessCollector {
+    pub fn set_chain_id(&mut self, chain_id: Option<String>) {
+        self.chain_id = chain_id;
+    }
+
+    pub fn begin_reset_session(&mut self) {
+        self.finish_pending_reorient_turn();
+        self.resets = self.resets.saturating_add(1);
+        self.reorienting = true;
+        self.in_tool_batch = false;
+        self.pending_args.clear();
+        self.pending_names.clear();
+    }
+
+    fn finish_pending_reorient_turn(&mut self) {
+        if self.reorienting && (self.turn_has_activity || self.turn_tokens > 0) {
+            if self.turn_productive {
+                self.reorienting = false;
+            } else {
+                self.reorientation_turns += 1;
+                self.reorientation_tokens += self.turn_tokens;
+            }
+        }
+        self.turn_has_activity = false;
+        self.turn_productive = false;
+        self.turn_tokens = 0;
+    }
+
     fn observe(&mut self, event: &AgentEvent, price: Option<ModelPrice>) {
         match event {
             AgentEvent::TextDelta(chunk) => {
@@ -155,15 +225,26 @@ impl HeadlessCollector {
                 self.usage.prompt_tokens += u64::from(*prompt_tokens);
                 self.usage.completion_tokens += u64::from(*completion_tokens);
                 self.usage.model_calls += 1;
+                if self.reorienting {
+                    self.turn_tokens += u64::from(*prompt_tokens) + u64::from(*completion_tokens);
+                    self.turn_has_activity = true;
+                }
                 if let Some(p) = price {
                     let delta =
                         p.cost_usd(u64::from(*prompt_tokens), u64::from(*completion_tokens));
                     self.usage.cost_usd = Some(self.usage.cost_usd.unwrap_or(0.0) + delta);
                 }
             }
-            AgentEvent::ToolCallStarted { .. } => {
+            AgentEvent::ToolCallStarted { id, name } => {
                 if !self.answer.is_empty() {
                     self.needs_answer_sep = true;
+                }
+                self.pending_names.insert(id.clone(), name.clone());
+                if self.reorienting {
+                    self.turn_has_activity = true;
+                    if matches!(name.as_str(), "write_file" | "edit_file") {
+                        self.turn_productive = true;
+                    }
                 }
                 if !self.in_tool_batch {
                     self.in_tool_batch = true;
@@ -171,6 +252,12 @@ impl HeadlessCollector {
                 }
             }
             AgentEvent::ToolCallArguments { id, arguments } => {
+                if self.reorienting
+                    && self.pending_names.get(id).is_some_and(|n| n == "features")
+                    && is_mark_passing_args(arguments)
+                {
+                    self.turn_productive = true;
+                }
                 self.pending_args.insert(id.clone(), arguments.clone());
             }
             AgentEvent::ToolResult {
@@ -185,6 +272,10 @@ impl HeadlessCollector {
                 // `observed_turns` accurately when a provider omits `Usage`.
                 self.in_tool_batch = false;
                 let arguments = self.pending_args.remove(id).unwrap_or_default();
+                self.pending_names.remove(id);
+                if self.pending_names.is_empty() {
+                    self.finish_pending_reorient_turn();
+                }
                 self.tool_calls.push(ToolCallRecord {
                     id: id.clone(),
                     name: name.clone(),
@@ -194,26 +285,33 @@ impl HeadlessCollector {
                     malformed_kind: *malformed_kind,
                 });
             }
+            AgentEvent::EarlyWrapUp { .. } => {
+                self.finish_pending_reorient_turn();
+                self.early_wrap_ups = self.early_wrap_ups.saturating_add(1);
+            }
             AgentEvent::TurnDone => {
                 if !self.in_tool_batch {
                     self.observed_turns += 1;
                 }
+                self.finish_pending_reorient_turn();
                 self.in_tool_batch = false;
             }
             AgentEvent::ReasoningDelta(_)
             | AgentEvent::ApprovalNeeded { .. }
             | AgentEvent::ContextWarning { .. }
-            | AgentEvent::Compacted { .. } => {}
+            | AgentEvent::Compacted { .. }
+            | AgentEvent::ResetRequested { .. } => {}
         }
     }
 
     pub fn into_result(
-        self,
+        mut self,
         meta: RunMeta,
         status: RunStatus,
         error: Option<String>,
         malformed_kind: Option<MalformedKind>,
     ) -> JsonResult {
+        self.finish_pending_reorient_turn();
         let turns = if self.usage.model_calls > 0 {
             self.usage.model_calls
         } else {
@@ -236,6 +334,11 @@ impl HeadlessCollector {
             usage: self.usage,
             error,
             malformed_kind,
+            chain_id: self.chain_id,
+            resets: self.resets,
+            reorientation_turns: self.reorientation_turns,
+            reorientation_tokens: self.reorientation_tokens,
+            early_wrap_ups: self.early_wrap_ups,
         }
     }
 }
@@ -258,6 +361,18 @@ pub fn outcome_status_and_error(
             (status, Some(msg), malformed)
         }
         TurnOutcome::Cancelled => (RunStatus::Cancelled, Some("cancelled".into()), None),
+        TurnOutcome::ResetForced { reason } => (
+            RunStatus::Error,
+            Some(format!("context reset forced: {reason}")),
+            None,
+        ),
+        TurnOutcome::EarlyWrapUp { attempts } => (
+            RunStatus::Error,
+            Some(format!(
+                "early wrap-up: model stopped {attempts} time(s) while active feature check still failed"
+            )),
+            None,
+        ),
     }
 }
 
@@ -289,6 +404,11 @@ pub fn startup_error_result(
         usage: UsageRecord::default(),
         error: Some(error.into()),
         malformed_kind: None,
+        chain_id: None,
+        resets: 0,
+        reorientation_turns: 0,
+        reorientation_tokens: 0,
+        early_wrap_ups: 0,
     }
 }
 
@@ -327,6 +447,10 @@ pub fn write_stream_result(result: JsonResult) -> io::Result<()> {
     ))
 }
 
+pub fn write_stream_event(event: &StreamJsonEvent) -> io::Result<()> {
+    ignore_broken_pipe(write_json_line(&mut io::stdout(), event))
+}
+
 fn write_json_line(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *out, value).map_err(io::Error::other)?;
     writeln!(out)?;
@@ -345,18 +469,39 @@ pub async fn render_text(
     rx: mpsc::Receiver<AgentEvent>,
     price: Option<ModelPrice>,
 ) -> io::Result<HeadlessCollector> {
-    match render_text_to(rx, io::stdout(), price).await {
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(HeadlessCollector::default()),
+    let mut collector = HeadlessCollector::default();
+    render_text_into(rx, price, &mut collector).await?;
+    Ok(collector)
+}
+
+pub async fn render_text_into(
+    rx: mpsc::Receiver<AgentEvent>,
+    price: Option<ModelPrice>,
+    collector: &mut HeadlessCollector,
+) -> io::Result<()> {
+    match render_text_into_writer(rx, io::stdout(), price, collector).await {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         res => res,
     }
 }
 
+#[cfg(test)]
 pub async fn render_text_to(
-    mut rx: mpsc::Receiver<AgentEvent>,
-    mut out: impl Write,
+    rx: mpsc::Receiver<AgentEvent>,
+    out: impl Write,
     price: Option<ModelPrice>,
 ) -> io::Result<HeadlessCollector> {
     let mut collector = HeadlessCollector::default();
+    render_text_into_writer(rx, out, price, &mut collector).await?;
+    Ok(collector)
+}
+
+async fn render_text_into_writer(
+    mut rx: mpsc::Receiver<AgentEvent>,
+    mut out: impl Write,
+    price: Option<ModelPrice>,
+    collector: &mut HeadlessCollector,
+) -> io::Result<()> {
     let mut text_needs_nl = false;
 
     while let Some(event) = rx.recv().await {
@@ -394,7 +539,9 @@ pub async fn render_text_to(
             | AgentEvent::ToolCallArguments { .. }
             | AgentEvent::ToolResult { .. }
             | AgentEvent::ContextWarning { .. }
-            | AgentEvent::Compacted { .. } => {}
+            | AgentEvent::Compacted { .. }
+            | AgentEvent::ResetRequested { .. }
+            | AgentEvent::EarlyWrapUp { .. } => {}
         }
     }
 
@@ -403,16 +550,24 @@ pub async fn render_text_to(
         out.flush()?;
     }
 
-    Ok(collector)
+    Ok(())
 }
 
 /// Collects events silently for `--output-format json`; caller writes the final `JsonResult`.
 pub async fn collect_json(
-    mut rx: mpsc::Receiver<AgentEvent>,
+    rx: mpsc::Receiver<AgentEvent>,
     price: Option<ModelPrice>,
 ) -> io::Result<HeadlessCollector> {
     let mut collector = HeadlessCollector::default();
+    collect_json_into(rx, price, &mut collector).await?;
+    Ok(collector)
+}
 
+pub async fn collect_json_into(
+    mut rx: mpsc::Receiver<AgentEvent>,
+    price: Option<ModelPrice>,
+    collector: &mut HeadlessCollector,
+) -> io::Result<()> {
     while let Some(event) = rx.recv().await {
         collector.observe(&event, price);
         if let AgentEvent::ApprovalNeeded { tool, respond, .. } = event {
@@ -421,7 +576,7 @@ pub async fn collect_json(
         }
     }
 
-    Ok(collector)
+    Ok(())
 }
 
 /// Streams NDJSON `StreamJsonEvent` lines to stdout (flushed per line); caller emits final `Result`.
@@ -430,29 +585,64 @@ pub async fn render_stream_json(
     meta: &RunMeta,
     price: Option<ModelPrice>,
 ) -> io::Result<HeadlessCollector> {
-    match render_stream_json_to(rx, io::stdout(), meta, price).await {
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(HeadlessCollector::default()),
+    let mut collector = HeadlessCollector::default();
+    render_stream_json_into(rx, meta, price, true, &mut collector).await?;
+    Ok(collector)
+}
+
+pub async fn render_stream_json_into(
+    rx: mpsc::Receiver<AgentEvent>,
+    meta: &RunMeta,
+    price: Option<ModelPrice>,
+    emit_session_start: bool,
+    collector: &mut HeadlessCollector,
+) -> io::Result<()> {
+    match render_stream_json_into_writer(
+        rx,
+        io::stdout(),
+        meta,
+        price,
+        emit_session_start,
+        collector,
+    )
+    .await
+    {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         res => res,
     }
 }
 
+#[cfg(test)]
 pub async fn render_stream_json_to(
-    mut rx: mpsc::Receiver<AgentEvent>,
-    mut out: impl Write,
+    rx: mpsc::Receiver<AgentEvent>,
+    out: impl Write,
     meta: &RunMeta,
     price: Option<ModelPrice>,
 ) -> io::Result<HeadlessCollector> {
     let mut collector = HeadlessCollector::default();
+    render_stream_json_into_writer(rx, out, meta, price, true, &mut collector).await?;
+    Ok(collector)
+}
 
-    write_json_line(
-        &mut out,
-        &StreamJsonEvent::SessionStart {
-            schema_version: OUTPUT_SCHEMA_VERSION,
-            session_id: meta.session_id.clone(),
-            provider: meta.provider.clone(),
-            model: meta.model.clone(),
-        },
-    )?;
+async fn render_stream_json_into_writer(
+    mut rx: mpsc::Receiver<AgentEvent>,
+    mut out: impl Write,
+    meta: &RunMeta,
+    price: Option<ModelPrice>,
+    emit_session_start: bool,
+    collector: &mut HeadlessCollector,
+) -> io::Result<()> {
+    if emit_session_start {
+        write_json_line(
+            &mut out,
+            &StreamJsonEvent::SessionStart {
+                schema_version: OUTPUT_SCHEMA_VERSION,
+                session_id: meta.session_id.clone(),
+                provider: meta.provider.clone(),
+                model: meta.model.clone(),
+            },
+        )?;
+    }
 
     while let Some(event) = rx.recv().await {
         collector.observe(&event, price);
@@ -502,6 +692,24 @@ pub async fn render_stream_json_to(
             AgentEvent::Compacted { stage, summary } => {
                 Some(StreamJsonEvent::Compacted { stage, summary })
             }
+            AgentEvent::ResetRequested {
+                reason,
+                turns_remaining,
+            } => Some(StreamJsonEvent::ResetRequested {
+                reason,
+                turns_remaining,
+            }),
+            AgentEvent::EarlyWrapUp {
+                feature_id,
+                attempt,
+                check_passed,
+                summary,
+            } => Some(StreamJsonEvent::EarlyWrapUp {
+                feature_id,
+                attempt,
+                check_passed,
+                summary,
+            }),
             AgentEvent::TurnDone => Some(StreamJsonEvent::TurnDone),
             AgentEvent::ApprovalNeeded { tool, respond, .. } => {
                 let _ = tool;
@@ -515,7 +723,18 @@ pub async fn render_stream_json_to(
         }
     }
 
-    Ok(collector)
+    Ok(())
+}
+
+fn is_mark_passing_args(arguments: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|v| {
+            v.get("action")
+                .and_then(|a| a.as_str())
+                .map(|a| a == "mark_passing")
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -905,5 +1124,192 @@ mod tests {
         assert_eq!(sval["type"], "result");
         assert_eq!(sval["schema_version"], 1);
         assert_eq!(sval["status"], "error");
+    }
+
+    #[tokio::test]
+    async fn collector_tracks_reorientation_overhead_and_early_wrap_ups_across_reset() {
+        let mut collector = HeadlessCollector::default();
+        collector.set_chain_id(Some("ch-test".into()));
+
+        // Session 1 (initial): reads and edits do NOT count as reorientation.
+        let (tx1, rx1) = mpsc::channel(16);
+        tx1.send(AgentEvent::ToolCallStarted {
+            id: "s1_1".into(),
+            name: "read_file".into(),
+        })
+        .await
+        .unwrap();
+        tx1.send(AgentEvent::Usage {
+            prompt_tokens: 500,
+            completion_tokens: 50,
+        })
+        .await
+        .unwrap();
+        tx1.send(AgentEvent::ToolResult {
+            id: "s1_1".into(),
+            name: "read_file".into(),
+            content: "ok".into(),
+            is_error: false,
+            malformed_kind: None,
+        })
+        .await
+        .unwrap();
+        drop(tx1);
+        collect_json_into(rx1, None, &mut collector).await.unwrap();
+
+        // Reset -> Session 2: 1 read turn (reorientation: 1 turn, 1000 tokens),
+        // then 1 edit_file turn (productive, stops reorientation), plus 1 EarlyWrapUp.
+        collector.begin_reset_session();
+        let (tx2, rx2) = mpsc::channel(16);
+        tx2.send(AgentEvent::ToolCallStarted {
+            id: "s2_1".into(),
+            name: "read_file".into(),
+        })
+        .await
+        .unwrap();
+        tx2.send(AgentEvent::Usage {
+            prompt_tokens: 900,
+            completion_tokens: 100,
+        })
+        .await
+        .unwrap();
+        tx2.send(AgentEvent::ToolResult {
+            id: "s2_1".into(),
+            name: "read_file".into(),
+            content: "src".into(),
+            is_error: false,
+            malformed_kind: None,
+        })
+        .await
+        .unwrap();
+        tx2.send(AgentEvent::ToolCallStarted {
+            id: "s2_2".into(),
+            name: "edit_file".into(),
+        })
+        .await
+        .unwrap();
+        tx2.send(AgentEvent::Usage {
+            prompt_tokens: 1200,
+            completion_tokens: 80,
+        })
+        .await
+        .unwrap();
+        tx2.send(AgentEvent::ToolResult {
+            id: "s2_2".into(),
+            name: "edit_file".into(),
+            content: "edited".into(),
+            is_error: false,
+            malformed_kind: None,
+        })
+        .await
+        .unwrap();
+        tx2.send(AgentEvent::EarlyWrapUp {
+            feature_id: "F001".into(),
+            attempt: 1,
+            check_passed: false,
+            summary: "still failing".into(),
+        })
+        .await
+        .unwrap();
+        drop(tx2);
+        collect_json_into(rx2, None, &mut collector).await.unwrap();
+
+        let res = collector.into_result(fixed_meta(), RunStatus::Ok, None, None);
+        assert_eq!(res.chain_id.as_deref(), Some("ch-test"));
+        assert_eq!(res.resets, 1);
+        assert_eq!(res.reorientation_turns, 1);
+        assert_eq!(res.reorientation_tokens, 1000);
+        assert_eq!(res.early_wrap_ups, 1);
+    }
+
+    #[tokio::test]
+    async fn direct_mark_passing_or_mixed_edit_turn_counts_zero_reorientation() {
+        let mut collector = HeadlessCollector::default();
+        collector.begin_reset_session();
+
+        // Turn 1 after reset calls `features(action="mark_passing")` directly:
+        // Usage arrives before ToolCallArguments, yet neither turns nor tokens may be counted.
+        let (tx, rx) = mpsc::channel(16);
+        tx.send(AgentEvent::ToolCallStarted {
+            id: "m1".into(),
+            name: "features".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(AgentEvent::Usage {
+            prompt_tokens: 700,
+            completion_tokens: 40,
+        })
+        .await
+        .unwrap();
+        tx.send(AgentEvent::ToolCallArguments {
+            id: "m1".into(),
+            arguments: r#"{"action":"mark_passing","id":"F001"}"#.into(),
+        })
+        .await
+        .unwrap();
+        tx.send(AgentEvent::ToolResult {
+            id: "m1".into(),
+            name: "features".into(),
+            content: "verified".into(),
+            is_error: false,
+            malformed_kind: None,
+        })
+        .await
+        .unwrap();
+        tx.send(AgentEvent::TurnDone).await.unwrap();
+        drop(tx);
+        collect_json_into(rx, None, &mut collector).await.unwrap();
+
+        let res = collector.into_result(fixed_meta(), RunStatus::Ok, None, None);
+        assert_eq!(res.reorientation_turns, 0);
+        assert_eq!(res.reorientation_tokens, 0);
+
+        // Parallel [read_file, write_file] on turn 1 after reset also counts 0 turns and 0 tokens.
+        let mut collector2 = HeadlessCollector::default();
+        collector2.begin_reset_session();
+        let (tx2, rx2) = mpsc::channel(16);
+        tx2.send(AgentEvent::ToolCallStarted {
+            id: "r1".into(),
+            name: "read_file".into(),
+        })
+        .await
+        .unwrap();
+        tx2.send(AgentEvent::ToolCallStarted {
+            id: "w1".into(),
+            name: "write_file".into(),
+        })
+        .await
+        .unwrap();
+        tx2.send(AgentEvent::Usage {
+            prompt_tokens: 600,
+            completion_tokens: 60,
+        })
+        .await
+        .unwrap();
+        tx2.send(AgentEvent::ToolResult {
+            id: "r1".into(),
+            name: "read_file".into(),
+            content: "a".into(),
+            is_error: false,
+            malformed_kind: None,
+        })
+        .await
+        .unwrap();
+        tx2.send(AgentEvent::ToolResult {
+            id: "w1".into(),
+            name: "write_file".into(),
+            content: "wrote".into(),
+            is_error: false,
+            malformed_kind: None,
+        })
+        .await
+        .unwrap();
+        drop(tx2);
+        collect_json_into(rx2, None, &mut collector2).await.unwrap();
+
+        let res2 = collector2.into_result(fixed_meta(), RunStatus::Ok, None, None);
+        assert_eq!(res2.reorientation_turns, 0);
+        assert_eq!(res2.reorientation_tokens, 0);
     }
 }

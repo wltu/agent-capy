@@ -1,0 +1,12 @@
+name = "multi-module-cli"
+allow_writes = true
+allow_run = [["python3", "*"]]
+max_turns = 30
+context_window = 16384
+max_resets = 5
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+
+[[check_files]]
+src = "check/test_hidden_eval.py"
+dst = "tests/test_hidden_eval.py"

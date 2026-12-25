@@ -2,11 +2,15 @@ pub mod features;
 pub mod features_tool;
 pub mod git;
 pub mod guard;
+pub mod handoff;
+pub mod handoff_tool;
 pub mod init;
+pub mod lifecycle;
 pub mod shutdown;
 pub mod startup;
 pub mod trust;
 pub mod verify;
+pub mod wrap_up;
 
 use std::io;
 use std::path::PathBuf;

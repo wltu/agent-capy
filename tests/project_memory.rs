@@ -527,14 +527,15 @@ async fn adversarial_bash_tamper_is_restored_and_adhoc_task_bypasses_project_mod
 
     let original_bytes = fs::read(env.work_path().join(FEATURES_REL_PATH)).unwrap();
 
-    // Scripted model tries to overwrite .capy/features.json via `run` (`sh -c`), sees denial, stops.
+    // Scripted model tries to overwrite .capy/features.json via `run` (`sh -c`), sees denial,
+    // then replies plain text (which early wrap-up catches and nudges twice before exiting 1).
     let server = MockServer::start().await;
     let endpoint = format!("{}/v1", server.uri());
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_string_contains("tampering detected"))
         .respond_with(sse_response(sse_text("caught tampering")))
-        .expect(1)
+        .expect(3)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -558,9 +559,10 @@ async fn adversarial_bash_tamper_is_restored_and_adhoc_task_bypasses_project_mod
         .output()
         .await
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unresolved early wrap-up after tamper denial should exit 1; stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
@@ -821,4 +823,350 @@ async fn run_language_fixture(
         log.contains(&format!("feat(F001): Implement add in {lang}")),
         "{lang} git log: {log}"
     );
+}
+
+fn sse_tool_calls_with_usage(
+    calls: &[(&str, &str, &str)],
+    prompt_tokens: u32,
+    completion_tokens: u32,
+) -> String {
+    let mut out = String::new();
+    for (idx, (id, name, args)) in calls.iter().enumerate() {
+        out.push_str(&format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": id,
+                            "type": "function",
+                            "function": { "name": name, "arguments": args }
+                        }]
+                    }
+                }]
+            })
+        ));
+    }
+    out.push_str(&format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({
+            "choices": [{ "delta": {}, "finish_reason": "tool_calls" }],
+            "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens }
+        }),
+    ));
+    out
+}
+
+fn setup_reset_feature_project(env: &TestEnv) {
+    env.write_file("smoke_ok", "1\n");
+    env.write_file("src.txt", "initial\n");
+    let f1 = Feature::new_failing(
+        FeatureId::new("F001").unwrap(),
+        "core",
+        "Write final marker to done.txt",
+        vec!["Verify done.txt exists".into()],
+        vec!["sh".into(), "-c".into(), "test -f done.txt".into()],
+        1,
+        Some(5),
+    );
+    let list = FeatureList::new("reset-demo", vec![f1]);
+    save_features_atomic(&env.work_path().join(FEATURES_REL_PATH), &list).unwrap();
+    let verify = VerifyConfig {
+        language: "shell".into(),
+        build: vec![],
+        test: vec!["sh".into(), "-c".into(), "test -f smoke_ok".into()],
+        smoke: vec!["sh".into(), "-c".into(), "test -f smoke_ok".into()],
+        timeout_secs: Some(5),
+        caches: vec![],
+        stub_patterns: vec![],
+    };
+    save_verify_config_atomic(&env.work_path().join(VERIFY_REL_PATH), &verify).unwrap();
+}
+
+#[tokio::test]
+async fn cooperative_reset_seeds_cold_session_links_chain_and_archives_handoff() {
+    let env = TestEnv::new();
+    env.init_git_repo().await;
+    setup_reset_feature_project(&env);
+    env.git(&["add", "-A"]).await;
+    env.git(&["commit", "-m", "initial"]).await;
+
+    let server = MockServer::start().await;
+    let endpoint = format!("{}/v1", server.uri());
+
+    // Session 2, turn 2: after writing done.txt, call mark_passing!
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("Handoff From Previous Session"))
+        .and(body_string_contains("wrote done.txt"))
+        .respond_with(sse_response(sse_tool_calls_with_usage(
+            &[(
+                "s2_2",
+                "features",
+                &json!({
+                    "action": "mark_passing",
+                    "id": "F001",
+                    "summary": "Finished after reset"
+                })
+                .to_string(),
+            )],
+            200,
+            20,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Session 2, turn 1 (cold start with handoff note, zero prior transcript!):
+    // write done.txt!
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("Handoff From Previous Session"))
+        .and(body_string_contains("Create done.txt and verify F001"))
+        .respond_with(sse_response(sse_tool_calls_with_usage(
+            &[(
+                "s2_1",
+                "write_file",
+                &json!({ "path": "done.txt", "content": "finished\n" }).to_string(),
+            )],
+            180,
+            25,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Session 1, turn 2 (after reset nudge): call handoff!
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("Context reset requested"))
+        .respond_with(sse_response(sse_tool_calls_with_usage(
+            &[(
+                "s1_2",
+                "handoff",
+                &json!({
+                    "goal": "Write final marker file done.txt for F001",
+                    "completed": ["Updated src.txt with intermediate progress"],
+                    "in_progress": "Preparing final done.txt output",
+                    "next_steps": ["Create done.txt and verify F001 with mark_passing"],
+                    "open_problems": [],
+                    "files_touched": [
+                        { "path": "src.txt", "why": "Updated intermediate scratch data" }
+                    ],
+                    "key_commands": ["sh -c 'test -f done.txt'"]
+                })
+                .to_string(),
+            )],
+            1200,
+            50,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Session 1, turn 1: edit src.txt and report prompt_tokens exceeding 60% of usable 6144 (window 8192 -> threshold 3686).
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(sse_tool_calls_with_usage(
+            &[(
+                "s1_1",
+                "write_file",
+                &json!({ "path": "src.txt", "content": "step1\n" }).to_string(),
+            )],
+            4000,
+            40,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let out = env
+        .capy()
+        .args([
+            "-p",
+            "--output-format",
+            "json",
+            "--trust",
+            "--allow-writes",
+            "--context-window",
+            "8192",
+            "--context-strategy",
+            "reset",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+        ])
+        .output()
+        .await
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "cooperative reset chain failed!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let res: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(res["resets"], 1, "{res}");
+    let chain_id = res["chain_id"].as_str().expect("chain_id present");
+    assert!(chain_id.starts_with("ch-"), "{chain_id}");
+
+    // Feature F001 passed, .capy/handoff.json was cleared from repo, archive exists in XDG_DATA_HOME.
+    let features = load_features(&env.work_path().join(FEATURES_REL_PATH)).unwrap();
+    assert!(features.features[0].passes());
+    assert!(!env.work_path().join(".capy/handoff.json").exists());
+    let handoffs_root = env.xdg_dir.path().join("data/capy/handoffs");
+    assert!(handoffs_root.is_dir(), "expected archive dir");
+
+    // Verify `capy sessions` annotates the 2-session chain and `--chain` lists both chronologically.
+    let sessions_out = env.capy().args(["sessions"]).output().await.unwrap();
+    let sessions_txt = String::from_utf8_lossy(&sessions_out.stdout);
+    assert!(
+        sessions_txt.contains("2/2") && sessions_txt.contains("1/2"),
+        "{sessions_txt}"
+    );
+
+    let chain_out = env
+        .capy()
+        .args(["sessions", "--chain", &chain_id[..21]])
+        .output()
+        .await
+        .unwrap();
+    let chain_txt = String::from_utf8_lossy(&chain_out.stdout);
+    assert!(
+        chain_txt.contains("#1") && chain_txt.contains("(root)"),
+        "{chain_txt}"
+    );
+    assert!(
+        chain_txt.contains("#2") && chain_txt.contains("(parent "),
+        "{chain_txt}"
+    );
+}
+
+#[tokio::test]
+async fn forced_fallback_reset_and_max_resets_cap_leaves_handoff_and_exits_one() {
+    let env = TestEnv::new();
+    env.init_git_repo().await;
+    setup_reset_feature_project(&env);
+    env.git(&["add", "-A"]).await;
+    env.git(&["commit", "-m", "initial"]).await;
+
+    let server = MockServer::start().await;
+    let endpoint = format!("{}/v1", server.uri());
+
+    // Model always ignores reset nudges and just keeps calling read_file with high token usage!
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(sse_tool_calls_with_usage(
+            &[("r1", "read_file", &json!({ "path": "src.txt" }).to_string())],
+            1200,
+            40,
+        )))
+        .mount(&server)
+        .await;
+
+    let out = env
+        .capy()
+        .args([
+            "-p",
+            "--output-format",
+            "json",
+            "--trust",
+            "--context-window",
+            "2048",
+            "--context-strategy",
+            "reset",
+            "--max-resets",
+            "1",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+        ])
+        .output()
+        .await
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit 1 at max_resets: {stdout}"
+    );
+    let res: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(res["status"], "error", "{res}");
+    assert_eq!(res["resets"], 1, "{res}");
+    assert!(
+        res["error"].as_str().unwrap_or("").contains("max_resets"),
+        "{res}"
+    );
+    // Final synthesized handoff note remains on disk for the next invocation, citing inspected src.txt!
+    let handoff = capy_harness::handoff::load_handoff(&env.work_path().join(".capy/handoff.json"))
+        .unwrap()
+        .expect("final fallback handoff must remain on disk");
+    assert!(handoff.synthesized_flag());
+    assert!(
+        handoff
+            .files_touched()
+            .iter()
+            .any(|f| f.path() == "src.txt"),
+        "{handoff:?}"
+    );
+}
+
+#[tokio::test]
+async fn early_wrap_up_nudges_with_failing_check_and_exits_one_when_exhausted() {
+    let env = TestEnv::new();
+    env.init_git_repo().await;
+    setup_reset_feature_project(&env);
+    env.git(&["add", "-A"]).await;
+    env.git(&["commit", "-m", "initial"]).await;
+
+    let server = MockServer::start().await;
+    let endpoint = format!("{}/v1", server.uri());
+
+    // Fake model keeps claiming "All done!" while done.txt still does not exist.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(sse_text("All done! Everything works.")))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let out = env
+        .capy()
+        .args([
+            "-p",
+            "--output-format",
+            "json",
+            "--trust",
+            "--context-strategy",
+            "compact",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+        ])
+        .output()
+        .await
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unresolved early wrap-up must exit 1: {stdout}"
+    );
+    let res: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(res["status"], "error", "{res}");
+    assert_eq!(res["early_wrap_ups"], 3, "{res}");
+
+    let features = load_features(&env.work_path().join(FEATURES_REL_PATH)).unwrap();
+    assert!(!features.features[0].passes());
+    let progress = fs::read_to_string(env.work_path().join(PROGRESS_REL_PATH)).unwrap();
+    assert!(progress.contains("early_wrap_up"), "{progress}");
 }

@@ -13,7 +13,7 @@ pub(crate) mod testutil;
 
 const SNIPPET_LIMIT: usize = 200;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Builds a shared `reqwest::Client` with bounded connect and per-chunk read timeouts
 /// so stalled sockets fail instead of hanging headless runs indefinitely.

@@ -1,5 +1,6 @@
 use crate::HarnessError;
 use crate::features::{FEATURES_REL_PATH, sha256_hex};
+use crate::handoff::HANDOFF_REL_PATH;
 use crate::verify::VERIFY_REL_PATH;
 use capy_core::tool::{Tool, ToolError, ToolFuture, ToolSpec};
 use serde_json::Value;
@@ -12,7 +13,12 @@ use std::sync::{Arc, Mutex};
 const CAPY_DIR_REL: &str = ".capy";
 pub const PROGRESS_REL_PATH: &str = ".capy/progress.md";
 
-pub const PROTECTED_REL_PATHS: &[&str] = &[FEATURES_REL_PATH, VERIFY_REL_PATH, PROGRESS_REL_PATH];
+pub const PROTECTED_REL_PATHS: &[&str] = &[
+    FEATURES_REL_PATH,
+    VERIFY_REL_PATH,
+    PROGRESS_REL_PATH,
+    HANDOFF_REL_PATH,
+];
 
 pub fn protected_write_deny_patterns() -> Vec<String> {
     PROTECTED_REL_PATHS
@@ -188,6 +194,26 @@ impl ProtectedFiles {
     }
 }
 
+/// Verifies `ProtectedFiles`, restoring any tampered paths and returning a
+/// `ToolError::Denied` naming every restored file.
+pub(crate) fn verify_or_denied(guard: &Mutex<ProtectedFiles>) -> Result<(), ToolError> {
+    let tampered = {
+        let g = guard.lock().expect("protected files mutex poisoned");
+        g.verify_and_restore().err()
+    };
+    if let Some(paths) = tampered {
+        let joined = paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(ToolError::Denied(format!(
+            "tampering detected on {joined}; restored original contents"
+        )));
+    }
+    Ok(())
+}
+
 /// Decorator wrapping any `Tool` (such as `run` or `bash`) to detect and undo
 /// out-of-band tampering with protected `.capy/` files after every invocation,
 /// including errors and timeouts.
@@ -218,20 +244,7 @@ impl Tool for GuardedTool {
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
         Box::pin(async move {
             let result = self.inner.run(input).await;
-            let tampered = {
-                let guard = self.guard.lock().expect("protected files mutex poisoned");
-                guard.verify_and_restore().err()
-            };
-            if let Some(paths) = tampered {
-                let joined = paths
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(ToolError::Denied(format!(
-                    "tampering detected on {joined}; restored original contents"
-                )));
-            }
+            verify_or_denied(&self.guard)?;
             result
         })
     }
@@ -373,5 +386,58 @@ mod tests {
             fs::read(&outside_features).unwrap(),
             br#"{"passes":true,"outside":true}"#
         );
+    }
+
+    #[tokio::test]
+    async fn handoff_json_is_write_denied_and_tamper_guarded() {
+        let (dir, guard) = setup_guarded_dir();
+        let handoff_path = dir.path().join(HANDOFF_REL_PATH);
+
+        // PathGuard denies direct write/edit while allowing read.
+        let path_guard = capy_tools::PathGuard::with_extra_denies(dir.path(), &[])
+            .unwrap()
+            .with_write_denies(&protected_write_deny_patterns())
+            .unwrap();
+        let write_tool =
+            capy_tools::WriteFileTool::boxed_with_description(path_guard.clone(), "write");
+        let err = write_tool
+            .run(json!({ "path": HANDOFF_REL_PATH, "content": "{}" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+
+        // Creating .capy/handoff.json out-of-band via bash is undone and denied.
+        let bash = GuardedTool::wrap(BashTool::boxed(Duration::from_secs(5)), Arc::clone(&guard));
+        let err = bash
+            .run(json!({ "command": format!("echo '{{}}' > '{}'", handoff_path.display()) }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+        assert!(!handoff_path.exists());
+
+        // Legitimate harness write + refresh allows read_file and passes verify.
+        capy_tools::write_atomic(&handoff_path, br#"{"ok":true}"#).unwrap();
+        guard
+            .lock()
+            .unwrap()
+            .refresh_path(HANDOFF_REL_PATH)
+            .unwrap();
+        assert!(guard.lock().unwrap().verify_and_restore().is_ok());
+
+        let read_tool = capy_tools::ReadFileTool::boxed_with_description(path_guard, "read");
+        let read_out = read_tool
+            .run(json!({ "path": HANDOFF_REL_PATH }))
+            .await
+            .unwrap();
+        assert!(read_out.contains("{\"ok\":true}"), "{read_out}");
+
+        // Legitimate removal + refresh (archive/consume) passes verify.
+        fs::remove_file(&handoff_path).unwrap();
+        guard
+            .lock()
+            .unwrap()
+            .refresh_path(HANDOFF_REL_PATH)
+            .unwrap();
+        assert!(guard.lock().unwrap().verify_and_restore().is_ok());
     }
 }

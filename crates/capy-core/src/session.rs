@@ -49,6 +49,10 @@ pub enum SessionEvent {
         project_root: PathBuf,
         model: String,
         ts: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chain_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<String>,
     },
     SessionResumed {
         model: String,
@@ -79,6 +83,25 @@ pub enum SessionEvent {
         kept_tail: usize,
         ts: String,
     },
+    Handoff {
+        feature_id: String,
+        synthesized: bool,
+        ts: String,
+    },
+    EarlyWrapUp {
+        feature_id: String,
+        attempt: u8,
+        check_passed: bool,
+        summary: String,
+        ts: String,
+    },
+}
+
+/// Chain lineage metadata attached when spawning a linked project-memory session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionChainMeta {
+    pub chain_id: String,
+    pub parent_session_id: Option<String>,
 }
 
 pub use crate::config::user_data_dir;
@@ -136,6 +159,8 @@ pub struct SessionSummary {
     pub model: Option<String>,
     pub turns: usize,
     pub first_prompt: Option<String>,
+    pub chain_id: Option<String>,
+    pub parent_session_id: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +218,8 @@ pub struct LoadedSession {
     pub id: String,
     pub path: PathBuf,
     pub model: Option<String>,
+    pub chain_id: Option<String>,
+    pub parent_session_id: Option<String>,
     pub messages: Vec<Message>,
     pub usage: TokenTotals,
     pub warnings: Vec<String>,
@@ -309,6 +336,10 @@ enum SummaryEvent {
         id: String,
         model: String,
         ts: String,
+        #[serde(default)]
+        chain_id: Option<String>,
+        #[serde(default)]
+        parent_session_id: Option<String>,
     },
     SessionResumed {
         model: String,
@@ -328,6 +359,12 @@ enum SummaryEvent {
         ts: String,
     },
     Compaction {
+        ts: String,
+    },
+    Handoff {
+        ts: String,
+    },
+    EarlyWrapUp {
         ts: String,
     },
 }
@@ -378,6 +415,57 @@ pub fn find_latest_in(
     ))
 }
 
+pub fn list_chain(
+    project_root: &Path,
+    chain_id_or_prefix: &str,
+) -> Result<Vec<SessionSummary>, SessionError> {
+    let base_dir = user_data_dir().ok_or(SessionError::NoDataDir)?;
+    list_chain_in(&base_dir, project_root, chain_id_or_prefix)
+}
+
+pub fn list_chain_in(
+    base_dir: &Path,
+    project_root: &Path,
+    chain_id_or_prefix: &str,
+) -> Result<Vec<SessionSummary>, SessionError> {
+    let needle = chain_id_or_prefix.trim();
+    if needle.is_empty() {
+        return Err(SessionError::NotFound(chain_id_or_prefix.to_string()));
+    }
+    let (summaries, _) = list_in(base_dir, project_root)?;
+    let mut by_chain: std::collections::BTreeMap<String, Vec<SessionSummary>> =
+        std::collections::BTreeMap::new();
+    for s in summaries {
+        if let Some(cid) = s.chain_id.clone() {
+            by_chain.entry(cid).or_default().push(s);
+        }
+    }
+
+    let matched = if let Some(list) = by_chain.remove(needle) {
+        list
+    } else {
+        let mut prefix_matches: Vec<(String, Vec<SessionSummary>)> = by_chain
+            .into_iter()
+            .filter(|(cid, _)| cid.starts_with(needle))
+            .collect();
+        match prefix_matches.len() {
+            0 => return Err(SessionError::NotFound(needle.to_string())),
+            1 => prefix_matches.pop().expect("checked len == 1").1,
+            _ => {
+                return Err(SessionError::Ambiguous {
+                    prefix: needle.to_string(),
+                    matches: prefix_matches.into_iter().map(|(cid, _)| cid).collect(),
+                });
+            }
+        }
+    };
+
+    // Order chronologically (oldest UUIDv7 first).
+    let mut ordered = matched;
+    ordered.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(ordered)
+}
+
 pub fn resolve_id(project_root: &Path, id_or_prefix: &str) -> Result<PathBuf, SessionError> {
     let base_dir = user_data_dir().ok_or(SessionError::NoDataDir)?;
     resolve_id_in(&base_dir, project_root, id_or_prefix)
@@ -397,15 +485,50 @@ pub fn resolve_id_in(
         return Ok(path.clone());
     }
     let matches: Vec<(String, PathBuf)> = entries
-        .into_iter()
+        .iter()
         .filter(|(id, _)| id.starts_with(needle))
+        .cloned()
         .collect();
     match matches.len() {
+        1 => return Ok(matches.into_iter().next().expect("checked len == 1").1),
+        n if n > 1 => {
+            return Err(SessionError::Ambiguous {
+                prefix: needle.to_string(),
+                matches: matches.into_iter().map(|(id, _)| id).collect(),
+            });
+        }
+        _ => {}
+    }
+
+    // Fall back to matching a session chain ID or unique prefix, resolving to
+    // the latest (newest UUIDv7) session in that chain.
+    let mut chain_latest: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    for (id, path) in entries {
+        if let Ok(Some(summary)) = summarize_file(&id, &path)
+            && let Some(cid) = summary.chain_id
+        {
+            // `entries` is already sorted newest-first, so first entry wins.
+            chain_latest.entry(cid).or_insert(path);
+        }
+    }
+    if let Some(path) = chain_latest.get(needle) {
+        return Ok(path.clone());
+    }
+    let chain_matches: Vec<(String, PathBuf)> = chain_latest
+        .into_iter()
+        .filter(|(cid, _)| cid.starts_with(needle))
+        .collect();
+    match chain_matches.len() {
         0 => Err(SessionError::NotFound(needle.to_string())),
-        1 => Ok(matches.into_iter().next().expect("checked len == 1").1),
+        1 => Ok(chain_matches
+            .into_iter()
+            .next()
+            .expect("checked len == 1")
+            .1),
         _ => Err(SessionError::Ambiguous {
             prefix: needle.to_string(),
-            matches: matches.into_iter().map(|(id, _)| id).collect(),
+            matches: chain_matches.into_iter().map(|(cid, _)| cid).collect(),
         }),
     }
 }
@@ -417,6 +540,8 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         .unwrap_or("")
         .to_string();
     let mut model = None;
+    let mut chain_id = None;
+    let mut parent_session_id = None;
     let mut messages = Vec::new();
     let mut usage = TokenTotals::default();
 
@@ -428,10 +553,14 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         SessionEvent::SessionStarted {
             id: started_id,
             model: started_model,
+            chain_id: started_chain,
+            parent_session_id: started_parent,
             ..
         } => {
             id = started_id;
             model = Some(started_model);
+            chain_id = started_chain;
+            parent_session_id = started_parent;
         }
         SessionEvent::SessionResumed {
             model: resumed_model,
@@ -471,6 +600,7 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         } => {
             crate::context::apply_compaction_to_messages(&mut messages, kept_tail, &summary);
         }
+        SessionEvent::Handoff { .. } | SessionEvent::EarlyWrapUp { .. } => {}
     })?;
 
     let repair = agent::repair_resumed_history(&mut messages);
@@ -480,6 +610,8 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         id,
         path: path.to_path_buf(),
         model,
+        chain_id,
+        parent_session_id,
         messages,
         usage,
         warnings,
@@ -526,6 +658,8 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
         model: None,
         turns: 0,
         first_prompt: None,
+        chain_id: None,
+        parent_session_id: None,
     };
 
     let meta = stream_raw_events::<SummaryEvent, _>(path, |event| match event {
@@ -533,9 +667,13 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
             id: started_id,
             model,
             ts,
+            chain_id,
+            parent_session_id,
         } => {
             summary.id = started_id;
             summary.model = Some(model);
+            summary.chain_id = chain_id;
+            summary.parent_session_id = parent_session_id;
             if summary.started_at.is_none() {
                 summary.started_at = Some(ts.clone());
             }
@@ -555,7 +693,9 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
         SummaryEvent::AssistantMessage { ts }
         | SummaryEvent::ToolResult { ts }
         | SummaryEvent::Usage { ts }
-        | SummaryEvent::Compaction { ts } => {
+        | SummaryEvent::Compaction { ts }
+        | SummaryEvent::Handoff { ts }
+        | SummaryEvent::EarlyWrapUp { ts } => {
             summary.updated_at = Some(ts);
         }
     })?;
@@ -581,7 +721,14 @@ pub fn short_id_str(id: &str) -> &str {
     // First 8 hex chars of a UUIDv7 only change every ~65.5 s; 18 chars
     // (`xxxxxxxx-xxxx-xxxx`) include the full 48-bit ms timestamp and 12-bit
     // sub-millisecond random/counter field so back-to-back sessions stay unique.
-    &id[..id.floor_char_boundary(18)]
+    let target = if id.starts_with("ch-") { 21 } else { 18 };
+    &id[..id.floor_char_boundary(target)]
+}
+
+/// Generates a chronologically sortable chain identifier distinct from session UUIDs
+/// so chain prefixes (`ch-...`) never collide with session ID prefixes in `--resume`.
+pub fn new_chain_id() -> String {
+    format!("ch-{}", Uuid::now_v7())
 }
 
 pub struct SessionWriter {
@@ -596,7 +743,16 @@ pub struct SessionWriter {
 impl SessionWriter {
     pub fn create(project_root: &Path, model: &str) -> Result<Self, SessionError> {
         let base_dir = user_data_dir().ok_or(SessionError::NoDataDir)?;
-        Self::create_in(&base_dir, project_root, model)
+        Self::create_in_with_chain(&base_dir, project_root, model, None)
+    }
+
+    pub fn create_with_chain(
+        project_root: &Path,
+        model: &str,
+        chain: Option<SessionChainMeta>,
+    ) -> Result<Self, SessionError> {
+        let base_dir = user_data_dir().ok_or(SessionError::NoDataDir)?;
+        Self::create_in_with_chain(&base_dir, project_root, model, chain)
     }
 
     pub fn open_append(loaded: &LoadedSession, model: &str) -> Result<Self, SessionError> {
@@ -682,6 +838,15 @@ impl SessionWriter {
         project_root: &Path,
         model: &str,
     ) -> Result<Self, SessionError> {
+        Self::create_in_with_chain(base_dir, project_root, model, None)
+    }
+
+    pub fn create_in_with_chain(
+        base_dir: &Path,
+        project_root: &Path,
+        model: &str,
+        chain: Option<SessionChainMeta>,
+    ) -> Result<Self, SessionError> {
         let dir = sessions_dir_for(base_dir, project_root);
         fs::create_dir_all(&dir).map_err(|source| SessionError::Io {
             path: dir.clone(),
@@ -725,12 +890,18 @@ impl SessionWriter {
             warned_write_err: false,
             quiet: false,
         };
+        let (chain_id, parent_session_id) = match chain {
+            Some(meta) => (Some(meta.chain_id), meta.parent_session_id),
+            None => (None, None),
+        };
         session.append(&SessionEvent::SessionStarted {
             v: SCHEMA_VERSION,
             id,
             project_root: canonical_root,
             model: model.to_string(),
             ts: utc_now_rfc3339(),
+            chain_id,
+            parent_session_id,
         })?;
         Ok(session)
     }
@@ -851,12 +1022,16 @@ mod tests {
                 project_root,
                 model,
                 ts,
+                chain_id,
+                parent_session_id,
             } => {
                 assert_eq!(v, SCHEMA_VERSION);
                 assert_eq!(id, writer.id());
                 assert_eq!(project_root, fs::canonicalize(&project).unwrap());
                 assert_eq!(model, "qwen3.8-27b");
                 assert!(OffsetDateTime::parse(&ts, &Rfc3339).is_ok(), "{ts}");
+                assert_eq!(chain_id, None);
+                assert_eq!(parent_session_id, None);
             }
             other => panic!("expected SessionStarted, got {other:?}"),
         }
@@ -1624,5 +1799,102 @@ mod tests {
         let (listed, _) = list_in(&data_dir, &project).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].model.as_deref(), Some("model-b"));
+    }
+
+    #[test]
+    fn session_chains_link_list_chronologically_and_resolve_latest_without_breaking_v1() {
+        let dir = TempDir::new("chains");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("repo");
+
+        // Write a legacy v1 JSONL file with no chain_id/parent_session_id fields.
+        let v1_dir = sessions_dir_for(&data_dir, &project);
+        fs::create_dir_all(&v1_dir).unwrap();
+        let v1_id = "01900000-0000-7000-8000-000000000001";
+        let v1_path = v1_dir.join(format!("{v1_id}.jsonl"));
+        fs::write(
+            &v1_path,
+            format!(
+                "{{\"type\":\"session_started\",\"v\":1,\"id\":\"{v1_id}\",\"project_root\":\"/tmp\",\"model\":\"old\",\"ts\":\"2026-01-01T00:00:00Z\"}}\n\
+                 {{\"type\":\"user_message\",\"text\":\"legacy\",\"ts\":\"2026-01-01T00:00:01Z\"}}\n"
+            ),
+        )
+        .unwrap();
+        let v1_loaded = load_session(&v1_path).unwrap();
+        assert_eq!(v1_loaded.chain_id, None);
+        assert_eq!(v1_loaded.parent_session_id, None);
+
+        // Create a 2-session chain with Handoff and EarlyWrapUp events.
+        let chain_id = new_chain_id();
+        let mut s1 = SessionWriter::create_in_with_chain(
+            &data_dir,
+            &project,
+            "qwen3",
+            Some(SessionChainMeta {
+                chain_id: chain_id.clone(),
+                parent_session_id: None,
+            }),
+        )
+        .unwrap();
+        s1.append(&SessionEvent::UserMessage {
+            text: "session 1".into(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        s1.append(&SessionEvent::EarlyWrapUp {
+            feature_id: "F001".into(),
+            attempt: 1,
+            check_passed: false,
+            summary: "check failed".into(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        s1.append(&SessionEvent::Handoff {
+            feature_id: "F001".into(),
+            synthesized: false,
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        let s1_id = s1.id().to_string();
+        drop(s1);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        let mut s2 = SessionWriter::create_in_with_chain(
+            &data_dir,
+            &project,
+            "qwen3",
+            Some(SessionChainMeta {
+                chain_id: chain_id.clone(),
+                parent_session_id: Some(s1_id.clone()),
+            }),
+        )
+        .unwrap();
+        s2.append(&SessionEvent::UserMessage {
+            text: "session 2".into(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        let s2_id = s2.id().to_string();
+        let s2_path = s2.path().to_path_buf();
+        drop(s2);
+
+        let (listed, warnings) = list_in(&data_dir, &project).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(listed.len(), 3);
+
+        let chain_prefix = short_id_str(&chain_id);
+        let chain = list_chain_in(&data_dir, &project, chain_prefix).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].id, s1_id);
+        assert_eq!(chain[0].parent_session_id, None);
+        assert_eq!(chain[1].id, s2_id);
+        assert_eq!(chain[1].parent_session_id.as_deref(), Some(s1_id.as_str()));
+
+        // Resolving by chain short ID picks the newest session in the chain (s2).
+        let resolved = resolve_id_in(&data_dir, &project, chain_prefix).unwrap();
+        assert_eq!(resolved, s2_path);
+        let loaded_s2 = load_session(&resolved).unwrap();
+        assert_eq!(loaded_s2.chain_id.as_deref(), Some(chain_id.as_str()));
+        assert_eq!(loaded_s2.parent_session_id.as_deref(), Some(s1_id.as_str()));
     }
 }

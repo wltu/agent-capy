@@ -1,3 +1,4 @@
+use crate::context::{ContextStrategy, DEFAULT_RESET_THRESHOLD_PCT};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -8,6 +9,7 @@ const DEFAULT_ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1";
 const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1";
 const DEFAULT_GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_MAX_TURNS: u32 = 20;
+pub const DEFAULT_MAX_RESETS: u32 = 5;
 const DEFAULT_SHOW_REASONING: bool = true;
 const DEFAULT_LOAD_AGENTS_MD: bool = true;
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
@@ -17,6 +19,10 @@ const MIN_CONTEXT_WINDOW: u32 = 1_024;
 const MIN_USABLE_INPUT_TOKENS: u32 = 256;
 const MIN_COMPACT_THRESHOLD_PCT: u8 = 10;
 const MAX_COMPACT_THRESHOLD_PCT: u8 = 95;
+
+fn default_true() -> bool {
+    true
+}
 
 fn default_reserve_output_tokens(context_window: u32) -> u32 {
     DEFAULT_RESERVE_OUTPUT_TOKENS.min(context_window / 4)
@@ -189,6 +195,89 @@ pub fn format_usd(usd: f64) -> String {
     format!("${usd:.4}")
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkUnitSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl WorkUnitSize {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelProfile {
+    pub context_window: Option<u32>,
+    pub strategy: Option<ContextStrategy>,
+    pub reset_threshold_pct: Option<u8>,
+    pub reset_max_turns: Option<u32>,
+    pub unit_size: Option<WorkUnitSize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct V2Config {
+    #[serde(default = "default_true")]
+    pub use_resets: bool,
+}
+
+impl Default for V2Config {
+    fn default() -> Self {
+        Self { use_resets: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProfile {
+    pub matched_pattern: Option<String>,
+    pub context_window: u32,
+    pub reserve_output_tokens: u32,
+    pub strategy: ContextStrategy,
+    pub reset_threshold_pct: u8,
+    pub reset_max_turns: Option<u32>,
+    pub unit_size: WorkUnitSize,
+}
+
+/// Zero-dependency `*`/`?` glob matcher for model profile keys.
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
@@ -205,16 +294,21 @@ pub struct AppConfig {
     pub providers: ProvidersConfig,
     pub pricing: BTreeMap<String, ModelPrice>,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub profiles: BTreeMap<String, ModelProfile>,
+    pub v2: V2Config,
     pub endpoint: String,
     pub model: Option<String>,
     pub max_turns: u32,
+    pub max_resets: u32,
     pub timeout_secs: u64,
     pub show_reasoning: bool,
     pub load_agents_md: bool,
     pub context_window: u32,
     pub reserve_output_tokens: Option<u32>,
     pub compact_threshold_pct: u8,
+    pub context_strategy: Option<ContextStrategy>,
     pub permissions: PermissionsConfig,
+    pub cli_context_window: Option<u32>,
 }
 
 impl Default for AppConfig {
@@ -224,16 +318,21 @@ impl Default for AppConfig {
             providers: ProvidersConfig::default(),
             pricing: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            v2: V2Config::default(),
             endpoint: DEFAULT_ENDPOINT.to_string(),
             model: None,
             max_turns: DEFAULT_MAX_TURNS,
+            max_resets: DEFAULT_MAX_RESETS,
             timeout_secs: crate::tool::limits::DEFAULT_TIMEOUT.as_secs(),
             show_reasoning: DEFAULT_SHOW_REASONING,
             load_agents_md: DEFAULT_LOAD_AGENTS_MD,
             context_window: DEFAULT_CONTEXT_WINDOW,
             reserve_output_tokens: None,
             compact_threshold_pct: DEFAULT_COMPACT_THRESHOLD_PCT,
+            context_strategy: None,
             permissions: PermissionsConfig::default(),
+            cli_context_window: None,
         }
     }
 }
@@ -246,15 +345,19 @@ pub struct PartialConfig {
     pub providers: Option<ProvidersConfig>,
     pub pricing: Option<BTreeMap<String, ModelPrice>>,
     pub mcp_servers: Option<BTreeMap<String, McpServerConfig>>,
+    pub profiles: Option<BTreeMap<String, ModelProfile>>,
+    pub v2: Option<V2Config>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub max_turns: Option<u32>,
+    pub max_resets: Option<u32>,
     pub timeout_secs: Option<u64>,
     pub show_reasoning: Option<bool>,
     pub load_agents_md: Option<bool>,
     pub context_window: Option<u32>,
     pub reserve_output_tokens: Option<u32>,
     pub compact_threshold_pct: Option<u8>,
+    pub context_strategy: Option<ContextStrategy>,
     pub permissions: Option<PermissionsConfig>,
 }
 
@@ -272,6 +375,12 @@ impl AppConfig {
         if let Some(mcp_servers) = layer.mcp_servers {
             self.mcp_servers.extend(mcp_servers);
         }
+        if let Some(profiles) = layer.profiles {
+            self.profiles.extend(profiles);
+        }
+        if let Some(v2) = layer.v2 {
+            self.v2 = v2;
+        }
         if let Some(endpoint) = layer.endpoint {
             self.endpoint = endpoint;
         }
@@ -280,6 +389,9 @@ impl AppConfig {
         }
         if let Some(max_turns) = layer.max_turns {
             self.max_turns = max_turns;
+        }
+        if let Some(max_resets) = layer.max_resets {
+            self.max_resets = max_resets;
         }
         if let Some(timeout_secs) = layer.timeout_secs {
             self.timeout_secs = timeout_secs;
@@ -299,16 +411,24 @@ impl AppConfig {
         if let Some(compact_threshold_pct) = layer.compact_threshold_pct {
             self.compact_threshold_pct = compact_threshold_pct;
         }
+        if let Some(strategy) = layer.context_strategy {
+            self.context_strategy = Some(strategy);
+        }
         if let Some(permissions) = layer.permissions {
             self.permissions.merge(permissions);
         }
     }
 
-    /// Apply CLI-level model/endpoint overrides so they take precedence over `[providers.<active>]`.
+    /// Apply CLI-level model/endpoint/window overrides so they take precedence over
+    /// `[providers.<active>]` and `[profiles.<pattern>]`.
     pub fn apply_cli(&mut self, layer: PartialConfig) {
         let cli_endpoint = layer.endpoint.clone();
         let cli_model = layer.model.clone();
+        let cli_window = layer.context_window;
         self.apply(layer);
+        if let Some(win) = cli_window {
+            self.cli_context_window = Some(win);
+        }
         let active = self.providers.get_mut(self.provider);
         if let Some(ep) = cli_endpoint {
             active.endpoint = Some(ep);
@@ -319,8 +439,75 @@ impl AppConfig {
     }
 
     pub fn effective_reserve_output_tokens(&self) -> u32 {
+        self.effective_reserve_output_tokens_for(self.context_window)
+    }
+
+    pub fn effective_reserve_output_tokens_for(&self, context_window: u32) -> u32 {
         self.reserve_output_tokens
-            .unwrap_or_else(|| default_reserve_output_tokens(self.context_window))
+            .unwrap_or_else(|| default_reserve_output_tokens(context_window))
+    }
+
+    /// Resolves per-model profile settings in precedence order:
+    /// CLI flags > `[v2] use_resets` > exact model key > most-specific glob > provider default.
+    pub fn resolve_profile(&self, model: &str) -> ResolvedProfile {
+        let matched = if let Some(exact) = self.profiles.get(model) {
+            Some((model.to_string(), exact))
+        } else {
+            self.profiles
+                .iter()
+                .filter(|(pat, _)| wildcard_match(pat, model))
+                .max_by(|(pa, _), (pb, _)| {
+                    let lit_a = pa.chars().filter(|&c| c != '*' && c != '?').count();
+                    let lit_b = pb.chars().filter(|&c| c != '*' && c != '?').count();
+                    lit_a
+                        .cmp(&lit_b)
+                        .then_with(|| pa.len().cmp(&pb.len()))
+                        .then_with(|| pb.cmp(pa))
+                })
+                .map(|(pat, prof)| (pat.clone(), prof))
+        };
+
+        let (default_strategy, default_unit) = match self.provider {
+            ProviderKind::Ollama => (ContextStrategy::Reset, WorkUnitSize::Small),
+            ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::Gemini => {
+                (ContextStrategy::Compact, WorkUnitSize::Medium)
+            }
+        };
+
+        let (matched_pattern, profile) = match matched {
+            Some((pat, prof)) => (Some(pat), Some(prof)),
+            None => (None, None),
+        };
+
+        let context_window = self
+            .cli_context_window
+            .or_else(|| profile.and_then(|p| p.context_window))
+            .unwrap_or(self.context_window);
+        let reserve_output_tokens = self.effective_reserve_output_tokens_for(context_window);
+
+        let mut strategy = profile.and_then(|p| p.strategy).unwrap_or(default_strategy);
+        if !self.v2.use_resets {
+            strategy = ContextStrategy::Compact;
+        }
+        if let Some(cli_strategy) = self.context_strategy {
+            strategy = cli_strategy;
+        }
+
+        let reset_threshold_pct = profile
+            .and_then(|p| p.reset_threshold_pct)
+            .unwrap_or(DEFAULT_RESET_THRESHOLD_PCT);
+        let reset_max_turns = profile.and_then(|p| p.reset_max_turns);
+        let unit_size = profile.and_then(|p| p.unit_size).unwrap_or(default_unit);
+
+        ResolvedProfile {
+            matched_pattern,
+            context_window,
+            reserve_output_tokens,
+            strategy,
+            reset_threshold_pct,
+            reset_max_turns,
+            unit_size,
+        }
     }
 
     pub fn resolved_model(&self) -> Option<&str> {
@@ -460,6 +647,38 @@ impl AppConfig {
             return Err(ConfigError::Invalid(format!(
                 "compact_threshold_pct must be between {MIN_COMPACT_THRESHOLD_PCT} and {MAX_COMPACT_THRESHOLD_PCT}"
             )));
+        }
+        for (pattern, profile) in &self.profiles {
+            if pattern.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "profiles key pattern must not be empty".into(),
+                ));
+            }
+            if let Some(win) = profile.context_window {
+                if win < MIN_CONTEXT_WINDOW {
+                    return Err(ConfigError::Invalid(format!(
+                        "profiles.{pattern}.context_window must be at least {MIN_CONTEXT_WINDOW}"
+                    )));
+                }
+                let p_reserve = self.effective_reserve_output_tokens_for(win);
+                if win.saturating_sub(p_reserve) < MIN_USABLE_INPUT_TOKENS {
+                    return Err(ConfigError::Invalid(format!(
+                        "profiles.{pattern}.context_window ({win}) must leave at least {MIN_USABLE_INPUT_TOKENS} usable input tokens after reserve_output_tokens ({p_reserve})"
+                    )));
+                }
+            }
+            if let Some(pct) = profile.reset_threshold_pct
+                && !(MIN_COMPACT_THRESHOLD_PCT..=MAX_COMPACT_THRESHOLD_PCT).contains(&pct)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "profiles.{pattern}.reset_threshold_pct must be between {MIN_COMPACT_THRESHOLD_PCT} and {MAX_COMPACT_THRESHOLD_PCT}"
+                )));
+            }
+            if profile.reset_max_turns == Some(0) {
+                return Err(ConfigError::Invalid(format!(
+                    "profiles.{pattern}.reset_max_turns must be at least 1"
+                )));
+            }
         }
         for (field, rules) in [
             ("permissions.allow_run", &self.permissions.allow_run),
@@ -612,6 +831,16 @@ fn load_with_requirement(
         if layer.mcp_servers.is_some() {
             return Err(ConfigError::Invalid(format!(
                 "{}: `mcp_servers` can only be set in user config (never in project .capy/config.toml)",
+                path.display()
+            )));
+        }
+        if layer.profiles.is_some()
+            || layer.v2.is_some()
+            || layer.context_strategy.is_some()
+            || layer.max_resets.is_some()
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `profiles`, `v2`, `context_strategy`, and `max_resets` can only be set in user config or via CLI flags",
                 path.display()
             )));
         }
@@ -1284,5 +1513,116 @@ env = { MODE = "read" }
             },
         );
         assert!(matches!(blank_cmd.validate(), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn model_profiles_resolve_exact_glob_provider_defaults_and_cli_overrides() {
+        let dir = TempDir::new("profiles");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "qwen3:8b"
+
+[profiles."qwen3*"]
+context_window = 16384
+strategy = "reset"
+reset_threshold_pct = 55
+unit_size = "small"
+
+[profiles."qwen3-coder*"]
+context_window = 32768
+reset_threshold_pct = 65
+reset_max_turns = 12
+
+[profiles."qwen3:8b"]
+context_window = 8192
+reset_threshold_pct = 50
+
+[profiles."claude-*"]
+strategy = "compact"
+unit_size = "large"
+"#,
+        );
+        let mut cfg = load_from(Some(&user), None).unwrap().config;
+        cfg.validate().unwrap();
+
+        // Exact match wins over glob.
+        let p_exact = cfg.resolve_profile("qwen3:8b");
+        assert_eq!(p_exact.matched_pattern.as_deref(), Some("qwen3:8b"));
+        assert_eq!(p_exact.context_window, 8192);
+        assert_eq!(p_exact.reserve_output_tokens, 2048);
+        assert_eq!(p_exact.strategy, ContextStrategy::Reset);
+        assert_eq!(p_exact.reset_threshold_pct, 50);
+
+        // More specific glob beats broader glob.
+        let p_coder = cfg.resolve_profile("qwen3-coder:30b");
+        assert_eq!(p_coder.matched_pattern.as_deref(), Some("qwen3-coder*"));
+        assert_eq!(p_coder.context_window, 32768);
+        assert_eq!(p_coder.reset_threshold_pct, 65);
+        assert_eq!(p_coder.reset_max_turns, Some(12));
+
+        // Broader glob matches other qwen3 variants.
+        let p_broad = cfg.resolve_profile("qwen3:14b");
+        assert_eq!(p_broad.matched_pattern.as_deref(), Some("qwen3*"));
+        assert_eq!(p_broad.context_window, 16384);
+        assert_eq!(p_broad.reset_threshold_pct, 55);
+        assert_eq!(p_broad.unit_size, WorkUnitSize::Small);
+
+        // Unknown Ollama model defaults to Reset @ 60%, Small.
+        let p_unknown_local = cfg.resolve_profile("llama3.3:70b");
+        assert_eq!(p_unknown_local.matched_pattern, None);
+        assert_eq!(p_unknown_local.strategy, ContextStrategy::Reset);
+        assert_eq!(p_unknown_local.reset_threshold_pct, 60);
+        assert_eq!(p_unknown_local.unit_size, WorkUnitSize::Small);
+
+        // Unknown cloud model defaults to Compact, Medium.
+        cfg.provider = ProviderKind::Anthropic;
+        let p_unknown_cloud = cfg.resolve_profile("unknown-cloud-model");
+        assert_eq!(p_unknown_cloud.strategy, ContextStrategy::Compact);
+        assert_eq!(p_unknown_cloud.unit_size, WorkUnitSize::Medium);
+
+        // `[v2] use_resets = false` forces Compact, while CLI overrides both.
+        cfg.provider = ProviderKind::Ollama;
+        cfg.v2.use_resets = false;
+        assert_eq!(
+            cfg.resolve_profile("qwen3:8b").strategy,
+            ContextStrategy::Compact
+        );
+        cfg.apply_cli(PartialConfig {
+            context_strategy: Some(ContextStrategy::Reset),
+            context_window: Some(12_288),
+            ..PartialConfig::default()
+        });
+        let p_cli = cfg.resolve_profile("qwen3:8b");
+        assert_eq!(p_cli.strategy, ContextStrategy::Reset);
+        assert_eq!(p_cli.context_window, 12_288);
+    }
+
+    #[test]
+    fn profiles_and_v2_are_rejected_in_project_config_and_reject_unknown_fields() {
+        let dir = TempDir::new("profiles_sec");
+        let bad_proj_profiles = dir.write(
+            "proj1.toml",
+            "[profiles.\"qwen*\"]\nstrategy = \"compact\"\n",
+        );
+        assert!(matches!(
+            load_from(None, Some(&bad_proj_profiles)),
+            Err(ConfigError::Invalid(_))
+        ));
+
+        let bad_proj_v2 = dir.write("proj2.toml", "[v2]\nuse_resets = false\n");
+        assert!(matches!(
+            load_from(None, Some(&bad_proj_v2)),
+            Err(ConfigError::Invalid(_))
+        ));
+
+        let unknown_field = dir.write(
+            "user_bad.toml",
+            "model = \"m\"\n[profiles.\"qwen*\"]\nbogus = 1\n",
+        );
+        assert!(matches!(
+            load_from(Some(&unknown_field), None),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 }

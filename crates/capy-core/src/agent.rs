@@ -1,9 +1,11 @@
-use crate::context::{self, ContextManager};
+use crate::context::{self, ContextManager, ContextStrategy};
 use crate::message::Message;
 use crate::policy;
 use crate::provider::{self, ChatOptions, Provider, StreamEvent};
 use crate::session::{self, SessionEvent, SessionWriter};
 use crate::tool as tools;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -11,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 const STAGE2_REASONING_EFFORT: &str = "low";
 const STAGE2_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_RESET_GRACE_TURNS: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -98,6 +101,16 @@ pub enum AgentEvent {
         stage: u8,
         summary: String,
     },
+    ResetRequested {
+        reason: String,
+        turns_remaining: u8,
+    },
+    EarlyWrapUp {
+        feature_id: String,
+        attempt: u8,
+        check_passed: bool,
+        summary: String,
+    },
     TurnDone,
 }
 
@@ -122,6 +135,62 @@ struct TurnProgress {
 pub enum TurnOutcome {
     Completed(Result<(), AgentError>),
     Cancelled,
+    /// Context reset was forced by the harness after the model exhausted its
+    /// grace turns without calling `handoff`.
+    ResetForced {
+        reason: String,
+    },
+    /// The model repeatedly ended with plain text while the active feature
+    /// check still failed (or was never verified via `mark_passing`).
+    EarlyWrapUp {
+        attempts: u8,
+    },
+}
+
+/// Decision returned by a `WrapUpChecker` when the model ends a turn with plain
+/// text (no tool calls).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrapUpAction {
+    /// Permit the turn to end normally.
+    Allow,
+    /// Feed `feedback` back as a user message and continue the agent loop.
+    ContinueWithFeedback(String),
+    /// Reject the wrap-up and end the turn with `TurnOutcome::EarlyWrapUp`.
+    Reject { attempts: u8 },
+}
+
+pub struct WrapUpCheckResult {
+    pub action: WrapUpAction,
+    pub session_event: Option<SessionEvent>,
+    pub agent_event: Option<AgentEvent>,
+}
+
+pub type WrapUpFuture<'a> = Pin<Box<dyn Future<Output = WrapUpCheckResult> + Send + 'a>>;
+
+/// Harness-supplied hook invoked when the model ends a turn with plain text
+/// (no tool calls), allowing `capy-harness` to detect early wrap-ups without
+/// coupling `capy-core` to feature verification.
+pub trait WrapUpChecker: Send {
+    fn on_plain_reply<'a>(&'a mut self, reply_text: &'a str) -> WrapUpFuture<'a>;
+}
+
+/// Optional per-run lifecycle hooks passed to `run_cancellable_with_hooks`.
+pub struct TurnHooks<'a> {
+    pub stop_flag: Option<Arc<AtomicBool>>,
+    pub reset_requested: Option<Arc<AtomicBool>>,
+    pub reset_grace_turns: u8,
+    pub wrap_up_checker: Option<&'a mut dyn WrapUpChecker>,
+}
+
+impl Default for TurnHooks<'_> {
+    fn default() -> Self {
+        Self {
+            stop_flag: None,
+            reset_requested: None,
+            reset_grace_turns: DEFAULT_RESET_GRACE_TURNS,
+            wrap_up_checker: None,
+        }
+    }
 }
 
 // Settings for one run, fixed before it starts.
@@ -155,7 +224,7 @@ pub async fn run_cancellable<F>(
 where
     F: std::future::Future,
 {
-    run_cancellable_with_stop(rt, state, events, cancel, None).await
+    run_cancellable_with_hooks(rt, state, events, cancel, TurnHooks::default()).await
 }
 
 /// Runs the agent loop like `run_cancellable`, additionally checking an optional
@@ -165,10 +234,35 @@ where
 /// loop exits with `TurnOutcome::Completed(Ok(()))` without calling the model again.
 pub async fn run_cancellable_with_stop<F>(
     rt: Runtime<'_>,
-    mut state: TurnState<'_>,
+    state: TurnState<'_>,
     events: mpsc::Sender<AgentEvent>,
     cancel: F,
     stop_flag: Option<Arc<AtomicBool>>,
+) -> TurnOutcome
+where
+    F: std::future::Future,
+{
+    run_cancellable_with_hooks(
+        rt,
+        state,
+        events,
+        cancel,
+        TurnHooks {
+            stop_flag,
+            ..TurnHooks::default()
+        },
+    )
+    .await
+}
+
+/// Runs the agent loop with full Phase 8 lifecycle hooks: post-tool `stop_flag`,
+/// cooperative/forced context reset triggers, and early wrap-up checking.
+pub async fn run_cancellable_with_hooks<F>(
+    rt: Runtime<'_>,
+    mut state: TurnState<'_>,
+    events: mpsc::Sender<AgentEvent>,
+    cancel: F,
+    hooks: TurnHooks<'_>,
 ) -> TurnOutcome
 where
     F: std::future::Future,
@@ -177,13 +271,15 @@ where
     let outcome = tokio::select! {
         biased;
         _ = cancel => TurnOutcome::Cancelled,
-        res = run_inner(rt, &mut state, &mut progress, events, stop_flag) => res,
+        res = run_inner(rt, &mut state, &mut progress, events, hooks) => res,
     };
     let reason = match &outcome {
         TurnOutcome::Cancelled => TurnEndReason::Cancelled,
         // Also run on Completed(Ok(())) so an early stop (closed event receiver)
         // still repairs dangling messages; a cleanly finished turn is untouched.
-        TurnOutcome::Completed(_) => TurnEndReason::Failed,
+        TurnOutcome::Completed(_)
+        | TurnOutcome::ResetForced { .. }
+        | TurnOutcome::EarlyWrapUp { .. } => TurnEndReason::Failed,
     };
     repair_history_with_session(
         state.history,
@@ -458,7 +554,9 @@ async fn run(
     };
     match run_cancellable(rt, state, events, std::future::pending::<()>()).await {
         TurnOutcome::Completed(res) => res,
-        TurnOutcome::Cancelled => Ok(()),
+        TurnOutcome::Cancelled
+        | TurnOutcome::ResetForced { .. }
+        | TurnOutcome::EarlyWrapUp { .. } => Ok(()),
     }
 }
 
@@ -467,7 +565,7 @@ async fn run_inner(
     state: &mut TurnState<'_>,
     progress: &mut TurnProgress,
     events: mpsc::Sender<AgentEvent>,
-    stop_flag: Option<Arc<AtomicBool>>,
+    mut hooks: TurnHooks<'_>,
 ) -> TurnOutcome {
     let Runtime {
         provider,
@@ -488,152 +586,259 @@ async fn run_inner(
     let mut stage2_disabled = false;
     let mut stage2_use_reasoning_effort = true;
     let mut min_stage2_middle_tokens: u32 = 150;
+    let mut active_reset: Option<(String, u8)> = None;
     for turn in 1..=*max_turns {
-        let mut status = context.status(history, &specs);
-        if status.over_threshold {
-            let mut report = context.compact_stage1(history);
-            if report.elided_count > 0 {
-                status = context.status(history, &specs);
-            }
-            // Before escalating to a Stage 2 model call, try eliding down to the
-            // single most recent assistant+tool exchange (still keeping fresh outputs verbatim).
-            if status.over_threshold {
-                let extra = context.compact_stage1_keeping(history, 1);
-                report.elided_count += extra.elided_count;
-                report.bytes_freed += extra.bytes_freed;
-                if extra.elided_count > 0 {
-                    status = context.status(history, &specs);
+        if context.strategy() == ContextStrategy::Reset {
+            // Under ContextStrategy::Reset, skip both Stage 1 eliding and Stage 2
+            // compaction; trigger cooperative handoff with a hard grace-turn cap.
+            if let Some((reason, remaining)) = active_reset.as_mut() {
+                *remaining = remaining.saturating_sub(1);
+                if *remaining == 0 {
+                    let closing = "[context reset forced by harness]".to_string();
+                    if let Some(writer) = session.as_deref_mut() {
+                        writer.append_or_warn(&SessionEvent::AssistantMessage {
+                            text: Some(closing.clone()),
+                            tool_calls: Vec::new(),
+                            ts: session::utc_now_rfc3339(),
+                        });
+                    }
+                    history.push(Message::Assistant {
+                        text: Some(closing),
+                        tool_calls: Vec::new(),
+                    });
+                    let _ = emit(&events, AgentEvent::TurnDone).await;
+                    return TurnOutcome::ResetForced {
+                        reason: reason.clone(),
+                    };
                 }
-            }
-            if report.elided_count > 0 {
-                let freed_tokens = report.bytes_freed.div_ceil(4);
-                let summary = format!(
-                    "elided {} tool output(s) (~{freed_tokens} tokens freed)",
-                    report.elided_count
-                );
-                if !emit(&events, AgentEvent::Compacted { stage: 1, summary }).await {
+                if !emit(
+                    &events,
+                    AgentEvent::ResetRequested {
+                        reason: reason.clone(),
+                        turns_remaining: *remaining,
+                    },
+                )
+                .await
+                {
                     return TurnOutcome::Completed(Ok(()));
                 }
-            }
-            if status.over_threshold
-                && !stage2_disabled
-                && let Some(plan) =
-                    context::plan_stage2(history, context.stage2_target_tail_tokens())
-            {
-                let middle_tokens =
-                    context::estimate_messages_tokens(&history[plan.middle_range.clone()]);
-                if middle_tokens >= min_stage2_middle_tokens {
-                    let transcript = context::format_for_summary(
-                        &history[plan.middle_range.clone()],
-                        context.stage2_max_summary_input_bytes(),
-                    );
-                    let summary_messages = [
-                        Message::System(context.compact_prompt().to_string()),
-                        Message::User(transcript),
-                    ];
-                    match run_stage2_summary(
-                        provider,
-                        &summary_messages,
-                        STAGE2_TIMEOUT,
-                        &mut stage2_use_reasoning_effort,
+                let nudge = format!(
+                    "[HARNESS NOTICE] Context reset pending ({reason}). You have {} turn(s) remaining before a forced reset — finish your micro-step and call `handoff` now.",
+                    *remaining
+                );
+                if let Some(writer) = session.as_deref_mut() {
+                    writer.append_or_warn(&SessionEvent::UserMessage {
+                        text: nudge.clone(),
+                        ts: session::utc_now_rfc3339(),
+                    });
+                }
+                history.push(Message::User(nudge));
+            } else if let Some(reason) = context.check_reset(history, &specs, turn) {
+                let reason_str = reason.to_string();
+                if let Some(flag) = &hooks.reset_requested {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                if hooks.reset_grace_turns == 0 {
+                    let closing = "[context reset forced by harness]".to_string();
+                    if let Some(writer) = session.as_deref_mut() {
+                        writer.append_or_warn(&SessionEvent::AssistantMessage {
+                            text: Some(closing.clone()),
+                            tool_calls: Vec::new(),
+                            ts: session::utc_now_rfc3339(),
+                        });
+                    }
+                    history.push(Message::Assistant {
+                        text: Some(closing),
+                        tool_calls: Vec::new(),
+                    });
+                    let _ = emit(&events, AgentEvent::TurnDone).await;
+                    return TurnOutcome::ResetForced { reason: reason_str };
+                }
+                if !emit(
+                    &events,
+                    AgentEvent::ResetRequested {
+                        reason: reason_str.clone(),
+                        turns_remaining: hooks.reset_grace_turns,
+                    },
+                )
+                .await
+                {
+                    return TurnOutcome::Completed(Ok(()));
+                }
+                let nudge = if hooks.reset_grace_turns >= 2 {
+                    format!(
+                        "[HARNESS NOTICE] Context reset requested ({reason_str}). You have {} turn(s) remaining: \
+                         complete a concrete edit or micro-step now if you haven't modified files yet, then call \
+                         `handoff` on your next turn so a fresh session can continue cleanly.",
+                        hooks.reset_grace_turns
                     )
-                    .await
-                    {
-                        Ok(summary_reply) => {
-                            if let Some((prompt_tokens, completion_tokens)) = summary_reply.usage
-                                && let Some(writer) = session.as_deref_mut()
-                            {
-                                writer.append_or_warn(&SessionEvent::Usage {
-                                    prompt_tokens,
-                                    completion_tokens,
-                                    ts: session::utc_now_rfc3339(),
-                                });
-                            }
-                            if let Some(summary_text) =
-                                summary_reply.text.filter(|text| !text.trim().is_empty())
-                            {
-                                let summary_tokens =
-                                    context::estimate_message_tokens(&Message::Assistant {
-                                        text: Some(summary_text.clone()),
-                                        tool_calls: Vec::new(),
+                } else {
+                    format!(
+                        "[HARNESS NOTICE] Context reset requested ({reason_str}). Finish your current micro-step \
+                         and call `handoff` within {} turn(s) so a fresh session can continue cleanly.",
+                        hooks.reset_grace_turns
+                    )
+                };
+                if let Some(writer) = session.as_deref_mut() {
+                    writer.append_or_warn(&SessionEvent::UserMessage {
+                        text: nudge.clone(),
+                        ts: session::utc_now_rfc3339(),
+                    });
+                }
+                history.push(Message::User(nudge));
+                active_reset = Some((reason_str, hooks.reset_grace_turns));
+            }
+        } else {
+            let mut status = context.status(history, &specs);
+            if status.over_threshold {
+                let mut report = context.compact_stage1(history);
+                if report.elided_count > 0 {
+                    status = context.status(history, &specs);
+                }
+                // Before escalating to a Stage 2 model call, try eliding down to the
+                // single most recent assistant+tool exchange (still keeping fresh outputs verbatim).
+                if status.over_threshold {
+                    let extra = context.compact_stage1_keeping(history, 1);
+                    report.elided_count += extra.elided_count;
+                    report.bytes_freed += extra.bytes_freed;
+                    if extra.elided_count > 0 {
+                        status = context.status(history, &specs);
+                    }
+                }
+                if report.elided_count > 0 {
+                    let freed_tokens = report.bytes_freed.div_ceil(4);
+                    let summary = format!(
+                        "elided {} tool output(s) (~{freed_tokens} tokens freed)",
+                        report.elided_count
+                    );
+                    if !emit(&events, AgentEvent::Compacted { stage: 1, summary }).await {
+                        return TurnOutcome::Completed(Ok(()));
+                    }
+                }
+                if status.over_threshold
+                    && !stage2_disabled
+                    && let Some(plan) =
+                        context::plan_stage2(history, context.stage2_target_tail_tokens())
+                {
+                    let middle_tokens =
+                        context::estimate_messages_tokens(&history[plan.middle_range.clone()]);
+                    if middle_tokens >= min_stage2_middle_tokens {
+                        let transcript = context::format_for_summary(
+                            &history[plan.middle_range.clone()],
+                            context.stage2_max_summary_input_bytes(),
+                        );
+                        let summary_messages = [
+                            Message::System(context.compact_prompt().to_string()),
+                            Message::User(transcript),
+                        ];
+                        match run_stage2_summary(
+                            provider,
+                            &summary_messages,
+                            STAGE2_TIMEOUT,
+                            &mut stage2_use_reasoning_effort,
+                        )
+                        .await
+                        {
+                            Ok(summary_reply) => {
+                                if let Some((prompt_tokens, completion_tokens)) =
+                                    summary_reply.usage
+                                    && let Some(writer) = session.as_deref_mut()
+                                {
+                                    writer.append_or_warn(&SessionEvent::Usage {
+                                        prompt_tokens,
+                                        completion_tokens,
+                                        ts: session::utc_now_rfc3339(),
                                     });
-                                if summary_tokens >= middle_tokens {
-                                    min_stage2_middle_tokens = summary_tokens
-                                        .saturating_add(1)
-                                        .max(min_stage2_middle_tokens);
+                                }
+                                if let Some(summary_text) =
+                                    summary_reply.text.filter(|text| !text.trim().is_empty())
+                                {
+                                    let summary_tokens =
+                                        context::estimate_message_tokens(&Message::Assistant {
+                                            text: Some(summary_text.clone()),
+                                            tool_calls: Vec::new(),
+                                        });
+                                    if summary_tokens >= middle_tokens {
+                                        min_stage2_middle_tokens = summary_tokens
+                                            .saturating_add(1)
+                                            .max(min_stage2_middle_tokens);
+                                        let _ = emit(
+                                            &events,
+                                            AgentEvent::Compacted {
+                                                stage: 2,
+                                                summary:
+                                                    "skipped (summary was not smaller than original)"
+                                                        .into(),
+                                            },
+                                        )
+                                        .await;
+                                    } else {
+                                        min_stage2_middle_tokens = 150;
+                                        let before_tokens = status.estimated_tokens;
+                                        let compacted_msgs = plan.middle_range.len();
+                                        let kept_tail =
+                                            context::apply_stage2(history, &plan, &summary_text);
+                                        context.invalidate_anchor();
+                                        if let Some(writer) = session.as_deref_mut() {
+                                            writer.append_or_warn(&SessionEvent::Compaction {
+                                                summary: summary_text,
+                                                kept_tail,
+                                                ts: session::utc_now_rfc3339(),
+                                            });
+                                        }
+                                        status = context.status(history, &specs);
+                                        let summary = format!(
+                                            "summarized {compacted_msgs} messages (~{before_tokens} → ~{} tokens)",
+                                            status.estimated_tokens
+                                        );
+                                        if !emit(
+                                            &events,
+                                            AgentEvent::Compacted { stage: 2, summary },
+                                        )
+                                        .await
+                                        {
+                                            return TurnOutcome::Completed(Ok(()));
+                                        }
+                                    }
+                                } else {
+                                    stage2_disabled = true;
                                     let _ = emit(
                                         &events,
                                         AgentEvent::Compacted {
                                             stage: 2,
-                                            summary:
-                                                "skipped (summary was not smaller than original)"
-                                                    .into(),
+                                            summary: "skipped (empty summary)".into(),
                                         },
                                     )
                                     .await;
-                                } else {
-                                    min_stage2_middle_tokens = 150;
-                                    let before_tokens = status.estimated_tokens;
-                                    let compacted_msgs = plan.middle_range.len();
-                                    let kept_tail =
-                                        context::apply_stage2(history, &plan, &summary_text);
-                                    context.invalidate_anchor();
-                                    if let Some(writer) = session.as_deref_mut() {
-                                        writer.append_or_warn(&SessionEvent::Compaction {
-                                            summary: summary_text,
-                                            kept_tail,
-                                            ts: session::utc_now_rfc3339(),
-                                        });
-                                    }
-                                    status = context.status(history, &specs);
-                                    let summary = format!(
-                                        "summarized {compacted_msgs} messages (~{before_tokens} → ~{} tokens)",
-                                        status.estimated_tokens
-                                    );
-                                    if !emit(&events, AgentEvent::Compacted { stage: 2, summary })
-                                        .await
-                                    {
-                                        return TurnOutcome::Completed(Ok(()));
-                                    }
                                 }
-                            } else {
+                            }
+                            Err(err) => {
                                 stage2_disabled = true;
                                 let _ = emit(
                                     &events,
                                     AgentEvent::Compacted {
                                         stage: 2,
-                                        summary: "skipped (empty summary)".into(),
+                                        summary: format!("skipped ({err})"),
                                     },
                                 )
                                 .await;
                             }
                         }
-                        Err(err) => {
-                            stage2_disabled = true;
-                            let _ = emit(
-                                &events,
-                                AgentEvent::Compacted {
-                                    stage: 2,
-                                    summary: format!("skipped ({err})"),
-                                },
-                            )
-                            .await;
-                        }
                     }
                 }
-            }
-            if status.over_threshold
-                && !emit(
-                    &events,
-                    AgentEvent::ContextWarning {
-                        estimated_tokens: status.estimated_tokens,
-                        threshold_tokens: status.threshold_tokens,
-                        context_window: status.context_window,
-                    },
-                )
-                .await
-            {
-                return TurnOutcome::Completed(Ok(()));
+                if status.over_threshold
+                    && !emit(
+                        &events,
+                        AgentEvent::ContextWarning {
+                            estimated_tokens: status.estimated_tokens,
+                            threshold_tokens: status.threshold_tokens,
+                            context_window: status.context_window,
+                        },
+                    )
+                    .await
+                {
+                    return TurnOutcome::Completed(Ok(()));
+                }
             }
         }
 
@@ -699,13 +904,46 @@ async fn run_inner(
         });
 
         if reply.tool_calls.is_empty() {
-            return TurnOutcome::Completed(match reply.text {
+            match reply.text {
                 Some(t) if !t.trim().is_empty() => {
+                    if let Some(checker) = hooks.wrap_up_checker.as_deref_mut() {
+                        let check = checker.on_plain_reply(&t).await;
+                        if let Some(sev) = check.session_event
+                            && let Some(writer) = session.as_deref_mut()
+                        {
+                            writer.append_or_warn(&sev);
+                        }
+                        if let Some(aev) = check.agent_event
+                            && !emit(&events, aev).await
+                        {
+                            return TurnOutcome::Completed(Ok(()));
+                        }
+                        match check.action {
+                            WrapUpAction::Allow => {
+                                let _ = emit(&events, AgentEvent::TurnDone).await;
+                                return TurnOutcome::Completed(Ok(()));
+                            }
+                            WrapUpAction::ContinueWithFeedback(feedback) => {
+                                if let Some(writer) = session.as_deref_mut() {
+                                    writer.append_or_warn(&SessionEvent::UserMessage {
+                                        text: feedback.clone(),
+                                        ts: session::utc_now_rfc3339(),
+                                    });
+                                }
+                                history.push(Message::User(feedback));
+                                continue;
+                            }
+                            WrapUpAction::Reject { attempts } => {
+                                let _ = emit(&events, AgentEvent::TurnDone).await;
+                                return TurnOutcome::EarlyWrapUp { attempts };
+                            }
+                        }
+                    }
                     let _ = emit(&events, AgentEvent::TurnDone).await;
-                    Ok(())
+                    return TurnOutcome::Completed(Ok(()));
                 }
-                _ => Err(AgentError::EmptyReply),
-            });
+                _ => return TurnOutcome::Completed(Err(AgentError::EmptyReply)),
+            }
         }
 
         for (call_idx, tool_call) in reply.tool_calls.iter().enumerate() {
@@ -852,7 +1090,8 @@ async fn run_inner(
                 return TurnOutcome::Completed(Ok(()));
             }
 
-            if stop_flag
+            if hooks
+                .stop_flag
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::SeqCst))
             {
@@ -1800,5 +2039,269 @@ mod tests {
                 tool_calls,
             }) if t == "feature verified" && tool_calls.is_empty()
         ));
+    }
+
+    #[tokio::test]
+    async fn reset_strategy_skips_compaction_and_forces_reset_after_grace_turns() {
+        struct AlwaysToolProvider {
+            calls: std::sync::Mutex<usize>,
+        }
+        impl Provider for AlwaysToolProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                let mut n = self.calls.lock().unwrap();
+                *n += 1;
+                let id = format!("c{}", *n);
+                Box::pin(async move {
+                    Ok(provider::Reply {
+                        text: None,
+                        tool_calls: vec![crate::message::ToolCall {
+                            id,
+                            name: "noop".into(),
+                            arguments: "{}".into(),
+                            opaque_metadata: None,
+                        }],
+                        // Push past 60% of usable window (2000 usable -> 1200 threshold).
+                        usage: Some((1500, 50)),
+                    })
+                })
+            }
+        }
+        struct NoopTool;
+        impl tools::Tool for NoopTool {
+            fn name(&self) -> &str {
+                "noop"
+            }
+            fn spec(&self) -> tools::ToolSpec {
+                tools::ToolSpec {
+                    name: "noop".into(),
+                    description: "noop".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+            fn preview(&self, _input: &serde_json::Value) -> Result<String, tools::ToolError> {
+                Ok("noop".into())
+            }
+            fn run<'a>(&'a self, _input: serde_json::Value) -> tools::ToolFuture<'a> {
+                Box::pin(async { Ok("ok".into()) })
+            }
+        }
+
+        let provider = AlwaysToolProvider {
+            calls: std::sync::Mutex::new(0),
+        };
+        let mut registry = tools::Registry::new();
+        registry.register(Box::new(NoopTool));
+        let mut policy = policy::Policy::default().with_override("noop", policy::Decision::Allow);
+        let config = Config {
+            max_turns: 10,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("task".into())];
+        let mut context = ContextManager::new(context::ContextBudget {
+            context_window: 3000,
+            reserve_output_tokens: 1000,
+            compact_threshold_pct: 80,
+        })
+        .with_strategy(ContextStrategy::Reset)
+        .with_reset_threshold_pct(60);
+
+        let reset_flag = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(64);
+        let rt = Runtime {
+            provider: &provider,
+            config: &config,
+            registry: &registry,
+        };
+        let state = TurnState {
+            policy: &mut policy,
+            history: &mut history,
+            session: None,
+            context: &mut context,
+        };
+
+        let (outcome, (compactions, reset_events)) = tokio::join!(
+            run_cancellable_with_hooks(
+                rt,
+                state,
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks {
+                    reset_requested: Some(Arc::clone(&reset_flag)),
+                    reset_grace_turns: 2,
+                    ..TurnHooks::default()
+                },
+            ),
+            async move {
+                let mut compactions = 0usize;
+                let mut reset_events = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        AgentEvent::Compacted { .. } => compactions += 1,
+                        AgentEvent::ResetRequested {
+                            turns_remaining, ..
+                        } => reset_events.push(turns_remaining),
+                        _ => {}
+                    }
+                }
+                (compactions, reset_events)
+            }
+        );
+
+        assert!(
+            matches!(outcome, TurnOutcome::ResetForced { .. }),
+            "{outcome:?}"
+        );
+        assert!(reset_flag.load(Ordering::SeqCst));
+        assert_eq!(
+            compactions, 0,
+            "Reset strategy must skip Stage 1 & 2 compaction"
+        );
+        assert_eq!(reset_events, vec![2, 1]);
+        // Turn 1 sets anchor=1500; turn 2 triggers reset (grace 2); turn 3 grace 1; turn 4 forces reset without LLM call.
+        assert_eq!(*provider.calls.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn wrap_up_checker_nudges_and_rejects_after_exhausting_attempts() {
+        struct AlwaysDoneProvider {
+            calls: std::sync::Mutex<usize>,
+        }
+        impl Provider for AlwaysDoneProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                *self.calls.lock().unwrap() += 1;
+                Box::pin(async {
+                    Ok(provider::Reply {
+                        text: Some("All done!".into()),
+                        tool_calls: Vec::new(),
+                        usage: Some((10, 5)),
+                    })
+                })
+            }
+        }
+        struct StrictChecker {
+            attempts: u8,
+        }
+        impl WrapUpChecker for StrictChecker {
+            fn on_plain_reply<'a>(&'a mut self, _reply_text: &'a str) -> WrapUpFuture<'a> {
+                self.attempts += 1;
+                let attempt = self.attempts;
+                Box::pin(async move {
+                    let action = if attempt > 2 {
+                        WrapUpAction::Reject { attempts: attempt }
+                    } else {
+                        WrapUpAction::ContinueWithFeedback(format!("check still fails #{attempt}"))
+                    };
+                    WrapUpCheckResult {
+                        action,
+                        session_event: None,
+                        agent_event: Some(AgentEvent::EarlyWrapUp {
+                            feature_id: "F001".into(),
+                            attempt,
+                            check_passed: false,
+                            summary: "still failing".into(),
+                        }),
+                    }
+                })
+            }
+        }
+
+        let provider = AlwaysDoneProvider {
+            calls: std::sync::Mutex::new(0),
+        };
+        let registry = tools::Registry::new();
+        let mut policy = policy::Policy::default();
+        let config = Config {
+            max_turns: 10,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("task".into())];
+        let mut context = ContextManager::default();
+        let mut checker = StrictChecker { attempts: 0 };
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let rt = Runtime {
+            provider: &provider,
+            config: &config,
+            registry: &registry,
+        };
+        let state = TurnState {
+            policy: &mut policy,
+            history: &mut history,
+            session: None,
+            context: &mut context,
+        };
+
+        let (outcome, wrap_ups) = tokio::join!(
+            run_cancellable_with_hooks(
+                rt,
+                state,
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks {
+                    wrap_up_checker: Some(&mut checker),
+                    ..TurnHooks::default()
+                },
+            ),
+            async move {
+                let mut count = 0u8;
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, AgentEvent::EarlyWrapUp { .. }) {
+                        count += 1;
+                    }
+                }
+                count
+            }
+        );
+
+        assert!(
+            matches!(outcome, TurnOutcome::EarlyWrapUp { attempts: 3 }),
+            "{outcome:?}"
+        );
+        assert_eq!(wrap_ups, 3);
+        assert_eq!(*provider.calls.lock().unwrap(), 3);
     }
 }

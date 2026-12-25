@@ -2,8 +2,12 @@ use crate::HarnessError;
 use crate::features::{FEATURES_REL_PATH, Feature, FeatureId, FeatureList, load_features};
 use crate::git::{self, TreeFingerprint};
 use crate::guard::PROGRESS_REL_PATH;
+use crate::handoff::{
+    HANDOFF_REL_PATH, HandoffNote, archive_handoff_in, archive_raw_handoff_in, load_handoff,
+};
 use crate::trust::{TrustStore, project_trust_hash};
 use crate::verify::{VERIFY_REL_PATH, VerifyConfig, load_or_detect_verify};
+use capy_core::session::user_data_dir;
 use capy_tools::exec_in_dir;
 use std::fs;
 use std::io;
@@ -27,6 +31,12 @@ pub struct StartupOptions {
     pub trust_override: bool,
     pub interactive: bool,
     pub default_timeout: Duration,
+    /// Base directory for archiving consumed/stale handoff notes (defaults to `user_data_dir()`).
+    pub handoff_archive_dir: Option<PathBuf>,
+    /// Label (typically the new session ID) used when archiving a consumed handoff note.
+    pub handoff_archive_label: Option<String>,
+    /// Whether context resets (`handoff` tool) are active for this session.
+    pub resets_enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +51,10 @@ pub struct StartupContext {
     pub is_git_repo: bool,
     pub startup_fingerprint: TreeFingerprint,
     pub progress_tail: String,
+    pub handoff: Option<HandoffNote>,
+    pub archived_handoff_path: Option<PathBuf>,
+    pub warnings: Vec<String>,
+    pub resets_enabled: bool,
     pub initial_prompt: String,
 }
 
@@ -112,6 +126,15 @@ where
         None => match features.pick_next() {
             Some(feat) => feat.clone(),
             None => {
+                // Archive any leftover stale handoff note even when all features pass.
+                let mut _warnings = Vec::new();
+                let _ = consume_handoff(
+                    &project_root,
+                    None,
+                    opts.handoff_archive_dir.as_deref(),
+                    opts.handoff_archive_label.as_deref(),
+                    &mut _warnings,
+                )?;
                 return Ok(StartupOutcome::AllPassing {
                     project: features.project,
                     total: features.features.len(),
@@ -120,12 +143,7 @@ where
         },
     };
 
-    let is_git_repo = git::is_git_repo(&project_root).await?;
-    let git_log = git::log_oneline(&project_root, GIT_LOG_LIMIT).await?;
-    let git_status = git::status_short(&project_root).await?;
-    let startup_fingerprint = git::working_tree_fingerprint(&project_root).await?;
-    let progress_tail = read_progress_tail(&project_root.join(PROGRESS_REL_PATH))?;
-
+    // Always run the smoke check BEFORE acting on any handoff note (never trust blindly).
     let smoke = if !verify.smoke.is_empty() {
         let timeout = verify
             .timeout_secs
@@ -135,6 +153,23 @@ where
     } else {
         None
     };
+
+    // Consume and archive `.capy/handoff.json` BEFORE taking `startup_fingerprint`
+    // so removing the consumed file never falsely counts as model progress.
+    let mut warnings = Vec::new();
+    let (handoff, archived_handoff_path) = consume_handoff(
+        &project_root,
+        Some(&picked_feature.id),
+        opts.handoff_archive_dir.as_deref(),
+        opts.handoff_archive_label.as_deref(),
+        &mut warnings,
+    )?;
+
+    let is_git_repo = git::is_git_repo(&project_root).await?;
+    let git_log = git::log_oneline(&project_root, GIT_LOG_LIMIT).await?;
+    let git_status = git::status_short(&project_root).await?;
+    let startup_fingerprint = git::working_tree_fingerprint(&project_root).await?;
+    let progress_tail = read_progress_tail(&project_root.join(PROGRESS_REL_PATH))?;
 
     let mut ctx = StartupContext {
         project_root,
@@ -147,11 +182,118 @@ where
         is_git_repo,
         startup_fingerprint,
         progress_tail,
+        handoff,
+        archived_handoff_path,
+        warnings,
+        resets_enabled: opts.resets_enabled,
         initial_prompt: String::new(),
     };
     ctx.initial_prompt = build_startup_prompt(&ctx);
 
     Ok(StartupOutcome::Ready(Box::new(ctx)))
+}
+
+fn consume_handoff(
+    project_root: &Path,
+    picked_feature: Option<&FeatureId>,
+    archive_dir_override: Option<&Path>,
+    archive_label: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<(Option<HandoffNote>, Option<PathBuf>), HarnessError> {
+    let handoff_path = project_root.join(HANDOFF_REL_PATH);
+    let meta = match fs::symlink_metadata(&handoff_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(e) => {
+            return Err(HarnessError::io(
+                format!("failed to stat {}", handoff_path.display()),
+                e,
+            ));
+        }
+    };
+
+    let archive_base = archive_dir_override
+        .map(Path::to_path_buf)
+        .or_else(user_data_dir);
+    let label_base = archive_label
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("handoff-{}", capy_core::session::utc_now_rfc3339()));
+
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        warnings.push(format!(
+            "removing invalid non-regular {HANDOFF_REL_PATH} before starting fresh"
+        ));
+        if meta.is_dir() {
+            fs::remove_dir_all(&handoff_path).map_err(|e| {
+                HarnessError::io(format!("failed to remove {}", handoff_path.display()), e)
+            })?;
+        } else {
+            fs::remove_file(&handoff_path).map_err(|e| {
+                HarnessError::io(format!("failed to remove {}", handoff_path.display()), e)
+            })?;
+        }
+        return Ok((None, None));
+    }
+
+    match load_handoff(&handoff_path) {
+        Ok(Some(note)) => {
+            if picked_feature.is_some_and(|id| note.feature_id() == id) {
+                let archived = match archive_base {
+                    Some(base) => {
+                        Some(archive_handoff_in(&base, project_root, &label_base, &note)?)
+                    }
+                    None => {
+                        let _ = fs::remove_file(&handoff_path);
+                        None
+                    }
+                };
+                Ok((Some(note), archived))
+            } else {
+                let active_desc = picked_feature
+                    .map(|id| format!("active feature is `{id}`"))
+                    .unwrap_or_else(|| "all features already pass".into());
+                warnings.push(format!(
+                    "ignoring stale {HANDOFF_REL_PATH} for feature `{}` ({active_desc}); archived and cleared",
+                    note.feature_id()
+                ));
+                let stale_label = format!("stale-{label_base}");
+                let archived = match archive_base {
+                    Some(base) => Some(archive_handoff_in(
+                        &base,
+                        project_root,
+                        &stale_label,
+                        &note,
+                    )?),
+                    None => {
+                        let _ = fs::remove_file(&handoff_path);
+                        None
+                    }
+                };
+                Ok((None, archived))
+            }
+        }
+        Ok(None) => Ok((None, None)),
+        Err(err) => {
+            warnings.push(format!(
+                "ignoring invalid {HANDOFF_REL_PATH} ({err}); archived and cleared"
+            ));
+            let raw = fs::read(&handoff_path).unwrap_or_default();
+            let stale_label = format!("stale-invalid-{label_base}");
+            let archived = match archive_base {
+                Some(base) => Some(archive_raw_handoff_in(
+                    &base,
+                    project_root,
+                    &stale_label,
+                    &raw,
+                )?),
+                None => {
+                    let _ = fs::remove_file(&handoff_path);
+                    None
+                }
+            };
+            Ok((None, archived))
+        }
+    }
 }
 
 struct TrustCheck<'a> {
@@ -338,14 +480,30 @@ fn build_startup_prompt(ctx: &StartupContext) -> String {
         }
     }
 
+    if let Some(note) = &ctx.handoff {
+        out.push_str(
+            "\n### Handoff From Previous Session (Verify Against Current Code)\n\
+             Start immediately from the next steps below. Read only the specific file(s) you are \
+             about to edit (do not re-read files already marked complete) and make concrete edits \
+             before requesting another handoff.\n\n",
+        );
+        out.push_str(&note.render_markdown());
+    }
+
     out.push_str(&format!(
         "\n### Harness Rules\n\
          1. Implement ONLY feature `{}` in this session. Do not move on to other features.\n\
-         2. Do not edit `.capy/features.json`, `.capy/verify.toml`, or `.capy/progress.md` directly (they are write-protected and tamper-guarded).\n\
+         2. Do not edit `.capy/features.json`, `.capy/verify.toml`, `.capy/progress.md`, or `.capy/handoff.json` directly (they are write-protected and tamper-guarded).\n\
          3. When `{}` is implemented and verified, call `features(action=\"mark_passing\", id=\"{}\", summary=\"<concise 1-line summary>\")`. \
             The harness will run the check twice plus the smoke check and end the session automatically once it passes.\n",
         picked.id, picked.id, picked.id
     ));
+    if ctx.resets_enabled {
+        out.push_str(
+            "4. If the harness requests a context reset (or you hit a verified blocker after making progress), \
+             call `handoff` with concrete `files_touched`, `key_commands`, and `next_steps` so a fresh session can continue cleanly.\n",
+        );
+    }
 
     out
 }
@@ -420,6 +578,9 @@ mod tests {
                 trust_override: false,
                 interactive: false,
                 default_timeout: Duration::from_secs(5),
+                handoff_archive_dir: None,
+                handoff_archive_label: None,
+                resets_enabled: false,
             },
             |_| false,
         )
@@ -444,6 +605,9 @@ mod tests {
                 trust_override: false,
                 interactive: false,
                 default_timeout: Duration::from_secs(5),
+                handoff_archive_dir: None,
+                handoff_archive_label: None,
+                resets_enabled: false,
             },
             |_| false,
         )
@@ -475,6 +639,9 @@ mod tests {
                 trust_override: false,
                 interactive: false,
                 default_timeout: Duration::from_secs(5),
+                handoff_archive_dir: None,
+                handoff_archive_label: None,
+                resets_enabled: false,
             },
             |_| false,
         )
@@ -504,6 +671,9 @@ mod tests {
                 trust_override: false,
                 interactive: true,
                 default_timeout: Duration::from_secs(5),
+                handoff_archive_dir: None,
+                handoff_archive_label: None,
+                resets_enabled: false,
             },
             |summary| {
                 saw_prompt = summary.contains("ok2");
@@ -529,5 +699,153 @@ mod tests {
         assert!(tail.contains("earlier entries omitted"), "{tail}");
         assert!(tail.contains("FINAL_LINE"), "{tail}");
         assert!(tail.len() <= MAX_PROGRESS_TAIL_BYTES + 100);
+    }
+
+    #[tokio::test]
+    async fn startup_consumes_valid_handoff_runs_smoke_first_and_archives_out_of_repo() {
+        use crate::handoff::{FileNote, HandoffNote, HandoffNoteInput, save_handoff_atomic};
+
+        let (dir, data, trust) =
+            make_project(vec!["sh".into(), "-c".into(), "test -f smoke_ok".into()]);
+        fs::write(dir.path().join("app.py"), "print('hi')\n").unwrap();
+
+        // F002 is highest priority (P1). Write a handoff for F002 while smoke is still RED.
+        let note = HandoffNote::new(HandoffNoteInput {
+            feature_id: FeatureId::new("F002").unwrap(),
+            goal: "Implement high priority init command".into(),
+            completed: vec!["Created app.py skeleton".into()],
+            in_progress: "Fixing broken smoke check".into(),
+            next_steps: vec!["Create smoke_ok and implement init behavior".into()],
+            open_problems: vec!["Smoke check currently fails".into()],
+            files_touched: vec![FileNote::new("app.py", "Main entrypoint").unwrap()],
+            key_commands: vec!["sh -c 'test -f f2_ok'".into()],
+        })
+        .unwrap();
+        save_handoff_atomic(&dir.path().join(HANDOFF_REL_PATH), &note).unwrap();
+
+        let outcome = prepare_session(
+            dir.path(),
+            &trust,
+            StartupOptions {
+                requested_feature: None,
+                trust_override: false,
+                interactive: false,
+                default_timeout: Duration::from_secs(5),
+                handoff_archive_dir: Some(data.path().to_path_buf()),
+                handoff_archive_label: Some("sess-2".into()),
+                resets_enabled: true,
+            },
+            |_| false,
+        )
+        .await
+        .unwrap();
+
+        let StartupOutcome::Ready(ctx) = outcome else {
+            panic!("expected Ready");
+        };
+        assert_eq!(ctx.handoff.as_ref(), Some(&note));
+        assert!(!dir.path().join(HANDOFF_REL_PATH).exists());
+        assert!(ctx.archived_handoff_path.as_ref().unwrap().is_file());
+        assert!(ctx.warnings.is_empty(), "{:?}", ctx.warnings);
+
+        // Smoke failure warning MUST appear before the handoff note!
+        let smoke_pos = ctx
+            .initial_prompt
+            .find("FIX BROKEN BASELINE FIRST")
+            .expect("red smoke banner");
+        let handoff_pos = ctx
+            .initial_prompt
+            .find("Handoff From Previous Session")
+            .expect("handoff section");
+        assert!(smoke_pos < handoff_pos);
+        assert!(ctx.initial_prompt.contains("`app.py` — Main entrypoint"));
+        assert!(ctx.initial_prompt.contains("call `handoff`"));
+
+        // Fingerprint was captured AFTER removing .capy/handoff.json, so zero edits = same fingerprint!
+        let current_fp = git::working_tree_fingerprint(&ctx.project_root)
+            .await
+            .unwrap();
+        assert_eq!(current_fp, ctx.startup_fingerprint);
+    }
+
+    #[tokio::test]
+    async fn startup_warns_and_clears_mismatched_or_corrupt_handoff() {
+        use crate::handoff::{FileNote, HandoffNote, HandoffNoteInput, save_handoff_atomic};
+
+        let (dir, data, trust) =
+            make_project(vec!["sh".into(), "-c".into(), "test -f smoke_ok".into()]);
+        fs::write(dir.path().join("smoke_ok"), "1").unwrap();
+
+        // Write a handoff for F001 while startup will pick F002 (P1).
+        let wrong_note = HandoffNote::new(HandoffNoteInput {
+            feature_id: FeatureId::new("F001").unwrap(),
+            goal: "Old feature handoff note".into(),
+            completed: vec![],
+            in_progress: "Old work in progress".into(),
+            next_steps: vec!["Continue old work on F001".into()],
+            open_problems: vec![],
+            files_touched: vec![FileNote::new("smoke_ok", "Marker file").unwrap()],
+            key_commands: vec![],
+        })
+        .unwrap();
+        save_handoff_atomic(&dir.path().join(HANDOFF_REL_PATH), &wrong_note).unwrap();
+
+        let StartupOutcome::Ready(ctx) = prepare_session(
+            dir.path(),
+            &trust,
+            StartupOptions {
+                requested_feature: None,
+                trust_override: false,
+                interactive: false,
+                default_timeout: Duration::from_secs(5),
+                handoff_archive_dir: Some(data.path().to_path_buf()),
+                handoff_archive_label: Some("sess-mismatch".into()),
+                resets_enabled: true,
+            },
+            |_| false,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert!(ctx.handoff.is_none());
+        assert!(!dir.path().join(HANDOFF_REL_PATH).exists());
+        assert!(ctx.archived_handoff_path.as_ref().unwrap().is_file());
+        assert!(
+            ctx.warnings
+                .iter()
+                .any(|w| w.contains("ignoring stale") && w.contains("F001")),
+            "{:?}",
+            ctx.warnings
+        );
+
+        // A stray directory at .capy/handoff.json is removed cleanly instead of crashing startup.
+        fs::create_dir_all(dir.path().join(HANDOFF_REL_PATH).join("nested")).unwrap();
+        let StartupOutcome::Ready(ctx2) = prepare_session(
+            dir.path(),
+            &trust,
+            StartupOptions {
+                requested_feature: None,
+                trust_override: false,
+                interactive: false,
+                default_timeout: Duration::from_secs(5),
+                handoff_archive_dir: Some(data.path().to_path_buf()),
+                handoff_archive_label: Some("sess-dir".into()),
+                resets_enabled: true,
+            },
+            |_| false,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert!(!dir.path().join(HANDOFF_REL_PATH).exists());
+        assert!(
+            ctx2.warnings
+                .iter()
+                .any(|w| w.contains("removing invalid non-regular")),
+            "{:?}",
+            ctx2.warnings
+        );
     }
 }

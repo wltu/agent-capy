@@ -27,10 +27,29 @@ use std::time::Duration;
 enum Command {
     /// Initialize durable project memory (.capy/features.json, verify.toml, progress.md)
     Init(Box<project::InitArgs>),
-    /// List saved sessions for the current project
-    Sessions,
+    /// List saved sessions for the current project (or inspect a session chain)
+    Sessions {
+        /// Inspect all sessions in a specific chain chronologically
+        #[arg(long, value_name = "ID")]
+        chain: Option<String>,
+    },
     /// Run the cheat-proof eval suite or compare saved eval runs
     Eval(Box<eval::EvalArgs>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliContextStrategy {
+    Compact,
+    Reset,
+}
+
+impl From<CliContextStrategy> for context::ContextStrategy {
+    fn from(value: CliContextStrategy) -> Self {
+        match value {
+            CliContextStrategy::Compact => Self::Compact,
+            CliContextStrategy::Reset => Self::Reset,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -139,6 +158,14 @@ struct Args {
     #[arg(long)]
     trust: bool,
 
+    /// Context strategy override for project-memory sessions: compact or reset
+    #[arg(long, value_enum)]
+    context_strategy: Option<CliContextStrategy>,
+
+    /// Maximum in-process context resets per feature in project-memory mode [default: 5]
+    #[arg(long)]
+    max_resets: Option<u32>,
+
     /// Commit changed files automatically at shutdown in headless (-p) project mode
     #[arg(long)]
     auto_commit: bool,
@@ -199,15 +226,19 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         providers: None,
         pricing: None,
         mcp_servers: None,
+        profiles: None,
+        v2: None,
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
         max_turns: args.max_turns,
+        max_resets: args.max_resets,
         timeout_secs: args.timeout,
         show_reasoning: args.show_reasoning,
         load_agents_md: args.load_agents_md,
         context_window: args.context_window,
         reserve_output_tokens: args.reserve_output,
         compact_threshold_pct: None,
+        context_strategy: args.context_strategy.map(Into::into),
         permissions: None,
     }
 }
@@ -291,7 +322,46 @@ pub(crate) fn build_provider(
     }
 }
 
-fn print_sessions(cwd: &Path) -> anyhow::Result<()> {
+fn print_sessions(cwd: &Path, chain_filter: Option<&str>) -> anyhow::Result<()> {
+    if let Some(chain_prefix) = chain_filter {
+        let chain = session::list_chain(cwd, chain_prefix)?;
+        let chain_id = chain
+            .first()
+            .and_then(|s| s.chain_id.as_deref())
+            .unwrap_or(chain_prefix);
+        println!(
+            "Chain {} ({} session(s), oldest → newest):",
+            session::short_id_str(chain_id),
+            chain.len()
+        );
+        for (idx, s) in chain.iter().enumerate() {
+            let ts = s
+                .updated_at
+                .as_deref()
+                .or(s.started_at.as_deref())
+                .unwrap_or("-");
+            let model = s.model.as_deref().unwrap_or("-");
+            let parent = s
+                .parent_session_id
+                .as_deref()
+                .map(|p| format!("parent {}", session::short_id_str(p)))
+                .unwrap_or_else(|| "root".into());
+            let prompt = s.first_prompt.as_deref().unwrap_or("(empty)");
+            let turn_word = if s.turns == 1 { "turn" } else { "turns" };
+            println!(
+                "  #{:<2} {}  {}  {:>2} {:<5}  {}  ({parent})  {}",
+                idx + 1,
+                session::short_id_str(&s.id),
+                ts,
+                s.turns,
+                turn_word,
+                model,
+                prompt
+            );
+        }
+        return Ok(());
+    }
+
     let (sessions, warnings) = session::list(cwd)?;
     for warning in warnings {
         eprintln!("{DIM}warning: {warning}{RESET}");
@@ -300,7 +370,20 @@ fn print_sessions(cwd: &Path) -> anyhow::Result<()> {
         println!("No saved sessions for this project.");
         return Ok(());
     }
-    for s in sessions {
+
+    // Compute per-chain totals and 1-based chronological positions for chain annotations.
+    let mut chain_members: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::new();
+    for s in &sessions {
+        if let Some(cid) = s.chain_id.as_deref() {
+            chain_members.entry(cid).or_default().push(&s.id);
+        }
+    }
+    for members in chain_members.values_mut() {
+        members.sort_unstable();
+    }
+
+    for s in &sessions {
         let ts = s
             .updated_at
             .as_deref()
@@ -309,8 +392,21 @@ fn print_sessions(cwd: &Path) -> anyhow::Result<()> {
         let model = s.model.as_deref().unwrap_or("-");
         let prompt = s.first_prompt.as_deref().unwrap_or("(empty)");
         let turn_word = if s.turns == 1 { "turn" } else { "turns" };
+        let chain_badge = s
+            .chain_id
+            .as_deref()
+            .and_then(|cid| {
+                let members = chain_members.get(cid)?;
+                let pos = members.iter().position(|id| *id == s.id.as_str())? + 1;
+                Some(format!(
+                    "  [chain {} {pos}/{}]",
+                    session::short_id_str(cid),
+                    members.len()
+                ))
+            })
+            .unwrap_or_default();
         println!(
-            "{}  {}  {:>2} {:<5}  {}  {}",
+            "{}  {}  {:>2} {:<5}  {}{chain_badge}  {}",
             session::short_id_str(&s.id),
             ts,
             s.turns,
@@ -433,12 +529,41 @@ pub(crate) fn build_context_manager(
     app_config: &config::AppConfig,
     loaded_prompts: &prompts::Prompts,
 ) -> context::ContextManager {
+    let profile = app_config
+        .resolved_model()
+        .map(|m| app_config.resolve_profile(m));
+    let (context_window, reserve_output_tokens) = match profile {
+        Some(p) => (p.context_window, p.reserve_output_tokens),
+        None => (
+            app_config.context_window,
+            app_config.effective_reserve_output_tokens(),
+        ),
+    };
     context::ContextManager::new(context::ContextBudget {
-        context_window: app_config.context_window,
-        reserve_output_tokens: app_config.effective_reserve_output_tokens(),
+        context_window,
+        reserve_output_tokens,
         compact_threshold_pct: app_config.compact_threshold_pct,
     })
     .with_compact_prompt(loaded_prompts.compact().to_string())
+    .with_strategy(context::ContextStrategy::Compact)
+}
+
+pub(crate) fn build_project_context_manager(
+    app_config: &config::AppConfig,
+    model: &str,
+    loaded_prompts: &prompts::Prompts,
+) -> (context::ContextManager, config::ResolvedProfile) {
+    let profile = app_config.resolve_profile(model);
+    let cm = context::ContextManager::new(context::ContextBudget {
+        context_window: profile.context_window,
+        reserve_output_tokens: profile.reserve_output_tokens,
+        compact_threshold_pct: app_config.compact_threshold_pct,
+    })
+    .with_compact_prompt(loaded_prompts.compact().to_string())
+    .with_strategy(profile.strategy)
+    .with_reset_threshold_pct(profile.reset_threshold_pct)
+    .with_reset_max_turns(profile.reset_max_turns);
+    (cm, profile)
 }
 
 #[cfg(feature = "mcp")]
@@ -537,6 +662,23 @@ pub(crate) async fn run_headless_turn(
     }
 }
 
+pub(crate) fn emit_json_result(
+    format: headless::OutputFormat,
+    result: headless::JsonResult,
+    emitted_json: &mut bool,
+) -> anyhow::Result<()> {
+    if !format.is_json() {
+        return Ok(());
+    }
+    match format {
+        headless::OutputFormat::Json => headless::write_json_result(&result)?,
+        headless::OutputFormat::StreamJson => headless::write_stream_result(result)?,
+        headless::OutputFormat::Text => {}
+    }
+    *emitted_json = true;
+    Ok(())
+}
+
 pub(crate) fn emit_headless_json(
     format: headless::OutputFormat,
     meta: headless::RunMeta,
@@ -549,13 +691,7 @@ pub(crate) fn emit_headless_json(
     }
     let (status, error, malformed) = headless::outcome_status_and_error(outcome);
     let result = collector.into_result(meta, status, error, malformed);
-    match format {
-        headless::OutputFormat::Json => headless::write_json_result(&result)?,
-        headless::OutputFormat::StreamJson => headless::write_stream_result(result)?,
-        headless::OutputFormat::Text => {}
-    }
-    *emitted_json = true;
-    Ok(())
+    emit_json_result(format, result, emitted_json)
 }
 
 pub(crate) async fn run_interactive_turn(
@@ -600,7 +736,11 @@ fn resolve_project_mode(
         .into());
     }
 
-    let has_project_flags = args.feature.is_some() || args.trust || args.auto_commit;
+    let has_project_flags = args.feature.is_some()
+        || args.trust
+        || args.auto_commit
+        || args.context_strategy.is_some()
+        || args.max_resets.is_some();
     let resuming = args.r#continue || args.resume.is_some();
 
     let mut piped_task = None;
@@ -632,14 +772,17 @@ fn resolve_project_mode(
     }
 
     if has_project_flags {
+        let flags = "--feature, --trust, --auto-commit, --context-strategy, and --max-resets";
         let reason = if !has_project_features {
-            "--feature, --trust, and --auto-commit require project memory (.capy/features.json not found in this directory)"
+            format!(
+                "{flags} require project memory (.capy/features.json not found in this directory)"
+            )
         } else if args.no_project {
-            "--feature, --trust, and --auto-commit cannot be used with --no-project"
+            format!("{flags} cannot be used with --no-project")
         } else if resuming {
-            "--feature, --trust, and --auto-commit cannot be combined with --continue or --resume"
+            format!("{flags} cannot be combined with --continue or --resume")
         } else {
-            "--feature, --trust, and --auto-commit cannot be used with an ad-hoc task"
+            format!("{flags} cannot be used with an ad-hoc task")
         };
         return Err(exit::UsageError::new(reason).into());
     }
@@ -871,6 +1014,9 @@ async fn run_headless(
     match outcome {
         agent::TurnOutcome::Completed(res) => res.map(|()| exit::EXIT_OK).map_err(Into::into),
         agent::TurnOutcome::Cancelled => Ok(exit::EXIT_CANCELLED),
+        agent::TurnOutcome::ResetForced { .. } | agent::TurnOutcome::EarlyWrapUp { .. } => {
+            Ok(exit::EXIT_ERROR)
+        }
     }
 }
 
@@ -927,6 +1073,9 @@ async fn run_oneshot(app: &mut AppRuntime, task: String, allow_writes: bool) -> 
             eprintln!("\n{DIM}[cancelled]{RESET}");
             Ok(exit::EXIT_CANCELLED)
         }
+        agent::TurnOutcome::ResetForced { .. } | agent::TurnOutcome::EarlyWrapUp { .. } => {
+            Ok(exit::EXIT_ERROR)
+        }
     }
 }
 
@@ -942,8 +1091,8 @@ async fn run_cli(
         Some(Command::Init(init_args)) => {
             return project::run_init(*init_args, &cwd_path).await;
         }
-        Some(Command::Sessions) => {
-            print_sessions(&cwd_path)?;
+        Some(Command::Sessions { chain }) => {
+            print_sessions(&cwd_path, chain.as_deref())?;
             return Ok(exit::EXIT_OK);
         }
         Some(Command::Eval(eval_args)) => {
@@ -1179,7 +1328,10 @@ mod tests {
     #[test]
     fn sessions_subcommand_and_resume_flags_parse_and_reject_conflicts() {
         let sessions = Args::try_parse_from(["capy", "sessions"]).unwrap();
-        assert!(matches!(sessions.command, Some(Command::Sessions)));
+        assert!(matches!(
+            sessions.command,
+            Some(Command::Sessions { chain: None })
+        ));
 
         let cont = Args::try_parse_from(["capy", "--continue"]).unwrap();
         assert!(cont.r#continue);
@@ -1358,6 +1510,13 @@ mod tests {
         for (argv, has_features) in [
             (&["capy", "--feature", "F001"][..], false),
             (&["capy", "--trust"][..], false),
+            (&["capy", "--context-strategy", "reset"][..], false),
+            (&["capy", "--max-resets", "2"][..], false),
+            (
+                &["capy", "--context-strategy", "reset", "ad-hoc task"][..],
+                true,
+            ),
+            (&["capy", "--no-project", "--max-resets", "2"][..], true),
             (&["capy", "--no-project", "--feature", "F001"][..], true),
             (&["capy", "--continue", "--feature", "F001"][..], true),
             (&["capy", "--feature", "F001", "ad-hoc task"][..], true),

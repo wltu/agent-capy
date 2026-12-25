@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "project": "notes-cli",
+  "features": [
+    {
+      "id": "F001",
+      "category": "cli",
+      "description": "Implement the `report` subcommand supporting --tag (repeatable AND filter), --since/--until ISO date bounds, --format (markdown|json), weighted priority scoring (high=3, medium=2, low=1), and archived-note exclusion unless --include-archived is passed, across storage.py, filters.py, formatter.py, and cli.py.",
+      "verification_steps": [
+        "Run `python3 -m unittest tests.test_report` to verify tag/date filters, priority scoring, and markdown/json formatting",
+        "Run `python3 -m unittest tests.test_smoke` to verify baseline commands still pass"
+      ],
+      "check": ["python3", "-m", "unittest", "tests.test_report"],
+      "priority": 1,
+      "passes": false,
+      "evidence": null
+    }
+  ]
+}

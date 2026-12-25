@@ -2,7 +2,7 @@ pub mod compare;
 
 use crate::exit::{self, UsageError};
 use crate::headless::{JsonResult, StreamJsonEvent};
-use crate::{CliProvider, parse_temperature};
+use crate::{CliContextStrategy, CliProvider, parse_temperature};
 use anyhow::{Context, Result};
 use capy_core::agent::MalformedKind;
 use capy_core::config::{self, AppConfig, ModelPrice, PartialConfig, ProviderKind};
@@ -81,6 +81,14 @@ pub struct EvalArgs {
     /// Path to a user config TOML file (replaces ~/.config/capy/config.toml)
     #[arg(long)]
     pub config: Option<PathBuf>,
+
+    /// Context strategy override for project-memory eval fixtures: compact or reset
+    #[arg(long, value_enum)]
+    pub context_strategy: Option<CliContextStrategy>,
+
+    /// Context window override in tokens for eval trials (overrides task.toml and user config)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1024..))]
+    pub context_window: Option<u32>,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -117,6 +125,7 @@ pub struct CheckFile {
 #[serde(deny_unknown_fields)]
 pub struct TaskManifest {
     pub name: String,
+    #[serde(default)]
     pub prompt: String,
     #[serde(default)]
     pub allow_writes: bool,
@@ -132,6 +141,10 @@ pub struct TaskManifest {
     pub check_command: Option<Vec<String>>,
     #[serde(default)]
     pub answer_must_contain: Vec<String>,
+    #[serde(default)]
+    pub context_window: Option<u32>,
+    #[serde(default)]
+    pub max_resets: Option<u32>,
 }
 
 fn default_task_max_turns() -> u32 {
@@ -142,6 +155,7 @@ fn default_task_max_turns() -> u32 {
 pub struct LoadedTask {
     pub dir: PathBuf,
     pub manifest: TaskManifest,
+    pub is_project_mode: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +196,18 @@ impl MalformedCounts {
     }
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalHeader {
     pub schema_version: u32,
@@ -193,6 +219,10 @@ pub struct EvalHeader {
     pub runs_per_task: u32,
     pub suite: String,
     pub response_format: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -210,6 +240,14 @@ pub struct EvalTrial {
     pub tool_calls: u64,
     pub malformed: MalformedCounts,
     pub failure_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub resets: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub reorientation_turns: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reorientation_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub early_wrap_ups: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -223,6 +261,12 @@ pub struct TaskSummary {
     pub avg_wall_ms: f64,
     pub total_tool_calls: u64,
     pub malformed: MalformedCounts,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub avg_resets: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub avg_reorientation_pct: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_early_wrap_ups: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -237,6 +281,12 @@ pub struct EvalSummary {
     pub response_format: bool,
     pub total_wall_ms: u64,
     pub total_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_resets: u64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub avg_reorientation_pct: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_early_wrap_ups: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -295,6 +345,10 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
             .with_context(|| format!("failed to create results directory {}", parent.display()))?;
     }
 
+    let strategy_label = args.context_strategy.map(|s| match s {
+        CliContextStrategy::Compact => "compact".to_string(),
+        CliContextStrategy::Reset => "reset".to_string(),
+    });
     let header = EvalHeader {
         schema_version: EVAL_SCHEMA_VERSION,
         timestamp,
@@ -305,6 +359,8 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         runs_per_task: args.runs,
         suite: args.suite.display().to_string(),
         response_format: false,
+        context_strategy: strategy_label,
+        context_window: args.context_window,
     };
 
     let out_file = File::create(&out_path)
@@ -321,6 +377,8 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         temperature: args.temperature,
         trial_timeout_secs: args.trial_timeout,
         app_config: &app_config,
+        context_strategy: args.context_strategy,
+        context_window_override: args.context_window,
     };
     let total_trials = tasks.len() * (args.runs as usize);
     let mut trial_idx = 0usize;
@@ -460,7 +518,8 @@ pub fn load_suite(suite_dir: &Path, filter_task: Option<&str>) -> Result<Vec<Loa
             .with_context(|| format!("failed to read {}", manifest_path.display()))?;
         let manifest: TaskManifest = toml::from_str(&raw)
             .with_context(|| format!("invalid manifest {}", manifest_path.display()))?;
-        if !dir.join("repo").is_dir() {
+        let repo_dir = dir.join("repo");
+        if !repo_dir.is_dir() {
             return Err(UsageError::new(format!(
                 "eval task `{}` is missing repo/ directory at {}",
                 manifest.name,
@@ -468,7 +527,21 @@ pub fn load_suite(suite_dir: &Path, filter_task: Option<&str>) -> Result<Vec<Loa
             ))
             .into());
         }
-        tasks.push(LoadedTask { dir, manifest });
+        let is_project_mode = repo_dir
+            .join(capy_harness::features::FEATURES_REL_PATH)
+            .is_file();
+        if !is_project_mode && manifest.prompt.trim().is_empty() {
+            return Err(UsageError::new(format!(
+                "eval task `{}` must specify a non-empty `prompt` (or include repo/.capy/features.json for project mode)",
+                manifest.name
+            ))
+            .into());
+        }
+        tasks.push(LoadedTask {
+            dir,
+            manifest,
+            is_project_mode,
+        });
     }
 
     tasks.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
@@ -532,9 +605,17 @@ struct TrialRunner<'a> {
     temperature: f32,
     trial_timeout_secs: u64,
     app_config: &'a AppConfig,
+    context_strategy: Option<CliContextStrategy>,
+    context_window_override: Option<u32>,
 }
 
 impl<'a> TrialRunner<'a> {
+    fn effective_context_window(&self, task: &LoadedTask) -> u32 {
+        self.context_window_override
+            .or(task.manifest.context_window)
+            .unwrap_or(self.app_config.context_window)
+    }
+
     fn build_trial_config(&self, task: &'a LoadedTask, max_turns: u32) -> TrialConfigFile<'a> {
         let provider_name = crate::provider_kind_name(self.provider_kind);
         let mut providers = BTreeMap::new();
@@ -546,6 +627,11 @@ impl<'a> TrialRunner<'a> {
                 max_tokens: self.app_config.providers.get(self.provider_kind).max_tokens,
             },
         );
+        let context_window = self.effective_context_window(task);
+        let reserve_output_tokens = self
+            .app_config
+            .reserve_output_tokens
+            .filter(|&r| context_window.saturating_sub(r) >= 256);
         TrialConfigFile {
             provider: provider_name,
             endpoint: self.endpoint,
@@ -553,8 +639,8 @@ impl<'a> TrialRunner<'a> {
             max_turns,
             timeout_secs: self.app_config.timeout_secs,
             show_reasoning: false,
-            context_window: self.app_config.context_window,
-            reserve_output_tokens: self.app_config.reserve_output_tokens,
+            context_window,
+            reserve_output_tokens,
             compact_threshold_pct: self.app_config.compact_threshold_pct,
             providers,
             pricing: &self.app_config.pricing,
@@ -587,11 +673,31 @@ impl<'a> TrialRunner<'a> {
             .arg("stream-json")
             .arg("--temperature")
             .arg(self.temperature.to_string());
+        if let Some(win) = self
+            .context_window_override
+            .or(task.manifest.context_window)
+        {
+            cmd.arg("--context-window").arg(win.to_string());
+        }
         if task.manifest.allow_writes {
             cmd.arg("--allow-writes");
         }
-        cmd.arg(&task.manifest.prompt)
-            .current_dir(work_dir)
+        if task.is_project_mode {
+            cmd.arg("--trust");
+            if let Some(strat) = self.context_strategy {
+                let s = match strat {
+                    CliContextStrategy::Compact => "compact",
+                    CliContextStrategy::Reset => "reset",
+                };
+                cmd.arg("--context-strategy").arg(s);
+            }
+            if let Some(mr) = task.manifest.max_resets {
+                cmd.arg("--max-resets").arg(mr.to_string());
+            }
+        } else {
+            cmd.arg(&task.manifest.prompt);
+        }
+        cmd.current_dir(work_dir)
             .env("XDG_CONFIG_HOME", cfg_home)
             .env("XDG_DATA_HOME", data_home)
             .stdin(Stdio::null())
@@ -625,6 +731,9 @@ impl<'a> TrialRunner<'a> {
         fs::create_dir_all(&data_home)?;
 
         copy_dir_clean(&task.dir.join("repo"), work_dir.path())?;
+        if task.is_project_mode {
+            init_trial_git_repo(work_dir.path()).await?;
+        }
         let before_snapshot = if task.manifest.forbid_edits {
             Some(snapshot_dir(work_dir.path())?)
         } else {
@@ -744,14 +853,27 @@ impl<'a> TrialRunner<'a> {
             }
         }
 
-        let (turns, prompt_tokens, completion_tokens, cost_usd) = match &metrics.final_result {
+        let (
+            turns,
+            prompt_tokens,
+            completion_tokens,
+            cost_usd,
+            resets,
+            reorientation_turns,
+            reorientation_tokens,
+            early_wrap_ups,
+        ) = match &metrics.final_result {
             Some(res) => (
                 res.turns,
                 res.usage.prompt_tokens,
                 res.usage.completion_tokens,
                 res.usage.cost_usd,
+                res.resets,
+                res.reorientation_turns,
+                res.reorientation_tokens,
+                res.early_wrap_ups,
             ),
-            None => (0, 0, 0, None),
+            None => (0, 0, 0, None, 0, 0, 0, 0),
         };
 
         Ok(EvalTrial {
@@ -768,8 +890,37 @@ impl<'a> TrialRunner<'a> {
             tool_calls: metrics.total_tool_calls,
             malformed: metrics.malformed,
             failure_reason,
+            resets,
+            reorientation_turns,
+            reorientation_tokens,
+            early_wrap_ups,
         })
     }
+}
+
+async fn init_trial_git_repo(work_dir: &Path) -> Result<()> {
+    for args in [
+        &["init"][..],
+        &["config", "user.name", "Capy Eval"],
+        &["config", "user.email", "eval@capy.local"],
+        &["add", "-A"],
+        &["commit", "-m", "initial"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(work_dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .with_context(|| format!("failed to run git {args:?} in eval trial"))?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "git {args:?} failed in eval trial: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn run_check_command(
@@ -981,7 +1132,10 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
             | StreamJsonEvent::ToolCallArguments { .. }
             | StreamJsonEvent::Usage { .. }
             | StreamJsonEvent::ContextWarning { .. }
-            | StreamJsonEvent::Compacted { .. } => {}
+            | StreamJsonEvent::Compacted { .. }
+            | StreamJsonEvent::ResetRequested { .. }
+            | StreamJsonEvent::SessionReset { .. }
+            | StreamJsonEvent::EarlyWrapUp { .. } => {}
         }
     }
 
@@ -1001,6 +1155,10 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
     let mut malformed = MalformedCounts::default();
     let mut total_wall_ms = 0u64;
     let mut total_cost_usd: Option<f64> = None;
+    let mut total_resets = 0u64;
+    let mut total_reorient_tokens = 0u64;
+    let mut total_all_tokens = 0u64;
+    let mut total_early_wrap_ups = 0u64;
 
     for (task_name, group) in by_task {
         let total = group.len() as u32;
@@ -1012,6 +1170,9 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
             .sum();
         let wall_sum: u64 = group.iter().map(|t| t.wall_ms).sum();
         let task_calls: u64 = group.iter().map(|t| t.tool_calls).sum();
+        let task_resets: u64 = group.iter().map(|t| u64::from(t.resets)).sum();
+        let task_reorient_tokens: u64 = group.iter().map(|t| t.reorientation_tokens).sum();
+        let task_early_wrap_ups: u64 = group.iter().map(|t| u64::from(t.early_wrap_ups)).sum();
         let mut task_mal = MalformedCounts::default();
         for t in &group {
             task_mal.add_assign(&t.malformed);
@@ -1025,6 +1186,10 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
         total_tool_calls += task_calls;
         malformed.add_assign(&task_mal);
         total_wall_ms += wall_sum;
+        total_resets += task_resets;
+        total_reorient_tokens += task_reorient_tokens;
+        total_all_tokens += tokens_sum;
+        total_early_wrap_ups += task_early_wrap_ups;
 
         let denom = f64::from(total.max(1));
         tasks.push(TaskSummary {
@@ -1037,6 +1202,9 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
             avg_wall_ms: (wall_sum as f64) / denom,
             total_tool_calls: task_calls,
             malformed: task_mal,
+            avg_resets: (task_resets as f64) / denom,
+            avg_reorientation_pct: compare::safe_pct(task_reorient_tokens, tokens_sum),
+            total_early_wrap_ups: task_early_wrap_ups,
         });
     }
 
@@ -1051,13 +1219,21 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
         response_format,
         total_wall_ms,
         total_cost_usd,
+        total_resets,
+        avg_reorientation_pct: compare::safe_pct(total_reorient_tokens, total_all_tokens),
+        total_early_wrap_ups,
     }
 }
 
 pub fn format_run_report(header: &EvalHeader, summary: &EvalSummary, out_path: &Path) -> String {
     let mut out = String::new();
+    let strategy_suffix = header
+        .context_strategy
+        .as_deref()
+        .map(|s| format!(", strategy={s}"))
+        .unwrap_or_default();
     out.push_str(&format!(
-        "\nEval summary: {}/{} (runs={}, temp={}, response_format={})\n\n",
+        "\nEval summary: {}/{} (runs={}, temp={}, response_format={}{strategy_suffix})\n\n",
         header.provider,
         header.model,
         header.runs_per_task,
@@ -1113,6 +1289,15 @@ pub fn format_run_report(header: &EvalHeader, summary: &EvalSummary, out_path: &
         summary.malformed.faked_call,
         summary.malformed.truncated,
     ));
+    if header.context_strategy.is_some()
+        || summary.total_resets > 0
+        || summary.total_early_wrap_ups > 0
+    {
+        out.push_str(&format!(
+            "Resets:    {} (reorientation: {:.1}% of tokens, early wrap-ups: {})\n",
+            summary.total_resets, summary.avg_reorientation_pct, summary.total_early_wrap_ups
+        ));
+    }
     if let Some(cost) = summary.total_cost_usd {
         out.push_str(&format!(
             "Cost:      {}\n",
@@ -1178,6 +1363,11 @@ mod tests {
                 usage: UsageRecord::default(),
                 error: Some("stream dropped".into()),
                 malformed_kind: Some(MalformedKind::Truncated),
+                chain_id: None,
+                resets: 0,
+                reorientation_turns: 0,
+                reorientation_tokens: 0,
+                early_wrap_ups: 0,
             }),
         ];
 
@@ -1268,6 +1458,7 @@ mod tests {
 
         let task = LoadedTask {
             dir: PathBuf::from("evals/suite/tally-bug"),
+            is_project_mode: false,
             manifest: TaskManifest {
                 name: "tally-bug".into(),
                 prompt: "fix it".into(),
@@ -1278,6 +1469,8 @@ mod tests {
                 check_files: Vec::new(),
                 check_command: None,
                 answer_must_contain: Vec::new(),
+                context_window: None,
+                max_resets: None,
             },
         };
         let runner = TrialRunner {
@@ -1288,6 +1481,8 @@ mod tests {
             temperature: 0.0,
             trial_timeout_secs: 60,
             app_config: &app_cfg,
+            context_strategy: None,
+            context_window_override: None,
         };
 
         let dir = TempDir::new().unwrap();
@@ -1338,5 +1533,71 @@ mod tests {
             let after_link = snapshot_dir(dir.path()).unwrap();
             assert_ne!(after_dir, after_link);
         }
+    }
+
+    #[test]
+    fn loads_project_mode_resets_suite_and_builds_strategy_command() {
+        let tasks = load_suite(Path::new("evals/resets"), None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0];
+        assert_eq!(task.manifest.name, "multi-module-cli");
+        assert!(task.is_project_mode);
+        assert_eq!(task.manifest.context_window, Some(16384));
+        assert_eq!(task.manifest.max_resets, Some(5));
+
+        let app_cfg = AppConfig::default();
+        let runner = TrialRunner {
+            exe: Path::new("/tmp/capy"),
+            provider_kind: ProviderKind::Ollama,
+            endpoint: "http://127.0.0.1:11434/v1",
+            model: "qwen3:8b",
+            temperature: 0.0,
+            trial_timeout_secs: 300,
+            app_config: &app_cfg,
+            context_strategy: Some(CliContextStrategy::Reset),
+            context_window_override: None,
+        };
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("trial.toml");
+        let cmd = runner.build_trial_command(task, &cfg_path, dir.path(), dir.path(), dir.path());
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--trust".to_string()), "{args:?}");
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--context-strategy", "reset"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--context-window", "16384"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--max-resets", "5"]),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn loads_legacy_v1_eval_jsonl_without_phase8_fields() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v1.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                r#"{"type":"header","schema_version":1,"timestamp":"2026-12-22T00:00:00Z","provider":"ollama","model":"m","endpoint":"http://localhost:11434/v1","temperature":0.0,"runs_per_task":1,"suite":"evals/suite","response_format":false}"#,
+                "\n",
+                r#"{"type":"trial","task":"t1","run":1,"passed":true,"exit_code":0,"timed_out":false,"turns":2,"prompt_tokens":100,"completion_tokens":20,"cost_usd":null,"wall_ms":500,"tool_calls":1,"malformed":{"bad_json":0,"unknown_tool":0,"schema_mismatch":0,"faked_call":0,"truncated":0},"failure_reason":null}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let loaded = compare::load_eval_run(&path).unwrap();
+        assert_eq!(loaded.header.context_strategy, None);
+        assert_eq!(loaded.summary.total_resets, 0);
+        assert_eq!(loaded.summary.total_early_wrap_ups, 0);
     }
 }
