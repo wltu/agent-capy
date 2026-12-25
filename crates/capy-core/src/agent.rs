@@ -128,7 +128,82 @@ enum TurnEndReason {
 
 #[derive(Debug, Default)]
 struct TurnProgress {
-    active: Option<(usize, ToolPhase)>, // (tool_call index, phase)
+    active: Vec<(usize, ToolPhase)>, // (tool_call index, phase)
+}
+
+impl TurnProgress {
+    fn set_single(&mut self, idx: usize, phase: ToolPhase) {
+        self.active.clear();
+        self.active.push((idx, phase));
+    }
+
+    fn set_batch(&mut self, indices: impl IntoIterator<Item = usize>) {
+        self.active.clear();
+        self.active
+            .extend(indices.into_iter().map(|i| (i, ToolPhase::Running)));
+    }
+
+    fn clear(&mut self) {
+        self.active.clear();
+    }
+
+    fn phase_for(&self, idx: usize) -> Option<ToolPhase> {
+        self.active
+            .iter()
+            .find(|(active_idx, _)| *active_idx == idx)
+            .map(|(_, phase)| *phase)
+    }
+}
+
+struct JoinAllOrdered<'a, T> {
+    futures: Vec<Option<Pin<Box<dyn Future<Output = T> + Send + 'a>>>>,
+    results: Vec<Option<T>>,
+    remaining: usize,
+}
+
+impl<T> Unpin for JoinAllOrdered<'_, T> {}
+
+impl<T> Future for JoinAllOrdered<'_, T> {
+    type Output = Vec<T>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        for idx in 0..this.futures.len() {
+            if let Some(fut) = this.futures[idx].as_mut()
+                && let std::task::Poll::Ready(val) = fut.as_mut().poll(cx)
+            {
+                this.futures[idx] = None;
+                this.results[idx] = Some(val);
+                this.remaining -= 1;
+            }
+        }
+        if this.remaining == 0 {
+            let out = this
+                .results
+                .drain(..)
+                .map(|item| item.expect("every completed future stored a result"))
+                .collect();
+            std::task::Poll::Ready(out)
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+}
+
+const MAX_PARALLEL_READ_ONLY_TOOLS: usize = 8;
+
+fn join_all_ordered<'a, T>(
+    futures: Vec<Pin<Box<dyn Future<Output = T> + Send + 'a>>>,
+) -> JoinAllOrdered<'a, T> {
+    let len = futures.len();
+    JoinAllOrdered {
+        futures: futures.into_iter().map(Some).collect(),
+        results: (0..len).map(|_| None).collect(),
+        remaining: len,
+    }
 }
 
 #[derive(Debug)]
@@ -430,17 +505,14 @@ fn repair_history_with_session(
         idx.checked_sub(1).and_then(|i| history.get(i))
         && !tool_calls.is_empty()
     {
-        // Tools always execute sequentially in `tool_calls` order, so matching by index
-        // handles backends that emit empty or duplicate call IDs.
+        // Tools record results in `tool_calls` order (even when read-only batches execute
+        // concurrently), so matching by index handles backends that emit empty or duplicate call IDs.
         tool_calls
             .iter()
             .enumerate()
             .skip(seen_count)
             .map(|(i, tc)| {
-                let phase = progress
-                    .active
-                    .filter(|(active_idx, _)| *active_idx == i)
-                    .map(|(_, p)| p);
+                let phase = progress.phase_for(i);
                 let content = match (reason, phase) {
                     (TurnEndReason::Cancelled, Some(ToolPhase::AwaitingApproval)) => {
                         "Cancelled by user before running (awaiting approval)."
@@ -528,7 +600,7 @@ fn repair_history_with_session(
         _ => {}
     }
 
-    progress.active = None;
+    progress.clear();
 }
 
 #[cfg(test)]
@@ -946,7 +1018,139 @@ async fn run_inner(
             }
         }
 
-        for (call_idx, tool_call) in reply.tool_calls.iter().enumerate() {
+        let mut call_idx = 0usize;
+        while call_idx < reply.tool_calls.len() {
+            // Group contiguous read-only calls that pass `Policy::Allow` and execute them
+            // concurrently when >= 2 qualify, emitting results in exact original call order.
+            let mut ro_batch: Vec<(
+                usize,
+                &crate::message::ToolCall,
+                &dyn tools::Tool,
+                serde_json::Value,
+            )> = Vec::new();
+            let mut probe = call_idx;
+            while probe < reply.tool_calls.len() && ro_batch.len() < MAX_PARALLEL_READ_ONLY_TOOLS {
+                let tc = &reply.tool_calls[probe];
+                let Some(tool) = registry.get(&tc.name) else {
+                    break;
+                };
+                if !tool.is_read_only() {
+                    break;
+                }
+                let Ok(input) = tools::parse_input(tool, &tc.arguments) else {
+                    break;
+                };
+                if policy.decide(tool.name(), &input) != policy::Decision::Allow {
+                    break;
+                }
+                ro_batch.push((probe, tc, tool, input));
+                probe += 1;
+            }
+
+            if ro_batch.len() >= 2 {
+                for &(_, tc, _, _) in &ro_batch {
+                    if tc.name.is_empty()
+                        && !emit(
+                            &events,
+                            AgentEvent::ToolCallStarted {
+                                id: tc.id.clone(),
+                                name: tc.name.clone(),
+                            },
+                        )
+                        .await
+                    {
+                        return TurnOutcome::Completed(Ok(()));
+                    }
+                    if !emit(
+                        &events,
+                        AgentEvent::ToolCallArguments {
+                            id: tc.id.clone(),
+                            arguments: tc.arguments.clone(),
+                        },
+                    )
+                    .await
+                    {
+                        return TurnOutcome::Completed(Ok(()));
+                    }
+                }
+
+                progress.set_batch(ro_batch.iter().map(|(idx, _, _, _)| *idx));
+                tools_run += ro_batch.len();
+
+                let mut futs = Vec::with_capacity(ro_batch.len());
+                let mut meta = Vec::with_capacity(ro_batch.len());
+                for (idx, tc, tool, input) in ro_batch {
+                    meta.push((idx, tc));
+                    futs.push(tool.run(input));
+                }
+                let batch_results = join_all_ordered(futs).await;
+                let batch_end = meta.last().map(|(i, _)| *i).unwrap_or(call_idx);
+                let mut last_content = String::new();
+
+                for ((_, tc), res) in meta.into_iter().zip(batch_results) {
+                    let (result, malformed_kind): (Result<String, String>, Option<MalformedKind>) =
+                        match res {
+                            Ok(output) => (Ok(output), None),
+                            Err(e) => {
+                                let kind = matches!(e, tools::ToolError::InvalidArgs { .. })
+                                    .then_some(MalformedKind::SchemaMismatch);
+                                (Err(e.to_string()), kind)
+                            }
+                        };
+                    let is_error = result.is_err();
+                    let content = result.unwrap_or_else(|e| format!("error: {e}"));
+                    last_content = content.clone();
+                    if let Some(writer) = session.as_deref_mut() {
+                        writer.append_or_warn(&SessionEvent::ToolResult {
+                            call_id: tc.id.clone(),
+                            content: content.clone(),
+                            is_error,
+                            ts: session::utc_now_rfc3339(),
+                        });
+                    }
+                    history.push(Message::ToolResult {
+                        call_id: tc.id.clone(),
+                        content: content.clone(),
+                        is_error,
+                    });
+                    if !emit(
+                        &events,
+                        AgentEvent::ToolResult {
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            content,
+                            is_error,
+                            malformed_kind,
+                        },
+                    )
+                    .await
+                    {
+                        progress.clear();
+                        return TurnOutcome::Completed(Ok(()));
+                    }
+                }
+                progress.clear();
+
+                if hooks
+                    .stop_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                {
+                    return finish_on_stop_flag(
+                        &reply.tool_calls[batch_end + 1..],
+                        last_content,
+                        session.as_deref_mut(),
+                        history,
+                        &events,
+                    )
+                    .await;
+                }
+
+                call_idx = batch_end + 1;
+                continue;
+            }
+
+            let tool_call = &reply.tool_calls[call_idx];
             // Streaming already announced non-empty names as they arrived; any empty-name
             // call is announced right before execution.
             if tool_call.name.is_empty()
@@ -998,7 +1202,7 @@ async fn run_inner(
                                         Err(tools::ToolError::Denied(reason))
                                     }
                                     policy::Decision::Allow => {
-                                        progress.active = Some((call_idx, ToolPhase::Running));
+                                        progress.set_single(call_idx, ToolPhase::Running);
                                         tools_run += 1;
                                         tool.run(input).await.map(ToolStep::Output)
                                     }
@@ -1006,8 +1210,7 @@ async fn run_inner(
                                         let text = tool.preview(&input)?;
                                         let allow_session =
                                             policy.can_allow_for_session(tool.name(), &input);
-                                        progress.active =
-                                            Some((call_idx, ToolPhase::AwaitingApproval));
+                                        progress.set_single(call_idx, ToolPhase::AwaitingApproval);
                                         match request_approval(
                                             &events,
                                             tool.name(),
@@ -1018,15 +1221,13 @@ async fn run_inner(
                                         {
                                             None => Ok(ToolStep::ReceiverClosed),
                                             Some(ApprovalDecision::Approve) => {
-                                                progress.active =
-                                                    Some((call_idx, ToolPhase::Running));
+                                                progress.set_single(call_idx, ToolPhase::Running);
                                                 tools_run += 1;
                                                 tool.run(input).await.map(ToolStep::Output)
                                             }
                                             Some(ApprovalDecision::ApproveSession) => {
                                                 policy.allow_for_session(tool.name(), &input);
-                                                progress.active =
-                                                    Some((call_idx, ToolPhase::Running));
+                                                progress.set_single(call_idx, ToolPhase::Running);
                                                 tools_run += 1;
                                                 tool.run(input).await.map(ToolStep::Output)
                                             }
@@ -1074,7 +1275,7 @@ async fn run_inner(
                 content: content.clone(),
                 is_error,
             });
-            progress.active = None;
+            progress.clear();
             if !emit(
                 &events,
                 AgentEvent::ToolResult {
@@ -1095,58 +1296,76 @@ async fn run_inner(
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::SeqCst))
             {
-                for skipped in reply.tool_calls.iter().skip(call_idx + 1) {
-                    let skip_msg =
-                        "skipped: session ended after previous tool completed".to_string();
-                    if let Some(writer) = session.as_deref_mut() {
-                        writer.append_or_warn(&SessionEvent::ToolResult {
-                            call_id: skipped.id.clone(),
-                            content: skip_msg.clone(),
-                            is_error: false,
-                            ts: session::utc_now_rfc3339(),
-                        });
-                    }
-                    history.push(Message::ToolResult {
-                        call_id: skipped.id.clone(),
-                        content: skip_msg.clone(),
-                        is_error: false,
-                    });
-                    if !emit(
-                        &events,
-                        AgentEvent::ToolResult {
-                            id: skipped.id.clone(),
-                            name: skipped.name.clone(),
-                            content: skip_msg,
-                            is_error: false,
-                            malformed_kind: None,
-                        },
-                    )
-                    .await
-                    {
-                        return TurnOutcome::Completed(Ok(()));
-                    }
-                }
-
-                if let Some(writer) = session.as_deref_mut() {
-                    writer.append_or_warn(&SessionEvent::AssistantMessage {
-                        text: Some(content.clone()),
-                        tool_calls: Vec::new(),
-                        ts: session::utc_now_rfc3339(),
-                    });
-                }
-                history.push(Message::Assistant {
-                    text: Some(content.clone()),
-                    tool_calls: Vec::new(),
-                });
-                if !emit(&events, AgentEvent::TextDelta(content)).await {
-                    return TurnOutcome::Completed(Ok(()));
-                }
-                let _ = emit(&events, AgentEvent::TurnDone).await;
-                return TurnOutcome::Completed(Ok(()));
+                return finish_on_stop_flag(
+                    &reply.tool_calls[call_idx + 1..],
+                    content,
+                    session.as_deref_mut(),
+                    history,
+                    &events,
+                )
+                .await;
             }
+
+            call_idx += 1;
         }
     }
     TurnOutcome::Completed(Err(AgentError::MaxTurns(*max_turns)))
+}
+
+async fn finish_on_stop_flag(
+    skipped_calls: &[crate::message::ToolCall],
+    final_content: String,
+    mut session: Option<&mut session::SessionWriter>,
+    history: &mut Vec<Message>,
+    events: &mpsc::Sender<AgentEvent>,
+) -> TurnOutcome {
+    for skipped in skipped_calls {
+        let skip_msg = "skipped: session ended after previous tool completed".to_string();
+        if let Some(writer) = session.as_deref_mut() {
+            writer.append_or_warn(&SessionEvent::ToolResult {
+                call_id: skipped.id.clone(),
+                content: skip_msg.clone(),
+                is_error: false,
+                ts: session::utc_now_rfc3339(),
+            });
+        }
+        history.push(Message::ToolResult {
+            call_id: skipped.id.clone(),
+            content: skip_msg.clone(),
+            is_error: false,
+        });
+        if !emit(
+            events,
+            AgentEvent::ToolResult {
+                id: skipped.id.clone(),
+                name: skipped.name.clone(),
+                content: skip_msg,
+                is_error: false,
+                malformed_kind: None,
+            },
+        )
+        .await
+        {
+            return TurnOutcome::Completed(Ok(()));
+        }
+    }
+
+    if let Some(writer) = session {
+        writer.append_or_warn(&SessionEvent::AssistantMessage {
+            text: Some(final_content.clone()),
+            tool_calls: Vec::new(),
+            ts: session::utc_now_rfc3339(),
+        });
+    }
+    history.push(Message::Assistant {
+        text: Some(final_content.clone()),
+        tool_calls: Vec::new(),
+    });
+    if !emit(events, AgentEvent::TextDelta(final_content)).await {
+        return TurnOutcome::Completed(Ok(()));
+    }
+    let _ = emit(events, AgentEvent::TurnDone).await;
+    TurnOutcome::Completed(Ok(()))
 }
 
 async fn forward_stream(
@@ -1308,7 +1527,7 @@ mod tests {
             let mut p = TurnProgress::default();
             repair_history(&mut h, &mut p, reason);
             assert_eq!(h, base);
-            assert_eq!(p.active, None);
+            assert!(p.active.is_empty());
         }
     }
 
@@ -1431,10 +1650,10 @@ mod tests {
             },
         ];
         let mut p = TurnProgress {
-            active: Some((0, ToolPhase::Running)),
+            active: vec![(0, ToolPhase::Running)],
         };
         repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
-        assert_eq!(p.active, None);
+        assert!(p.active.is_empty());
         assert_eq!(
             &h[2..],
             &[
@@ -1477,7 +1696,7 @@ mod tests {
             },
         ];
         let mut p = TurnProgress {
-            active: Some((1, ToolPhase::AwaitingApproval)),
+            active: vec![(1, ToolPhase::AwaitingApproval)],
         };
         repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
         assert_eq!(
@@ -1514,7 +1733,7 @@ mod tests {
             },
         ];
         let mut p = TurnProgress {
-            active: Some((0, ToolPhase::Running)),
+            active: vec![(0, ToolPhase::Running)],
         };
         repair_history(&mut h, &mut p, TurnEndReason::Failed);
         assert_eq!(
@@ -1550,7 +1769,7 @@ mod tests {
             },
         ];
         let mut p = TurnProgress {
-            active: Some((0, ToolPhase::AwaitingApproval)),
+            active: vec![(0, ToolPhase::AwaitingApproval)],
         };
         repair_history(&mut h, &mut p, TurnEndReason::Failed);
         assert_eq!(
@@ -1582,7 +1801,7 @@ mod tests {
             },
         ];
         let mut p = TurnProgress {
-            active: Some((1, ToolPhase::Running)),
+            active: vec![(1, ToolPhase::Running)],
         };
         repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
         assert_eq!(
@@ -2303,5 +2522,245 @@ mod tests {
         );
         assert_eq!(wrap_ups, 3);
         assert_eq!(*provider.calls.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn parallel_read_only_tools_run_concurrently_in_order_with_mutating_barriers() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        struct TimedTool {
+            name: &'static str,
+            read_only: bool,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+        impl tools::Tool for TimedTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn spec(&self) -> tools::ToolSpec {
+                tools::ToolSpec {
+                    name: self.name.into(),
+                    description: "timed".into(),
+                    parameters: serde_json::json!({"type": "object", "properties": {}}),
+                }
+            }
+            fn preview(&self, _input: &serde_json::Value) -> Result<String, tools::ToolError> {
+                Ok(self.name.into())
+            }
+            fn is_read_only(&self) -> bool {
+                self.read_only
+            }
+            fn run<'a>(&'a self, input: serde_json::Value) -> tools::ToolFuture<'a> {
+                let delay = input["delay_ms"].as_u64().unwrap_or(0);
+                let label = input["label"].as_str().unwrap_or(self.name).to_string();
+                let log = Arc::clone(&self.log);
+                Box::pin(async move {
+                    log.lock().unwrap().push(format!("start:{label}"));
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    log.lock().unwrap().push(format!("end:{label}"));
+                    Ok(format!("out:{label}"))
+                })
+            }
+        }
+
+        struct ScriptedProvider {
+            turn: Mutex<usize>,
+            calls: Vec<crate::message::ToolCall>,
+        }
+        impl Provider for ScriptedProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                let mut t = self.turn.lock().unwrap();
+                *t += 1;
+                let reply = if *t == 1 {
+                    provider::Reply {
+                        text: None,
+                        tool_calls: self.calls.clone(),
+                        usage: Some((10, 5)),
+                    }
+                } else {
+                    provider::Reply {
+                        text: Some("done".into()),
+                        tool_calls: Vec::new(),
+                        usage: Some((10, 5)),
+                    }
+                };
+                Box::pin(async move { Ok(reply) })
+            }
+        }
+
+        // 1. Three read-only calls finishing in reverse order (c3 -> c2 -> c1):
+        //    must finish concurrently (~150 ms, not ~300+ ms) and return [c1, c2, c3] in exact order.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut reg = tools::Registry::new();
+        reg.register(Box::new(TimedTool {
+            name: "read_file",
+            read_only: true,
+            log: Arc::clone(&log),
+        }));
+        reg.register(Box::new(TimedTool {
+            name: "write_file",
+            read_only: false,
+            log: Arc::clone(&log),
+        }));
+        let provider = ScriptedProvider {
+            turn: Mutex::new(0),
+            calls: vec![
+                crate::message::ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"delay_ms":150,"label":"c1"}"#.into(),
+                    opaque_metadata: None,
+                },
+                crate::message::ToolCall {
+                    id: "c2".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"delay_ms":100,"label":"c2"}"#.into(),
+                    opaque_metadata: None,
+                },
+                crate::message::ToolCall {
+                    id: "c3".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"delay_ms":50,"label":"c3"}"#.into(),
+                    opaque_metadata: None,
+                },
+            ],
+        };
+        let mut policy = policy::Policy::default().with_allow_writes(true);
+        let config = Config {
+            max_turns: 4,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+        let start = Instant::now();
+        let (res, emitted_ids) = tokio::join!(
+            run(&provider, &config, &reg, &mut policy, &mut history, tx),
+            async move {
+                let mut ids = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ToolResult { id, content, .. } = ev {
+                        ids.push((id, content));
+                    }
+                }
+                ids
+            }
+        );
+        let elapsed = start.elapsed();
+        res.unwrap();
+        assert!(
+            elapsed < Duration::from_millis(280),
+            "3 parallel read-only calls (150/100/50ms) should finish concurrently, took {elapsed:?}"
+        );
+        assert_eq!(
+            emitted_ids,
+            vec![
+                ("c1".into(), "out:c1".into()),
+                ("c2".into(), "out:c2".into()),
+                ("c3".into(), "out:c3".into()),
+            ]
+        );
+        let history_results: Vec<(&str, &str)> = history
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult {
+                    call_id, content, ..
+                } => Some((call_id.as_str(), content.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            history_results,
+            vec![("c1", "out:c1"), ("c2", "out:c2"), ("c3", "out:c3")]
+        );
+        // Verify c3 actually finished before c1!
+        let events_log = log.lock().unwrap().clone();
+        let end_c3 = events_log.iter().position(|e| e == "end:c3").unwrap();
+        let end_c1 = events_log.iter().position(|e| e == "end:c1").unwrap();
+        assert!(
+            end_c3 < end_c1,
+            "expected c3 to finish before c1: {events_log:?}"
+        );
+
+        // 2. Mutating barrier: [read1, read2, write, read3] runs read1+read2 together,
+        //    waits for both before write starts, then runs read3 only after write ends.
+        let barrier_log = Arc::new(Mutex::new(Vec::new()));
+        let mut reg2 = tools::Registry::new();
+        reg2.register(Box::new(TimedTool {
+            name: "read_file",
+            read_only: true,
+            log: Arc::clone(&barrier_log),
+        }));
+        reg2.register(Box::new(TimedTool {
+            name: "write_file",
+            read_only: false,
+            log: Arc::clone(&barrier_log),
+        }));
+        let provider2 = ScriptedProvider {
+            turn: Mutex::new(0),
+            calls: vec![
+                crate::message::ToolCall {
+                    id: "r1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"delay_ms":40,"label":"r1"}"#.into(),
+                    opaque_metadata: None,
+                },
+                crate::message::ToolCall {
+                    id: "r2".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"delay_ms":20,"label":"r2"}"#.into(),
+                    opaque_metadata: None,
+                },
+                crate::message::ToolCall {
+                    id: "w1".into(),
+                    name: "write_file".into(),
+                    arguments: r#"{"delay_ms":20,"label":"w1"}"#.into(),
+                    opaque_metadata: None,
+                },
+                crate::message::ToolCall {
+                    id: "r3".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"delay_ms":10,"label":"r3"}"#.into(),
+                    opaque_metadata: None,
+                },
+            ],
+        };
+        let mut history2 = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let (res2, ()) = tokio::join!(
+            run(&provider2, &config, &reg2, &mut policy, &mut history2, tx2),
+            async move { while rx2.recv().await.is_some() {} }
+        );
+        res2.unwrap();
+        let blog = barrier_log.lock().unwrap().clone();
+        let end_r1 = blog.iter().position(|e| e == "end:r1").unwrap();
+        let end_r2 = blog.iter().position(|e| e == "end:r2").unwrap();
+        let start_w1 = blog.iter().position(|e| e == "start:w1").unwrap();
+        let end_w1 = blog.iter().position(|e| e == "end:w1").unwrap();
+        let start_r3 = blog.iter().position(|e| e == "start:r3").unwrap();
+        assert!(end_r1 < start_w1 && end_r2 < start_w1, "{blog:?}");
+        assert!(end_w1 < start_r3, "{blog:?}");
     }
 }

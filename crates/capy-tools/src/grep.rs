@@ -60,6 +60,10 @@ impl TypedTool for GrepTool {
     fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
         Ok(format!("grep {}", input.pattern))
     }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
 }
 
 fn grep_in(

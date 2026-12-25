@@ -53,6 +53,8 @@ pub enum SessionEvent {
         chain_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
     },
     SessionResumed {
         model: String,
@@ -97,11 +99,12 @@ pub enum SessionEvent {
     },
 }
 
-/// Chain lineage metadata attached when spawning a linked project-memory session.
+/// Chain lineage metadata attached when spawning a linked project-memory or role session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionChainMeta {
     pub chain_id: String,
     pub parent_session_id: Option<String>,
+    pub role: Option<String>,
 }
 
 pub use crate::config::user_data_dir;
@@ -161,6 +164,7 @@ pub struct SessionSummary {
     pub first_prompt: Option<String>,
     pub chain_id: Option<String>,
     pub parent_session_id: Option<String>,
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +224,7 @@ pub struct LoadedSession {
     pub model: Option<String>,
     pub chain_id: Option<String>,
     pub parent_session_id: Option<String>,
+    pub role: Option<String>,
     pub messages: Vec<Message>,
     pub usage: TokenTotals,
     pub warnings: Vec<String>,
@@ -340,6 +345,8 @@ enum SummaryEvent {
         chain_id: Option<String>,
         #[serde(default)]
         parent_session_id: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
     },
     SessionResumed {
         model: String,
@@ -542,6 +549,7 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
     let mut model = None;
     let mut chain_id = None;
     let mut parent_session_id = None;
+    let mut role = None;
     let mut messages = Vec::new();
     let mut usage = TokenTotals::default();
 
@@ -555,12 +563,14 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
             model: started_model,
             chain_id: started_chain,
             parent_session_id: started_parent,
+            role: started_role,
             ..
         } => {
             id = started_id;
             model = Some(started_model);
             chain_id = started_chain;
             parent_session_id = started_parent;
+            role = started_role;
         }
         SessionEvent::SessionResumed {
             model: resumed_model,
@@ -612,6 +622,7 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         model,
         chain_id,
         parent_session_id,
+        role,
         messages,
         usage,
         warnings,
@@ -660,6 +671,7 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
         first_prompt: None,
         chain_id: None,
         parent_session_id: None,
+        role: None,
     };
 
     let meta = stream_raw_events::<SummaryEvent, _>(path, |event| match event {
@@ -669,11 +681,13 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
             ts,
             chain_id,
             parent_session_id,
+            role,
         } => {
             summary.id = started_id;
             summary.model = Some(model);
             summary.chain_id = chain_id;
             summary.parent_session_id = parent_session_id;
+            summary.role = role;
             if summary.started_at.is_none() {
                 summary.started_at = Some(ts.clone());
             }
@@ -890,9 +904,9 @@ impl SessionWriter {
             warned_write_err: false,
             quiet: false,
         };
-        let (chain_id, parent_session_id) = match chain {
-            Some(meta) => (Some(meta.chain_id), meta.parent_session_id),
-            None => (None, None),
+        let (chain_id, parent_session_id, role) = match chain {
+            Some(meta) => (Some(meta.chain_id), meta.parent_session_id, meta.role),
+            None => (None, None, None),
         };
         session.append(&SessionEvent::SessionStarted {
             v: SCHEMA_VERSION,
@@ -902,6 +916,7 @@ impl SessionWriter {
             ts: utc_now_rfc3339(),
             chain_id,
             parent_session_id,
+            role,
         })?;
         Ok(session)
     }
@@ -1024,6 +1039,7 @@ mod tests {
                 ts,
                 chain_id,
                 parent_session_id,
+                role,
             } => {
                 assert_eq!(v, SCHEMA_VERSION);
                 assert_eq!(id, writer.id());
@@ -1032,6 +1048,7 @@ mod tests {
                 assert!(OffsetDateTime::parse(&ts, &Rfc3339).is_ok(), "{ts}");
                 assert_eq!(chain_id, None);
                 assert_eq!(parent_session_id, None);
+                assert_eq!(role, None);
             }
             other => panic!("expected SessionStarted, got {other:?}"),
         }
@@ -1833,6 +1850,7 @@ mod tests {
             Some(SessionChainMeta {
                 chain_id: chain_id.clone(),
                 parent_session_id: None,
+                role: Some("generator".into()),
             }),
         )
         .unwrap();
@@ -1866,6 +1884,7 @@ mod tests {
             Some(SessionChainMeta {
                 chain_id: chain_id.clone(),
                 parent_session_id: Some(s1_id.clone()),
+                role: Some("evaluator".into()),
             }),
         )
         .unwrap();

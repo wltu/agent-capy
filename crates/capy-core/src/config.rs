@@ -10,6 +10,8 @@ const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1";
 const DEFAULT_GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_MAX_TURNS: u32 = 20;
 pub const DEFAULT_MAX_RESETS: u32 = 5;
+pub const DEFAULT_MAX_CONTRACT_ROUNDS: u32 = 3;
+pub const DEFAULT_MAX_EVAL_ROUNDS: u32 = 3;
 const DEFAULT_SHOW_REASONING: bool = true;
 const DEFAULT_LOAD_AGENTS_MD: bool = true;
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
@@ -22,6 +24,14 @@ const MAX_COMPACT_THRESHOLD_PCT: u8 = 95;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_contract_rounds() -> u32 {
+    DEFAULT_MAX_CONTRACT_ROUNDS
+}
+
+fn default_max_eval_rounds() -> u32 {
+    DEFAULT_MAX_EVAL_ROUNDS
 }
 
 fn default_reserve_output_tokens(context_window: u32) -> u32 {
@@ -229,12 +239,162 @@ pub struct ModelProfile {
 pub struct V2Config {
     #[serde(default = "default_true")]
     pub use_resets: bool,
+    #[serde(default = "default_true")]
+    pub use_planner: bool,
+    #[serde(default = "default_true")]
+    pub use_evaluator: bool,
+    #[serde(default = "default_true")]
+    pub use_sprint_contracts: bool,
+    #[serde(default = "default_max_contract_rounds")]
+    pub max_contract_rounds: u32,
+    #[serde(default = "default_max_eval_rounds")]
+    pub max_eval_rounds: u32,
 }
 
 impl Default for V2Config {
     fn default() -> Self {
-        Self { use_resets: true }
+        Self {
+            use_resets: true,
+            use_planner: true,
+            use_evaluator: true,
+            use_sprint_contracts: true,
+            max_contract_rounds: DEFAULT_MAX_CONTRACT_ROUNDS,
+            max_eval_rounds: DEFAULT_MAX_EVAL_ROUNDS,
+        }
     }
+}
+
+/// Sparse `[v2]` layer for config/CLI merging without clobbering unset switches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartialV2Config {
+    pub use_resets: Option<bool>,
+    pub use_planner: Option<bool>,
+    pub use_evaluator: Option<bool>,
+    pub use_sprint_contracts: Option<bool>,
+    pub max_contract_rounds: Option<u32>,
+    pub max_eval_rounds: Option<u32>,
+}
+
+impl V2Config {
+    pub fn merge(&mut self, other: PartialV2Config) {
+        if let Some(v) = other.use_resets {
+            self.use_resets = v;
+        }
+        if let Some(v) = other.use_planner {
+            self.use_planner = v;
+        }
+        if let Some(v) = other.use_evaluator {
+            self.use_evaluator = v;
+        }
+        if let Some(v) = other.use_sprint_contracts {
+            self.use_sprint_contracts = v;
+        }
+        if let Some(v) = other.max_contract_rounds {
+            self.max_contract_rounds = v;
+        }
+        if let Some(v) = other.max_eval_rounds {
+            self.max_eval_rounds = v;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoleKind {
+    Planner,
+    Generator,
+    Evaluator,
+}
+
+impl RoleKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Planner => "planner",
+            Self::Generator => "generator",
+            Self::Evaluator => "evaluator",
+        }
+    }
+}
+
+impl std::fmt::Display for RoleKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleConfig {
+    pub provider: Option<ProviderKind>,
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub max_turns: Option<u32>,
+    pub temperature: Option<f32>,
+}
+
+impl RoleConfig {
+    pub fn merge(&mut self, other: RoleConfig) {
+        if other.provider.is_some() {
+            self.provider = other.provider;
+        }
+        if other.model.is_some() {
+            self.model = other.model;
+        }
+        if other.profile.is_some() {
+            self.profile = other.profile;
+        }
+        if other.max_turns.is_some() {
+            self.max_turns = other.max_turns;
+        }
+        if other.temperature.is_some() {
+            self.temperature = other.temperature;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RolesConfig {
+    pub planner: RoleConfig,
+    pub generator: RoleConfig,
+    pub evaluator: RoleConfig,
+}
+
+impl RolesConfig {
+    pub fn merge(&mut self, other: RolesConfig) {
+        self.planner.merge(other.planner);
+        self.generator.merge(other.generator);
+        self.evaluator.merge(other.evaluator);
+    }
+
+    pub fn get(&self, role: RoleKind) -> &RoleConfig {
+        match role {
+            RoleKind::Planner => &self.planner,
+            RoleKind::Generator => &self.generator,
+            RoleKind::Evaluator => &self.evaluator,
+        }
+    }
+
+    pub fn get_mut(&mut self, role: RoleKind) -> &mut RoleConfig {
+        match role {
+            RoleKind::Planner => &mut self.planner,
+            RoleKind::Generator => &mut self.generator,
+            RoleKind::Evaluator => &mut self.evaluator,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedRoleConfig {
+    pub role: RoleKind,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub endpoint: String,
+    pub max_tokens: u32,
+    pub max_turns: u32,
+    pub temperature: Option<f32>,
+    pub profile: ResolvedProfile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +455,7 @@ pub struct AppConfig {
     pub pricing: BTreeMap<String, ModelPrice>,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     pub profiles: BTreeMap<String, ModelProfile>,
+    pub roles: RolesConfig,
     pub v2: V2Config,
     pub endpoint: String,
     pub model: Option<String>,
@@ -319,6 +480,7 @@ impl Default for AppConfig {
             pricing: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            roles: RolesConfig::default(),
             v2: V2Config::default(),
             endpoint: DEFAULT_ENDPOINT.to_string(),
             model: None,
@@ -346,7 +508,8 @@ pub struct PartialConfig {
     pub pricing: Option<BTreeMap<String, ModelPrice>>,
     pub mcp_servers: Option<BTreeMap<String, McpServerConfig>>,
     pub profiles: Option<BTreeMap<String, ModelProfile>>,
-    pub v2: Option<V2Config>,
+    pub roles: Option<RolesConfig>,
+    pub v2: Option<PartialV2Config>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub max_turns: Option<u32>,
@@ -378,8 +541,11 @@ impl AppConfig {
         if let Some(profiles) = layer.profiles {
             self.profiles.extend(profiles);
         }
+        if let Some(roles) = layer.roles {
+            self.roles.merge(roles);
+        }
         if let Some(v2) = layer.v2 {
-            self.v2 = v2;
+            self.v2.merge(v2);
         }
         if let Some(endpoint) = layer.endpoint {
             self.endpoint = endpoint;
@@ -450,7 +616,20 @@ impl AppConfig {
     /// Resolves per-model profile settings in precedence order:
     /// CLI flags > `[v2] use_resets` > exact model key > most-specific glob > provider default.
     pub fn resolve_profile(&self, model: &str) -> ResolvedProfile {
-        let matched = if let Some(exact) = self.profiles.get(model) {
+        self.resolve_profile_for(self.provider, model, None)
+    }
+
+    pub fn resolve_profile_for(
+        &self,
+        provider: ProviderKind,
+        model: &str,
+        explicit_profile: Option<&str>,
+    ) -> ResolvedProfile {
+        let matched = if let Some(explicit) = explicit_profile {
+            self.profiles
+                .get(explicit)
+                .map(|prof| (explicit.to_string(), prof))
+        } else if let Some(exact) = self.profiles.get(model) {
             Some((model.to_string(), exact))
         } else {
             self.profiles
@@ -467,7 +646,7 @@ impl AppConfig {
                 .map(|(pat, prof)| (pat.clone(), prof))
         };
 
-        let (default_strategy, default_unit) = match self.provider {
+        let (default_strategy, default_unit) = match provider {
             ProviderKind::Ollama => (ContextStrategy::Reset, WorkUnitSize::Small),
             ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::Gemini => {
                 (ContextStrategy::Compact, WorkUnitSize::Medium)
@@ -507,6 +686,63 @@ impl AppConfig {
             reset_threshold_pct,
             reset_max_turns,
             unit_size,
+        }
+    }
+
+    pub fn resolved_endpoint_for(&self, provider: ProviderKind) -> &str {
+        if let Some(ep) = self.providers.get(provider).endpoint.as_deref() {
+            return ep;
+        }
+        if provider == ProviderKind::Ollama {
+            return &self.endpoint;
+        }
+        provider.default_endpoint()
+    }
+
+    pub fn resolved_max_tokens_for(&self, provider: ProviderKind) -> u32 {
+        self.providers
+            .get(provider)
+            .max_tokens
+            .unwrap_or_else(|| self.effective_reserve_output_tokens())
+    }
+
+    pub fn resolved_model_for_role(&self, role: RoleKind) -> Option<&str> {
+        let cfg = self.roles.get(role);
+        let provider = cfg.provider.unwrap_or(self.provider);
+        cfg.model
+            .as_deref()
+            .or_else(|| self.providers.get(provider).model.as_deref())
+            .or_else(|| {
+                (provider == self.provider)
+                    .then_some(self.model.as_deref())
+                    .flatten()
+            })
+    }
+
+    pub fn resolve_role(&self, role: RoleKind) -> ResolvedRoleConfig {
+        let cfg = self.roles.get(role);
+        let provider = cfg.provider.unwrap_or(self.provider);
+        let model = self
+            .resolved_model_for_role(role)
+            .unwrap_or_default()
+            .to_string();
+        let endpoint = self.resolved_endpoint_for(provider).to_string();
+        let profile = self.resolve_profile_for(provider, &model, cfg.profile.as_deref());
+        let max_tokens = self
+            .providers
+            .get(provider)
+            .max_tokens
+            .unwrap_or(profile.reserve_output_tokens);
+        let max_turns = cfg.max_turns.unwrap_or(self.max_turns);
+        ResolvedRoleConfig {
+            role,
+            provider,
+            model,
+            endpoint,
+            max_tokens,
+            max_turns,
+            temperature: cfg.temperature,
+            profile,
         }
     }
 
@@ -623,6 +859,60 @@ impl AppConfig {
         }
         if self.max_turns == 0 {
             return Err(ConfigError::Invalid("max_turns must be at least 1".into()));
+        }
+        if self.v2.max_contract_rounds == 0 {
+            return Err(ConfigError::Invalid(
+                "v2.max_contract_rounds must be at least 1".into(),
+            ));
+        }
+        if self.v2.max_eval_rounds == 0 {
+            return Err(ConfigError::Invalid(
+                "v2.max_eval_rounds must be at least 1".into(),
+            ));
+        }
+        for role_kind in [RoleKind::Planner, RoleKind::Generator, RoleKind::Evaluator] {
+            let role_name = role_kind.as_str();
+            let role_cfg = self.roles.get(role_kind);
+            if let Some(m) = role_cfg.model.as_deref()
+                && m.trim().is_empty()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "roles.{role_name}.model must not be empty"
+                )));
+            }
+            if role_cfg.max_turns == Some(0) {
+                return Err(ConfigError::Invalid(format!(
+                    "roles.{role_name}.max_turns must be at least 1"
+                )));
+            }
+            if let Some(temp) = role_cfg.temperature
+                && (!temp.is_finite() || !(0.0..=2.0).contains(&temp))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "roles.{role_name}.temperature must be between 0.0 and 2.0"
+                )));
+            }
+            if let Some(prof) = role_cfg.profile.as_deref() {
+                if prof.trim().is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "roles.{role_name}.profile must not be empty"
+                    )));
+                }
+                if !self.profiles.contains_key(prof) {
+                    return Err(ConfigError::Invalid(format!(
+                        "roles.{role_name}.profile `{prof}` does not match any [profiles.\"{prof}\"] entry"
+                    )));
+                }
+            }
+            if role_cfg.provider.is_some()
+                && self
+                    .resolved_model_for_role(role_kind)
+                    .is_none_or(|m| m.trim().is_empty())
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "roles.{role_name}.provider requires a model on roles.{role_name}.model or providers.<provider>.model"
+                )));
+            }
         }
         if self.timeout_secs == 0 {
             return Err(ConfigError::Invalid(
@@ -835,12 +1125,13 @@ fn load_with_requirement(
             )));
         }
         if layer.profiles.is_some()
+            || layer.roles.is_some()
             || layer.v2.is_some()
             || layer.context_strategy.is_some()
             || layer.max_resets.is_some()
         {
             return Err(ConfigError::Invalid(format!(
-                "{}: `profiles`, `v2`, `context_strategy`, and `max_resets` can only be set in user config or via CLI flags",
+                "{}: `profiles`, `roles`, `v2`, `context_strategy`, and `max_resets` can only be set in user config or via CLI flags",
                 path.display()
             )));
         }
@@ -1624,5 +1915,95 @@ unit_size = "large"
             load_from(Some(&unknown_field), None),
             Err(ConfigError::Parse { .. })
         ));
+    }
+
+    #[test]
+    fn roles_and_v2_config_parse_resolve_and_enforce_project_provider_boundary() {
+        let dir = TempDir::new("roles_cfg");
+        let user = dir.write(
+            "user.toml",
+            r#"
+provider = "ollama"
+model = "qwen3:8b"
+
+[providers.anthropic]
+model = "claude-sonnet-4-5"
+
+[profiles."strict-eval"]
+context_window = 65536
+strategy = "compact"
+
+[v2]
+use_planner = true
+use_evaluator = true
+use_sprint_contracts = false
+max_contract_rounds = 2
+max_eval_rounds = 4
+
+[roles.generator]
+model = "qwen3:27b"
+max_turns = 25
+
+[roles.evaluator]
+provider = "anthropic"
+profile = "strict-eval"
+temperature = 0.1
+"#,
+        );
+
+        let loaded = load_from(Some(&user), None).unwrap();
+        let cfg = loaded.config;
+        cfg.validate().unwrap();
+
+        assert!(cfg.v2.use_resets);
+        assert!(cfg.v2.use_planner);
+        assert!(cfg.v2.use_evaluator);
+        assert!(!cfg.v2.use_sprint_contracts);
+        assert_eq!(cfg.v2.max_contract_rounds, 2);
+        assert_eq!(cfg.v2.max_eval_rounds, 4);
+
+        // Planner falls back to main provider/model.
+        let planner = cfg.resolve_role(RoleKind::Planner);
+        assert_eq!(planner.provider, ProviderKind::Ollama);
+        assert_eq!(planner.model, "qwen3:8b");
+
+        // Generator overrides model + max_turns on main provider.
+        let generator = cfg.resolve_role(RoleKind::Generator);
+        assert_eq!(generator.provider, ProviderKind::Ollama);
+        assert_eq!(generator.model, "qwen3:27b");
+        assert_eq!(generator.max_turns, 25);
+
+        // Evaluator uses Anthropic + explicit profile + temperature.
+        let evaluator = cfg.resolve_role(RoleKind::Evaluator);
+        assert_eq!(evaluator.provider, ProviderKind::Anthropic);
+        assert_eq!(evaluator.model, "claude-sonnet-4-5");
+        assert_eq!(evaluator.profile.context_window, 65536);
+        assert_eq!(evaluator.profile.strategy, ContextStrategy::Compact);
+        assert_eq!(evaluator.temperature, Some(0.1));
+
+        // Project config cannot set any `[roles.*]` fields (provider, model, profile, max_turns, temperature).
+        for (name, toml_text) in [
+            (
+                "proj_bad_role_provider.toml",
+                "[roles.evaluator]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\n",
+            ),
+            (
+                "proj_bad_role_model.toml",
+                "[roles.evaluator]\nmodel = \"tiny:1b\"\n",
+            ),
+            (
+                "proj_bad_role_turns.toml",
+                "[roles.evaluator]\nmax_turns = 1\ntemperature = 2.0\n",
+            ),
+        ] {
+            let bad_proj = dir.write(name, toml_text);
+            assert!(
+                matches!(
+                    load_from(Some(&user), Some(&bad_proj)),
+                    Err(ConfigError::Invalid(_))
+                ),
+                "{name}"
+            );
+        }
     }
 }
