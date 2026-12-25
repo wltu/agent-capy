@@ -15,8 +15,8 @@ pub struct LoadedEvalRun {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskDeltaStatus {
     Common {
-        baseline: TaskSummary,
-        current: TaskSummary,
+        baseline: Box<TaskSummary>,
+        current: Box<TaskSummary>,
         pass_rate_delta: f64,
         malformed_rate_delta: f64,
         regressed: bool,
@@ -52,6 +52,14 @@ pub struct EvalComparison {
     pub current_reorient_pct: f64,
     pub baseline_early_wrap_ups: u64,
     pub current_early_wrap_ups: u64,
+    pub baseline_features_passed: u64,
+    pub current_features_passed: u64,
+    pub baseline_features_total: u64,
+    pub current_features_total: u64,
+    pub baseline_features_per_hour: Option<f64>,
+    pub current_features_per_hour: Option<f64>,
+    pub baseline_features_per_million_tokens: Option<f64>,
+    pub current_features_per_million_tokens: Option<f64>,
     pub regressions: Vec<String>,
 }
 
@@ -180,8 +188,8 @@ pub fn compare_runs(baseline: &LoadedEvalRun, current: &LoadedEvalRun) -> EvalCo
                 tasks.push(TaskComparison {
                     task: name.to_string(),
                     status: TaskDeltaStatus::Common {
-                        baseline: (*b).clone(),
-                        current: (*c).clone(),
+                        baseline: Box::new((*b).clone()),
+                        current: Box::new((*c).clone()),
                         pass_rate_delta: pass_delta,
                         malformed_rate_delta: mal_delta,
                         regressed,
@@ -255,6 +263,14 @@ pub fn compare_runs(baseline: &LoadedEvalRun, current: &LoadedEvalRun) -> EvalCo
         current_reorient_pct: current.summary.avg_reorientation_pct,
         baseline_early_wrap_ups: baseline.summary.total_early_wrap_ups,
         current_early_wrap_ups: current.summary.total_early_wrap_ups,
+        baseline_features_passed: baseline.summary.total_features_passed,
+        current_features_passed: current.summary.total_features_passed,
+        baseline_features_total: baseline.summary.total_features_total,
+        current_features_total: current.summary.total_features_total,
+        baseline_features_per_hour: baseline.summary.avg_features_per_hour,
+        current_features_per_hour: current.summary.avg_features_per_hour,
+        baseline_features_per_million_tokens: baseline.summary.avg_features_per_million_tokens,
+        current_features_per_million_tokens: current.summary.avg_features_per_million_tokens,
         regressions,
     }
 }
@@ -364,6 +380,21 @@ pub fn format_comparison(cmp: &EvalComparison) -> String {
         ));
     }
 
+    if cmp.baseline_features_total > 0 || cmp.current_features_total > 0 {
+        let fmt_opt = |v: Option<f64>| v.map(|n| format!("{n:.2}")).unwrap_or_else(|| "n/a".into());
+        out.push_str(&format!(
+            "Long-run metrics:  {}/{} -> {}/{} features (features/hr: {} -> {}, features/1M tok: {} -> {})\n",
+            cmp.baseline_features_passed,
+            cmp.baseline_features_total,
+            cmp.current_features_passed,
+            cmp.current_features_total,
+            fmt_opt(cmp.baseline_features_per_hour),
+            fmt_opt(cmp.current_features_per_hour),
+            fmt_opt(cmp.baseline_features_per_million_tokens),
+            fmt_opt(cmp.current_features_per_million_tokens),
+        ));
+    }
+
     if cmp.regressions.is_empty() {
         out.push_str("Regressions:       none\n");
     } else {
@@ -452,6 +483,10 @@ mod tests {
             avg_resets: 0.0,
             avg_reorientation_pct: 0.0,
             total_early_wrap_ups: 0,
+            total_features_passed: 0,
+            total_features_total: 0,
+            avg_features_per_hour: None,
+            avg_features_per_million_tokens: None,
         }
     }
 
@@ -546,6 +581,10 @@ mod tests {
                 total_resets: 0,
                 avg_reorientation_pct: 0.0,
                 total_early_wrap_ups: 0,
+                total_features_passed: 0,
+                total_features_total: 0,
+                avg_features_per_hour: None,
+                avg_features_per_million_tokens: None,
             },
         };
         let current = LoadedEvalRun {
@@ -568,6 +607,10 @@ mod tests {
                 total_resets: 0,
                 avg_reorientation_pct: 0.0,
                 total_early_wrap_ups: 0,
+                total_features_passed: 0,
+                total_features_total: 0,
+                avg_features_per_hour: None,
+                avg_features_per_million_tokens: None,
             },
         };
 

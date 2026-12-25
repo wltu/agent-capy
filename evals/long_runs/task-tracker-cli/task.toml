@@ -1,0 +1,14 @@
+name = "task-tracker-cli"
+mode = "long_run"
+allow_writes = true
+allow_run = [
+    ["python3", "*"],
+]
+max_turns = 25
+max_resets = 5
+max_duration = "45m"
+max_feature_duration = "10m"
+check_files = [
+    { src = "checks/test_hidden.py", dst = "tests/test_hidden_eval.py" },
+]
+check_command = ["python3", "-m", "unittest", "tests/test_hidden_eval.py"]
