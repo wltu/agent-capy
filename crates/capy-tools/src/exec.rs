@@ -1,4 +1,5 @@
 use super::ToolError;
+use capy_core::sandbox::{Sandbox, SandboxPolicy, SandboxRuntime};
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -57,19 +58,23 @@ impl Drop for ProcessGroupGuard {
 /// untrusted repositories cannot read credentials exported for `capy`.
 const STRIPPED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"];
 
-fn build_command(program: &str, args: &[String]) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(program);
+fn configure_command(command: &mut tokio::process::Command) {
     for var in STRIPPED_ENV_VARS {
         command.env_remove(var);
     }
     command
-        .args(args)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
+}
+
+fn build_command(program: &str, args: &[String]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    configure_command(&mut command);
     command
 }
 
@@ -81,6 +86,7 @@ pub struct ExecOutput {
     pub status_display: String,
     pub stdout: String,
     pub stderr: String,
+    pub sandbox_note: Option<String>,
 }
 
 impl ExecOutput {
@@ -99,12 +105,19 @@ impl ExecOutput {
                 text.push_str(&format!("{label}:\n{s}\n"));
             }
         }
+        if let Some(note) = &self.sandbox_note {
+            text.push_str(note);
+            text.push('\n');
+        }
         text
     }
 }
 
-/// Runs `program` with `args` (no shell) inside `cwd`, enforcing process-group
-/// timeout kill, secret env stripping, and head-and-tail output truncation.
+/// Runs `program` with `args` (no shell) inside `cwd` **without** OS sandboxing.
+///
+/// Reserved for trusted harness-internal operations (such as `capy-harness::git`,
+/// which must write to `.git/`). Untrusted model commands and verification checks
+/// must use `exec_in_dir_sandboxed` instead.
 pub async fn exec_in_dir(
     cwd: &Path,
     program: &str,
@@ -112,6 +125,22 @@ pub async fn exec_in_dir(
     timeout: Duration,
 ) -> Result<ExecOutput, ToolError> {
     exec_with_cwd(Some(cwd), program, args, timeout).await
+}
+
+/// Runs `program` with `args` (no shell) inside `cwd` under `sandbox` and `policy`.
+///
+/// When `sandbox.is_enforcing()` is true, allocates a fresh per-command private
+/// temporary directory, exposes it via `TMPDIR`, and appends a concise
+/// `[sandbox note: ...]` when stderr indicates a kernel sandbox denial.
+pub async fn exec_in_dir_sandboxed(
+    cwd: &Path,
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    sandbox: &dyn Sandbox,
+    policy: &SandboxPolicy,
+) -> Result<ExecOutput, ToolError> {
+    exec_with_sandbox(Some(cwd), program, args, timeout, sandbox, policy).await
 }
 
 #[cfg(test)]
@@ -123,6 +152,7 @@ pub(super) async fn exec_command(
     exec_command_in(None, program, args, timeout).await
 }
 
+#[cfg(test)]
 pub(super) async fn exec_command_in(
     cwd: Option<&Path>,
     program: &str,
@@ -134,13 +164,83 @@ pub(super) async fn exec_command_in(
         .map(|out| out.format_for_tool())
 }
 
+pub(super) async fn exec_command_sandboxed(
+    cwd: Option<&Path>,
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    runtime: Option<&SandboxRuntime>,
+    allow_network_rules: bool,
+) -> Result<String, ToolError> {
+    let out = match runtime {
+        Some(rt) => {
+            let policy = rt.policy_for_command(program, args, allow_network_rules);
+            exec_with_sandbox(cwd, program, args, timeout, rt.sandbox(), &policy).await?
+        }
+        None => exec_with_cwd(cwd, program, args, timeout).await?,
+    };
+    Ok(out.format_for_tool())
+}
+
 async fn exec_with_cwd(
     cwd: Option<&Path>,
     program: &str,
     args: &[String],
     timeout: Duration,
 ) -> Result<ExecOutput, ToolError> {
-    let mut command = build_command(program, args);
+    let command = build_command(program, args);
+    spawn_and_collect(command, cwd, program, timeout, None).await
+}
+
+async fn exec_with_sandbox(
+    cwd: Option<&Path>,
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    sandbox: &dyn Sandbox,
+    policy: &SandboxPolicy,
+) -> Result<ExecOutput, ToolError> {
+    if !sandbox.is_enforcing() {
+        let mut command = sandbox
+            .wrap_command(program, args, policy)
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        configure_command(&mut command);
+        return spawn_and_collect(command, cwd, program, timeout, None).await;
+    }
+
+    // Per-command private TMPDIR: gives compilers scratch space while keeping /tmp blocked.
+    let private_tmp = tempfile::Builder::new()
+        .prefix("capy-sbx-")
+        .tempdir()
+        .map_err(|e| ToolError::io("failed to create sandbox temp directory", e))?;
+    let effective_policy = policy.with_temp_dir(private_tmp.path().to_path_buf());
+    let resolved_tmp = effective_policy
+        .temp_dir
+        .as_deref()
+        .unwrap_or(private_tmp.path());
+
+    let mut command = sandbox
+        .wrap_command(program, args, &effective_policy)
+        .map_err(|e| ToolError::Execution(e.to_string()))?;
+    configure_command(&mut command);
+    command
+        .env("TMPDIR", resolved_tmp)
+        .env("TMP", resolved_tmp)
+        .env("TEMP", resolved_tmp);
+
+    // Keep `private_tmp` alive until after the child process exits.
+    let result = spawn_and_collect(command, cwd, program, timeout, Some(&effective_policy)).await;
+    drop(private_tmp);
+    result
+}
+
+async fn spawn_and_collect(
+    mut command: tokio::process::Command,
+    cwd: Option<&Path>,
+    program: &str,
+    timeout: Duration,
+    enforcing_policy: Option<&SandboxPolicy>,
+) -> Result<ExecOutput, ToolError> {
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
@@ -189,13 +289,68 @@ async fn exec_with_cwd(
     #[cfg(not(unix))]
     let signal = None;
 
+    let stderr_str = err.into_string();
+    let success = status.code() == Some(0) && signal.is_none();
+    let sandbox_note = enforcing_policy.and_then(|policy| {
+        if !success && looks_like_sandbox_denial(&stderr_str, policy.allow_network) {
+            Some(format_sandbox_note(policy))
+        } else {
+            None
+        }
+    });
+
     Ok(ExecOutput {
         exit_code: status.code(),
         signal,
         status_display: status.to_string(),
         stdout: out.into_string(),
-        stderr: err.into_string(),
+        stderr: stderr_str,
+        sandbox_note,
     })
+}
+
+pub(crate) fn looks_like_sandbox_denial(stderr: &str, allow_network: bool) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    const FS_DENIAL_PATTERNS: &[&str] = &[
+        "operation not permitted",
+        "permission denied",
+        "read-only file system",
+        "eperm",
+        "eacces",
+        "erofs",
+    ];
+    if FS_DENIAL_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+        return true;
+    }
+    if !allow_network {
+        const NET_DENIAL_PATTERNS: &[&str] = &[
+            "network is unreachable",
+            "could not resolve host",
+            "temporary failure in name resolution",
+            "nodename nor servname provided",
+            "connection refused",
+            "failed to connect",
+            "couldn't connect",
+            "cannot assign requested address",
+            "name or service not known",
+            "failed to lookup address information",
+        ];
+        if NET_DENIAL_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn format_sandbox_note(policy: &SandboxPolicy) -> String {
+    let net = if policy.allow_network {
+        "network allowed for this command"
+    } else {
+        "network off"
+    };
+    format!(
+        "[sandbox note: command ran inside OS sandbox (writes confined to project + private $TMPDIR, .git/.capy read-only, {net})]"
+    )
 }
 
 /// Bounded collector that preserves the first `HEAD_BYTES` and rolling last `TAIL_BYTES`
@@ -512,5 +667,100 @@ mod tests {
         let formatted = fail.format_for_tool();
         assert!(formatted.contains("stdout:\nout_msg\n"), "{formatted}");
         assert!(formatted.contains("stderr:\nerr_msg\n"), "{formatted}");
+    }
+
+    #[test]
+    fn sandbox_denial_heuristic_detects_fs_and_network_errors() {
+        assert!(looks_like_sandbox_denial(
+            "touch: /tmp/foo: Operation not permitted\n",
+            false
+        ));
+        assert!(looks_like_sandbox_denial("Permission denied", true));
+        assert!(looks_like_sandbox_denial("Read-only file system", true));
+        assert!(!looks_like_sandbox_denial(
+            "error[E0425]: cannot find value",
+            false
+        ));
+
+        // Network errors only flag when network is disabled.
+        assert!(looks_like_sandbox_denial(
+            "curl: (6) Could not resolve host: example.com",
+            false
+        ));
+        assert!(!looks_like_sandbox_denial(
+            "curl: (6) Could not resolve host: example.com",
+            true
+        ));
+    }
+
+    struct FakeEnforcingSandbox;
+
+    impl Sandbox for FakeEnforcingSandbox {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn wrap_command(
+            &self,
+            program: &str,
+            args: &[String],
+            _policy: &SandboxPolicy,
+        ) -> Result<tokio::process::Command, capy_core::sandbox::SandboxError> {
+            let mut cmd = tokio::process::Command::new(program);
+            cmd.args(args);
+            Ok(cmd)
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_in_dir_sandboxed_sets_private_tmpdir_and_appends_denial_note() {
+        let tree = crate::tests::TempTree::new("exec_sandboxed");
+        let policy = SandboxPolicy::for_project(&tree.root).unwrap();
+
+        // Enforcing sandbox provides a private TMPDIR that exists while running and is cleaned up after.
+        let out = exec_in_dir_sandboxed(
+            &tree.root,
+            "sh",
+            &["-c".into(), "printf '%s' \"$TMPDIR\"".into()],
+            Duration::from_secs(5),
+            &FakeEnforcingSandbox,
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert!(out.success(), "{out:?}");
+        let tmp_used = std::path::PathBuf::from(out.stdout.trim());
+        assert!(
+            tmp_used
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("capy-sbx-")),
+            "expected private capy-sbx-* TMPDIR, got: {}",
+            tmp_used.display()
+        );
+        assert!(
+            !tmp_used.exists(),
+            "per-command private TMPDIR should be cleaned up after exit"
+        );
+        assert!(out.sandbox_note.is_none());
+
+        // Simulated OS denial appends [sandbox note: ...].
+        let denied = exec_in_dir_sandboxed(
+            &tree.root,
+            "sh",
+            &[
+                "-c".into(),
+                "echo 'touch: /tmp/x: Operation not permitted' >&2; exit 1".into(),
+            ],
+            Duration::from_secs(5),
+            &FakeEnforcingSandbox,
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert!(!denied.success());
+        let formatted = denied.format_for_tool();
+        assert!(formatted.contains("[sandbox note:"), "{formatted}");
+        assert!(formatted.contains("network off"), "{formatted}");
     }
 }
