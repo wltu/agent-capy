@@ -14,6 +14,7 @@ capy-tools = { path = "crates/capy-tools" }
 capy-harness = { path = "crates/capy-harness" }
 capy-providers = { path = "crates/capy-providers" }
 capy-mcp = { path = "crates/capy-mcp" }
+capy-sandbox = { path = "crates/capy-sandbox" }
 rmcp = { version = "3.17.0", default-features = false }
 anyhow = "1.0.105"
 thiserror = "2.0.24"
@@ -47,11 +48,12 @@ rust-version.workspace = true
 default-run = "capy"
 
 [features]
-default = ["openai", "anthropic", "gemini", "mcp"]
+default = ["openai", "anthropic", "gemini", "mcp", "sandbox"]
 openai = ["capy-providers/openai"]
 anthropic = ["capy-providers/anthropic"]
 gemini = ["capy-providers/gemini"]
 mcp = ["dep:capy-mcp"]
+sandbox = ["dep:capy-sandbox"]
 
 [dependencies]
 capy-core.workspace = true
@@ -59,6 +61,7 @@ capy-tools.workspace = true
 capy-harness.workspace = true
 capy-providers = { workspace = true, default-features = false }
 capy-mcp = { workspace = true, optional = true }
+capy-sandbox = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 regex.workspace = true

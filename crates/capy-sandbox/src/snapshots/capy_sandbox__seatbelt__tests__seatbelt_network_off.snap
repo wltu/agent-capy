@@ -1,0 +1,39 @@
+---
+source: crates/capy-sandbox/src/seatbelt.rs
+expression: off.sbpl
+---
+(version 1)
+(allow default)
+
+; Deny all filesystem writes by default
+(deny file-write*)
+
+; Standard device sinks
+(allow file-write*
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/dtracehelper")
+  (literal "/dev/tty")
+  (regex #"^/dev/fd/")
+)
+
+; Allow writes inside project root
+(allow file-write* (subpath (param "PROJECT_ROOT")))
+
+; Allow writes to private TMPDIR, trusted caches, and extra writable paths
+(allow file-write* (subpath (param "WRITABLE_0")))
+(allow file-write* (subpath (param "WRITABLE_1")))
+
+; Protect read-only project subpaths (.git, .capy)
+(deny file-write* (subpath (param "READONLY_0")))
+(deny file-write* (subpath (param "READONLY_1")))
+
+; Deny reads of sensitive credential directories
+(deny file-read* (subpath (param "DENIED_READ_0")))
+(deny file-read* (subpath (param "DENIED_READ_1")))
+(deny file-read* (subpath (param "DENIED_READ_2")))
+
+; Network off (blocks all IP including localhost; Unix sockets allowed)
+(deny network-outbound (remote ip))
+(deny network-inbound (local ip))
+(deny network-bind (local ip))
