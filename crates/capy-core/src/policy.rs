@@ -165,6 +165,19 @@ fn extract_bash_command(input: &Value) -> Option<&str> {
     input.get("command")?.as_str()
 }
 
+/// Prefix argv match (ignoring an optional trailing `"*"` wildcard) for allowlists like
+/// `[sandbox].allow_network_for`, where `["cargo", "fetch"]` matches `cargo fetch --locked`.
+pub fn match_argv_prefix(pattern: &[String], argv: &[String]) -> bool {
+    let prefix = match pattern.split_last() {
+        Some((last, prefix)) if last == "*" => prefix,
+        _ => pattern,
+    };
+    if prefix.is_empty() || argv.len() < prefix.len() {
+        return false;
+    }
+    program_matches(&prefix[0], &argv[0], false) && argv[1..prefix.len()] == prefix[1..]
+}
+
 /// Exact argv match, with an optional trailing `"*"` wildcard matching zero or more args.
 /// When `match_program_basename` is true (used for deny rules), a bare program name in
 /// `pattern[0]` also matches invocations by full or relative path (e.g. `/usr/bin/git`).

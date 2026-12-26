@@ -167,6 +167,65 @@ impl PermissionsConfig {
     }
 }
 
+/// User-only OS sandbox settings (`[sandbox]` in user config; never allowed in `.capy/config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub network: bool,
+    #[serde(default)]
+    pub allow_network_for: Vec<Vec<String>>,
+    #[serde(default)]
+    pub extra_writable_paths: Vec<String>,
+    #[serde(default)]
+    pub extra_readable_paths: Vec<String>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            network: false,
+            allow_network_for: Vec::new(),
+            extra_writable_paths: Vec::new(),
+            extra_readable_paths: Vec::new(),
+        }
+    }
+}
+
+/// Sparse `[sandbox]` layer for config/CLI merging without clobbering unset fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartialSandboxConfig {
+    pub enabled: Option<bool>,
+    pub network: Option<bool>,
+    pub allow_network_for: Option<Vec<Vec<String>>>,
+    pub extra_writable_paths: Option<Vec<String>>,
+    pub extra_readable_paths: Option<Vec<String>>,
+}
+
+impl SandboxConfig {
+    pub fn merge(&mut self, other: PartialSandboxConfig) {
+        if let Some(enabled) = other.enabled {
+            self.enabled = enabled;
+        }
+        if let Some(network) = other.network {
+            self.network = network;
+        }
+        if let Some(rules) = other.allow_network_for {
+            self.allow_network_for.extend(rules);
+        }
+        if let Some(paths) = other.extra_writable_paths {
+            self.extra_writable_paths.extend(paths);
+        }
+        if let Some(paths) = other.extra_readable_paths {
+            self.extra_readable_paths.extend(paths);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
@@ -619,6 +678,7 @@ pub struct AppConfig {
     pub compact_threshold_pct: u8,
     pub context_strategy: Option<ContextStrategy>,
     pub permissions: PermissionsConfig,
+    pub sandbox: SandboxConfig,
     pub cli_context_window: Option<u32>,
 }
 
@@ -645,6 +705,7 @@ impl Default for AppConfig {
             compact_threshold_pct: DEFAULT_COMPACT_THRESHOLD_PCT,
             context_strategy: None,
             permissions: PermissionsConfig::default(),
+            sandbox: SandboxConfig::default(),
             cli_context_window: None,
         }
     }
@@ -674,6 +735,7 @@ pub struct PartialConfig {
     pub compact_threshold_pct: Option<u8>,
     pub context_strategy: Option<ContextStrategy>,
     pub permissions: Option<PermissionsConfig>,
+    pub sandbox: Option<PartialSandboxConfig>,
 }
 
 impl AppConfig {
@@ -737,6 +799,9 @@ impl AppConfig {
         }
         if let Some(permissions) = layer.permissions {
             self.permissions.merge(permissions);
+        }
+        if let Some(sandbox) = layer.sandbox {
+            self.sandbox.merge(sandbox);
         }
     }
 
@@ -1189,11 +1254,33 @@ impl AppConfig {
             ("permissions.deny_bash", &self.permissions.deny_bash),
             ("permissions.deny_tools", &self.permissions.deny_tools),
             ("permissions.deny_paths", &self.permissions.deny_paths),
+            (
+                "sandbox.extra_writable_paths",
+                &self.sandbox.extra_writable_paths,
+            ),
+            (
+                "sandbox.extra_readable_paths",
+                &self.sandbox.extra_readable_paths,
+            ),
         ] {
             if entries.iter().any(|s| s.trim().is_empty()) {
                 return Err(ConfigError::Invalid(format!(
                     "{field} entries must not be empty"
                 )));
+            }
+        }
+        for rule in &self.sandbox.allow_network_for {
+            if rule.is_empty() || rule[0].trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "sandbox.allow_network_for entries must start with a non-empty program name"
+                        .into(),
+                ));
+            }
+            if rule[0] == "*" {
+                return Err(ConfigError::Invalid(
+                    "sandbox.allow_network_for entries must name a specific program, not `*` (use `sandbox.network = true` to allow all network access)"
+                        .into(),
+                ));
             }
         }
         Ok(())
@@ -1313,6 +1400,12 @@ fn load_with_requirement(
         if layer.mcp_servers.is_some() {
             return Err(ConfigError::Invalid(format!(
                 "{}: `mcp_servers` can only be set in user config (never in project .capy/config.toml)",
+                path.display()
+            )));
+        }
+        if layer.sandbox.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `sandbox` can only be set in user config (never in project .capy/config.toml)",
                 path.display()
             )));
         }
@@ -2257,5 +2350,66 @@ notify = true
             load_from(Some(&user), Some(&bad_proj)),
             Err(ConfigError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn sandbox_config_parses_validates_and_is_user_only() {
+        let defaults = AppConfig::default();
+        assert!(defaults.sandbox.enabled);
+        assert!(!defaults.sandbox.network);
+        assert!(defaults.sandbox.allow_network_for.is_empty());
+        assert!(defaults.sandbox.extra_writable_paths.is_empty());
+        assert!(defaults.sandbox.extra_readable_paths.is_empty());
+
+        let dir = TempDir::new("sandbox-cfg");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "qwen3:27b"
+
+[sandbox]
+enabled = true
+network = false
+allow_network_for = [["cargo", "fetch"], ["npm", "install"]]
+extra_writable_paths = ["~/.cache/custom"]
+extra_readable_paths = ["~/.aws"]
+"#,
+        );
+        let mut loaded = load_from(Some(&user), None).unwrap();
+        loaded.config.validate().unwrap();
+        assert!(loaded.config.sandbox.enabled);
+        assert!(!loaded.config.sandbox.network);
+        assert_eq!(loaded.config.sandbox.allow_network_for.len(), 2);
+        assert_eq!(
+            loaded.config.sandbox.extra_writable_paths,
+            vec!["~/.cache/custom"]
+        );
+        assert_eq!(loaded.config.sandbox.extra_readable_paths, vec!["~/.aws"]);
+
+        // CLI --no-sandbox merge keeps other fields intact.
+        loaded.config.apply(PartialConfig {
+            sandbox: Some(PartialSandboxConfig {
+                enabled: Some(false),
+                ..PartialSandboxConfig::default()
+            }),
+            ..PartialConfig::default()
+        });
+        assert!(!loaded.config.sandbox.enabled);
+        assert_eq!(loaded.config.sandbox.allow_network_for.len(), 2);
+
+        // Project config must never set [sandbox].
+        let bad_proj = dir.write("proj_sandbox.toml", "[sandbox]\nnetwork = true\n");
+        let err = load_from(Some(&user), Some(&bad_proj)).err().unwrap();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("sandbox"), "{err}");
+
+        // Validation rejects wildcard program or empty paths.
+        let bad_star = dir.write("star.toml", "[sandbox]\nallow_network_for = [[\"*\"]]\n");
+        let loaded_star = load_from(Some(&bad_star), None).unwrap();
+        assert!(loaded_star.config.validate().is_err());
+
+        let bad_empty = dir.write("empty.toml", "[sandbox]\nextra_writable_paths = [\"  \"]\n");
+        let loaded_empty = load_from(Some(&bad_empty), None).unwrap();
+        assert!(loaded_empty.config.validate().is_err());
     }
 }
