@@ -3,8 +3,9 @@ use crate::features_tool::SessionFeatureOutcome;
 use crate::guard::ProtectedFiles;
 use crate::verify::VerifyConfig;
 use capy_core::agent::{AgentEvent, WrapUpAction, WrapUpCheckResult, WrapUpChecker, WrapUpFuture};
+use capy_core::sandbox::SandboxRuntime;
 use capy_core::session::{SessionEvent, utc_now_rfc3339};
-use capy_tools::exec_in_dir;
+use capy_tools::{exec_in_dir, exec_in_dir_sandboxed};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,7 @@ pub struct FeatureWrapUpChecker {
     pub outcome: Arc<Mutex<SessionFeatureOutcome>>,
     pub wrap_up_counter: Arc<AtomicU32>,
     pub evaluator_enabled: bool,
+    pub sandbox: Option<Arc<SandboxRuntime>>,
     attempts: u8,
 }
 
@@ -46,12 +48,18 @@ impl FeatureWrapUpChecker {
             outcome,
             wrap_up_counter,
             evaluator_enabled: false,
+            sandbox: None,
             attempts: 0,
         }
     }
 
     pub fn with_evaluator_enabled(mut self, enabled: bool) -> Self {
         self.evaluator_enabled = enabled;
+        self
+    }
+
+    pub fn with_sandbox(mut self, sandbox: Arc<SandboxRuntime>) -> Self {
+        self.sandbox = Some(sandbox);
         self
     }
 
@@ -80,7 +88,21 @@ impl FeatureWrapUpChecker {
 
         let (check_passed, output_text) = match self.active_feature.check.split_first() {
             Some((prog, args)) => {
-                let res = exec_in_dir(&self.project_root, prog, args, timeout).await;
+                let res = match &self.sandbox {
+                    Some(rt) => {
+                        let policy = rt.policy_for_command(prog, args, true);
+                        exec_in_dir_sandboxed(
+                            &self.project_root,
+                            prog,
+                            args,
+                            timeout,
+                            rt.sandbox(),
+                            &policy,
+                        )
+                        .await
+                    }
+                    None => exec_in_dir(&self.project_root, prog, args, timeout).await,
+                };
                 if let Err(tamper_err) = crate::guard::verify_or_denied(&self.guard) {
                     (false, tamper_err.to_string())
                 } else {

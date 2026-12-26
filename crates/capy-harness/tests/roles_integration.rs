@@ -124,6 +124,7 @@ async fn role_registries_block_forbidden_tools_with_unknown_tool_at_runtime() {
         protected_guard: Arc::clone(&protected),
         evaluator_command_log: None,
         extra_tools: vec![],
+        sandbox: None,
     });
     let planner_prov = ScriptedProvider::new(
         "planner-model",
@@ -204,6 +205,7 @@ async fn role_registries_block_forbidden_tools_with_unknown_tool_at_runtime() {
         protected_guard: Arc::clone(&protected),
         evaluator_command_log: None,
         extra_tools: vec![],
+        sandbox: None,
     });
     let eval_prov = ScriptedProvider::new(
         "eval-model",
@@ -318,6 +320,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
             }
             .boxed(),
         ],
+        sandbox: None,
     });
     let gen_prov1 = ScriptedProvider::new(
         "gen-local",
@@ -390,6 +393,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
             }
             .boxed(),
         ],
+        sandbox: None,
     });
     let eval_prov1 = ScriptedProvider::new(
         "eval-strong",
@@ -455,6 +459,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
             }
             .boxed(),
         ],
+        sandbox: None,
     });
     let gen_prov2 = ScriptedProvider::new(
         "gen-local",
@@ -524,6 +529,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
             }
             .boxed(),
         ],
+        sandbox: None,
     });
     let eval_prov2 = ScriptedProvider::new(
         "eval-strong",
@@ -630,6 +636,7 @@ async fn seeded_stubbed_feature_is_gated_flagged_and_caught_by_evaluator() {
         outcome: Arc::clone(&outcome),
         stop_flag: Arc::clone(&gen_stop),
         evaluator_enabled: true,
+        sandbox: None,
     }
     .boxed();
     let hint = ftool
@@ -658,6 +665,7 @@ async fn seeded_stubbed_feature_is_gated_flagged_and_caught_by_evaluator() {
         outcome: Arc::clone(&outcome),
         out: Arc::clone(&report_slot),
         stop_flag: Arc::clone(&gen_stop),
+        sandbox: None,
     }
     .boxed();
     let sub_msg = sub_tool
@@ -724,6 +732,7 @@ async fn seeded_stubbed_feature_is_gated_flagged_and_caught_by_evaluator() {
             }
             .boxed(),
         ],
+        sandbox: None,
     });
     let eval_prov = ScriptedProvider::new(
         "claude-sonnet-evaluator",

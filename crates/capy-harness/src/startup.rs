@@ -7,11 +7,13 @@ use crate::handoff::{
 };
 use crate::trust::{TrustStore, project_trust_hash};
 use crate::verify::{VERIFY_REL_PATH, VerifyConfig, load_or_detect_verify};
+use capy_core::sandbox::SandboxRuntime;
 use capy_core::session::user_data_dir;
-use capy_tools::exec_in_dir;
+use capy_tools::{exec_in_dir, exec_in_dir_sandboxed};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_PROGRESS_TAIL_BYTES: usize = 4_000;
@@ -37,6 +39,8 @@ pub struct StartupOptions {
     pub handoff_archive_label: Option<String>,
     /// Whether context resets (`handoff` tool) are active for this session.
     pub resets_enabled: bool,
+    /// Optional OS sandbox runtime applied to the startup smoke check.
+    pub sandbox: Option<Arc<SandboxRuntime>>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,7 +153,15 @@ where
             .timeout_secs
             .map(Duration::from_secs)
             .unwrap_or(opts.default_timeout);
-        Some(run_smoke(&project_root, &verify.smoke, timeout).await?)
+        Some(
+            run_smoke(
+                &project_root,
+                &verify.smoke,
+                timeout,
+                opts.sandbox.as_deref(),
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -360,11 +372,18 @@ async fn run_smoke(
     root: &Path,
     argv: &[String],
     timeout: Duration,
+    sandbox: Option<&SandboxRuntime>,
 ) -> Result<SmokeResult, HarnessError> {
     let (program, args) = argv.split_first().ok_or_else(|| {
         HarnessError::Validation("verify.toml `smoke` command must not be empty".into())
     })?;
-    let out = exec_in_dir(root, program, args, timeout).await?;
+    let out = match sandbox {
+        Some(rt) => {
+            let policy = rt.policy_for_command(program, args, true);
+            exec_in_dir_sandboxed(root, program, args, timeout, rt.sandbox(), &policy).await?
+        }
+        None => exec_in_dir(root, program, args, timeout).await?,
+    };
     Ok(SmokeResult {
         command: argv.to_vec(),
         passed: out.success(),
@@ -581,6 +600,7 @@ mod tests {
                 handoff_archive_dir: None,
                 handoff_archive_label: None,
                 resets_enabled: false,
+                sandbox: None,
             },
             |_| false,
         )
@@ -608,6 +628,7 @@ mod tests {
                 handoff_archive_dir: None,
                 handoff_archive_label: None,
                 resets_enabled: false,
+                sandbox: None,
             },
             |_| false,
         )
@@ -642,6 +663,7 @@ mod tests {
                 handoff_archive_dir: None,
                 handoff_archive_label: None,
                 resets_enabled: false,
+                sandbox: None,
             },
             |_| false,
         )
@@ -674,6 +696,7 @@ mod tests {
                 handoff_archive_dir: None,
                 handoff_archive_label: None,
                 resets_enabled: false,
+                sandbox: None,
             },
             |summary| {
                 saw_prompt = summary.contains("ok2");
@@ -734,6 +757,7 @@ mod tests {
                 handoff_archive_dir: Some(data.path().to_path_buf()),
                 handoff_archive_label: Some("sess-2".into()),
                 resets_enabled: true,
+                sandbox: None,
             },
             |_| false,
         )
@@ -801,6 +825,7 @@ mod tests {
                 handoff_archive_dir: Some(data.path().to_path_buf()),
                 handoff_archive_label: Some("sess-mismatch".into()),
                 resets_enabled: true,
+                sandbox: None,
             },
             |_| false,
         )
@@ -832,6 +857,7 @@ mod tests {
                 handoff_archive_dir: Some(data.path().to_path_buf()),
                 handoff_archive_label: Some("sess-dir".into()),
                 resets_enabled: true,
+                sandbox: None,
             },
             |_| false,
         )

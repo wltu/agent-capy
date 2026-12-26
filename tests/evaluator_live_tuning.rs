@@ -191,6 +191,7 @@ async fn run_live_evaluator_on_seed(model: &str, endpoint: &str, seed: &SeedCase
             }
             .boxed(),
         ],
+        sandbox: None,
     });
 
     // Allow python3 -c probes so the Evaluator can actively test edge cases headlessly!

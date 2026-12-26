@@ -3,8 +3,9 @@ use crate::features::{
 };
 use crate::guard::ProtectedFiles;
 use crate::verify::VerifyConfig;
+use capy_core::sandbox::SandboxRuntime;
 use capy_core::tool::{Tool, ToolError, ToolFuture, Typed, TypedTool};
-use capy_tools::{ExecOutput, exec_in_dir};
+use capy_tools::{ExecOutput, exec_in_dir, exec_in_dir_sandboxed};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,7 @@ pub struct FeaturesTool {
     pub outcome: Arc<Mutex<SessionFeatureOutcome>>,
     pub stop_flag: Arc<AtomicBool>,
     pub evaluator_enabled: bool,
+    pub sandbox: Option<Arc<SandboxRuntime>>,
 }
 
 impl FeaturesTool {
@@ -186,6 +188,7 @@ impl FeaturesTool {
             &self.verify.smoke,
             smoke_timeout,
             &self.guard,
+            self.sandbox.as_deref(),
         )
         .await?
         {
@@ -314,10 +317,11 @@ pub(crate) async fn verify_feature_and_smoke(
     smoke_argv: &[String],
     smoke_timeout: Duration,
     guard: &Mutex<ProtectedFiles>,
+    sandbox: Option<&SandboxRuntime>,
 ) -> Result<FeatureVerification, ToolError> {
     let mut last_run = None;
     for run in 1..=REQUIRED_PASS_RUNS {
-        let exec_res = run_argv(project_root, check_argv, check_timeout).await;
+        let exec_res = run_argv(project_root, check_argv, check_timeout, sandbox).await;
         crate::guard::verify_or_denied(guard)?;
         let out = exec_res?;
         if !out.success() {
@@ -335,7 +339,7 @@ pub(crate) async fn verify_feature_and_smoke(
     let last_run = last_run.expect("REQUIRED_PASS_RUNS >= 1");
 
     if !smoke_argv.is_empty() {
-        let smoke_res = run_argv(project_root, smoke_argv, smoke_timeout).await;
+        let smoke_res = run_argv(project_root, smoke_argv, smoke_timeout, sandbox).await;
         crate::guard::verify_or_denied(guard)?;
         let smoke = smoke_res?;
         if !smoke.success() {
@@ -347,11 +351,22 @@ pub(crate) async fn verify_feature_and_smoke(
     Ok(FeatureVerification::Passed { last_run })
 }
 
-async fn run_argv(cwd: &Path, argv: &[String], timeout: Duration) -> Result<ExecOutput, ToolError> {
+async fn run_argv(
+    cwd: &Path,
+    argv: &[String],
+    timeout: Duration,
+    sandbox: Option<&SandboxRuntime>,
+) -> Result<ExecOutput, ToolError> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| ToolError::InvalidInput("empty check command".into()))?;
-    exec_in_dir(cwd, program, args, timeout).await
+    match sandbox {
+        Some(rt) => {
+            let policy = rt.policy_for_command(program, args, true);
+            exec_in_dir_sandboxed(cwd, program, args, timeout, rt.sandbox(), &policy).await
+        }
+        None => exec_in_dir(cwd, program, args, timeout).await,
+    }
 }
 
 fn format_exec_failure(label: &str, argv: &[String], out: &ExecOutput) -> String {
@@ -447,6 +462,7 @@ mod tests {
             outcome: Arc::clone(&outcome),
             stop_flag: Arc::clone(&stop_flag),
             evaluator_enabled: false,
+            sandbox: None,
         }
         .boxed();
         Fixture {

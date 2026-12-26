@@ -10,6 +10,7 @@ use capy_core::message::Message;
 use capy_core::policy::{Decision, Policy};
 use capy_core::prompts::Prompts;
 use capy_core::provider::Provider;
+use capy_core::sandbox::SandboxRuntime;
 use capy_core::session::{SessionEvent, SessionWriter, utc_now_rfc3339};
 use capy_core::tool::{Registry, Tool};
 use capy_tools::{
@@ -17,7 +18,7 @@ use capy_tools::{
 };
 use std::fs;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -76,6 +77,8 @@ pub struct RoleRegistrySpec<'a> {
     /// Role-specific harness tools (e.g. `write_plan`, `features`, `handoff`,
     /// `propose_contract`, `review_contract`, `submit_report`, `grade_sprint`).
     pub extra_tools: Vec<Box<dyn Tool>>,
+    /// Optional OS sandbox runtime applied to `run` and `bash` tools.
+    pub sandbox: Option<Arc<SandboxRuntime>>,
 }
 
 /// Constructs a `tool::Registry` enforcing exact capabilities per role in Rust:
@@ -114,29 +117,32 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
                 spec.path_guard.clone(),
                 spec.prompts.tool("edit_file", spec.timeout_secs),
             ));
+            let (run_tool, bash_tool) = build_command_tools(
+                root,
+                timeout,
+                spec.prompts,
+                spec.timeout_secs,
+                spec.sandbox.as_ref(),
+            );
             registry.register(GuardedTool::wrap(
-                RunTool::boxed_in_dir(
-                    root.clone(),
-                    timeout,
-                    spec.prompts.tool("run", spec.timeout_secs),
-                ),
+                run_tool,
                 Arc::clone(&spec.protected_guard),
             ));
             registry.register(GuardedTool::wrap(
-                BashTool::boxed_in_dir(root, timeout, spec.prompts.tool("bash", spec.timeout_secs)),
+                bash_tool,
                 Arc::clone(&spec.protected_guard),
             ));
         }
         Role::Evaluator => {
             // Tests and inspects, never edits code directly (zero write_file / edit_file).
             let root = spec.path_guard.root().to_path_buf();
-            let mut run_tool: Box<dyn Tool> = RunTool::boxed_in_dir(
-                root.clone(),
+            let (mut run_tool, mut bash_tool) = build_command_tools(
+                root,
                 timeout,
-                spec.prompts.tool("run", spec.timeout_secs),
+                spec.prompts,
+                spec.timeout_secs,
+                spec.sandbox.as_ref(),
             );
-            let mut bash_tool: Box<dyn Tool> =
-                BashTool::boxed_in_dir(root, timeout, spec.prompts.tool("bash", spec.timeout_secs));
             if let Some(cmd_log) = spec.evaluator_command_log {
                 run_tool = CommandLogTool::wrap(run_tool, Arc::clone(&cmd_log));
                 bash_tool = CommandLogTool::wrap(bash_tool, cmd_log);
@@ -157,6 +163,35 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
     }
 
     registry
+}
+
+fn build_command_tools(
+    root: PathBuf,
+    timeout: Duration,
+    prompts: &Prompts,
+    timeout_secs: u64,
+    sandbox: Option<&Arc<SandboxRuntime>>,
+) -> (Box<dyn Tool>, Box<dyn Tool>) {
+    match sandbox {
+        Some(sbx) => (
+            RunTool::boxed_in_dir_sandboxed(
+                root.clone(),
+                timeout,
+                prompts.tool("run", timeout_secs),
+                Arc::clone(sbx),
+            ),
+            BashTool::boxed_in_dir_sandboxed(
+                root,
+                timeout,
+                prompts.tool("bash", timeout_secs),
+                Arc::clone(sbx),
+            ),
+        ),
+        None => (
+            RunTool::boxed_in_dir(root.clone(), timeout, prompts.tool("run", timeout_secs)),
+            BashTool::boxed_in_dir(root, timeout, prompts.tool("bash", timeout_secs)),
+        ),
+    }
 }
 
 /// Builds an Evaluator `Policy` that auto-allows user-trusted `verify.toml` commands,
@@ -453,6 +488,7 @@ mod tests {
             protected_guard: Arc::clone(&protected),
             evaluator_command_log: None,
             extra_tools: vec![],
+            sandbox: None,
         });
         assert!(planner_reg.get("read_file").is_some());
         assert!(planner_reg.get("glob").is_some());
@@ -471,6 +507,7 @@ mod tests {
             protected_guard: Arc::clone(&protected),
             evaluator_command_log: None,
             extra_tools: vec![],
+            sandbox: None,
         });
         for name in [
             "read_file",
@@ -500,6 +537,7 @@ mod tests {
             protected_guard: Arc::clone(&protected),
             evaluator_command_log: Some(cmd_log),
             extra_tools: vec![],
+            sandbox: None,
         });
         for name in ["read_file", "glob", "grep", "run", "bash"] {
             assert!(eval_reg.get(name).is_some(), "evaluator missing {name}");
@@ -583,6 +621,7 @@ mod tests {
                 protected_guard: Arc::clone(&protected),
                 evaluator_command_log: None,
                 extra_tools: vec![],
+                sandbox: None,
             });
             let run_out = reg
                 .get("run")
