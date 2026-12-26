@@ -1231,7 +1231,18 @@ impl RunExecutor for ProjectRunExecutor {
                     }
                 }
 
-                let mut policy = policy::Policy::from_config(&self.app_config.permissions)
+                let mut gen_perms = self.app_config.permissions.clone();
+                for cmd in [
+                    &ctx.verify.build,
+                    &ctx.verify.test,
+                    &ctx.verify.smoke,
+                    &req.feature.check,
+                ] {
+                    if !cmd.is_empty() && !gen_perms.allow_run.contains(cmd) {
+                        gen_perms.allow_run.push(cmd.clone());
+                    }
+                }
+                let mut policy = policy::Policy::from_config(&gen_perms)
                     .with_headless(!io::stdin().is_terminal())
                     .with_allow_writes(self.allow_writes)
                     .with_override("features", policy::Decision::Allow)
