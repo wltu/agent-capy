@@ -221,6 +221,7 @@ version = "0.1.0"
 dependencies = [
  "capy-core",
  "capy-tools",
+ "insta",
  "regex",
  "schemars",
  "serde",
@@ -231,6 +232,7 @@ dependencies = [
  "time",
  "tokio",
  "toml",
+ "uuid",
 ]
 
 [[package]]

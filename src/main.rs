@@ -4,6 +4,7 @@ mod exit;
 mod headless;
 mod project;
 mod repl;
+mod run;
 
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
 #[cfg(feature = "anthropic")]
@@ -35,6 +36,8 @@ enum Command {
     },
     /// Run the cheat-proof eval suite or compare saved eval runs
     Eval(Box<eval::EvalArgs>),
+    /// Drive a crash-resumable multi-feature long run
+    Run(Box<run::RunArgs>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -260,6 +263,7 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         profiles: None,
         roles,
         v2,
+        run: None,
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
         max_turns: args.max_turns,
@@ -1168,6 +1172,9 @@ async fn run_cli(
         }
         Some(Command::Eval(eval_args)) => {
             return eval::run_command(*eval_args, &cwd_path).await;
+        }
+        Some(Command::Run(run_args)) => {
+            return run::run_long(*run_args, &cwd_path).await;
         }
         None => {}
     }

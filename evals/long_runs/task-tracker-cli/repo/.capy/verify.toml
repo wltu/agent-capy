@@ -1,0 +1,5 @@
+language = "python"
+build = ["python3", "-m", "py_compile", "tasks.py"]
+test = ["python3", "-m", "unittest", "discover", "-s", "tests"]
+smoke = ["python3", "tasks.py", "--help"]
+timeout_secs = 30

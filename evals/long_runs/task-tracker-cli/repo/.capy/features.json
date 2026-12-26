@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "project": "task-tracker-cli",
+  "features": [
+    {
+      "id": "F001",
+      "category": "core",
+      "description": "Add tasks with `add <title>` and list them with `list`, persisting to the JSON file passed via `--db <path>`",
+      "verification_steps": [
+        "Run `python3 tasks.py --db tmp.json add \"Buy milk\"` and verify sequential integer ID 1 is assigned",
+        "Run `python3 tasks.py --db tmp.json list` and verify the task title and open status appear"
+      ],
+      "check": ["python3", "-m", "unittest", "tests.test_tasks.TestTasks.test_f001_add_and_list"],
+      "priority": 1,
+      "passes": false,
+      "evidence": null
+    },
+    {
+      "id": "F002",
+      "category": "core",
+      "description": "Mark tasks complete with `done <id>` and reopen them with `reopen <id>`, exiting non-zero with a clear error when `<id>` does not exist",
+      "verification_steps": [
+        "Mark task 1 done and verify its status becomes done",
+        "Reopen task 1 and verify its status returns to open",
+        "Run `done 999` and verify non-zero exit code with an error message on stderr"
+      ],
+      "check": ["python3", "-m", "unittest", "tests.test_tasks.TestTasks.test_f002_done_and_reopen"],
+      "priority": 2,
+      "passes": false,
+      "evidence": null
+    },
+    {
+      "id": "F003",
+      "category": "filtering",
+      "description": "Support `--priority high|med|low` on `add` (default `med`) and filter/sort `list` by `--status open|done` and `--priority high|med|low` (sorted high->med->low then ID ascending)",
+      "verification_steps": [
+        "Add tasks with low, high, and default med priorities",
+        "Verify `list` orders high before med before low",
+        "Verify `--status` and `--priority` filters narrow output accurately"
+      ],
+      "check": ["python3", "-m", "unittest", "tests.test_tasks.TestTasks.test_f003_priority_and_filters"],
+      "priority": 3,
+      "passes": false,
+      "evidence": null
+    },
+    {
+      "id": "F004",
+      "category": "tags",
+      "description": "Attach tags via `tag <id> <tag>` (idempotent, normalized lowercase) and filter with `list --tag <tag>`",
+      "verification_steps": [
+        "Tag a task with `Work` and `urgent`, verify duplicate tags are deduplicated",
+        "Verify `list --tag work` returns only matching tasks"
+      ],
+      "check": ["python3", "-m", "unittest", "tests.test_tasks.TestTasks.test_f004_tags"],
+      "priority": 4,
+      "passes": false,
+      "evidence": null
+    },
+    {
+      "id": "F005",
+      "category": "dates",
+      "description": "Support `--due YYYY-MM-DD` on `add` (rejecting invalid dates with non-zero exit) and `list --overdue YYYY-MM-DD` showing open tasks strictly due before the given date",
+      "verification_steps": [
+        "Add tasks with valid due dates and confirm invalid date exits non-zero",
+        "Verify `list --overdue 2026-06-10` excludes done tasks and tasks due on or after 2026-06-10"
+      ],
+      "check": ["python3", "-m", "unittest", "tests.test_tasks.TestTasks.test_f005_due_and_overdue"],
+      "priority": 5,
+      "passes": false,
+      "evidence": null
+    },
+    {
+      "id": "F006",
+      "category": "reporting",
+      "description": "Add `export --format json|csv` (proper CSV quoting) and `stats` showing total, open, done, and per-priority counts",
+      "verification_steps": [
+        "Export tasks with commas/quotes in titles to CSV and JSON and verify valid parsing",
+        "Run `stats` and verify accurate total, open, done, and high/med/low counts"
+      ],
+      "check": ["python3", "-m", "unittest", "tests.test_tasks.TestTasks.test_f006_export_and_stats"],
+      "priority": 6,
+      "passes": false,
+      "evidence": null
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+---
+source: crates/capy-harness/src/report.rs
+expression: report.render_markdown()
+---
+# Run Report: run-2026-12-25-pass
+
+- **Goal:** Build demo CLI
+- **Stop reason:** all features passed
+- **Started:** 2026-12-25T01:00:00Z
+- **Finished:** 2026-12-25T01:30:00Z
+- **Elapsed:** 30m 00s
+- **Features:** 3/3 passed (0 skipped, 0 pending)
+- **Sessions / Resets / Resumes:** 2 sessions, 1 resets, 0 resumes
+- **Tokens:** 200000 total (160000 in, 40000 out)
+- **Cost:** $0.2700
+- **Throughput:** 6.00 features/hour
+- **Efficiency:** 15.00 features/1M tokens
+
+## Features
+
+| ID | Priority | Status | Attempts | Resets | Notes |
+|---|---|---|---|---|---|
+| `F001` | P1 | PASS | 1 | 0 | Implemented add command |
+| `F002` | P2 | PASS | 1 | 1 | Implemented sorted list \| table output |
+| `F003` | P3 | PASS | 1 | 0 | Implemented delete command |
+
+## Evaluator Verdicts
+
+| Sprint | Feature | Verdict | Summary |
+|---|---|---|---|
+| 1 | `F001` | PASS | All criteria verified |
+
+## Sessions
+
+| Session | Role | Feature | Model | In Tokens | Out Tokens |
+|---|---|---|---|---|---|
+| `sess-001` | generator | `F001` | `qwen3-27b` | 120000 | 30000 |
+| `sess-002` | evaluator | `F001` | `claude-sonnet` | 40000 | 10000 |

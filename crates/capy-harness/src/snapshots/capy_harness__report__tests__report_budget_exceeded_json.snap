@@ -1,0 +1,61 @@
+---
+source: crates/capy-harness/src/report.rs
+expression: report
+---
+{
+  "schema_version": 1,
+  "run_id": "run-2026-12-25-budget",
+  "goal": "Build demo CLI",
+  "started_at": "2026-12-25T03:00:00Z",
+  "finished_at": "2026-12-25T04:00:00Z",
+  "elapsed_secs": 3600,
+  "stop_reason": {
+    "kind": "budget_exceeded",
+    "limit": "wall_clock",
+    "detail": "wall-clock limit 3600s reached"
+  },
+  "resume_count": 0,
+  "summary": {
+    "passed_features": 1,
+    "skipped_features": 0,
+    "pending_features": 2,
+    "total_features": 3,
+    "total_sessions": 0,
+    "total_resets": 0,
+    "prompt_tokens": 400000,
+    "completion_tokens": 100000,
+    "total_tokens": 500000,
+    "features_per_hour": 1.0,
+    "features_per_million_tokens": 2.0
+  },
+  "features": [
+    {
+      "id": "F001",
+      "priority": 1,
+      "description": "Add item to store",
+      "status": "passed",
+      "attempts": 1,
+      "resets": 0,
+      "notes": "Add works"
+    },
+    {
+      "id": "F002",
+      "priority": 2,
+      "description": "List items | sorted",
+      "status": "pending",
+      "attempts": 0,
+      "resets": 0
+    },
+    {
+      "id": "F003",
+      "priority": 3,
+      "description": "Delete item by id",
+      "status": "pending",
+      "attempts": 0,
+      "resets": 0
+    }
+  ],
+  "eval_verdicts": [],
+  "flaky_checks": [],
+  "sessions": []
+}

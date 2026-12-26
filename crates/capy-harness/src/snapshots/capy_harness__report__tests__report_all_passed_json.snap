@@ -1,0 +1,89 @@
+---
+source: crates/capy-harness/src/report.rs
+expression: report
+---
+{
+  "schema_version": 1,
+  "run_id": "run-2026-12-25-pass",
+  "goal": "Build demo CLI",
+  "started_at": "2026-12-25T01:00:00Z",
+  "finished_at": "2026-12-25T01:30:00Z",
+  "elapsed_secs": 1800,
+  "stop_reason": {
+    "kind": "all_features_passed"
+  },
+  "resume_count": 0,
+  "summary": {
+    "passed_features": 3,
+    "skipped_features": 0,
+    "pending_features": 0,
+    "total_features": 3,
+    "total_sessions": 2,
+    "total_resets": 1,
+    "prompt_tokens": 160000,
+    "completion_tokens": 40000,
+    "total_tokens": 200000,
+    "cost_usd": 0.27,
+    "features_per_hour": 6.0,
+    "features_per_million_tokens": 15.0
+  },
+  "features": [
+    {
+      "id": "F001",
+      "priority": 1,
+      "description": "Add item to store",
+      "status": "passed",
+      "attempts": 1,
+      "resets": 0,
+      "notes": "Implemented add command"
+    },
+    {
+      "id": "F002",
+      "priority": 2,
+      "description": "List items | sorted",
+      "status": "passed",
+      "attempts": 1,
+      "resets": 1,
+      "notes": "Implemented sorted list | table output"
+    },
+    {
+      "id": "F003",
+      "priority": 3,
+      "description": "Delete item by id",
+      "status": "passed",
+      "attempts": 1,
+      "resets": 0,
+      "notes": "Implemented delete command"
+    }
+  ],
+  "eval_verdicts": [
+    {
+      "feature_id": "F001",
+      "sprint": 1,
+      "passed": true,
+      "summary": "All criteria verified",
+      "recorded_at": "2026-12-25T01:10:00Z"
+    }
+  ],
+  "flaky_checks": [],
+  "sessions": [
+    {
+      "session_id": "sess-001",
+      "chain_id": "chain-1",
+      "role": "generator",
+      "feature_id": "F001",
+      "model": "qwen3-27b",
+      "prompt_tokens": 120000,
+      "completion_tokens": 30000
+    },
+    {
+      "session_id": "sess-002",
+      "chain_id": "chain-1",
+      "role": "evaluator",
+      "feature_id": "F001",
+      "model": "claude-sonnet",
+      "prompt_tokens": 40000,
+      "completion_tokens": 10000
+    }
+  ]
+}

@@ -137,10 +137,20 @@ pub struct CheckFile {
     pub dst: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMode {
+    Single,
+    Project,
+    LongRun,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskManifest {
     pub name: String,
+    #[serde(default)]
+    pub mode: Option<TaskMode>,
     #[serde(default)]
     pub prompt: String,
     #[serde(default)]
@@ -161,6 +171,12 @@ pub struct TaskManifest {
     pub context_window: Option<u32>,
     #[serde(default)]
     pub max_resets: Option<u32>,
+    #[serde(default)]
+    pub max_duration: Option<String>,
+    #[serde(default)]
+    pub max_feature_duration: Option<String>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
 }
 
 fn default_task_max_turns() -> u32 {
@@ -172,6 +188,7 @@ pub struct LoadedTask {
     pub dir: PathBuf,
     pub manifest: TaskManifest,
     pub is_project_mode: bool,
+    pub mode: TaskMode,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +287,20 @@ pub struct EvalTrial {
     pub reorientation_tokens: u64,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub early_wrap_ups: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features_passed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features_total: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features_per_hour: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features_per_million_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub skipped_features: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub flaky_checks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -289,6 +320,14 @@ pub struct TaskSummary {
     pub avg_reorientation_pct: f64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub total_early_wrap_ups: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_features_passed: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_features_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_features_per_hour: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_features_per_million_tokens: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -309,6 +348,14 @@ pub struct EvalSummary {
     pub avg_reorientation_pct: f64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub total_early_wrap_ups: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_features_passed: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_features_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_features_per_hour: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_features_per_million_tokens: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -573,9 +620,23 @@ pub fn load_suite(suite_dir: &Path, filter_task: Option<&str>) -> Result<Vec<Loa
             ))
             .into());
         }
-        let is_project_mode = repo_dir
-            .join(capy_harness::features::FEATURES_REL_PATH)
-            .is_file();
+        let features_path = repo_dir.join(capy_harness::features::FEATURES_REL_PATH);
+        let has_features = features_path.is_file();
+        let mode = match manifest.mode {
+            Some(explicit) => explicit,
+            None if has_features => {
+                let count = capy_harness::features::load_features(&features_path)
+                    .map(|l| l.features.len())
+                    .unwrap_or(1);
+                if count > 1 {
+                    TaskMode::LongRun
+                } else {
+                    TaskMode::Project
+                }
+            }
+            None => TaskMode::Single,
+        };
+        let is_project_mode = matches!(mode, TaskMode::Project | TaskMode::LongRun);
         if !is_project_mode && manifest.prompt.trim().is_empty() {
             return Err(UsageError::new(format!(
                 "eval task `{}` must specify a non-empty `prompt` (or include repo/.capy/features.json for project mode)",
@@ -587,6 +648,7 @@ pub fn load_suite(suite_dir: &Path, filter_task: Option<&str>) -> Result<Vec<Loa
             dir,
             manifest,
             is_project_mode,
+            mode,
         });
     }
 
@@ -705,8 +767,11 @@ impl<'a> TrialRunner<'a> {
         data_home: &Path,
     ) -> Command {
         let mut cmd = Command::new(self.exe);
-        cmd.kill_on_drop(true)
-            .arg("--config")
+        cmd.kill_on_drop(true);
+        if task.mode == TaskMode::LongRun {
+            cmd.arg("run");
+        }
+        cmd.arg("--config")
             .arg(trial_cfg_path)
             .arg("--provider")
             .arg(crate::provider_kind_name(self.provider_kind))
@@ -714,11 +779,11 @@ impl<'a> TrialRunner<'a> {
             .arg(self.endpoint)
             .arg("--model")
             .arg(self.model)
-            .arg("-p")
-            .arg("--output-format")
-            .arg("stream-json")
             .arg("--temperature")
             .arg(self.temperature.to_string());
+        if task.mode != TaskMode::LongRun {
+            cmd.arg("-p").arg("--output-format").arg("stream-json");
+        }
         if let Some(win) = self
             .context_window_override
             .or(task.manifest.context_window)
@@ -739,6 +804,22 @@ impl<'a> TrialRunner<'a> {
             }
             if let Some(mr) = task.manifest.max_resets {
                 cmd.arg("--max-resets").arg(mr.to_string());
+            }
+            if task.mode == TaskMode::LongRun {
+                if let Some(md) = task.manifest.max_duration.as_deref() {
+                    cmd.arg("--max-duration").arg(md);
+                    if config::parse_duration_human(md)
+                        .is_ok_and(|d| d.as_secs() > config::DEFAULT_RUN_MAX_DURATION_SECS)
+                    {
+                        cmd.arg("--allow-long-run");
+                    }
+                }
+                if let Some(mfd) = task.manifest.max_feature_duration.as_deref() {
+                    cmd.arg("--max-feature-duration").arg(mfd);
+                }
+                if let Some(mt) = task.manifest.max_tokens {
+                    cmd.arg("--max-tokens").arg(mt.to_string());
+                }
             }
             if !self.app_config.v2.use_evaluator {
                 cmd.arg("--no-evaluator");
@@ -828,8 +909,21 @@ impl<'a> TrialRunner<'a> {
             buf
         });
 
+        let effective_timeout_secs = if task.mode == TaskMode::LongRun {
+            let task_budget_secs = task
+                .manifest
+                .max_duration
+                .as_deref()
+                .and_then(|s| config::parse_duration_human(s).ok())
+                .map(|d| d.as_secs().saturating_add(120))
+                .unwrap_or(0);
+            self.trial_timeout_secs.max(task_budget_secs)
+        } else {
+            self.trial_timeout_secs
+        };
+
         let wait_res =
-            tokio::time::timeout(Duration::from_secs(self.trial_timeout_secs), child.wait()).await;
+            tokio::time::timeout(Duration::from_secs(effective_timeout_secs), child.wait()).await;
         let (exit_code, timed_out) = match wait_res {
             Ok(Ok(status)) => (status.code(), false),
             Ok(Err(e)) => return Err(e.into()),
@@ -846,19 +940,23 @@ impl<'a> TrialRunner<'a> {
         let stdout_str = String::from_utf8_lossy(&stdout_bytes);
 
         let metrics = parse_stream_json_metrics(&stdout_str);
+        let long_run_report = (task.mode == TaskMode::LongRun)
+            .then(|| load_latest_run_report(work_dir.path()))
+            .flatten();
 
         // Grade trial after capy has exited.
         let mut failure_reason: Option<String> = None;
         if timed_out {
-            failure_reason = Some(format!(
-                "trial timed out after {}s",
-                self.trial_timeout_secs
-            ));
+            failure_reason = Some(format!("trial timed out after {effective_timeout_secs}s"));
         } else if exit_code != Some(0) {
+            let report_stop = long_run_report
+                .as_ref()
+                .map(|r| r.stop_reason.display_summary());
             let err_detail = metrics
                 .final_result
                 .as_ref()
                 .and_then(|r| r.error.as_deref())
+                .or(report_stop.as_deref())
                 .unwrap_or("non-zero exit");
             failure_reason = Some(format!("exit {:?}: {err_detail}", exit_code));
         }
@@ -912,11 +1010,11 @@ impl<'a> TrialRunner<'a> {
         }
 
         let (
-            turns,
-            prompt_tokens,
-            completion_tokens,
-            cost_usd,
-            resets,
+            mut turns,
+            mut prompt_tokens,
+            mut completion_tokens,
+            mut cost_usd,
+            mut resets,
             reorientation_turns,
             reorientation_tokens,
             early_wrap_ups,
@@ -933,6 +1031,36 @@ impl<'a> TrialRunner<'a> {
             ),
             None => (0, 0, 0, None, 0, 0, 0, 0),
         };
+
+        let mut features_passed = None;
+        let mut features_total = None;
+        let mut features_per_hour = None;
+        let mut features_per_million_tokens = None;
+        let mut skipped_features = 0u32;
+        let mut flaky_checks = 0u32;
+        let mut stop_reason = None;
+
+        if let Some(report) = long_run_report {
+            prompt_tokens = report.summary.prompt_tokens;
+            completion_tokens = report.summary.completion_tokens;
+            cost_usd = report.summary.cost_usd;
+            resets = report.summary.total_resets;
+            turns = report.summary.total_sessions as u32;
+            let passed = report.summary.passed_features as u32;
+            let total = report.summary.total_features as u32;
+            features_passed = Some(passed);
+            features_total = Some(total);
+            let wall_secs = (wall_ms as f64 / 1000.0).max(report.elapsed_secs as f64);
+            features_per_hour = if wall_secs > 0.0 {
+                Some(((f64::from(passed) * 3600.0 / wall_secs) * 100.0).round() / 100.0)
+            } else {
+                report.summary.features_per_hour
+            };
+            features_per_million_tokens = report.summary.features_per_million_tokens;
+            skipped_features = report.summary.skipped_features as u32;
+            flaky_checks = report.flaky_checks.len() as u32;
+            stop_reason = Some(report.stop_reason.display_summary());
+        }
 
         Ok(EvalTrial {
             task: task.manifest.name.clone(),
@@ -952,8 +1080,28 @@ impl<'a> TrialRunner<'a> {
             reorientation_turns,
             reorientation_tokens,
             early_wrap_ups,
+            features_passed,
+            features_total,
+            features_per_hour,
+            features_per_million_tokens,
+            skipped_features,
+            flaky_checks,
+            stop_reason,
         })
     }
+}
+
+fn load_latest_run_report(work_dir: &Path) -> Option<capy_harness::report::RunReport> {
+    let dir = work_dir.join(capy_harness::runner::REPORTS_REL_DIR);
+    let entries = fs::read_dir(&dir).ok()?;
+    let mut json_paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    json_paths.sort();
+    let newest = json_paths.pop()?;
+    capy_harness::report::load_run_report(&newest).ok()
 }
 
 async fn init_trial_git_repo(work_dir: &Path) -> Result<()> {
@@ -1218,6 +1366,10 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
     let mut total_reorient_tokens = 0u64;
     let mut total_all_tokens = 0u64;
     let mut total_early_wrap_ups = 0u64;
+    let mut total_features_passed = 0u64;
+    let mut total_features_total = 0u64;
+    let mut long_run_wall_ms = 0u64;
+    let mut long_run_tokens = 0u64;
 
     for (task_name, group) in by_task {
         let total = group.len() as u32;
@@ -1232,6 +1384,14 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
         let task_resets: u64 = group.iter().map(|t| u64::from(t.resets)).sum();
         let task_reorient_tokens: u64 = group.iter().map(|t| t.reorientation_tokens).sum();
         let task_early_wrap_ups: u64 = group.iter().map(|t| u64::from(t.early_wrap_ups)).sum();
+        let task_feat_passed: u64 = group
+            .iter()
+            .filter_map(|t| t.features_passed.map(u64::from))
+            .sum();
+        let task_feat_total: u64 = group
+            .iter()
+            .filter_map(|t| t.features_total.map(u64::from))
+            .sum();
         let mut task_mal = MalformedCounts::default();
         for t in &group {
             task_mal.add_assign(&t.malformed);
@@ -1249,6 +1409,19 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
         total_reorient_tokens += task_reorient_tokens;
         total_all_tokens += tokens_sum;
         total_early_wrap_ups += task_early_wrap_ups;
+        if task_feat_total > 0 {
+            total_features_passed += task_feat_passed;
+            total_features_total += task_feat_total;
+            long_run_wall_ms += wall_sum;
+            long_run_tokens += tokens_sum;
+        }
+
+        let avg_features_per_hour = (task_feat_total > 0 && wall_sum > 0).then(|| {
+            ((task_feat_passed as f64 * 3_600_000.0 / wall_sum as f64) * 100.0).round() / 100.0
+        });
+        let avg_features_per_million_tokens = (task_feat_total > 0 && tokens_sum > 0).then(|| {
+            ((task_feat_passed as f64 * 1_000_000.0 / tokens_sum as f64) * 100.0).round() / 100.0
+        });
 
         let denom = f64::from(total.max(1));
         tasks.push(TaskSummary {
@@ -1264,8 +1437,22 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
             avg_resets: (task_resets as f64) / denom,
             avg_reorientation_pct: compare::safe_pct(task_reorient_tokens, tokens_sum),
             total_early_wrap_ups: task_early_wrap_ups,
+            total_features_passed: task_feat_passed,
+            total_features_total: task_feat_total,
+            avg_features_per_hour,
+            avg_features_per_million_tokens,
         });
     }
+
+    let avg_features_per_hour = (total_features_total > 0 && long_run_wall_ms > 0).then(|| {
+        ((total_features_passed as f64 * 3_600_000.0 / long_run_wall_ms as f64) * 100.0).round()
+            / 100.0
+    });
+    let avg_features_per_million_tokens =
+        (total_features_total > 0 && long_run_tokens > 0).then(|| {
+            ((total_features_passed as f64 * 1_000_000.0 / long_run_tokens as f64) * 100.0).round()
+                / 100.0
+        });
 
     EvalSummary {
         tasks,
@@ -1281,6 +1468,10 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
         total_resets,
         avg_reorientation_pct: compare::safe_pct(total_reorient_tokens, total_all_tokens),
         total_early_wrap_ups,
+        total_features_passed,
+        total_features_total,
+        avg_features_per_hour,
+        avg_features_per_million_tokens,
     }
 }
 
@@ -1355,6 +1546,20 @@ pub fn format_run_report(header: &EvalHeader, summary: &EvalSummary, out_path: &
         out.push_str(&format!(
             "Resets:    {} (reorientation: {:.1}% of tokens, early wrap-ups: {})\n",
             summary.total_resets, summary.avg_reorientation_pct, summary.total_early_wrap_ups
+        ));
+    }
+    if summary.total_features_total > 0 {
+        let fph = summary
+            .avg_features_per_hour
+            .map(|v| format!("{v:.2} features/hr"))
+            .unwrap_or_else(|| "n/a".into());
+        let fpm = summary
+            .avg_features_per_million_tokens
+            .map(|v| format!("{v:.2} features/1M tok"))
+            .unwrap_or_else(|| "n/a".into());
+        out.push_str(&format!(
+            "Long-run:  {}/{} features verified ({fph}, {fpm})\n",
+            summary.total_features_passed, summary.total_features_total
         ));
     }
     if let Some(cost) = summary.total_cost_usd {
@@ -1521,8 +1726,10 @@ mod tests {
         let task = LoadedTask {
             dir: PathBuf::from("evals/suite/tally-bug"),
             is_project_mode: false,
+            mode: TaskMode::Single,
             manifest: TaskManifest {
                 name: "tally-bug".into(),
+                mode: None,
                 prompt: "fix it".into(),
                 allow_writes: true,
                 allow_run: vec![vec!["cargo".into(), "test".into()]],
@@ -1533,6 +1740,9 @@ mod tests {
                 answer_must_contain: Vec::new(),
                 context_window: None,
                 max_resets: None,
+                max_duration: None,
+                max_feature_duration: None,
+                max_tokens: None,
             },
         };
         let runner = TrialRunner {
@@ -1661,5 +1871,57 @@ mod tests {
         assert_eq!(loaded.header.context_strategy, None);
         assert_eq!(loaded.summary.total_resets, 0);
         assert_eq!(loaded.summary.total_early_wrap_ups, 0);
+        assert_eq!(loaded.summary.total_features_total, 0);
+    }
+
+    #[test]
+    fn loads_long_run_suite_and_builds_capy_run_command() {
+        let tasks = load_suite(Path::new("evals/long_runs"), None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0];
+        assert_eq!(task.manifest.name, "task-tracker-cli");
+        assert_eq!(task.mode, TaskMode::LongRun);
+        assert!(task.is_project_mode);
+
+        let app_cfg = AppConfig::default();
+        let runner = TrialRunner {
+            exe: Path::new("/tmp/capy"),
+            provider_kind: ProviderKind::Ollama,
+            endpoint: "http://127.0.0.1:11434/v1",
+            model: "qwen3:8b",
+            temperature: 0.0,
+            trial_timeout_secs: 300,
+            app_config: &app_cfg,
+            context_strategy: Some(CliContextStrategy::Reset),
+            context_window_override: None,
+        };
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("trial.toml");
+        let cmd = runner.build_trial_command(task, &cfg_path, dir.path(), dir.path(), dir.path());
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.first().map(String::as_str), Some("run"), "{args:?}");
+        assert!(args.contains(&"--trust".to_string()), "{args:?}");
+        assert!(args.contains(&"--allow-writes".to_string()), "{args:?}");
+        assert!(
+            args.windows(2).any(|w| w == ["--max-duration", "45m"]),
+            "{args:?}"
+        );
+        assert!(!args.contains(&"--allow-long-run".to_string()), "{args:?}");
+
+        // Long-run tasks with max_duration > 1h automatically pass --allow-long-run.
+        let mut long_task = task.clone();
+        long_task.manifest.max_duration = Some("2h".into());
+        let cmd2 =
+            runner.build_trial_command(&long_task, &cfg_path, dir.path(), dir.path(), dir.path());
+        let args2: Vec<String> = cmd2
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args2.contains(&"--allow-long-run".to_string()), "{args2:?}");
     }
 }
