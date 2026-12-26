@@ -8,7 +8,7 @@ use capy_core::{agent, policy, prompts, provider, session, tool};
 use capy_harness::features::{FEATURES_REL_PATH, Feature, FeatureId};
 use capy_harness::features_tool::{FeaturesTool, SessionFeatureOutcome};
 use capy_harness::git;
-use capy_harness::guard::{GuardedTool, ProtectedFiles, protected_write_deny_patterns};
+use capy_harness::guard::{ProtectedFiles, protected_write_deny_patterns};
 use capy_harness::handoff::{HANDOFF_REL_PATH, HandoffNote};
 use capy_harness::handoff_tool::HandoffTool;
 use capy_harness::lifecycle::{FallbackHandoffContext, synthesize_fallback_handoff};
@@ -550,6 +550,7 @@ impl ProjectRunExecutor {
         if self.generator_registry.is_some() {
             return Ok(());
         }
+        #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut registry = registry_for_role(RoleRegistrySpec {
             role: Role::Generator,
             path_guard,
@@ -564,7 +565,7 @@ impl ProjectRunExecutor {
             let guard = Arc::clone(&self.protected_guard);
             let manager =
                 crate::connect_mcp_tools(&self.app_config, &mut registry, false, false, move |t| {
-                    GuardedTool::wrap(t, Arc::clone(&guard))
+                    capy_harness::guard::GuardedTool::wrap(t, Arc::clone(&guard))
                 })
                 .await;
             if let Some(m) = manager {
