@@ -232,10 +232,20 @@ impl McpSession {
             match item {
                 ContentBlock::Text(t) => parts.push(t.text.clone()),
                 ContentBlock::Image(img) => {
-                    parts.push(format!("[non-text content: image/{}]", img.mime_type));
+                    let mime = if img.mime_type.contains('/') {
+                        img.mime_type.clone()
+                    } else {
+                        format!("image/{}", img.mime_type)
+                    };
+                    parts.push(format!("[non-text content: {mime}]"));
                 }
                 ContentBlock::Audio(aud) => {
-                    parts.push(format!("[non-text content: audio/{}]", aud.mime_type));
+                    let mime = if aud.mime_type.contains('/') {
+                        aud.mime_type.clone()
+                    } else {
+                        format!("audio/{}", aud.mime_type)
+                    };
+                    parts.push(format!("[non-text content: {mime}]"));
                 }
                 ContentBlock::Resource(_) | ContentBlock::ResourceLink(_) => {
                     parts.push("[non-text content: resource]".to_string());
@@ -244,6 +254,12 @@ impl McpSession {
                     parts.push("[non-text content]".to_string());
                 }
             }
+        }
+        if parts.is_empty()
+            && let Some(structured) = &result.structured_content
+            && let Ok(rendered) = serde_json::to_string_pretty(structured)
+        {
+            parts.push(rendered);
         }
 
         let joined = parts.join("\n");
@@ -265,7 +281,9 @@ impl McpSession {
     pub async fn shutdown(&self) {
         let svc = self.service.lock().await.take();
         if let Some(svc) = svc {
-            let _ = tokio::time::timeout(Duration::from_secs(2), svc.cancel()).await;
+            // Must exceed rmcp's 3s stdin-EOF wait + 3s SIGTERM wait (6s total)
+            // so child process groups receive SIGKILL instead of detaching as orphans.
+            let _ = tokio::time::timeout(Duration::from_secs(8), svc.cancel()).await;
         }
     }
 }

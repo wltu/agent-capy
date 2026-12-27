@@ -14,27 +14,43 @@ const MAX_PREVIEW_BYTES: usize = 1_500;
 /// `^[a-zA-Z0-9_-]{1,64}$` so it cannot collide with built-ins and is valid across
 /// Ollama, Anthropic (Claude), OpenAI (ChatGPT), and Google Gemini.
 pub fn sanitize_tool_name(server: &str, remote_tool: &str) -> String {
-    let prefix = format!("mcp__{server}__");
-    let clean_remote: String = remote_tool
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let suffix = if clean_remote.is_empty() {
-        "tool"
-    } else {
-        clean_remote.as_str()
+    let clean_ident = |raw: &str, fallback: &str| -> String {
+        let cleaned: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if cleaned.is_empty() {
+            fallback.to_string()
+        } else {
+            cleaned
+        }
     };
-    let mut full = format!("{prefix}{suffix}");
-    if full.len() > MAX_TOOL_NAME_LEN {
-        full.truncate(MAX_TOOL_NAME_LEN);
+    let clean_server = clean_ident(server, "server");
+    let suffix = clean_ident(remote_tool, "tool");
+    let full = format!("mcp__{clean_server}__{suffix}");
+    if full.len() <= MAX_TOOL_NAME_LEN {
+        return full;
     }
-    full
+    // Append a deterministic 8-hex-char FNV-1a hash so distinct long tool names
+    // sharing a prefix never collide after truncation.
+    let hash = fnv1a_32(full.as_bytes());
+    let keep = MAX_TOOL_NAME_LEN.saturating_sub(9);
+    format!("{}_{hash:08x}", &full[..keep])
+}
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
 }
 
 pub fn sanitize_description(server: &str, raw: &str) -> String {
@@ -160,6 +176,24 @@ mod tests {
             long.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         );
+
+        // Two distinct >64-char tools sharing a long prefix must not collide after truncation.
+        let a = sanitize_tool_name(
+            "github",
+            "get_pull_request_review_comments_by_repository_and_number",
+        );
+        let b = sanitize_tool_name(
+            "github",
+            "get_pull_request_review_comments_by_repository_and_review_id",
+        );
+        assert_eq!(a.len(), MAX_TOOL_NAME_LEN);
+        assert_eq!(b.len(), MAX_TOOL_NAME_LEN);
+        assert_ne!(a, b);
+
+        // Non-ASCII server name must never panic during truncation.
+        let utf8 = sanitize_tool_name(&"é".repeat(40), "run");
+        assert!(utf8.len() <= MAX_TOOL_NAME_LEN);
+        assert!(utf8.is_ascii());
     }
 
     #[test]
@@ -181,5 +215,9 @@ mod tests {
         let mut schema = json!(null);
         sanitize_object_schema(&mut schema);
         assert_eq!(schema, json!({ "type": "object", "properties": {} }));
+
+        let mut bad = json!({ "type": "string", "properties": null });
+        sanitize_object_schema(&mut bad);
+        assert_eq!(bad, json!({ "type": "object", "properties": {} }));
     }
 }

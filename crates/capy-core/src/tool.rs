@@ -188,10 +188,10 @@ pub fn sanitize_object_schema(schema: &mut Value) {
     let obj = schema.as_object_mut().expect("checked is_object");
     obj.remove("$schema");
     obj.remove("title");
-    if !obj.contains_key("type") {
+    if obj.get("type").and_then(Value::as_str) != Some("object") {
         obj.insert("type".into(), Value::String("object".into()));
     }
-    if !obj.contains_key("properties") {
+    if !obj.get("properties").is_some_and(Value::is_object) {
         obj.insert("properties".into(), Value::Object(serde_json::Map::new()));
     }
     if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
