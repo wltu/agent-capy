@@ -38,10 +38,13 @@ fn base_repl_config(ascii_only: bool) -> TuiConfig {
         endpoint: "http://localhost:11434".into(),
         cwd_label: "agent-capy".into(),
         session_short_id: Some("019abc12".into()),
+        session_name: None,
         show_reasoning: true,
         price: None,
         ascii_only,
         mouse_capture: false,
+        theme: capy_core::config::ThemeName::Capy,
+        theme_colors: capy_core::config::ThemeColorsConfig::default(),
         initial_notices: vec!["→ config: .capy/config.toml".into()],
         initial_history: vec![],
         initial_context: Some(ContextMeter {
@@ -49,6 +52,7 @@ fn base_repl_config(ascii_only: bool) -> TuiConfig {
             threshold_tokens: 24_000,
             context_window: 32_768,
         }),
+        initial_setup: None,
     }
 }
 
@@ -382,4 +386,94 @@ fn word_wrapped_conversation_and_approval_modal_reach_final_line() {
         modal_bottom.contains("FINAL_SENTINEL"),
         "scrolling word-wrapped approval modal to max_scroll must reveal end:\n{modal_bottom}"
     );
+}
+
+#[test]
+fn multiline_notices_render_separate_lines_and_new_modals_honor_ascii_and_small_sizes() {
+    use capy_core::catalog::ModelCatalog;
+    use capy_core::config::{AppConfig, ProviderKind};
+    use capy_core::credentials::Credentials;
+    use capy_tui::{
+        DriverEvent, FeatureBoardItem, ModelSwitchSnapshot, SessionListItem, SetupSnapshot,
+    };
+
+    // 1. Multi-line Notice renders distinct lines and reaches the final line on auto-follow.
+    let mut state = AppState::new(base_repl_config(true));
+    let help = (1..=16)
+        .map(|i| format!("line-{i:02}: /cmd{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.push_notice(help);
+    let rendered = render_to_string(&mut state, 80, 14);
+    assert!(
+        rendered.contains("line-16: /cmd16"),
+        "multi-line notice must reach last line:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("line-15: /cmd15line-16"),
+        "multi-line notice must not collapse newlines:\n{rendered}"
+    );
+    assert!(
+        rendered.is_ascii(),
+        "ascii mode must stay pure 7-bit ASCII:\n{rendered}"
+    );
+
+    // 2. Features, Sessions, Model switcher, and Setup modals stay 7-bit ASCII and never panic at tiny sizes.
+    state.messages.clear();
+    state.apply_driver_event(DriverEvent::FeaturesBoardOpened {
+        project: "proj\x1b]52;c;abc\x07".into(),
+        items: vec![FeatureBoardItem {
+            id: "F001".into(),
+            category: "core".into(),
+            description: "desc\nsecond".into(),
+            priority: 1,
+            passes: false,
+        }],
+    });
+    let out = render_to_string(&mut state, 80, 24);
+    assert!(out.is_ascii(), "features modal non-ASCII:\n{out}");
+    assert!(!out.contains('\x1b'));
+    state.features_modal = None;
+
+    state.apply_driver_event(DriverEvent::SessionsPickerOpened(vec![SessionListItem {
+        id: "019abc".into(),
+        short_id: "019abc".into(),
+        name: Some("Demo".into()),
+        first_prompt: Some("hi\nthere".into()),
+        model: Some("gpt-4o".into()),
+        turns: 1,
+        chain_badge: None,
+    }]));
+    let out = render_to_string(&mut state, 80, 24);
+    assert!(out.is_ascii(), "sessions modal non-ASCII:\n{out}");
+    state.sessions_modal = None;
+
+    state.apply_driver_event(DriverEvent::ModelPickerOpened(Box::new(
+        ModelSwitchSnapshot {
+            active_provider: ProviderKind::OpenAi,
+            active_model: "gpt-4o".into(),
+            catalog: ModelCatalog::bundled(),
+            configured_models: [None, None, Some("gpt-4o".into()), None],
+        },
+    )));
+    let out = render_to_string(&mut state, 80, 24);
+    assert!(out.is_ascii(), "model switcher non-ASCII:\n{out}");
+    state.model_switcher = None;
+
+    state.apply_driver_event(DriverEvent::SetupOpened(Box::new(SetupSnapshot {
+        first_run: false,
+        config_path: "~/.config/capy/config.toml".into(),
+        credentials_path: "~/.config/capy/credentials.toml".into(),
+        config: AppConfig::default(),
+        credentials: Credentials::default(),
+        env_keys: [false; 4],
+        catalog: ModelCatalog::bundled(),
+        sandbox_backend: "macOS Seatbelt".into(),
+    })));
+    let out = render_to_string(&mut state, 80, 24);
+    assert!(out.is_ascii(), "setup screen non-ASCII:\n{out}");
+
+    for (w, h) in [(0, 0), (1, 1), (20, 8), (80, 14)] {
+        let _ = render_to_string(&mut state, w, h);
+    }
 }

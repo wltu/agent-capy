@@ -1,7 +1,13 @@
 use crate::mascot::MascotState;
-use crate::protocol::{ContextMeter, DriverEvent, HistorySeed, TuiConfig, UiMode};
+use crate::protocol::{
+    ContextMeter, DriverEvent, FeatureBoardItem, HistorySeed, ModelSwitchSnapshot,
+    PlanReviewDecision, SessionListItem, TuiConfig, UiMode,
+};
+use crate::setup::{SetupDiscoveredModel, SetupState};
 use capy_core::agent::{AgentEvent, ApprovalDecision};
-use capy_core::config::{ModelPrice, RoleKind, format_usd};
+use capy_core::config::{
+    ModelPrice, ProviderKind, RoleKind, ThemeColorsConfig, ThemeName, format_usd,
+};
 use capy_core::text::sanitize_terminal_text;
 use capy_harness::runner::{RunBudgets, RunEvent, RunStage, StopReason};
 use std::path::PathBuf;
@@ -10,6 +16,16 @@ use tokio::sync::oneshot;
 const MAX_CONVERSATION_ITEMS: usize = 400;
 const MAX_TOOL_HISTORY: usize = 64;
 const MAX_RECENT_VERDICTS: usize = 8;
+const MAX_INPUT_HISTORY: usize = 200;
+
+/// Sanitizes untrusted text for single-line TUI widget display: escapes terminal control
+/// sequences/bidi overrides and collapses newlines/tabs into single spaces.
+pub(crate) fn sanitize_single_line(raw: &str) -> String {
+    sanitize_terminal_text(raw)
+        .replace(['\r', '\n', '\t'], " ")
+        .trim()
+        .to_string()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationItem {
@@ -114,7 +130,7 @@ impl RunDashboardState {
     pub fn new(goal: String, budgets: &RunBudgets) -> Self {
         Self {
             run_id: String::new(),
-            goal,
+            goal: sanitize_single_line(&goal),
             stage: RunStage::Planning,
             passing_features: 0,
             total_features: 0,
@@ -155,13 +171,15 @@ impl RunDashboardState {
                 goal,
                 total_features,
             } => {
-                self.run_id = run_id.clone();
-                if !goal.is_empty() {
-                    self.goal = goal.clone();
+                let safe_id = sanitize_single_line(&run_id);
+                let safe_goal = sanitize_single_line(&goal);
+                self.run_id = safe_id.clone();
+                if !safe_goal.is_empty() {
+                    self.goal = safe_goal;
                 }
                 self.total_features = total_features;
                 Some(format!(
-                    "run {run_id} started ({total_features} feature(s))"
+                    "run {safe_id} started ({total_features} feature(s))"
                 ))
             }
             RunEvent::StageChanged { stage } => {
@@ -176,29 +194,33 @@ impl RunDashboardState {
                 description,
                 attempt,
             } => {
-                let id_str = id.to_string();
+                let id_str = sanitize_single_line(id.as_ref());
+                let safe_desc = sanitize_single_line(&description);
                 self.active_feature = Some(id_str.clone());
-                self.active_feature_desc = Some(description.clone());
+                self.active_feature_desc = Some(safe_desc.clone());
                 self.active_attempt = attempt;
-                Some(format!(
-                    "feature {id_str} (attempt {attempt}): {description}"
-                ))
+                Some(format!("feature {id_str} (attempt {attempt}): {safe_desc}"))
             }
             RunEvent::RoleStarted {
                 role,
                 model,
                 session_id,
             } => {
+                let safe_model = sanitize_single_line(&model);
+                let safe_sid = sanitize_single_line(&session_id);
                 self.active_role = Some(role);
-                self.active_model = Some(model.clone());
+                self.active_model = Some(safe_model.clone());
                 Some(format!(
-                    "role [{}] {model} (session {session_id})",
+                    "role [{}] {safe_model} (session {safe_sid})",
                     role.as_str()
                 ))
             }
             RunEvent::ResetTriggered { count, reason } => {
                 self.resets = count;
-                Some(format!("context reset #{count} ({reason})"))
+                Some(format!(
+                    "context reset #{count} ({})",
+                    sanitize_single_line(&reason)
+                ))
             }
             RunEvent::EvaluatorVerdict {
                 feature_id,
@@ -207,12 +229,13 @@ impl RunDashboardState {
                 summary,
             } => {
                 self.sprint = self.sprint.max(sprint);
-                let fid = feature_id.to_string();
+                let fid = sanitize_single_line(feature_id.as_ref());
+                let safe_summary = sanitize_single_line(&summary);
                 self.recent_verdicts.push(VerdictSummary {
                     feature_id: fid.clone(),
                     sprint,
                     passed,
-                    summary: summary.clone(),
+                    summary: safe_summary.clone(),
                 });
                 if self.recent_verdicts.len() > MAX_RECENT_VERDICTS {
                     let drop_n = self.recent_verdicts.len() - MAX_RECENT_VERDICTS;
@@ -220,7 +243,7 @@ impl RunDashboardState {
                 }
                 let badge = if passed { "PASS" } else { "FAIL" };
                 Some(format!(
-                    "evaluator sprint #{sprint} {fid}: {badge} {dash} {summary}"
+                    "evaluator sprint #{sprint} {fid}: {badge} {dash} {safe_summary}"
                 ))
             }
             RunEvent::FeaturePassed {
@@ -317,6 +340,30 @@ impl InputState {
         self.text.drain(self.cursor..next);
     }
 
+    /// Deletes the previous word before the cursor (used for Cmd+Delete, Option+Delete,
+    /// Ctrl+W, and Ctrl+U when editing). Stops cleanly at newline boundaries.
+    pub fn delete_word_backward(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        self.history_idx = None;
+        let target = prev_word_boundary(&self.text, self.cursor);
+        self.text.drain(target..self.cursor);
+        self.cursor = target;
+    }
+
+    pub fn move_word_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor = prev_word_boundary(&self.text, self.cursor);
+        }
+    }
+
+    pub fn move_word_right(&mut self) {
+        if self.cursor < self.text.len() {
+            self.cursor = next_word_boundary(&self.text, self.cursor);
+        }
+    }
+
     pub fn move_left(&mut self) {
         if self.cursor > 0 {
             self.cursor = self.prev_char_boundary(self.cursor);
@@ -396,6 +443,10 @@ impl InputState {
         let trimmed = submitted.trim();
         if !trimmed.is_empty() && self.history.last().map(String::as_str) != Some(trimmed) {
             self.history.push(trimmed.to_string());
+            if self.history.len() > MAX_INPUT_HISTORY {
+                let drop_n = self.history.len() - MAX_INPUT_HISTORY;
+                self.history.drain(..drop_n);
+            }
         }
         submitted
     }
@@ -424,16 +475,380 @@ impl InputState {
     }
 }
 
+/// Computes the byte index of the previous word boundary before `cursor`.
+pub fn prev_word_boundary(text: &str, cursor: usize) -> usize {
+    if cursor == 0 {
+        return 0;
+    }
+    let before = &text[..cursor];
+    let mut chars = before.char_indices().rev().peekable();
+    // If right after a newline, delete just that newline.
+    if let Some(&(idx, '\n')) = chars.peek() {
+        return idx;
+    }
+    // Skip trailing horizontal whitespace (spaces/tabs) on the current line.
+    let mut pos = cursor;
+    while let Some(&(idx, ch)) = chars.peek() {
+        if ch == '\n' {
+            return pos;
+        }
+        if ch.is_whitespace() {
+            pos = idx;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    // Delete either a run of word chars (`alphanumeric`/`_`) or a run of punctuation.
+    let Some(&(_, first_ch)) = chars.peek() else {
+        return pos;
+    };
+    let is_word = is_word_char(first_ch);
+    while let Some(&(idx, ch)) = chars.peek() {
+        if ch == '\n' || ch.is_whitespace() || is_word_char(ch) != is_word {
+            break;
+        }
+        pos = idx;
+        chars.next();
+    }
+    pos
+}
+
+/// Computes the byte index of the next word boundary after `cursor`.
+pub fn next_word_boundary(text: &str, cursor: usize) -> usize {
+    if cursor >= text.len() {
+        return text.len();
+    }
+    let after = &text[cursor..];
+    let mut chars = after.char_indices().peekable();
+    if let Some(&(_, '\n')) = chars.peek() {
+        return cursor + 1;
+    }
+    let mut rel = 0;
+    while let Some(&(idx, ch)) = chars.peek() {
+        if ch == '\n' {
+            return cursor + rel;
+        }
+        if ch.is_whitespace() {
+            rel = idx + ch.len_utf8();
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first_ch)) = chars.peek() else {
+        return cursor + rel;
+    };
+    let is_word = is_word_char(first_ch);
+    while let Some(&(idx, ch)) = chars.peek() {
+        if ch == '\n' || ch.is_whitespace() || is_word_char(ch) != is_word {
+            break;
+        }
+        rel = idx + ch.len_utf8();
+        chars.next();
+    }
+    cursor + rel
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePickerState {
+    pub original: ThemeName,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelSwitchEntry {
+    pub provider: ProviderKind,
+    pub id: String,
+    pub label: String,
+    pub is_custom: bool,
+}
+
+/// Interactive `/model` modal with provider filter, live-discovered + catalog models,
+/// type-to-filter search, custom model entry, and folder vs global save.
+#[derive(Debug, Clone)]
+pub struct ModelSwitchModalState {
+    pub snapshot: ModelSwitchSnapshot,
+    pub discovered: [Vec<SetupDiscoveredModel>; 4],
+    pub provider_filter: Option<ProviderKind>,
+    pub filter: String,
+    pub selected: usize,
+    pub custom_input: Option<(ProviderKind, String)>,
+}
+
+impl ModelSwitchModalState {
+    pub fn from_snapshot(snapshot: ModelSwitchSnapshot) -> Self {
+        let active_provider = snapshot.active_provider;
+        Self {
+            snapshot,
+            discovered: Default::default(),
+            provider_filter: Some(active_provider),
+            filter: String::new(),
+            selected: 0,
+            custom_input: None,
+        }
+    }
+
+    pub fn provider_idx(kind: ProviderKind) -> usize {
+        match kind {
+            ProviderKind::Ollama => 0,
+            ProviderKind::Anthropic => 1,
+            ProviderKind::OpenAi => 2,
+            ProviderKind::Gemini => 3,
+        }
+    }
+
+    pub fn cycle_provider_filter(&mut self, reverse: bool) {
+        let seq = [
+            Some(ProviderKind::Ollama),
+            Some(ProviderKind::Anthropic),
+            Some(ProviderKind::OpenAi),
+            Some(ProviderKind::Gemini),
+            None,
+        ];
+        let idx = seq
+            .iter()
+            .position(|&p| p == self.provider_filter)
+            .unwrap_or(0);
+        let next = if reverse {
+            (idx + seq.len() - 1) % seq.len()
+        } else {
+            (idx + 1) % seq.len()
+        };
+        self.provider_filter = seq[next];
+        self.selected = 0;
+    }
+
+    pub fn filtered_entries(&self, ascii_only: bool) -> Vec<ModelSwitchEntry> {
+        let providers: &[ProviderKind] = match self.provider_filter {
+            Some(ref p) => std::slice::from_ref(p),
+            None => &ProviderKind::ALL,
+        };
+        let q = self.filter.trim().to_ascii_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        let matches_filter = |kind: ProviderKind, id: &str, is_live: bool| -> bool {
+            if q.is_empty() {
+                return true;
+            }
+            id.to_ascii_lowercase().contains(&q)
+                || kind.as_str().contains(&q)
+                || (is_live && "live".contains(&q))
+        };
+
+        for &kind in providers {
+            let idx = Self::provider_idx(kind);
+            if let Some(cfg_model) = self.snapshot.configured_models[idx].as_deref()
+                && seen.insert((kind.as_str(), cfg_model.to_string()))
+                && matches_filter(kind, cfg_model, false)
+            {
+                let cat = self.snapshot.catalog.find(kind, cfg_model);
+                entries.push(ModelSwitchEntry {
+                    provider: kind,
+                    id: cfg_model.to_string(),
+                    label: format_switch_entry(
+                        kind,
+                        cfg_model,
+                        cat.and_then(|c| c.context_window),
+                        cat.and_then(|c| c.price),
+                        kind == self.snapshot.active_provider
+                            && cfg_model == self.snapshot.active_model,
+                        false,
+                        ascii_only,
+                    ),
+                    is_custom: false,
+                });
+            }
+            for live in &self.discovered[idx] {
+                if seen.insert((kind.as_str(), live.id.clone()))
+                    && matches_filter(kind, &live.id, true)
+                {
+                    entries.push(ModelSwitchEntry {
+                        provider: kind,
+                        id: live.id.clone(),
+                        label: format_switch_entry(
+                            kind,
+                            &live.id,
+                            live.context_window,
+                            live.price,
+                            kind == self.snapshot.active_provider
+                                && live.id == self.snapshot.active_model,
+                            true,
+                            ascii_only,
+                        ),
+                        is_custom: false,
+                    });
+                }
+            }
+            for cat in self.snapshot.catalog.models_for(kind) {
+                if seen.insert((kind.as_str(), cat.id.clone()))
+                    && matches_filter(kind, &cat.id, false)
+                {
+                    entries.push(ModelSwitchEntry {
+                        provider: kind,
+                        id: cat.id.clone(),
+                        label: format_switch_entry(
+                            kind,
+                            &cat.id,
+                            cat.context_window,
+                            cat.price,
+                            kind == self.snapshot.active_provider
+                                && cat.id == self.snapshot.active_model,
+                            false,
+                            ascii_only,
+                        ),
+                        is_custom: false,
+                    });
+                }
+            }
+        }
+
+        let custom_provider = self
+            .provider_filter
+            .unwrap_or(self.snapshot.active_provider);
+        entries.push(ModelSwitchEntry {
+            provider: custom_provider,
+            id: String::new(),
+            label: format!(
+                "Custom {} model ID... (type manually)",
+                custom_provider.as_str()
+            ),
+            is_custom: true,
+        });
+        entries
+    }
+}
+
+pub(crate) fn format_model_meta(
+    ctx: Option<u32>,
+    price: Option<ModelPrice>,
+    is_active: bool,
+    is_live: bool,
+    ascii_only: bool,
+) -> String {
+    let mut tags = Vec::new();
+    if is_active {
+        tags.push("active".to_string());
+    }
+    if is_live {
+        tags.push("live".to_string());
+    }
+    if let Some(c) = ctx {
+        if c >= 1_000_000 {
+            tags.push(format!("{}M", c / 1_000_000));
+        } else {
+            tags.push(format!("{}k", c / 1_000));
+        }
+    }
+    if let Some(p) = price {
+        tags.push(format!(
+            "${:.2}/${:.2}",
+            p.input_per_million, p.output_per_million
+        ));
+    }
+    if tags.is_empty() {
+        String::new()
+    } else {
+        let sep = if ascii_only { " | " } else { " · " };
+        format!("  [{}]", tags.join(sep))
+    }
+}
+
+fn format_switch_entry(
+    provider: ProviderKind,
+    id: &str,
+    ctx: Option<u32>,
+    price: Option<ModelPrice>,
+    is_active: bool,
+    is_live: bool,
+    ascii_only: bool,
+) -> String {
+    let meta = format_model_meta(ctx, price, is_active, is_live, ascii_only);
+    format!("{:<10} {id}{meta}", provider.as_str())
+}
+
+/// Interactive `/sessions` browser modal with search, `Enter` to resume, and `Ctrl+R` to rename.
+#[derive(Debug, Clone)]
+pub struct SessionsModalState {
+    pub items: Vec<SessionListItem>,
+    pub filter: String,
+    pub selected: usize,
+    pub renaming: Option<(String, String)>,
+}
+
+impl SessionsModalState {
+    pub fn new(items: Vec<SessionListItem>) -> Self {
+        Self {
+            items,
+            filter: String::new(),
+            selected: 0,
+            renaming: None,
+        }
+    }
+
+    pub fn filtered(&self) -> Vec<&SessionListItem> {
+        let q = self.filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.items.iter().collect();
+        }
+        self.items
+            .iter()
+            .filter(|s| {
+                s.id.to_ascii_lowercase().contains(&q)
+                    || s.name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                    || s.first_prompt
+                        .as_deref()
+                        .is_some_and(|p| p.to_ascii_lowercase().contains(&q))
+                    || s.model
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(&q))
+            })
+            .collect()
+    }
+}
+
+pub struct PendingPlanReview {
+    pub summary: String,
+    pub respond: oneshot::Sender<PlanReviewDecision>,
+    pub scroll: u16,
+    pub max_scroll: u16,
+    pub revising: Option<String>,
+}
+
+pub struct PendingConfirm {
+    pub title: String,
+    pub body: String,
+    pub respond: oneshot::Sender<bool>,
+    pub scroll: u16,
+    pub max_scroll: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeaturesModalState {
+    pub project: String,
+    pub items: Vec<FeatureBoardItem>,
+    pub selected: usize,
+}
+
 pub struct AppState {
     pub mode: UiMode,
     pub model: String,
     pub endpoint: String,
     pub cwd_label: String,
     pub session_short_id: Option<String>,
+    pub session_name: Option<String>,
     pub price: Option<ModelPrice>,
     pub show_reasoning: bool,
     pub show_activity: bool,
     pub ascii_only: bool,
+    pub theme: ThemeName,
+    pub theme_colors: ThemeColorsConfig,
 
     pub messages: Vec<ConversationItem>,
     pub conv_scroll: u16,
@@ -442,6 +857,8 @@ pub struct AppState {
     pub conv_viewport_height: u16,
 
     pub input: InputState,
+    pub slash_selected: usize,
+    pub slash_dismissed: bool,
     pub turn_active: bool,
     pub last_turn_done: bool,
     pub total_prompt_tokens: u64,
@@ -450,8 +867,17 @@ pub struct AppState {
     pub context: Option<ContextMeter>,
 
     pub pending_approval: Option<PendingApproval>,
+    pub pending_plan_review: Option<PendingPlanReview>,
+    pub pending_confirm: Option<PendingConfirm>,
+    pub features_modal: Option<FeaturesModalState>,
+    pub setup: Option<SetupState>,
+    pub theme_picker: Option<ThemePickerState>,
+    pub model_switcher: Option<ModelSwitchModalState>,
+    pub sessions_modal: Option<SessionsModalState>,
     pub tools: Vec<ToolActivity>,
     pub run_dashboard: Option<RunDashboardState>,
+    /// True when `UiMode::Run` was entered via in-session `/run` so finishing returns to chat.
+    pub return_to_repl_on_finish: bool,
 
     pub tick: u64,
     pub dirty: bool,
@@ -488,20 +914,25 @@ impl AppState {
 
         Self {
             mode: config.mode,
-            model: config.model,
-            endpoint: config.endpoint,
-            cwd_label: config.cwd_label,
-            session_short_id: config.session_short_id,
+            model: sanitize_single_line(&config.model),
+            endpoint: sanitize_single_line(&config.endpoint),
+            cwd_label: sanitize_single_line(&config.cwd_label),
+            session_short_id: config.session_short_id.map(|s| sanitize_single_line(&s)),
+            session_name: config.session_name.map(|s| sanitize_single_line(&s)),
             price: config.price,
             show_reasoning: config.show_reasoning,
             show_activity: true,
             ascii_only: config.ascii_only,
+            theme: config.theme,
+            theme_colors: config.theme_colors,
             messages,
             conv_scroll: 0,
             conv_follow: true,
             conv_max_scroll: 0,
             conv_viewport_height: 10,
             input: InputState::default(),
+            slash_selected: 0,
+            slash_dismissed: false,
             turn_active: is_run,
             last_turn_done: false,
             total_prompt_tokens: 0,
@@ -509,8 +940,18 @@ impl AppState {
             model_calls: 0,
             context: config.initial_context,
             pending_approval: None,
+            pending_plan_review: None,
+            pending_confirm: None,
+            features_modal: None,
+            setup: config
+                .initial_setup
+                .map(|snap| SetupState::from_snapshot(*snap)),
+            theme_picker: None,
+            model_switcher: None,
+            sessions_modal: None,
             tools: Vec::new(),
             run_dashboard,
+            return_to_repl_on_finish: false,
             tick: 0,
             dirty: true,
             ctrl_c_in_run: 0,
@@ -520,6 +961,53 @@ impl AppState {
 
     pub fn is_run_mode(&self) -> bool {
         self.run_dashboard.is_some()
+    }
+
+    pub fn has_modal_open(&self) -> bool {
+        self.pending_approval.is_some()
+            || self.pending_plan_review.is_some()
+            || self.pending_confirm.is_some()
+            || self.features_modal.is_some()
+            || self.setup.is_some()
+            || self.theme_picker.is_some()
+            || self.model_switcher.is_some()
+            || self.sessions_modal.is_some()
+    }
+
+    /// Cancels and clears any pending interactive approval/plan-review/confirm modals.
+    pub fn cancel_pending_modals(&mut self) {
+        if let Some(pending) = self.pending_approval.take() {
+            let _ = pending.respond.send(ApprovalDecision::Cancel);
+        }
+        if let Some(review) = self.pending_plan_review.take() {
+            let _ = review.respond.send(PlanReviewDecision::Abort);
+        }
+        if let Some(confirm) = self.pending_confirm.take() {
+            let _ = confirm.respond.send(false);
+        }
+    }
+
+    /// Exits an in-session `/run` dashboard cleanly back to REPL chat mode.
+    pub fn exit_run_to_repl(&mut self, notice: Option<&str>) {
+        self.cancel_pending_modals();
+        self.mode = UiMode::Repl;
+        self.run_dashboard = None;
+        self.return_to_repl_on_finish = false;
+        self.turn_active = false;
+        self.ctrl_c_in_run = 0;
+        if let Some(msg) = notice {
+            self.push_notice(msg);
+        }
+        self.dirty = true;
+    }
+
+    /// Returns active searchable slash-command matches when the user's input starts
+    /// with `/` as the first character in idle REPL mode.
+    pub fn active_slash_matches(&self) -> Option<Vec<&'static crate::commands::SlashCommandSpec>> {
+        if self.is_run_mode() || self.turn_active || self.has_modal_open() || self.slash_dismissed {
+            return None;
+        }
+        crate::commands::filter_slash_commands(&self.input.text)
     }
 
     pub fn is_run_finished(&self) -> bool {
@@ -536,7 +1024,10 @@ impl AppState {
     }
 
     pub fn mascot_state(&self) -> MascotState {
-        if self.pending_approval.is_some() {
+        if self.pending_approval.is_some()
+            || self.pending_plan_review.is_some()
+            || self.pending_confirm.is_some()
+        {
             return MascotState::WaitingApproval;
         }
         let running = self.active_tool_count();
@@ -643,7 +1134,7 @@ impl AppState {
                     existing.name = sanitize_terminal_text(&name);
                     existing.status = ToolStatus::Running;
                 } else {
-                    self.tools.push(ToolActivity {
+                    self.push_tool_activity(ToolActivity {
                         id,
                         name: sanitize_terminal_text(&name),
                         arguments: String::new(),
@@ -652,17 +1143,14 @@ impl AppState {
                         started_tick: self.tick,
                         finished_tick: None,
                     });
-                    if self.tools.len() > MAX_TOOL_HISTORY {
-                        let drop_n = self.tools.len() - MAX_TOOL_HISTORY;
-                        self.tools.drain(..drop_n);
-                    }
                 }
                 self.dirty = true;
             }
             AgentEvent::ToolCallArguments { id, arguments } => {
                 let safe = sanitize_terminal_text(&arguments);
+                let ascii_only = self.ascii_only;
                 if let Some(existing) = self.tools.iter_mut().find(|t| t.id == id) {
-                    existing.arguments = compact_single_line(&safe, 80);
+                    existing.arguments = compact_single_line(&safe, 80, ascii_only);
                 }
                 self.dirty = true;
             }
@@ -693,7 +1181,8 @@ impl AppState {
                 is_error,
                 ..
             } => {
-                let preview = compact_single_line(&sanitize_terminal_text(&content), 96);
+                let preview =
+                    compact_single_line(&sanitize_terminal_text(&content), 96, self.ascii_only);
                 if let Some(existing) = self.tools.iter_mut().find(|t| t.id == id) {
                     existing.status = if is_error {
                         ToolStatus::Err
@@ -703,7 +1192,7 @@ impl AppState {
                     existing.preview = Some(preview);
                     existing.finished_tick = Some(self.tick);
                 } else {
-                    self.tools.push(ToolActivity {
+                    self.push_tool_activity(ToolActivity {
                         id,
                         name: sanitize_terminal_text(&name),
                         arguments: String::new(),
@@ -741,8 +1230,9 @@ impl AppState {
                     threshold_tokens,
                     context_window,
                 });
+                let warn = if self.ascii_only { "[!]" } else { "⚠" };
                 self.push_notice(format!(
-                    "⚠ context: ~{estimated_tokens} / {context_window} tokens (threshold {threshold_tokens})"
+                    "{warn} context: ~{estimated_tokens} / {context_window} tokens (threshold {threshold_tokens})"
                 ));
             }
             AgentEvent::Compacted { stage, summary } => {
@@ -767,8 +1257,9 @@ impl AppState {
                 } else {
                     "check still failing"
                 };
+                let warn = if self.ascii_only { "[!]" } else { "⚠" };
                 self.push_notice(format!(
-                    "⚠ early wrap-up on {feature_id} (attempt {attempt}, {state}): {summary}"
+                    "{warn} early wrap-up on {feature_id} (attempt {attempt}, {state}): {summary}"
                 ));
             }
             AgentEvent::TurnDone => {
@@ -791,10 +1282,7 @@ impl AppState {
         if finished {
             self.turn_active = false;
             self.last_turn_done = true;
-            // Cancel any stale pending approval if the run ended.
-            if let Some(pending) = self.pending_approval.take() {
-                let _ = pending.respond.send(ApprovalDecision::Cancel);
-            }
+            self.cancel_pending_modals();
         }
         self.dirty = true;
     }
@@ -816,9 +1304,7 @@ impl AppState {
         }
         self.turn_active = false;
         self.last_turn_done = false;
-        if let Some(pending) = self.pending_approval.take() {
-            let _ = pending.respond.send(ApprovalDecision::Cancel);
-        }
+        self.cancel_pending_modals();
         self.dirty = true;
     }
 
@@ -828,7 +1314,53 @@ impl AppState {
             DriverEvent::Error(msg) => self.push_error(msg),
             DriverEvent::UsageReport(msg) => self.push_notice(msg),
             DriverEvent::SessionId(sid) => {
-                self.session_short_id = Some(sid);
+                self.session_short_id = Some(sanitize_single_line(&sid));
+                self.dirty = true;
+            }
+            DriverEvent::SessionName(name) => {
+                self.session_name = name.map(|n| sanitize_single_line(&n));
+                self.dirty = true;
+            }
+            DriverEvent::SessionLoaded {
+                short_id,
+                name,
+                history,
+                context,
+                prompt_tokens,
+                completion_tokens,
+                model_calls,
+                notices,
+            } => {
+                self.sessions_modal = None;
+                self.messages.clear();
+                self.tools.clear();
+                self.session_short_id = Some(sanitize_single_line(&short_id));
+                self.session_name = name.map(|n| sanitize_single_line(&n));
+                self.context = Some(context);
+                self.total_prompt_tokens = prompt_tokens;
+                self.total_completion_tokens = completion_tokens;
+                self.model_calls = model_calls;
+                self.conv_scroll = 0;
+                self.conv_follow = true;
+                for notice in notices {
+                    self.push_notice(notice);
+                }
+                for seed in history {
+                    match seed {
+                        HistorySeed::User(text) => {
+                            self.messages
+                                .push(ConversationItem::User(sanitize_terminal_text(&text)));
+                        }
+                        HistorySeed::Assistant(text) => {
+                            self.messages.push(ConversationItem::Assistant {
+                                text: sanitize_terminal_text(&text),
+                                reasoning: String::new(),
+                                complete: true,
+                            });
+                        }
+                    }
+                }
+                self.trim_messages();
                 self.dirty = true;
             }
             DriverEvent::ContextUpdated(meter) => {
@@ -839,9 +1371,7 @@ impl AppState {
                 self.close_active_assistant();
                 self.turn_active = false;
                 self.last_turn_done = !cancelled;
-                if let Some(pending) = self.pending_approval.take() {
-                    let _ = pending.respond.send(ApprovalDecision::Cancel);
-                }
+                self.cancel_pending_modals();
                 if let Some(text) = summary {
                     self.push_notice(text);
                 }
@@ -851,13 +1381,208 @@ impl AppState {
                 self.messages.clear();
                 self.tools.clear();
                 self.session_short_id = None;
+                self.session_name = None;
                 self.total_prompt_tokens = 0;
                 self.total_completion_tokens = 0;
                 self.model_calls = 0;
                 self.last_turn_done = false;
                 self.conv_scroll = 0;
                 self.conv_follow = true;
-                self.push_notice("history cleared");
+                self.push_notice("started a fresh session");
+            }
+            DriverEvent::SetupOpened(snap) => {
+                self.setup = Some(SetupState::from_snapshot(*snap));
+                self.dirty = true;
+            }
+            DriverEvent::ModelsDiscovered { provider, result } => {
+                let sanitized = result
+                    .map(|models| {
+                        models
+                            .into_iter()
+                            .map(|mut m| {
+                                m.id = sanitize_single_line(&m.id);
+                                m
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|e| sanitize_single_line(&e));
+                if let Some(setup) = self.setup.as_mut() {
+                    setup.apply_discovered_models(provider, sanitized.clone());
+                    self.dirty = true;
+                }
+                if let Some(switcher) = self.model_switcher.as_mut()
+                    && let Ok(models) = sanitized
+                {
+                    let idx = ModelSwitchModalState::provider_idx(provider);
+                    switcher.discovered[idx] = models;
+                    self.dirty = true;
+                }
+            }
+            DriverEvent::ProviderTested { provider, status } => {
+                if let Some(setup) = self.setup.as_mut() {
+                    setup.apply_provider_test(provider, sanitize_single_line(&status));
+                    self.dirty = true;
+                }
+            }
+            DriverEvent::CatalogRefreshed { catalog, message } => {
+                if let Some(setup) = self.setup.as_mut() {
+                    setup.apply_catalog_refresh(catalog, sanitize_single_line(&message));
+                    self.dirty = true;
+                }
+            }
+            DriverEvent::SetupSaved {
+                model,
+                endpoint,
+                price,
+                context,
+                show_reasoning,
+                theme,
+                theme_colors,
+                notices,
+            } => {
+                self.setup = None;
+                self.model = sanitize_single_line(&model);
+                self.endpoint = sanitize_single_line(&endpoint);
+                self.price = price;
+                self.show_reasoning = show_reasoning;
+                self.theme = theme;
+                self.theme_colors = theme_colors;
+                if let Some(ctx) = context {
+                    self.context = Some(ctx);
+                }
+                for notice in notices {
+                    self.push_notice(notice);
+                }
+                self.dirty = true;
+            }
+            DriverEvent::SetupSaveFailed(err) => {
+                if let Some(setup) = self.setup.as_mut() {
+                    setup.apply_save_failed(sanitize_single_line(&err));
+                    self.dirty = true;
+                }
+            }
+            DriverEvent::ThemeSaved(theme) => {
+                self.theme = theme;
+                self.push_notice(format!(
+                    "theme set to {} (saved to config.toml)",
+                    theme.display_name()
+                ));
+                self.dirty = true;
+            }
+            DriverEvent::ModelPickerOpened(mut snap) => {
+                snap.active_model = sanitize_single_line(&snap.active_model);
+                for slot in &mut snap.configured_models {
+                    if let Some(m) = slot.as_mut() {
+                        *m = sanitize_single_line(m);
+                    }
+                }
+                self.model_switcher = Some(ModelSwitchModalState::from_snapshot(*snap));
+                self.dirty = true;
+            }
+            DriverEvent::ModelSwitched {
+                model,
+                endpoint,
+                price,
+                context,
+                notice,
+            } => {
+                self.model_switcher = None;
+                self.model = sanitize_single_line(&model);
+                self.endpoint = sanitize_single_line(&endpoint);
+                self.price = price;
+                self.context = Some(context);
+                self.push_notice(notice);
+                self.dirty = true;
+            }
+            DriverEvent::SessionsPickerOpened(items) => {
+                let safe_items = items
+                    .into_iter()
+                    .map(|mut s| {
+                        s.short_id = sanitize_single_line(&s.short_id);
+                        s.name = s.name.map(|n| sanitize_single_line(&n));
+                        s.first_prompt = s.first_prompt.map(|p| sanitize_single_line(&p));
+                        s.model = s.model.map(|m| sanitize_single_line(&m));
+                        s.chain_badge = s.chain_badge.map(|c| sanitize_single_line(&c));
+                        s
+                    })
+                    .collect();
+                self.sessions_modal = Some(SessionsModalState::new(safe_items));
+                self.dirty = true;
+            }
+            DriverEvent::SessionRenamedInList { id, name } => {
+                let safe_name = sanitize_single_line(&name);
+                if let Some(modal) = self.sessions_modal.as_mut()
+                    && let Some(item) = modal.items.iter_mut().find(|s| s.id == id)
+                {
+                    item.name = (!safe_name.is_empty()).then(|| safe_name.clone());
+                }
+                if self
+                    .session_short_id
+                    .as_deref()
+                    .is_some_and(|s| id.starts_with(s))
+                {
+                    self.session_name = (!safe_name.is_empty()).then_some(safe_name);
+                }
+                self.dirty = true;
+            }
+            DriverEvent::PlanReviewNeeded { summary, respond } => {
+                self.pending_plan_review = Some(PendingPlanReview {
+                    summary: sanitize_terminal_text(&summary),
+                    respond,
+                    scroll: 0,
+                    max_scroll: 0,
+                    revising: None,
+                });
+                self.dirty = true;
+            }
+            DriverEvent::ConfirmNeeded {
+                title,
+                body,
+                respond,
+            } => {
+                self.pending_confirm = Some(PendingConfirm {
+                    title: sanitize_single_line(&title),
+                    body: sanitize_terminal_text(&body),
+                    respond,
+                    scroll: 0,
+                    max_scroll: 0,
+                });
+                self.dirty = true;
+            }
+            DriverEvent::FeaturesBoardOpened { project, items } => {
+                let safe_items = items
+                    .into_iter()
+                    .map(|mut f| {
+                        f.id = sanitize_single_line(&f.id);
+                        f.category = sanitize_single_line(&f.category);
+                        f.description = sanitize_single_line(&f.description);
+                        f
+                    })
+                    .collect();
+                self.features_modal = Some(FeaturesModalState {
+                    project: sanitize_single_line(&project),
+                    items: safe_items,
+                    selected: 0,
+                });
+                self.dirty = true;
+            }
+            DriverEvent::RunEntered { goal, budgets } => {
+                let safe_goal = sanitize_single_line(&goal);
+                self.mode = UiMode::Run {
+                    goal: safe_goal.clone(),
+                    budgets: budgets.clone(),
+                };
+                self.run_dashboard = Some(RunDashboardState::new(safe_goal, &budgets));
+                self.return_to_repl_on_finish = true;
+                self.turn_active = true;
+                self.ctrl_c_in_run = 0;
+                self.dirty = true;
+            }
+            DriverEvent::RunEventPush(ev) => {
+                self.apply_run_event(ev);
+            }
+            DriverEvent::RunExitedToRepl => {
+                self.exit_run_to_repl(None);
             }
         }
     }
@@ -958,6 +1683,14 @@ impl AppState {
             .expect("assistant item just pushed")
     }
 
+    fn push_tool_activity(&mut self, item: ToolActivity) {
+        self.tools.push(item);
+        if self.tools.len() > MAX_TOOL_HISTORY {
+            let drop_n = self.tools.len() - MAX_TOOL_HISTORY;
+            self.tools.drain(..drop_n);
+        }
+    }
+
     fn trim_messages(&mut self) {
         if self.messages.len() > MAX_CONVERSATION_ITEMS {
             let drop_n = self.messages.len() - MAX_CONVERSATION_ITEMS;
@@ -972,7 +1705,7 @@ impl AppState {
     }
 }
 
-fn compact_single_line(text: &str, max_chars: usize) -> String {
+fn compact_single_line(text: &str, max_chars: usize, ascii_only: bool) -> String {
     let first = text
         .lines()
         .find(|line| !line.trim().is_empty())
@@ -980,6 +1713,9 @@ fn compact_single_line(text: &str, max_chars: usize) -> String {
         .trim();
     if first.chars().count() <= max_chars {
         first.to_string()
+    } else if ascii_only {
+        let prefix: String = first.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{prefix}...")
     } else {
         let prefix: String = first.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{prefix}…")
@@ -998,10 +1734,13 @@ mod tests {
             endpoint: "http://localhost:11434".into(),
             cwd_label: "agent-capy".into(),
             session_short_id: Some("019abc".into()),
+            session_name: None,
             show_reasoning: true,
             price: None,
             ascii_only: false,
             mouse_capture: false,
+            theme: ThemeName::Capy,
+            theme_colors: ThemeColorsConfig::default(),
             initial_notices: vec!["→ config: .capy/config.toml".into()],
             initial_history: vec![],
             initial_context: Some(ContextMeter {
@@ -1009,6 +1748,7 @@ mod tests {
                 threshold_tokens: 24_000,
                 context_window: 32_000,
             }),
+            initial_setup: None,
         }
     }
 
@@ -1200,5 +1940,64 @@ mod tests {
         state.mark_run_terminated_unexpectedly();
         assert!(state.is_run_finished());
         assert!(!state.turn_active);
+    }
+
+    #[test]
+    fn word_boundaries_handle_multibyte_utf8_punctuation_and_newlines() {
+        let s = "hello 世界---foo\nbar";
+        let end = s.len();
+        let b1 = prev_word_boundary(s, end);
+        assert_eq!(&s[b1..], "bar");
+        let b2 = prev_word_boundary(s, b1);
+        assert_eq!(&s[b2..b1], "\n");
+        let b3 = prev_word_boundary(s, b2);
+        assert_eq!(&s[b3..b2], "foo");
+        let b4 = prev_word_boundary(s, b3);
+        assert_eq!(&s[b4..b3], "---");
+        let b5 = prev_word_boundary(s, b4);
+        assert_eq!(&s[b5..b4], "世界");
+
+        let f1 = next_word_boundary(s, 0);
+        assert_eq!(&s[..f1], "hello");
+        let f2 = next_word_boundary(s, f1);
+        assert_eq!(&s[f1..f2], " 世界");
+        let f3 = next_word_boundary(s, f2);
+        assert_eq!(&s[f2..f3], "---");
+    }
+
+    #[test]
+    fn orphan_tool_results_and_input_history_are_capped_and_modals_sanitized() {
+        let mut state = AppState::new(test_config());
+        for i in 0..(MAX_TOOL_HISTORY + 15) {
+            state.apply_agent_event(AgentEvent::ToolResult {
+                id: format!("orphan-{i}"),
+                name: "run".into(),
+                content: "ok".into(),
+                is_error: false,
+                malformed_kind: None,
+            });
+        }
+        assert_eq!(state.tools.len(), MAX_TOOL_HISTORY);
+
+        for i in 0..(MAX_INPUT_HISTORY + 20) {
+            state.input.text = format!("prompt {i}");
+            state.input.take_submission();
+        }
+        assert_eq!(state.input.history.len(), MAX_INPUT_HISTORY);
+
+        state.apply_driver_event(DriverEvent::FeaturesBoardOpened {
+            project: "evil\x1b]52;c;abc\x07\nproj".into(),
+            items: vec![FeatureBoardItem {
+                id: "F001".into(),
+                category: "core\x1b[31m".into(),
+                description: "desc\nline2".into(),
+                priority: 1,
+                passes: false,
+            }],
+        });
+        let fm = state.features_modal.as_ref().unwrap();
+        assert!(!fm.project.contains('\x1b') && !fm.project.contains('\n'));
+        assert!(!fm.items[0].category.contains('\x1b'));
+        assert!(!fm.items[0].description.contains('\n'));
     }
 }
