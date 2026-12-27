@@ -6,21 +6,21 @@ A terminal AI coding agent in Rust, shipped as one binary from a modular Cargo w
 
 ## Status
 
-**v1 complete (Phase 6 / Gate 6 passed).** `capy` runs across four providers behind a shared `Provider` trait (**Ollama**, **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini**) with shared SSE streaming, `--temperature` control, and config-driven USD cost tracking; splits cleanly into a 5-crate Cargo workspace (`capy`, `capy-core`, `capy-tools`, `capy-providers`, `capy-mcp`) with optional feature flags (`openai`, `anthropic`, `gemini`, `mcp` — `--no-default-features` is strictly local Ollama only); exposes seven built-in tools (`read_file`, `run`, `bash`, `glob`, `grep`, `write_file`, `edit_file`) plus stdio MCP tools (`mcp__<server>__<tool>`) behind a single `Policy` choke point and unified `PathGuard`; persists append-only crash-safe JSONL sessions (`capy sessions`, `--continue`, `--resume`) with two-stage context compaction; supports interactive REPL, one-shot, and non-interactive headless pipelines (`-p`, `--output-format text|json|stream-json`, `--allow-writes`, typed exit codes); and ships a 6-task cheat-proof eval runner (`capy eval`, `capy eval compare`). Gate evaluations: [`evals/gate1.md`](evals/gate1.md) · [`evals/gate2.md`](evals/gate2.md) · [`evals/gate3.md`](evals/gate3.md) · [`evals/gate4.md`](evals/gate4.md) · [`evals/gate5.md`](evals/gate5.md) · [`evals/gate6.md`](evals/gate6.md).
+**v2 complete (Phase 12 / Gate 12 passed).** `capy` runs across four providers behind a shared `Provider` trait (**Ollama**, **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini**) with shared SSE streaming, `--temperature` control, and config-driven USD cost tracking; splits cleanly into an 8-crate Cargo workspace (`capy`, `capy-core`, `capy-tools`, `capy-providers`, `capy-mcp`, `capy-harness`, `capy-sandbox`, `capy-tui`) with optional feature flags (`openai`, `anthropic`, `gemini`, `mcp`, `sandbox`, `tui` — `--no-default-features` is strictly local Ollama only); exposes seven built-in tools (`read_file`, `run`, `bash`, `glob`, `grep`, `write_file`, `edit_file`) plus stdio MCP tools (`mcp__<server>__<tool>`) behind a single `Policy` choke point, unified `PathGuard`, and OS-level kernel sandboxing (macOS Seatbelt / Linux Landlock); supports multi-session project memory (`capy init`), structured context resets with session chains, Planner/Generator/Evaluator roles with sprint contracts and parallel read-only tool dispatch, crash-resumable multi-feature `capy run` orchestration with budgets and stall rollback, an interactive `ratatui` capybara TUI (`--no-tui` preserves the plain `reedline` REPL), non-interactive headless pipelines (`-p`, `--output-format text|json|stream-json`, `--allow-writes`, typed exit codes), and a cheat-proof eval runner (`capy eval`, `capy eval compare`). Gate evaluations: [`evals/gate1.md`](evals/gate1.md) · [`evals/gate2.md`](evals/gate2.md) · [`evals/gate3.md`](evals/gate3.md) · [`evals/gate4.md`](evals/gate4.md) · [`evals/gate5.md`](evals/gate5.md) · [`evals/gate6.md`](evals/gate6.md) · [`evals/gate7.md`](evals/gate7.md) · [`evals/gate8.md`](evals/gate8.md) · [`evals/gate9.md`](evals/gate9.md) · [`evals/gate10.md`](evals/gate10.md) · [`evals/gate11.md`](evals/gate11.md) · [`evals/gate12.md`](evals/gate12.md).
 
-v1 roadmap:
+v1 & v2 roadmap:
 
-- [x] Single model call to a local model (Ollama)
-- [x] Agent loop with tool use
-- [x] Built-in tools: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run`, `bash`
-- [x] Permission prompts, config allow/deny rules, and session always-allow
+- [x] Single model call to a local model (Ollama) & agent loop with tool use
+- [x] Built-in tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run`, `bash`), `Policy` choke point, `PathGuard`, and session always-allow
 - [x] Multi-provider support (Ollama, OpenAI/ChatGPT, Anthropic/Claude, Google Gemini) behind a shared `Provider` trait
-- [x] Streaming output (text, reasoning, and tool calls)
-- [x] Interactive REPL with Ctrl-C cancellation
-- [x] Saved, resumable sessions
-- [x] Context compaction
-- [x] MCP client support (stdio via `rmcp`, behind `Policy`)
-- [x] Headless mode (`-p`/`--print`, versioned `json`/`stream-json` output, typed exit codes, and `capy eval`)
+- [x] Streaming output (text, reasoning, and tool calls), interactive REPL, saved/resumable sessions, and two-stage context compaction
+- [x] MCP client support (stdio via `rmcp`, behind `Policy`) and headless mode (`-p`, versioned `json`/`stream-json`, `capy eval`)
+- [x] Durable project memory (`capy init`, `.capy/features.json`, `.capy/verify.toml`, tamper guard, one-feature-per-session)
+- [x] Structured context resets (`.capy/handoff.json`, model profiles, session chains, early wrap-up detection)
+- [x] Multi-agent roles (Planner / Generator / Evaluator), sprint contracts, stub detection, and parallel read-only tool execution
+- [x] Long-running `capy run` controller with crash-safe `.capy/run.json` resume, wall-clock/token/cost budgets, stall rollback, and run reports
+- [x] OS-level command sandboxing (`capy-sandbox`: macOS Seatbelt + Linux Landlock, read-only `.git`/`.capy/`, default-off network)
+- [x] Full-screen `ratatui` capybara TUI (`capy-tui`) with scrollable diff approval modal, live `capy run` dashboard, bath-level context meter, and `--no-tui` fallback
 
 ## Quickstart
 
@@ -41,8 +41,14 @@ model = "qwen3.8-27b"
 Run `capy` in any project directory (the current directory is the project root):
 
 ```sh
-# Interactive REPL (Ctrl-C cancels a turn, Ctrl-D exits)
+# Interactive capybara TUI (Ctrl-C cancels a turn, Ctrl-D exits; use --no-tui for plain REPL)
 capy
+capy --no-tui                                     # plain reedline REPL
+capy --ascii                                      # pure 7-bit ASCII mode (SSH-safe)
+
+# Multi-feature autonomous run with live TUI dashboard (or add --no-tui)
+capy run "Build a CLI that summarizes CSV files"
+capy run --resume
 
 # One-shot interactive mode
 capy "what does this repo do?"
@@ -63,7 +69,7 @@ capy --continue                                   # resume the latest session in
 capy --resume <id-prefix> "follow up"             # resume a specific session with a follow-up task
 ```
 
-In interactive / one-shot mode, answers go to stdout and diagnostics (reasoning, tool calls, diffs, compaction notices, token counts, USD costs) go to stderr. In the REPL, `/clear` starts a fresh session, `/usage` shows cumulative tokens/cost and context fullness, and `/exit` or `/quit` (or Ctrl-D) exits.
+In interactive TUI mode, streaming text/reasoning, scrollable diff approvals (`y`/`n`/`Esc`/`a`/`Ctrl-C`, scroll with `j`/`k`/`PgUp`/`PgDn`), live tool activity (`F2`/`Alt+T`), reasoning toggle (`Alt+R`/`/reasoning`), and the capybara bath-level context meter run in a panic-safe alternate screen (diagnostic logs go to `$XDG_DATA_HOME/capy/logs/tui.log`). Pass `--no-tui` for the plain `reedline` REPL. In both interactive modes, `/clear` starts a fresh session, `/usage` shows cumulative tokens/cost and context fullness, and `/exit` or `/quit` (or Ctrl-D) exits.
 
 ## Headless mode (`-p` / `--print`)
 
@@ -120,9 +126,15 @@ capy eval compare evals/results/<baseline>.jsonl evals/results/<current>.jsonl
 
 | Flag / Command | Default | |
 | --- | --- | --- |
-| `sessions` | | List saved sessions for the current project (does not require `--model`) |
+| `init` | | Initialize durable project memory (`.capy/features.json`, `verify.toml`, `progress.md`) |
+| `run` | | Drive a crash-resumable multi-feature long run (`--resume`, `--max-duration`, `--max-tokens`, `--max-cost-usd`, `--no-tui`, `--ascii`, `--mouse`, `--no-sandbox`) |
+| `sessions` | | List saved sessions for the current project (or `--chain <ID>` to inspect a reset chain) |
 | `eval` | | Run the eval suite (`--suite`, `--task`, `--runs`, `--temperature`, `--max-turns`, `--trial-timeout`, `--threshold`, `--out`, `--baseline`, `--provider`, `--endpoint`, `--model`, `--config`) |
 | `eval compare <BASE> <CURR>` | | Compare two saved eval JSONL runs offline |
+| `--no-tui` | `false` | Disable the full-screen `ratatui` TUI and fall back to the plain `reedline` REPL (or line output for `capy run`) |
+| `--ascii` | `false` | Force pure 7-bit ASCII borders and mascot frames in the TUI (also auto-enabled for `TERM=dumb`) |
+| `--mouse` | `false` | Enable mouse-wheel scrolling in the TUI (off by default so native terminal text selection works) |
+| `--no-sandbox` | `false` | Disable OS-level Seatbelt / Landlock command sandboxing |
 | `--provider` | `ollama` | Model provider: `ollama`, `anthropic`, `openai`, or `gemini` |
 | `-e, --endpoint` | *(per provider)* | Override provider API base URL |
 | `-m, --model` | *(required)* | Model name (required here or in config) |
@@ -200,21 +212,26 @@ deny_paths = []                       # extra globs added to built-in secret-pat
 
 `agent-capy` is organized as a Cargo workspace with a strictly one-way dependency graph (`capy` → adapter crates → `capy-core`):
 
-- **Root (`agent-capy` / `capy` binary):** CLI argument parsing (`src/main.rs`), exit-code classification (`src/exit.rs`), terminal rendering (`src/cli.rs`), interactive REPL (`src/repl.rs`), headless text/JSON/NDJSON runner (`src/headless.rs`), and eval runner + regression comparison (`src/eval/`).
-- **`crates/capy-core`:** `Message`, `Provider` and `Tool` traits, `Registry`, `agent` loop (`AgentEvent`, `MalformedKind`), `ContextManager`, `Policy`, `SessionWriter`, `AppConfig`, and `Prompts` (zero `reqwest`, `rmcp`, `clap`, concrete tools, or provider implementations).
-- **`crates/capy-tools`:** 7 built-in tools, `PathGuard`, and `AGENTS.md` loader.
+- **Root (`agent-capy` / `capy` binary):** CLI argument parsing (`src/main.rs`), exit-code classification (`src/exit.rs`), terminal rendering (`src/cli.rs`), interactive REPL (`src/repl.rs`), TUI driver (`src/tui.rs`), project-memory & long-run drivers (`src/project.rs`, `src/run.rs`), headless text/JSON/NDJSON runner (`src/headless.rs`), and eval runner + regression comparison (`src/eval/`).
+- **`crates/capy-core`:** `Message`, `Provider`, `Tool`, and `Sandbox` traits, `Registry`, `agent` loop (`AgentEvent`, `MalformedKind`, parallel read-only dispatch), `ContextManager`, `Policy`, `SessionWriter`, `AppConfig`, `Prompts`, and terminal text sanitization (zero `reqwest`, `rmcp`, `clap`, `ratatui`, or `landlock`).
+- **`crates/capy-tools`:** 7 built-in tools, sandboxed command executor (`exec.rs`), `PathGuard`, and `AGENTS.md` loader.
 - **`crates/capy-providers`:** Shared `sse` parser, Ollama OpenAI-compatible client (with feature-gated `openai` support), feature-gated native `anthropic`, and feature-gated native `gemini`.
 - **`crates/capy-mcp`:** `rmcp` stdio client, `McpTool` adapter, and `McpManager` lifecycle handler.
+- **`crates/capy-harness`:** Durable project memory (`features.json`, `verify.toml`, `progress.md`, tamper guard), `handoff.json` resets, Planner/Generator/Evaluator roles, sprint contracts, stub scanner, and crash-resumable `RunController` (`RunEvent`).
+- **`crates/capy-sandbox`:** OS-level command isolation via macOS `/usr/bin/sandbox-exec` (Seatbelt) and Linux Landlock.
+- **`crates/capy-tui`:** Pure-consumer `ratatui` interface (panic-safe terminal guard, streaming conversation, scrollable diff approval modal, tool activity pane, live `capy run` dashboard, original capybara mascot & bath-level context meter).
 
-Optional Cargo features (`default = ["openai", "anthropic", "gemini", "mcp"]`):
+Optional Cargo features (`default = ["openai", "anthropic", "gemini", "mcp", "sandbox", "tui"]`):
 
 ```sh
-cargo build                                              # full stack (Ollama, OpenAI, Anthropic, Gemini, MCP)
-cargo build --no-default-features                        # strictly local-only build (Ollama only; omits cloud providers & rmcp)
+cargo build                                              # full stack (all providers, MCP, OS sandbox, TUI)
+cargo build --no-default-features                        # strictly local-only build (Ollama + plain REPL; omits cloud, MCP, sandbox, TUI)
 cargo build --no-default-features --features openai      # Ollama + OpenAI
 cargo build --no-default-features --features anthropic   # Ollama + Anthropic
 cargo build --no-default-features --features gemini      # Ollama + Gemini
 cargo build --no-default-features --features mcp         # Ollama + MCP
+cargo build --no-default-features --features sandbox     # Ollama + OS sandbox
+cargo build --no-default-features --features tui         # Ollama + capybara TUI
 ```
 
 ## Prompt overrides, `AGENTS.md`, sessions & compaction
@@ -234,13 +251,12 @@ Every tool call passes through a single `Policy` choke point before execution; u
 - **Edits (`write_file` and `edit_file`, default `Ask`):** Show a context-limited unified diff and refuse outside-project, denied, binary, and ambiguous/missing `edit_file` matches *before* prompting. Prompts show `Approve? [y/N]` (or auto-allow when `--allow-writes` is passed).
 - **MCP tools (`mcp__<server>__<tool>`, default `Ask`):** Sanitized to `^[a-zA-Z0-9_-]{1,64}$`, descriptions capped and labeled `[MCP server: <name>]`, server stderr redirected to `$XDG_DATA_HOME/capy/logs/mcp-<name>.log`, calls bounded by `timeout_secs`, and server crashes return a `ToolError` without terminating `capy`.
 
-## Known limits & v2 roadmap
+## Known limits
 
-- `bash` can still read or write anything your user can once approved; OS-level sandboxing waits for v2.
+- `capy run` defaults to 1 hour attended (up to 4h with `--allow-long-run`); unattended overnight runs (`--unattended`) remain refused until container/VM isolation (Beyond v2).
 - Commands and MCP tool calls time out after 30 seconds by default (commands are killed along with their Unix process group via `libc::kill`, configurable via `timeout_secs` or `--timeout`), and commands have no stdin.
 - Command output keeps a 4 KB head + 6 KB tail per stream (`read_file` uses line-numbered paging; MCP tool results are capped at `READ_LIMIT`).
 - Session `a` (always) approvals apply only to the current process (they are not persisted across `--continue` / `--resume`).
-- Planned for v2: persistent project memory, context resets, sub-agents/roles, parallel tool calls, OS-level sandboxing, and a full-screen TUI.
 
 ## License
 
