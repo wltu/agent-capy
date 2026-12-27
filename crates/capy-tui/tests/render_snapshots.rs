@@ -353,3 +353,33 @@ fn input_box_scrolls_horizontally_and_vertically_for_long_prompts() {
         "7-line prompt must scroll vertically so active line 7 is visible:\n{multi}"
     );
 }
+
+#[test]
+fn word_wrapped_conversation_and_approval_modal_reach_final_line() {
+    let mut state = AppState::new(base_repl_config(false));
+    let long_prose = format!("{}FINAL_SENTINEL", "abcdefghij ".repeat(40));
+    state.push_user_message("explain".into());
+    state.apply_agent_event(AgentEvent::TextDelta(long_prose.clone()));
+
+    let rendered = render_to_string(&mut state, 40, 12);
+    assert!(
+        rendered.contains("FINAL_SENTINEL"),
+        "auto-follow on word-wrapped conversation must show final token:\n{rendered}"
+    );
+
+    let (tx, _rx) = oneshot::channel();
+    state.apply_agent_event(AgentEvent::ApprovalNeeded {
+        tool: "bash".into(),
+        preview: long_prose,
+        allow_session: false,
+        respond: tx,
+    });
+    let _ = render_to_string(&mut state, 40, 14);
+    let max_scroll = state.pending_approval.as_ref().unwrap().max_scroll;
+    state.scroll_modal_down(max_scroll);
+    let modal_bottom = render_to_string(&mut state, 40, 14);
+    assert!(
+        modal_bottom.contains("FINAL_SENTINEL"),
+        "scrolling word-wrapped approval modal to max_scroll must reveal end:\n{modal_bottom}"
+    );
+}

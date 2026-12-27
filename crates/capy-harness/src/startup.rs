@@ -407,14 +407,19 @@ fn render_trust_prompt(
     features: &FeatureList,
 ) -> String {
     let mut out = format!(
-        "Project verification commands in {} are new or changed since last approval:\n\
-         - smoke: {}\n\
+        "Project verification commands in {} are new or changed since last approval:\n",
+        project_root.display(),
+    );
+    if !verify.build.is_empty() {
+        out.push_str(&format!("- build: {}\n", verify.build.join(" ")));
+    }
+    out.push_str(&format!(
+        "- smoke: {}\n\
          - test:  {}\n\
          Feature checks:\n",
-        project_root.display(),
         verify.smoke.join(" "),
         verify.test.join(" "),
-    );
+    ));
     for f in &features.features {
         out.push_str(&format!("  - {}: {}\n", f.id, f.check.join(" ")));
     }

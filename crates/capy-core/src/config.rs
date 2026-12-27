@@ -919,13 +919,6 @@ impl AppConfig {
         provider.default_endpoint()
     }
 
-    pub fn resolved_max_tokens_for(&self, provider: ProviderKind) -> u32 {
-        self.providers
-            .get(provider)
-            .max_tokens
-            .unwrap_or_else(|| self.effective_reserve_output_tokens())
-    }
-
     pub fn resolved_model_for_role(&self, role: RoleKind) -> Option<&str> {
         let cfg = self.roles.get(role);
         let provider = cfg.provider.unwrap_or(self.provider);
@@ -975,13 +968,7 @@ impl AppConfig {
     }
 
     pub fn resolved_endpoint(&self) -> &str {
-        if let Some(ep) = self.providers.get(self.provider).endpoint.as_deref() {
-            return ep;
-        }
-        if self.provider == ProviderKind::Ollama {
-            return &self.endpoint;
-        }
-        self.provider.default_endpoint()
+        self.resolved_endpoint_for(self.provider)
     }
 
     pub fn resolved_max_tokens(&self) -> u32 {
@@ -1012,10 +999,9 @@ impl AppConfig {
                     "model is required (set `model` in config or pass --model)".into(),
                 ));
             }
-            Some(model) if model.trim().is_empty() => {
-                return Err(ConfigError::Invalid("model must not be empty".into()));
+            Some(model) => {
+                validate_model_name("model", model, self.provider == ProviderKind::Gemini)?;
             }
-            Some(_) => {}
         }
         for (name, settings) in [
             ("ollama", &self.providers.ollama),
@@ -1030,12 +1016,8 @@ impl AppConfig {
                     "providers.{name}.endpoint must not be empty"
                 )));
             }
-            if let Some(m) = settings.model.as_deref()
-                && m.trim().is_empty()
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "providers.{name}.model must not be empty"
-                )));
+            if let Some(m) = settings.model.as_deref() {
+                validate_model_name(&format!("providers.{name}.model"), m, name == "gemini")?;
             }
             if settings.max_tokens == Some(0) {
                 return Err(ConfigError::Invalid(format!(
@@ -1329,6 +1311,36 @@ pub fn load_from(
     project_path: Option<&Path>,
 ) -> Result<LoadedConfig, ConfigError> {
     load_with_requirement(user_path, false, project_path)
+}
+
+fn validate_model_name(field: &str, model: &str, is_gemini: bool) -> Result<(), ConfigError> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Invalid(format!("{field} must not be empty")));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
+        || trimmed.contains("..")
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{field} `{trimmed}` contains invalid URL/control characters"
+        )));
+    }
+    if is_gemini {
+        let stripped = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+        if stripped.is_empty()
+            || stripped == "."
+            || !stripped
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{field} `{trimmed}` must be a valid Gemini model ID (letters, digits, '.', '_', '-')"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn load_with_requirement(
@@ -2411,5 +2423,21 @@ extra_readable_paths = ["~/.aws"]
         let bad_empty = dir.write("empty.toml", "[sandbox]\nextra_writable_paths = [\"  \"]\n");
         let loaded_empty = load_from(Some(&bad_empty), None).unwrap();
         assert!(loaded_empty.config.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_url_injection_in_model_names() {
+        let mut cfg = AppConfig {
+            provider: ProviderKind::Gemini,
+            model: Some("../../v1beta/files?uploadType=media#".into()),
+            ..AppConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        cfg.model = Some("models/gemini-2.5-pro".into());
+        assert!(cfg.validate().is_ok());
+
+        cfg.providers.gemini.model = Some("gemini-2.5-pro/extra".into());
+        assert!(cfg.validate().is_err());
     }
 }

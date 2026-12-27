@@ -942,13 +942,65 @@ fn spinner_char(tick: u64, ascii_only: bool) -> char {
     }
 }
 
+/// Counts visual rows produced by `Paragraph::wrap(Wrap { trim: false })` at
+/// whitespace boundaries so auto-follow and `max_scroll` always reach the last line.
 fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
-    let w = usize::from(width.max(1));
+    let max_w = usize::from(width.max(1));
     lines
         .iter()
-        .map(|line| {
-            let line_w = line.width();
-            if line_w == 0 { 1 } else { line_w.div_ceil(w) }
-        })
+        .map(|line| count_wrapped_line(line, max_w))
         .sum()
+}
+
+fn count_wrapped_line(line: &Line<'_>, max_w: usize) -> usize {
+    use unicode_width::UnicodeWidthChar;
+
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    let mut word_w = 0usize;
+    let mut ws_w = 0usize;
+
+    let flush_word = |rows: &mut usize, col: &mut usize, ws_w: &mut usize, word_w: &mut usize| {
+        if *word_w == 0 {
+            return;
+        }
+        if *col > 0 && *col + *ws_w + *word_w > max_w {
+            *rows += 1;
+            *col = 0;
+            *ws_w = 0;
+        } else {
+            *col += *ws_w;
+            *ws_w = 0;
+        }
+        if *col + *word_w <= max_w {
+            *col += *word_w;
+        } else {
+            // Single word wider than max_w wraps across character boundaries.
+            let rem = *col + *word_w;
+            let extra = rem.saturating_sub(1) / max_w;
+            *rows += extra;
+            *col = rem - extra * max_w;
+        }
+        *word_w = 0;
+    };
+
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let cw = ch.width().unwrap_or(0);
+            if ch.is_whitespace() {
+                flush_word(&mut rows, &mut col, &mut ws_w, &mut word_w);
+                if col + ws_w + cw > max_w {
+                    rows += 1;
+                    col = 0;
+                    ws_w = cw.min(max_w);
+                } else {
+                    ws_w += cw;
+                }
+            } else {
+                word_w += cw;
+            }
+        }
+    }
+    flush_word(&mut rows, &mut col, &mut ws_w, &mut word_w);
+    rows
 }

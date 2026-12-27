@@ -427,7 +427,10 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
             ));
         };
 
-        eprintln!("\n{}", render_approval_summary(&draft));
+        eprintln!(
+            "\n{}",
+            capy_core::text::sanitize_terminal_text(&render_approval_summary(&draft))
+        );
         match prompt_init_approval() {
             InitApprovalChoice::Approve => {
                 write_init_files(cwd, &draft, &trust_store)?;
@@ -1096,7 +1099,7 @@ async fn negotiate_sprint_contract(
         );
         let eval_cfg = agent::Config {
             max_turns: eval_role.max_turns,
-            temperature: eval_role.temperature.or(env.opts.temperature),
+            temperature: env.opts.temperature.or(eval_role.temperature),
         };
         let eval_price = env.app_config.price_for(eval_provider.model());
         let review_prompt = build_contract_review_prompt(&ctx.picked_feature, &draft);
@@ -1309,7 +1312,7 @@ async fn run_evaluator_grade(
         build_context_manager_for_profile(env.app_config, &eval_role.profile, env.loaded_prompts);
     let eval_cfg = agent::Config {
         max_turns: eval_role.max_turns,
-        temperature: eval_role.temperature.or(env.opts.temperature),
+        temperature: env.opts.temperature.or(eval_role.temperature),
     };
     let eval_price = env.app_config.price_for(eval_provider.model());
     let prompt = build_evaluator_grade_prompt(
@@ -1856,7 +1859,10 @@ pub async fn run_project_session(
                         sandbox: Some(Arc::clone(&env.sandbox)),
                     },
                     |summary| {
-                        eprintln!("\n{summary}");
+                        eprintln!(
+                            "\n{}",
+                            capy_core::text::sanitize_terminal_text(summary)
+                        );
                         prompt_yes_no("Approve and trust these verification commands?")
                     },
                 )
@@ -2238,6 +2244,33 @@ pub async fn run_project_session(
     #[cfg(feature = "mcp")]
     if let Some(manager) = state.mcp_manager {
         manager.shutdown_all().await;
+    }
+
+    // Preserve collected headless turn/usage metrics if a sub-agent stage errored
+    // after streaming events but before emitting the final JSON/stream-json result.
+    if let Err(ref err) = run_result
+        && env.opts.print
+        && !*emitted_json
+    {
+        let is_max_turns = err.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<agent::AgentError>(),
+                Some(agent::AgentError::MaxTurns(_))
+            )
+        });
+        let status = if is_max_turns {
+            headless::RunStatus::MaxTurns
+        } else {
+            headless::RunStatus::Error
+        };
+        let meta = headless::RunMeta {
+            session_id: state.parent_session_id.clone(),
+            provider: env.provider.name().to_string(),
+            model: env.provider.model().to_string(),
+        };
+        let collector = std::mem::take(&mut state.collector);
+        let result = collector.into_result(meta, status, Some(format!("{err:#}")), None);
+        let _ = emit_json_result(env.opts.output_format, result, emitted_json);
     }
 
     run_result

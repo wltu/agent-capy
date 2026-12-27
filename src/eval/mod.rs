@@ -3,7 +3,7 @@ pub mod compare;
 use crate::exit::{self, UsageError};
 use crate::headless::{JsonResult, StreamJsonEvent};
 use crate::{CliContextStrategy, CliProvider, parse_temperature};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use capy_core::agent::MalformedKind;
 use capy_core::config::{self, AppConfig, ModelPrice, PartialConfig, ProviderKind};
 use clap::{Args, Subcommand};
@@ -768,6 +768,8 @@ impl<'a> TrialRunner<'a> {
     ) -> Command {
         let mut cmd = Command::new(self.exe);
         cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         if task.mode == TaskMode::LongRun {
             cmd.arg("run");
         }
@@ -895,19 +897,12 @@ impl<'a> TrialRunner<'a> {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {}", self.exe.display()))?;
-        let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-        let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+        let child_pid = child.id();
+        let stdout_pipe = child.stdout.take().expect("piped stdout");
+        let stderr_pipe = child.stderr.take().expect("piped stderr");
 
-        let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf).await;
-            buf
-        });
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf).await;
-            buf
-        });
+        let mut stdout_task = tokio::spawn(read_pipe_bounded(stdout_pipe, MAX_EVAL_PIPE_BYTES));
+        let mut stderr_task = tokio::spawn(read_pipe_bounded(stderr_pipe, MAX_EVAL_PIPE_BYTES));
 
         let effective_timeout_secs = if task.mode == TaskMode::LongRun {
             let task_budget_secs = task
@@ -928,6 +923,7 @@ impl<'a> TrialRunner<'a> {
             Ok(Ok(status)) => (status.code(), false),
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => {
+                kill_process_group(child_pid);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 (None, true)
@@ -935,8 +931,8 @@ impl<'a> TrialRunner<'a> {
         };
         let wall_ms = started.elapsed().as_millis() as u64;
 
-        let stdout_bytes = stdout_task.await.unwrap_or_default();
-        let _stderr_bytes = stderr_task.await.unwrap_or_default();
+        let stdout_bytes = finish_pipe_task(&mut stdout_task).await;
+        let _stderr_bytes = finish_pipe_task(&mut stderr_task).await;
         let stdout_str = String::from_utf8_lossy(&stdout_bytes);
 
         let metrics = parse_stream_json_metrics(&stdout_str);
@@ -1136,34 +1132,36 @@ async fn run_check_command(
     let Some((prog, rest)) = argv.split_first() else {
         return Ok(Err("empty check_command".into()));
     };
-    let mut child = Command::new(prog)
-        .kill_on_drop(true)
+    let mut cmd = Command::new(prog);
+    cmd.kill_on_drop(true)
         .args(rest)
         .current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to run check command `{prog}`"))?;
+    let child_pid = child.id();
 
-    let mut out_pipe = child.stdout.take().expect("piped");
-    let mut err_pipe = child.stderr.take().expect("piped");
-    let out_task = tokio::spawn(async move {
-        let mut b = Vec::new();
-        let _ = out_pipe.read_to_end(&mut b).await;
-        b
-    });
-    let err_task = tokio::spawn(async move {
-        let mut b = Vec::new();
-        let _ = err_pipe.read_to_end(&mut b).await;
-        b
-    });
+    let out_pipe = child.stdout.take().expect("piped");
+    let err_pipe = child.stderr.take().expect("piped");
+    let mut out_task = tokio::spawn(read_pipe_bounded(out_pipe, MAX_EVAL_PIPE_BYTES));
+    let mut err_task = tokio::spawn(read_pipe_bounded(err_pipe, MAX_EVAL_PIPE_BYTES));
 
     match tokio::time::timeout(Duration::from_secs(CHECK_CMD_TIMEOUT_SECS), child.wait()).await {
-        Ok(Ok(status)) if status.success() => Ok(Ok(())),
+        Ok(Ok(status)) if status.success() => {
+            let _ = finish_pipe_task(&mut out_task).await;
+            let _ = finish_pipe_task(&mut err_task).await;
+            Ok(Ok(()))
+        }
         Ok(Ok(status)) => {
-            let stdout = String::from_utf8_lossy(&out_task.await.unwrap_or_default()).into_owned();
-            let stderr = String::from_utf8_lossy(&err_task.await.unwrap_or_default()).into_owned();
+            let stdout =
+                String::from_utf8_lossy(&finish_pipe_task(&mut out_task).await).into_owned();
+            let stderr =
+                String::from_utf8_lossy(&finish_pipe_task(&mut err_task).await).into_owned();
             let snippet = first_useful_line(&stderr)
                 .or_else(|| first_useful_line(&stdout))
                 .unwrap_or("check command failed");
@@ -1171,13 +1169,62 @@ async fn run_check_command(
         }
         Ok(Err(e)) => Err(e.into()),
         Err(_) => {
+            kill_process_group(child_pid);
             let _ = child.kill().await;
             let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
             Ok(Err(format!(
                 "check command timed out after {CHECK_CMD_TIMEOUT_SECS}s"
             )))
         }
     }
+}
+
+const MAX_EVAL_PIPE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < limit {
+                    let take = n.min(limit - out.len());
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn finish_pipe_task(task: &mut tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
+    match tokio::time::timeout(Duration::from_secs(2), &mut *task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            task.abort();
+            Vec::new()
+        }
+    }
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(p) = pid
+        && let Ok(pgid) = libc::pid_t::try_from(p)
+    {
+        // SAFETY: child was spawned with `process_group(0)` so `pgid == pid`.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 fn first_useful_line(text: &str) -> Option<&str> {
@@ -1214,19 +1261,89 @@ pub fn copy_dir_clean(src: &Path, dst: &Path) -> Result<()> {
 }
 
 pub fn inject_check_files(task_dir: &Path, work_dir: &Path, files: &[CheckFile]) -> Result<()> {
+    let task_canon = task_dir
+        .canonicalize()
+        .with_context(|| format!("failed to resolve task dir {}", task_dir.display()))?;
     for cf in files {
+        validate_relative_check_path("check_files.src", &cf.src)?;
+        validate_relative_check_path("check_files.dst", &cf.dst)?;
+
         let src = task_dir.join(&cf.src);
-        let dst = work_dir.join(&cf.dst);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+        let src_canon = src
+            .canonicalize()
+            .with_context(|| format!("failed to resolve check file {}", src.display()))?;
+        if !src_canon.starts_with(&task_canon) {
+            bail!(
+                "check_files.src `{}` escapes task directory {}",
+                cf.src,
+                task_dir.display()
+            );
         }
-        fs::copy(&src, &dst).with_context(|| {
+
+        // Refuse any symlinked directory planted by the agent along the destination path,
+        // and unlink a symlinked destination file before copying so host files cannot be overwritten.
+        let mut cur = work_dir.to_path_buf();
+        let rel_dst = Path::new(&cf.dst);
+        let comps: Vec<_> = rel_dst.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            cur.push(comp.as_os_str());
+            let is_last = idx + 1 == comps.len();
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if is_last {
+                        fs::remove_file(&cur).with_context(|| {
+                            format!("failed to remove symlink at check dst {}", cur.display())
+                        })?;
+                    } else {
+                        bail!(
+                            "refusing to inject check file through symlinked directory {}",
+                            cur.display()
+                        );
+                    }
+                }
+                Ok(meta) if !is_last && !meta.is_dir() => {
+                    bail!(
+                        "check_files.dst parent `{}` is not a directory",
+                        cur.display()
+                    );
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !is_last {
+                        fs::create_dir(&cur).with_context(|| {
+                            format!("failed to create check dst dir {}", cur.display())
+                        })?;
+                    }
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("failed to stat check dst {}", cur.display()));
+                }
+            }
+        }
+
+        fs::copy(&src_canon, &cur).with_context(|| {
             format!(
                 "failed to copy hidden check file {} -> {}",
-                src.display(),
-                dst.display()
+                src_canon.display(),
+                cur.display()
             )
         })?;
+    }
+    Ok(())
+}
+
+fn validate_relative_check_path(label: &str, raw: &str) -> Result<()> {
+    let p = Path::new(raw);
+    let mut saw_normal = false;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(_) => saw_normal = true,
+            _ => bail!("{label} `{raw}` must be a clean relative path without `..` or root"),
+        }
+    }
+    if !saw_normal {
+        bail!("{label} must not be empty");
     }
     Ok(())
 }
@@ -1923,5 +2040,80 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(args2.contains(&"--allow-long-run".to_string()), "{args2:?}");
+    }
+
+    #[test]
+    fn inject_check_files_rejects_traversal_absolute_paths_and_symlinks() {
+        let task = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::create_dir_all(task.path().join("check")).unwrap();
+        fs::write(task.path().join("check/ok.rs"), "fn ok() {}\n").unwrap();
+        let host_file = outside.path().join("victim.txt");
+        fs::write(&host_file, "HOST_ORIGINAL\n").unwrap();
+
+        // 1. Path traversal in src/dst rejected.
+        assert!(
+            inject_check_files(
+                task.path(),
+                work.path(),
+                &[CheckFile {
+                    src: "../escape".into(),
+                    dst: "tests/ok.rs".into(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            inject_check_files(
+                task.path(),
+                work.path(),
+                &[CheckFile {
+                    src: "check/ok.rs".into(),
+                    dst: "/tmp/pwn.rs".into(),
+                }],
+            )
+            .is_err()
+        );
+
+        // 2. Agent-planted symlinked directory or file under work_dir cannot overwrite host files.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), work.path().join("tests")).unwrap();
+            assert!(
+                inject_check_files(
+                    task.path(),
+                    work.path(),
+                    &[CheckFile {
+                        src: "check/ok.rs".into(),
+                        dst: "tests/victim.txt".into(),
+                    }],
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read_to_string(&host_file).unwrap(), "HOST_ORIGINAL\n");
+
+            fs::remove_file(work.path().join("tests")).unwrap();
+            fs::create_dir_all(work.path().join("tests")).unwrap();
+            std::os::unix::fs::symlink(&host_file, work.path().join("tests/victim.txt")).unwrap();
+            inject_check_files(
+                task.path(),
+                work.path(),
+                &[CheckFile {
+                    src: "check/ok.rs".into(),
+                    dst: "tests/victim.txt".into(),
+                }],
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(&host_file).unwrap(),
+                "HOST_ORIGINAL\n",
+                "replacing symlinked dst must not overwrite host target"
+            );
+            assert_eq!(
+                fs::read_to_string(work.path().join("tests/victim.txt")).unwrap(),
+                "fn ok() {}\n"
+            );
+        }
     }
 }

@@ -64,7 +64,17 @@ impl McpManager {
         let mut join_set = tokio::task::JoinSet::new();
         for (idx, (name, cfg)) in servers.iter().enumerate() {
             let name = name.clone();
-            let log_path = log_dir.join(format!("mcp-{name}.log"));
+            let safe_log_name: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let log_path = log_dir.join(format!("mcp-{safe_log_name}.log"));
             let spec = McpServerSpec {
                 name: name.clone(),
                 command: cfg.command.clone(),
@@ -186,8 +196,12 @@ impl McpManager {
     }
 
     pub async fn shutdown_all(self) {
+        let mut join_set = tokio::task::JoinSet::new();
         for session in self.sessions {
-            session.shutdown().await;
+            join_set.spawn(async move {
+                session.shutdown().await;
+            });
         }
+        while join_set.join_next().await.is_some() {}
     }
 }

@@ -143,10 +143,14 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
                 spec.timeout_secs,
                 spec.sandbox.as_ref(),
             );
-            if let Some(cmd_log) = spec.evaluator_command_log {
-                run_tool = CommandLogTool::wrap(run_tool, Arc::clone(&cmd_log));
-                bash_tool = CommandLogTool::wrap(bash_tool, cmd_log);
-            }
+            // Always wrap Evaluator command tools with CommandLogTool so git flag guards
+            // (blocking `--output`, `--no-index`, outside paths, etc.) apply even when
+            // no external command log was requested.
+            let cmd_log = spec
+                .evaluator_command_log
+                .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
+            run_tool = CommandLogTool::wrap(run_tool, Arc::clone(&cmd_log));
+            bash_tool = CommandLogTool::wrap(bash_tool, cmd_log);
             registry.register(GuardedTool::wrap(
                 run_tool,
                 Arc::clone(&spec.protected_guard),

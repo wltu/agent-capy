@@ -953,6 +953,7 @@ fn resolve_project_mode(
         || args.max_resets.is_some()
         || args.no_evaluator
         || args.no_contracts
+        || args.no_planner
         || args.evaluator_model.is_some();
     let resuming = args.r#continue || args.resume.is_some();
 
@@ -985,7 +986,7 @@ fn resolve_project_mode(
     }
 
     if has_project_flags {
-        let flags = "--feature, --trust, --auto-commit, --context-strategy, and --max-resets";
+        let flags = "--feature, --trust, --auto-commit, --context-strategy, --max-resets, --no-evaluator, --no-contracts, --no-planner, and --evaluator-model";
         let reason = if !has_project_features {
             format!(
                 "{flags} require project memory (.capy/features.json not found in this directory)"

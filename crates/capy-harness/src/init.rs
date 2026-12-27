@@ -270,10 +270,6 @@ impl TypedTool for ProposeInitTool {
 
 /// Builds the initial user prompt for `capy init "<description>"`, injecting
 /// language marker detection results and model profile `unit_size` scoping guidance.
-pub fn build_init_prompt(root: &Path, description: &str) -> String {
-    build_init_prompt_for_unit(root, description, WorkUnitSize::Medium)
-}
-
 pub fn build_init_prompt_for_unit(
     root: &Path,
     description: &str,

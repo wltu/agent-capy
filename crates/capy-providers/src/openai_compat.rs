@@ -166,10 +166,10 @@ async fn send_request(
         })?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let snippet = crate::read_error_snippet(response).await;
         return Err(ProviderError::HttpStatus {
             status: status.as_u16(),
-            snippet: crate::snippet(&body),
+            snippet,
             hint: (profile.status_hint)(status),
         });
     }
@@ -316,14 +316,7 @@ impl OpenAiCompatClient {
         .await?;
 
         let mut parser = SseParser::new();
-        let mut text = String::new();
-        let mut reasoning_bytes = 0usize;
-        let mut tool_calls: std::collections::BTreeMap<usize, PartialToolCall> =
-            std::collections::BTreeMap::new();
-        let mut usage = None;
-        let mut saw_done = false;
-        let mut saw_finish_reason = false;
-        let mut stopped_early = false;
+        let mut acc = OpenAiStreamAcc::default();
 
         'outer: while let Some(bytes) =
             response
@@ -331,109 +324,74 @@ impl OpenAiCompatClient {
                 .await
                 .map_err(|source| ProviderError::StreamRead {
                     provider: self.profile.display_name,
-                    progress: StreamProgress {
-                        text_bytes: text.len(),
-                        reasoning_bytes,
-                        tool_calls: tool_calls.len(),
-                    },
+                    progress: acc.progress(),
                     source: Box::new(source),
                 })?
         {
-            parser.push_bytes(&bytes);
+            parser.push_bytes(&bytes, acc.progress())?;
 
-            while let Some(ev) = parser.next_event(StreamProgress {
-                text_bytes: text.len(),
-                reasoning_bytes,
-                tool_calls: tool_calls.len(),
-            })? {
-                let data = ev.data;
-                if data.trim() == "[DONE]" {
-                    saw_done = true;
-                    break 'outer;
-                }
-                let parsed: StreamChunk =
-                    serde_json::from_str(&data).map_err(|source| ProviderError::ParseChunk {
-                        provider: self.profile.display_name,
-                        progress: StreamProgress {
-                            text_bytes: text.len(),
-                            reasoning_bytes,
-                            tool_calls: tool_calls.len(),
-                        },
-                        snippet: crate::snippet(&data),
-                        source,
-                    })?;
-                if let Some(u) = parsed.usage {
-                    usage = Some(u);
-                }
-                if let Some(choice) = parsed.choices.into_iter().next() {
-                    if choice.finish_reason.is_some() {
-                        saw_finish_reason = true;
+            while let Some(ev) = parser.next_event(acc.progress())? {
+                match process_openai_sse_data(
+                    self.profile.display_name,
+                    &ev.data,
+                    &mut acc,
+                    &mut sink,
+                )
+                .await?
+                {
+                    OpenAiEventControl::Continue => {}
+                    OpenAiEventControl::Done => {
+                        acc.saw_done = true;
+                        break 'outer;
                     }
-                    if let Some(reason) = choice.delta.reasoning
-                        && !reason.is_empty()
-                    {
-                        reasoning_bytes += reason.len();
-                        if !sink.emit(StreamEvent::Reasoning(reason)).await {
-                            stopped_early = true;
-                            break 'outer;
-                        }
-                    }
-                    if let Some(content) = choice.delta.content
-                        && !content.is_empty()
-                    {
-                        text.push_str(&content);
-                        if !sink.emit(StreamEvent::Text(content)).await {
-                            stopped_early = true;
-                            break 'outer;
-                        }
-                    }
-                    for call in choice.delta.tool_calls.unwrap_or_default() {
-                        if handle_tool_call(call, &mut tool_calls, &mut sink).await {
-                            stopped_early = true;
-                            break 'outer;
-                        }
+                    OpenAiEventControl::StoppedEarly => {
+                        acc.stopped_early = true;
+                        break 'outer;
                     }
                 }
             }
         }
 
-        // Ollama terminates `data: [DONE]` with a single newline and no blank line after it.
-        if !saw_done
-            && !stopped_early
-            && let Ok(Some(ev)) = parser.finish(StreamProgress {
-                text_bytes: text.len(),
-                reasoning_bytes,
-                tool_calls: tool_calls.len(),
-            })
-            && ev.data.trim() == "[DONE]"
+        // Flush any trailing event at EOF even when the server omitted the final blank line
+        // (e.g. Ollama terminating `data: [DONE]` or a final chunk without a blank line).
+        if !acc.saw_done
+            && !acc.stopped_early
+            && let Some(ev) = parser.finish(acc.progress())?
         {
-            saw_done = true;
+            match process_openai_sse_data(self.profile.display_name, &ev.data, &mut acc, &mut sink)
+                .await?
+            {
+                OpenAiEventControl::Continue => {}
+                OpenAiEventControl::Done => acc.saw_done = true,
+                OpenAiEventControl::StoppedEarly => acc.stopped_early = true,
+            }
         }
 
-        if !stopped_early && !(saw_done || saw_finish_reason) {
+        if !acc.stopped_early && !(acc.saw_done || acc.saw_finish_reason) {
             return Err(ProviderError::StreamDropped {
-                progress: StreamProgress {
-                    text_bytes: text.len(),
-                    reasoning_bytes,
-                    tool_calls: tool_calls.len(),
-                },
+                progress: acc.progress(),
             });
         }
 
-        let tool_calls = tool_calls
+        let tool_calls = acc
+            .tool_calls
             .into_values()
             .map(|call| ToolCall {
                 id: call.id,
                 name: call.name,
-                arguments: call.arguments,
+                arguments: if call.arguments.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    call.arguments
+                },
                 opaque_metadata: None,
             })
             .collect();
 
         Ok(Reply {
-            text: (!text.is_empty()).then_some(text),
+            text: (!acc.text.is_empty()).then_some(acc.text),
             tool_calls,
-            usage: usage.map(|u| (u.prompt_tokens, u.completion_tokens)),
+            usage: acc.usage.map(|u| (u.prompt_tokens, u.completion_tokens)),
         })
     }
 }
@@ -470,11 +428,108 @@ pub struct PostData<'a> {
     max_completion_tokens: Option<u32>,
 }
 
+#[derive(Default)]
+struct OpenAiStreamAcc {
+    text: String,
+    reasoning_bytes: usize,
+    tool_calls: std::collections::BTreeMap<usize, PartialToolCall>,
+    usage: Option<Usage>,
+    saw_done: bool,
+    saw_finish_reason: bool,
+    stopped_early: bool,
+}
+
+impl OpenAiStreamAcc {
+    fn progress(&self) -> StreamProgress {
+        StreamProgress {
+            text_bytes: self.text.len(),
+            reasoning_bytes: self.reasoning_bytes,
+            tool_calls: self.tool_calls.len(),
+        }
+    }
+}
+
+async fn process_openai_sse_data<S: EventSink>(
+    display_name: &'static str,
+    data: &str,
+    acc: &mut OpenAiStreamAcc,
+    sink: &mut S,
+) -> Result<OpenAiEventControl, ProviderError> {
+    if data.trim() == "[DONE]" {
+        return Ok(OpenAiEventControl::Done);
+    }
+    let progress = acc.progress();
+    let parsed: StreamChunk =
+        serde_json::from_str(data).map_err(|source| ProviderError::ParseChunk {
+            provider: display_name,
+            progress,
+            snippet: crate::snippet(data),
+            source,
+        })?;
+    if let Some(err_val) = parsed.error {
+        let kind = err_val
+            .get("type")
+            .or_else(|| err_val.get("code"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("api_error")
+            .to_string();
+        let message = err_val
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        return Err(ProviderError::StreamApiError {
+            provider: display_name,
+            kind,
+            message,
+            progress,
+        });
+    }
+    if let Some(u) = parsed.usage {
+        acc.usage = Some(u);
+    }
+    if let Some(choice) = parsed.choices.into_iter().next() {
+        if choice.finish_reason.is_some() {
+            acc.saw_finish_reason = true;
+        }
+        if let Some(reason) = choice.delta.reasoning
+            && !reason.is_empty()
+        {
+            acc.reasoning_bytes += reason.len();
+            if !sink.emit(StreamEvent::Reasoning(reason)).await {
+                return Ok(OpenAiEventControl::StoppedEarly);
+            }
+        }
+        if let Some(content) = choice.delta.content
+            && !content.is_empty()
+        {
+            acc.text.push_str(&content);
+            if !sink.emit(StreamEvent::Text(content)).await {
+                return Ok(OpenAiEventControl::StoppedEarly);
+            }
+        }
+        for call in choice.delta.tool_calls.unwrap_or_default() {
+            if handle_tool_call(call, &mut acc.tool_calls, sink).await {
+                return Ok(OpenAiEventControl::StoppedEarly);
+            }
+        }
+    }
+    Ok(OpenAiEventControl::Continue)
+}
+
+#[derive(Debug)]
+enum OpenAiEventControl {
+    Continue,
+    Done,
+    StoppedEarly,
+}
+
 #[derive(Debug, Deserialize)]
 struct StreamChunk {
     #[serde(default)]
     choices: Vec<StreamChoice>,
     usage: Option<Usage>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1389,5 +1444,27 @@ mod tests {
             1
         );
         assert_eq!(reply.tool_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn process_openai_sse_data_surfaces_mid_stream_errors() {
+        let mut acc = OpenAiStreamAcc::default();
+        let mut sink: Option<mpsc::Sender<StreamEvent>> = None;
+        let err = process_openai_sse_data(
+            "OpenAI",
+            r#"{"error":{"message":"Rate limit exceeded","type":"rate_limit_error"}}"#,
+            &mut acc,
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProviderError::StreamApiError { ref kind, ref message, .. }
+                    if kind == "rate_limit_error" && message.contains("Rate limit")
+            ),
+            "{err:?}"
+        );
     }
 }

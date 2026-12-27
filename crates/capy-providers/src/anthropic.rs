@@ -97,11 +97,162 @@ struct PartialToolCall {
     arguments: String,
 }
 
-async fn emit_sink(sink: &Option<mpsc::Sender<StreamEvent>>, event: StreamEvent) -> bool {
-    match sink {
-        Some(tx) => tx.send(event).await.is_ok(),
-        None => true,
+#[derive(Default)]
+struct AnthropicStreamAcc {
+    text: String,
+    reasoning_bytes: usize,
+    tool_calls: BTreeMap<usize, PartialToolCall>,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    saw_done: bool,
+    stopped_early: bool,
+}
+
+impl AnthropicStreamAcc {
+    fn progress(&self) -> StreamProgress {
+        StreamProgress {
+            text_bytes: self.text.len(),
+            reasoning_bytes: self.reasoning_bytes,
+            tool_calls: self.tool_calls.len(),
+        }
     }
+}
+
+async fn process_anthropic_sse_data(
+    data: &str,
+    acc: &mut AnthropicStreamAcc,
+    sink: &Option<mpsc::Sender<StreamEvent>>,
+) -> Result<(), ProviderError> {
+    let progress = acc.progress();
+    let raw: Value = serde_json::from_str(data).map_err(|source| ProviderError::ParseChunk {
+        provider: PROVIDER_DISPLAY_NAME,
+        progress,
+        snippet: crate::snippet(data),
+        source,
+    })?;
+
+    let event_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
+    match event_type {
+        "message_start" => {
+            if let Some(u) = raw.pointer("/message/usage") {
+                if let Some(inp) = u.get("input_tokens").and_then(Value::as_u64) {
+                    acc.input_tokens = Some(inp as u32);
+                }
+                if let Some(out) = u.get("output_tokens").and_then(Value::as_u64) {
+                    acc.output_tokens = Some(out as u32);
+                }
+            }
+        }
+        "content_block_start" => {
+            let index = raw.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if let Some(block) = raw.get("content_block")
+                && block.get("type").and_then(Value::as_str) == Some("tool_use")
+            {
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let initial_args = match block.get("input") {
+                    Some(Value::Object(map)) if !map.is_empty() => {
+                        serde_json::to_string(map).unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                acc.tool_calls.insert(
+                    index,
+                    PartialToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments: initial_args,
+                    },
+                );
+                if !crate::emit_sink(sink, StreamEvent::ToolCallStarted { id, name }).await {
+                    acc.stopped_early = true;
+                }
+            }
+        }
+        "content_block_delta" => {
+            let index = raw.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if let Some(delta) = raw.get("delta") {
+                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text_delta" => {
+                        if let Some(chunk) = delta.get("text").and_then(Value::as_str)
+                            && !chunk.is_empty()
+                        {
+                            acc.text.push_str(chunk);
+                            if !crate::emit_sink(sink, StreamEvent::Text(chunk.to_string())).await {
+                                acc.stopped_early = true;
+                            }
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(chunk) = delta.get("thinking").and_then(Value::as_str)
+                            && !chunk.is_empty()
+                        {
+                            acc.reasoning_bytes += chunk.len();
+                            if !crate::emit_sink(sink, StreamEvent::Reasoning(chunk.to_string()))
+                                .await
+                            {
+                                acc.stopped_early = true;
+                            }
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let Some(part) = delta.get("partial_json").and_then(Value::as_str)
+                            && let Some(entry) = acc.tool_calls.get_mut(&index)
+                        {
+                            entry.arguments.push_str(part);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "content_block_stop" => {
+            let index = raw.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if let Some(entry) = acc.tool_calls.get_mut(&index)
+                && entry.arguments.trim().is_empty()
+            {
+                entry.arguments = "{}".to_string();
+            }
+        }
+        "message_delta" => {
+            // Cumulative output_tokens: overwrite rather than add.
+            if let Some(out) = raw.pointer("/usage/output_tokens").and_then(Value::as_u64) {
+                acc.output_tokens = Some(out as u32);
+            }
+        }
+        "message_stop" => {
+            acc.saw_done = true;
+        }
+        "error" => {
+            let kind = raw
+                .pointer("/error/type")
+                .and_then(Value::as_str)
+                .unwrap_or("api_error")
+                .to_string();
+            let message = raw
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error")
+                .to_string();
+            return Err(ProviderError::StreamApiError {
+                provider: PROVIDER_DISPLAY_NAME,
+                kind,
+                message,
+                progress,
+            });
+        }
+        // "ping" and unknown future event types are ignored safely.
+        _ => {}
+    }
+    Ok(())
 }
 
 impl AnthropicProvider {
@@ -123,13 +274,7 @@ impl AnthropicProvider {
         let mut response = send_request(&self.client, &self.url, &self.api_key, &payload).await?;
 
         let mut parser = SseParser::new();
-        let mut text = String::new();
-        let mut reasoning_bytes = 0usize;
-        let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
-        let mut input_tokens: Option<u32> = None;
-        let mut output_tokens: Option<u32> = None;
-        let mut saw_done = false;
-        let mut stopped_early = false;
+        let mut acc = AnthropicStreamAcc::default();
 
         'outer: while let Some(bytes) =
             response
@@ -137,195 +282,35 @@ impl AnthropicProvider {
                 .await
                 .map_err(|source| ProviderError::StreamRead {
                     provider: PROVIDER_DISPLAY_NAME,
-                    progress: StreamProgress {
-                        text_bytes: text.len(),
-                        reasoning_bytes,
-                        tool_calls: tool_calls.len(),
-                    },
+                    progress: acc.progress(),
                     source: Box::new(source),
                 })?
         {
-            parser.push_bytes(&bytes);
-            while let Some(ev) = parser.next_event(StreamProgress {
-                text_bytes: text.len(),
-                reasoning_bytes,
-                tool_calls: tool_calls.len(),
-            })? {
-                let progress = StreamProgress {
-                    text_bytes: text.len(),
-                    reasoning_bytes,
-                    tool_calls: tool_calls.len(),
-                };
-                let raw: Value =
-                    serde_json::from_str(&ev.data).map_err(|source| ProviderError::ParseChunk {
-                        provider: PROVIDER_DISPLAY_NAME,
-                        progress,
-                        snippet: crate::snippet(&ev.data),
-                        source,
-                    })?;
-
-                let event_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
-                match event_type {
-                    "message_start" => {
-                        if let Some(u) = raw.pointer("/message/usage") {
-                            if let Some(inp) = u.get("input_tokens").and_then(Value::as_u64) {
-                                input_tokens = Some(inp as u32);
-                            }
-                            if let Some(out) = u.get("output_tokens").and_then(Value::as_u64) {
-                                output_tokens = Some(out as u32);
-                            }
-                        }
-                    }
-                    "content_block_start" => {
-                        let index = raw.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        if let Some(block) = raw.get("content_block")
-                            && block.get("type").and_then(Value::as_str) == Some("tool_use")
-                        {
-                            let id = block
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let name = block
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let initial_args = match block.get("input") {
-                                Some(Value::Object(map)) if !map.is_empty() => {
-                                    serde_json::to_string(map).unwrap_or_default()
-                                }
-                                _ => String::new(),
-                            };
-                            tool_calls.insert(
-                                index,
-                                PartialToolCall {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    arguments: initial_args,
-                                },
-                            );
-                            if !emit_sink(&sink, StreamEvent::ToolCallStarted { id, name }).await {
-                                stopped_early = true;
-                                break 'outer;
-                            }
-                        }
-                    }
-                    "content_block_delta" => {
-                        let index = raw.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        if let Some(delta) = raw.get("delta") {
-                            match delta.get("type").and_then(Value::as_str).unwrap_or("") {
-                                "text_delta" => {
-                                    if let Some(chunk) = delta.get("text").and_then(Value::as_str)
-                                        && !chunk.is_empty()
-                                    {
-                                        text.push_str(chunk);
-                                        if !emit_sink(&sink, StreamEvent::Text(chunk.to_string()))
-                                            .await
-                                        {
-                                            stopped_early = true;
-                                            break 'outer;
-                                        }
-                                    }
-                                }
-                                "thinking_delta" => {
-                                    if let Some(chunk) =
-                                        delta.get("thinking").and_then(Value::as_str)
-                                        && !chunk.is_empty()
-                                    {
-                                        reasoning_bytes += chunk.len();
-                                        if !emit_sink(
-                                            &sink,
-                                            StreamEvent::Reasoning(chunk.to_string()),
-                                        )
-                                        .await
-                                        {
-                                            stopped_early = true;
-                                            break 'outer;
-                                        }
-                                    }
-                                }
-                                "input_json_delta" => {
-                                    if let Some(part) =
-                                        delta.get("partial_json").and_then(Value::as_str)
-                                        && let Some(entry) = tool_calls.get_mut(&index)
-                                    {
-                                        entry.arguments.push_str(part);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    "content_block_stop" => {
-                        let index = raw.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        if let Some(entry) = tool_calls.get_mut(&index)
-                            && entry.arguments.trim().is_empty()
-                        {
-                            entry.arguments = "{}".to_string();
-                        }
-                    }
-                    "message_delta" => {
-                        // Cumulative output_tokens: overwrite rather than add.
-                        if let Some(out) =
-                            raw.pointer("/usage/output_tokens").and_then(Value::as_u64)
-                        {
-                            output_tokens = Some(out as u32);
-                        }
-                    }
-                    "message_stop" => {
-                        saw_done = true;
-                        break 'outer;
-                    }
-                    "error" => {
-                        let kind = raw
-                            .pointer("/error/type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("api_error")
-                            .to_string();
-                        let message = raw
-                            .pointer("/error/message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown error")
-                            .to_string();
-                        return Err(ProviderError::StreamApiError {
-                            provider: PROVIDER_DISPLAY_NAME,
-                            kind,
-                            message,
-                            progress,
-                        });
-                    }
-                    // "ping" and unknown future event types are ignored safely.
-                    _ => {}
+            parser.push_bytes(&bytes, acc.progress())?;
+            while let Some(ev) = parser.next_event(acc.progress())? {
+                process_anthropic_sse_data(&ev.data, &mut acc, &sink).await?;
+                if acc.saw_done || acc.stopped_early {
+                    break 'outer;
                 }
             }
         }
 
-        // Flush a final event if the server closed the stream after `message_stop` without a trailing blank line.
-        if !stopped_early
-            && !saw_done
-            && let Some(ev) = parser.finish(StreamProgress {
-                text_bytes: text.len(),
-                reasoning_bytes,
-                tool_calls: tool_calls.len(),
-            })?
-            && let Ok(raw) = serde_json::from_str::<Value>(&ev.data)
-            && raw.get("type").and_then(Value::as_str) == Some("message_stop")
+        // Flush any trailing event at EOF (e.g. `message_stop` or `error` without a trailing blank line).
+        if !acc.stopped_early
+            && !acc.saw_done
+            && let Some(ev) = parser.finish(acc.progress())?
         {
-            saw_done = true;
+            process_anthropic_sse_data(&ev.data, &mut acc, &sink).await?;
         }
 
-        if !stopped_early && !saw_done {
+        if !acc.stopped_early && !acc.saw_done {
             return Err(ProviderError::StreamDropped {
-                progress: StreamProgress {
-                    text_bytes: text.len(),
-                    reasoning_bytes,
-                    tool_calls: tool_calls.len(),
-                },
+                progress: acc.progress(),
             });
         }
 
-        let tool_calls = tool_calls
+        let tool_calls = acc
+            .tool_calls
             .into_values()
             .map(|call| ToolCall {
                 id: call.id,
@@ -339,13 +324,13 @@ impl AnthropicProvider {
             })
             .collect();
 
-        let usage = match (input_tokens, output_tokens) {
+        let usage = match (acc.input_tokens, acc.output_tokens) {
             (Some(inp), Some(out)) => Some((inp, out)),
             _ => None,
         };
 
         Ok(Reply {
-            text: (!text.is_empty()).then_some(text),
+            text: (!acc.text.is_empty()).then_some(acc.text),
             tool_calls,
             usage,
         })
@@ -377,10 +362,10 @@ pub(crate) async fn send_request(
         })?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let snippet = crate::read_error_snippet(response).await;
         return Err(ProviderError::HttpStatus {
             status: status.as_u16(),
-            snippet: crate::snippet(&body),
+            snippet,
             hint: status_hint(status.as_u16()),
         });
     }
@@ -1023,6 +1008,26 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("[package]")
+        );
+    }
+
+    #[tokio::test]
+    async fn process_anthropic_sse_data_surfaces_error_event() {
+        let mut acc = AnthropicStreamAcc::default();
+        let err = process_anthropic_sse_data(
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            &mut acc,
+            &None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProviderError::StreamApiError { ref kind, ref message, .. }
+                    if kind == "overloaded_error" && message == "Overloaded"
+            ),
+            "{err:?}"
         );
     }
 }

@@ -32,12 +32,8 @@ impl VerifyConfig {
                 "verify.toml `language` must not be empty".into(),
             ));
         }
-        if let Some(first) = self.build.first()
-            && first.trim().is_empty()
-        {
-            return Err(HarnessError::Validation(
-                "verify.toml `build` program must not be blank".into(),
-            ));
+        if !self.build.is_empty() {
+            validate_check_command(&self.build, "verify.toml `build`")?;
         }
         validate_check_command(&self.test, "verify.toml `test`")?;
         validate_check_command(&self.smoke, "verify.toml `smoke`")?;

@@ -119,7 +119,7 @@ pub struct ContextManager {
     anchor: Option<TokenAnchor>,
     /// Observed difference between the provider's true `prompt_tokens` and our
     /// raw char-based estimate on the first turn (chat template + tool-schema framing).
-    calibrated_overhead: u32,
+    calibrated_overhead: Option<u32>,
     compact_prompt: String,
 }
 
@@ -137,7 +137,7 @@ impl ContextManager {
             reset_threshold_pct: DEFAULT_RESET_THRESHOLD_PCT,
             reset_max_turns: None,
             anchor: None,
-            calibrated_overhead: 0,
+            calibrated_overhead: None,
             compact_prompt: prompts::default_compact_prompt().to_string(),
         }
     }
@@ -228,10 +228,10 @@ impl ContextManager {
         tools: &[ToolSpec],
         prompt_tokens: u32,
     ) {
-        if self.anchor.is_none() {
+        if self.calibrated_overhead.is_none() {
             let raw =
                 estimate_messages_tokens(sent_history).saturating_add(estimate_tools_tokens(tools));
-            self.calibrated_overhead = prompt_tokens.saturating_sub(raw);
+            self.calibrated_overhead = Some(prompt_tokens.saturating_sub(raw));
         }
         self.record_usage(sent_history.len(), prompt_tokens);
     }
@@ -250,7 +250,7 @@ impl ContextManager {
         }
         estimate_messages_tokens(history)
             .saturating_add(estimate_tools_tokens(tools))
-            .saturating_add(self.calibrated_overhead)
+            .saturating_add(self.calibrated_overhead.unwrap_or(0))
     }
 
     pub fn status(&self, history: &[Message], tools: &[ToolSpec]) -> ContextStatus {

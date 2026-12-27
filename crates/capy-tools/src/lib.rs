@@ -37,11 +37,15 @@ pub(crate) fn walk_files<'a>(
     start: &Path,
     guard: &'a PathGuard,
 ) -> impl Iterator<Item = PathBuf> + 'a {
+    let filter_guard = guard.clone();
     WalkBuilder::new(start)
         .hidden(false)
         .follow_links(false)
         .sort_by_file_path(Ord::cmp)
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(move |e| {
+            !e.file_name().eq_ignore_ascii_case(".git")
+                && (e.depth() == 0 || !filter_guard.is_denied(e.path()))
+        })
         .build()
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))

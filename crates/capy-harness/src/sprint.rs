@@ -477,13 +477,29 @@ fn evaluator_unsafe_git_flag(tool_name: &str, input: &Value) -> Option<String> {
         return None;
     }
     let args = input.get("args")?.as_array()?;
-    for arg in args.iter().filter_map(Value::as_str) {
-        if arg == "--output"
+    let arg_strs: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+    let is_diff = arg_strs.first().copied() == Some("diff");
+    for arg in &arg_strs {
+        if *arg == "--output"
             || arg.starts_with("--output=")
-            || arg == "--ext-diff"
-            || arg == "--textconv"
+            || *arg == "--ext-diff"
+            || *arg == "--textconv"
+            || *arg == "--no-index"
+            || *arg == "--orderfile"
+            || arg.starts_with("--orderfile=")
+            || arg.starts_with("-O")
         {
-            return Some(arg.to_string());
+            return Some((*arg).to_string());
+        }
+        // Reject outside-repo paths on `git diff` so implicit `--no-index` cannot read host files.
+        if is_diff && !arg.starts_with('-') {
+            let p = Path::new(arg);
+            if p.is_absolute()
+                || p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Some((*arg).to_string());
+            }
         }
     }
     None
@@ -1205,12 +1221,20 @@ mod tests {
             }),
             Arc::clone(&log),
         );
-        // Unsafe git diff --output is denied before running and not logged.
-        let err = ok_run
-            .run(json!({"program": "git", "args": ["diff", "--output=src/lib.rs"]}))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+        // Unsafe git diff flags and outside-repo paths are denied before running and not logged.
+        for bad_args in [
+            vec!["diff", "--output=src/lib.rs"],
+            vec!["diff", "--no-index", "/etc/hosts", "/dev/null"],
+            vec!["diff", "/etc/hosts", "/dev/null"],
+            vec!["diff", "../outside.txt"],
+            vec!["diff", "-O/etc/passwd"],
+        ] {
+            let err = ok_run
+                .run(json!({"program": "git", "args": bad_args}))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+        }
         assert!(log.lock().unwrap().is_empty());
 
         // Safe git diff succeeds and is logged.

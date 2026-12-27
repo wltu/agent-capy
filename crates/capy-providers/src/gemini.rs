@@ -48,10 +48,11 @@ impl GeminiProvider {
             .strip_prefix("models/")
             .unwrap_or(&raw_model)
             .to_string();
+        let encoded_model = encode_gemini_model_segment(&model);
         let url = format!(
             "{}/models/{}:streamGenerateContent?alt=sse",
             endpoint.trim_end_matches('/'),
-            model
+            encoded_model
         );
         Self {
             client: crate::http_client(),
@@ -290,21 +291,29 @@ async fn send_request(
         })?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let snippet = crate::read_error_snippet(response).await;
         return Err(ProviderError::HttpStatus {
             status: status.as_u16(),
-            snippet: crate::snippet(&body),
+            snippet,
             hint: status_hint(status.as_u16()),
         });
     }
     Ok(response)
 }
 
-async fn emit_sink(sink: &Option<mpsc::Sender<StreamEvent>>, event: StreamEvent) -> bool {
-    match sink {
-        Some(tx) => tx.send(event).await.is_ok(),
-        None => true,
+fn encode_gemini_model_segment(model: &str) -> String {
+    let mut out = String::with_capacity(model.len());
+    let bytes = model.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_dotdot =
+            b == b'.' && (bytes.get(idx + 1) == Some(&b'.') || (idx > 0 && bytes[idx - 1] == b'.'));
+        if !is_dotdot && (b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
     }
+    out
 }
 
 async fn process_sse_data(
@@ -389,12 +398,13 @@ async fn process_sse_data(
                 {
                     if is_thought {
                         *reasoning_bytes += chunk.len();
-                        if !emit_sink(sink, StreamEvent::Reasoning(chunk.to_string())).await {
+                        if !crate::emit_sink(sink, StreamEvent::Reasoning(chunk.to_string())).await
+                        {
                             return Ok(true);
                         }
                     } else {
                         text.push_str(chunk);
-                        if !emit_sink(sink, StreamEvent::Text(chunk.to_string())).await {
+                        if !crate::emit_sink(sink, StreamEvent::Text(chunk.to_string())).await {
                             return Ok(true);
                         }
                     }
@@ -427,7 +437,7 @@ async fn process_sse_data(
                         .and_then(Value::as_str)
                         .map(|sig| json!({ "thoughtSignature": sig }));
 
-                    if !emit_sink(
+                    if !crate::emit_sink(
                         sink,
                         StreamEvent::ToolCallStarted {
                             id: id.clone(),
@@ -485,7 +495,12 @@ impl GeminiProvider {
                     source: Box::new(source),
                 })?
         {
-            parser.push_bytes(&bytes);
+            let progress = StreamProgress {
+                text_bytes: text.len(),
+                reasoning_bytes,
+                tool_calls: tool_calls.len(),
+            };
+            parser.push_bytes(&bytes, progress)?;
             while let Some(ev) = parser.next_event(StreamProgress {
                 text_bytes: text.len(),
                 reasoning_bytes,
@@ -515,7 +530,7 @@ impl GeminiProvider {
                 tool_calls: tool_calls.len(),
             })?
         {
-            let _ = process_sse_data(
+            stopped_early = process_sse_data(
                 &ev.data,
                 &mut text,
                 &mut reasoning_bytes,
@@ -909,6 +924,31 @@ mod tests {
                 }
             ),
             "{err2:?}"
+        );
+    }
+
+    #[test]
+    fn gemini_provider_percent_encodes_traversal_and_query_in_model_segment() {
+        let p = GeminiProvider::new(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "../../v1beta/files?uploadType=media#",
+            "AIza-test",
+            1024,
+        );
+        assert!(
+            !p.url.contains(".."),
+            "encoded URL must never contain path traversal `..`: {}",
+            p.url
+        );
+        assert!(
+            p.url.ends_with(":streamGenerateContent?alt=sse"),
+            "encoded URL must preserve endpoint suffix: {}",
+            p.url
+        );
+        assert!(
+            !p.url.contains("#"),
+            "encoded URL must not contain raw `#` fragment: {}",
+            p.url
         );
     }
 }

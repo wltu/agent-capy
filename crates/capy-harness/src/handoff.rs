@@ -1,6 +1,6 @@
 use crate::HarnessError;
 use crate::features::FeatureId;
-use capy_core::session::{project_key, user_data_dir, utc_now_rfc3339};
+use capy_core::session::{project_key, utc_now_rfc3339};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -606,19 +606,6 @@ pub fn archive_handoff_in(
     let archived = write_archive_bytes(base_dir, project_root, label, &bytes)?;
     remove_handoff_if_present(project_root)?;
     Ok(archived)
-}
-
-/// Archives `note` under `user_data_dir()/handoffs/<project_key>/<label>.json`
-/// and removes `.capy/handoff.json`.
-pub fn archive_handoff(
-    project_root: &Path,
-    label: &str,
-    note: &HandoffNote,
-) -> Result<PathBuf, HarnessError> {
-    let base_dir = user_data_dir().ok_or_else(|| {
-        HarnessError::Validation("couldn't determine user data directory for handoffs".into())
-    })?;
-    archive_handoff_in(&base_dir, project_root, label, note)
 }
 
 /// Archives raw bytes of a corrupt/unparseable `.capy/handoff.json` outside the

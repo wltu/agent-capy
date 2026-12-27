@@ -182,15 +182,17 @@ pub async fn run_repl_tui(
                             cancel_notify.notified(),
                         ));
 
+                        let mut cmd_open = true;
                         loop {
                             tokio::select! {
                                 res = &mut turn_fut => break res,
-                                maybe_cmd = cmd_rx.recv() => {
+                                maybe_cmd = cmd_rx.recv(), if cmd_open => {
                                     match maybe_cmd {
                                         Some(UiCommand::CancelTurn) => {
                                             cancel_notify.notify_one();
                                         }
                                         Some(UiCommand::Quit | UiCommand::ForceStop) | None => {
+                                            cmd_open = false;
                                             quit_requested = true;
                                             cancel_notify.notify_one();
                                         }

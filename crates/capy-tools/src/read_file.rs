@@ -74,11 +74,16 @@ async fn read_file_in(
 ) -> Result<String, ToolError> {
     let full = guard.resolve_existing(path)?;
 
-    // read_file slices lines in memory, so check the size before loading anything
-    let size = tokio::fs::metadata(&full)
+    // read_file slices lines in memory, so check file type and size before loading anything
+    let meta = tokio::fs::metadata(&full)
         .await
-        .map_err(|e| ToolError::io(format!("failed to read file {path}"), e))?
-        .len();
+        .map_err(|e| ToolError::io(format!("failed to read file {path}"), e))?;
+    if !meta.is_file() {
+        return Err(ToolError::InvalidInput(format!(
+            "{path} is not a regular file"
+        )));
+    }
+    let size = meta.len();
     if size > MAX_FILE_BYTES {
         return Err(ToolError::TooLarge {
             path: path.to_string(),
@@ -626,5 +631,23 @@ mod offset_limit {
 
         let out = read_file(&f.0, Some(9), Some(u64::MAX)).await.unwrap();
         assert_eq!(out, shown(9) + &shown(10));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_rejects_fifo_without_blocking() {
+        let tree = crate::tests::TempTree::new("fifo_reject");
+        let pipe_path = tree.root.join("blocking_pipe");
+        let c_path = std::ffi::CString::new(pipe_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let guard = super::PathGuard::new(&tree.root, &[]).unwrap();
+        let err = super::read_file_in(&guard, "blocking_pipe", None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, super::ToolError::InvalidInput(ref msg) if msg.contains("not a regular file")),
+            "{err:?}"
+        );
     }
 }

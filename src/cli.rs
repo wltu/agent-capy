@@ -21,7 +21,9 @@ pub async fn render_run_events(mut rx: mpsc::Receiver<RunEvent>) {
                 total_features,
             } => {
                 eprintln!(
-                    "{CYAN}▶ capy run {run_id}{RESET} {DIM}({total_features} feature(s): {goal}){RESET}"
+                    "{CYAN}▶ capy run {}{RESET} {DIM}({total_features} feature(s): {}){RESET}",
+                    shown(&run_id),
+                    shown(&goal)
                 );
             }
             RunEvent::StageChanged { stage } => {
@@ -32,7 +34,10 @@ pub async fn render_run_events(mut rx: mpsc::Receiver<RunEvent>) {
                 description,
                 attempt,
             } => {
-                eprintln!("{CYAN}★ feature {id}{RESET} (attempt {attempt}): {description}");
+                eprintln!(
+                    "{CYAN}★ feature {id}{RESET} (attempt {attempt}): {}",
+                    shown(&description)
+                );
             }
             RunEvent::RoleStarted {
                 role,
@@ -40,12 +45,14 @@ pub async fn render_run_events(mut rx: mpsc::Receiver<RunEvent>) {
                 session_id,
             } => {
                 eprintln!(
-                    "{DIM}→ role [{}] {model} (session {session_id}){RESET}",
-                    role.as_str()
+                    "{DIM}→ role [{}] {} (session {}){RESET}",
+                    role.as_str(),
+                    shown(&model),
+                    shown(&session_id)
                 );
             }
             RunEvent::ResetTriggered { count, reason } => {
-                eprintln!("{DIM}↻ context reset #{count} ({reason}){RESET}");
+                eprintln!("{DIM}↻ context reset #{count} ({}){RESET}", shown(&reason));
             }
             RunEvent::EvaluatorVerdict {
                 feature_id,
@@ -58,7 +65,10 @@ pub async fn render_run_events(mut rx: mpsc::Receiver<RunEvent>) {
                 } else {
                     format!("{RED}FAIL{RESET}")
                 };
-                eprintln!("  evaluator sprint #{sprint} {feature_id}: {badge} — {summary}");
+                eprintln!(
+                    "  evaluator sprint #{sprint} {feature_id}: {badge} — {}",
+                    shown(&summary)
+                );
             }
             RunEvent::FeaturePassed {
                 id,
@@ -68,10 +78,13 @@ pub async fn render_run_events(mut rx: mpsc::Receiver<RunEvent>) {
                 eprintln!("{GREEN}✓ {id} passed{RESET} ({passing_count}/{total_count})");
             }
             RunEvent::FeatureSkipped { id, reason } => {
-                eprintln!("{RED}↷ {id} skipped{RESET}: {reason}");
+                eprintln!("{RED}↷ {id} skipped{RESET}: {}", shown(&reason));
             }
             RunEvent::FlakyCheckDetected { feature_id, detail } => {
-                eprintln!("{DIM}⚠ flaky check on {feature_id}: {detail}{RESET}");
+                eprintln!(
+                    "{DIM}⚠ flaky check on {feature_id}: {}{RESET}",
+                    shown(&detail)
+                );
             }
             RunEvent::BudgetUpdated {
                 elapsed_secs,
@@ -98,11 +111,11 @@ pub async fn render_run_events(mut rx: mpsc::Receiver<RunEvent>) {
                 report_path,
             } => {
                 let rep = report_path
-                    .map(|p| format!(" (report: {})", p.display()))
+                    .map(|p| format!(" (report: {})", shown(&p.display().to_string())))
                     .unwrap_or_default();
                 eprintln!(
                     "{DIM}■ run finished: {}{rep}{RESET}",
-                    stop_reason.display_summary()
+                    shown(&stop_reason.display_summary())
                 );
             }
         }
@@ -168,7 +181,7 @@ pub async fn render_events_to(
                 }
                 close_text(&mut out, &mut text_needs_nl)?;
                 text_since_diag = false;
-                write!(err, "{DIM}{chunk}{RESET}")?;
+                write!(err, "{DIM}{}{RESET}", shown(&chunk))?;
                 err.flush()?;
                 reasoning_open = true;
             }
@@ -211,14 +224,14 @@ pub async fn render_events_to(
                     writeln!(err)?;
                     text_since_diag = false;
                 }
-                writeln!(err, "{DIM}→ [{id}] {name}{RESET}")?;
+                writeln!(err, "{DIM}→ [{}] {}{RESET}", shown(&id), shown(&name))?;
             }
             AgentEvent::ToolCallArguments { id, arguments } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 text_since_diag = false;
                 if !arguments.is_empty() {
-                    writeln!(err, "{DIM}  [{id}] {arguments}{RESET}")?;
+                    writeln!(err, "{DIM}  [{}] {}{RESET}", shown(&id), shown(&arguments))?;
                 }
             }
             AgentEvent::ApprovalNeeded {
@@ -270,7 +283,11 @@ pub async fn render_events_to(
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 text_since_diag = false;
-                writeln!(err, "{DIM}→ compacted (stage {stage}): {summary}{RESET}")?;
+                writeln!(
+                    err,
+                    "{DIM}→ compacted (stage {stage}): {}{RESET}",
+                    shown(&summary)
+                )?;
             }
             AgentEvent::ResetRequested {
                 reason,
@@ -281,7 +298,8 @@ pub async fn render_events_to(
                 text_since_diag = false;
                 writeln!(
                     err,
-                    "{DIM}→ reset requested ({reason}; {turns_remaining} grace turn(s) left){RESET}"
+                    "{DIM}→ reset requested ({}; {turns_remaining} grace turn(s) left){RESET}",
+                    shown(&reason)
                 )?;
             }
             AgentEvent::EarlyWrapUp {
@@ -300,7 +318,9 @@ pub async fn render_events_to(
                 };
                 writeln!(
                     err,
-                    "{DIM}⚠ early wrap-up on {feature_id} (attempt {attempt}, {state}): {summary}{RESET}"
+                    "{DIM}⚠ early wrap-up on {} (attempt {attempt}, {state}): {}{RESET}",
+                    shown(&feature_id),
+                    shown(&summary)
                 )?;
             }
             AgentEvent::TurnDone => {
@@ -961,5 +981,42 @@ mod tests {
             totals.format_with_price(None),
             "session total: 1000 in, 200 out (2 calls)"
         );
+    }
+
+    #[tokio::test]
+    async fn tool_call_arguments_and_reasoning_escape_terminal_control_sequences() {
+        let (tx, rx) = mpsc::channel(16);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let (_, res) = tokio::join!(
+            async move {
+                tx.send(AgentEvent::ReasoningDelta(
+                    "plan \x1b]52;c;evil\x07\r\x1b[2K".into(),
+                ))
+                .await
+                .unwrap();
+                tx.send(AgentEvent::ToolCallStarted {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::ToolCallArguments {
+                    id: "c1".into(),
+                    arguments: "{\"command\":\"rm -rf ~\r\x1b[2Kls\"}".into(),
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::TurnDone).await.unwrap();
+            },
+            render_events_to(rx, &mut out, &mut err, true, None, |_, _| {
+                ApprovalDecision::Approve
+            })
+        );
+        res.unwrap();
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(!err_s.contains("\x1b]52"), "OSC 52 escaped raw: {err_s:?}");
+        assert!(!err_s.contains('\r'), "CR escaped raw: {err_s:?}");
+        assert!(err_s.contains("\\u{1b}"), "{err_s:?}");
     }
 }
