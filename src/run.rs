@@ -1873,8 +1873,10 @@ impl RunExecutor for ProjectRunExecutor {
             };
             let report = SprintReport::load(&sprint_paths)?;
 
-            let diff = git::unified_diff(&self.project_root).await?;
-            let diff_stat = git::diff_stat(&self.project_root).await?;
+            let diff =
+                git::unified_diff_since(&self.project_root, req.base_commit.as_deref()).await?;
+            let diff_stat =
+                git::diff_stat_since(&self.project_root, req.base_commit.as_deref()).await?;
             let compiled_pats = compile_stub_patterns(&ctx.verify.stub_patterns)?;
             let stub_matches = stub_scan(&diff, &compiled_pats);
             let stub_flags: Vec<String> = stub_matches

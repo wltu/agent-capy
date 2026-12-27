@@ -406,10 +406,13 @@ impl RunStopSignal {
     }
 
     pub async fn notified(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_triggered() {
             return;
         }
-        self.notify.notified().await;
+        notified.await;
     }
 }
 
@@ -564,6 +567,8 @@ impl LiveBudget {
     pub async fn hit_notified(&self) -> (BudgetLimitKind, String) {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(hit) = self.budget_hit() {
                 return hit;
             }
@@ -979,6 +984,7 @@ pub struct EvalStageRequest {
     pub sprint: u32,
     pub sprint_id: String,
     pub eval_round: u32,
+    pub base_commit: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1155,8 +1161,24 @@ impl<E: RunExecutor> RunController<E> {
                     )));
                 }
                 _ => {
+                    let was_stalled = matches!(state.stop_reason, Some(StopReason::Stalled { .. }));
                     state.stage = state.paused_stage.take().unwrap_or(RunStage::Building);
                     state.stop_reason = None;
+                    if was_stalled && force_resume {
+                        // Reset skip/stall counters so `--force-resume` actually retries
+                        // previously stalled features instead of stalling immediately again.
+                        state.skipped_features.clear();
+                        state.consecutive_skips = 0;
+                        state.active_feature = None;
+                        state.active_sprint_id = None;
+                        for stats in state.feature_attempts.values_mut() {
+                            if !stats.passed {
+                                stats.attempts = 0;
+                                stats.consecutive_same_errors = 0;
+                                stats.last_error_hash = None;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1272,6 +1294,18 @@ impl<E: RunExecutor> RunController<E> {
                     "active feature `{active_id}` missing from {FEATURES_REL_PATH}"
                 ))
             })?;
+
+            // If `mark_passing` or `grade_sprint` flipped `passes = true` on disk right
+            // before a crash, Ctrl-C, or budget hit, advance straight to Committing on
+            // resume so we never fail `prepare_session` and roll back completed work.
+            if active_feat.passes() && state.stage != RunStage::Committing {
+                state.stage = RunStage::Committing;
+                self.persist(state).await?;
+                self.emit(RunEvent::StageChanged {
+                    stage: RunStage::Committing,
+                })
+                .await;
+            }
 
             if let Some((_kind, detail)) = tracker.check_feature_budget() {
                 if let Some(stop) = self
@@ -1549,6 +1583,7 @@ impl<E: RunExecutor> RunController<E> {
             sprint: state.sprint,
             sprint_id,
             eval_round,
+            base_commit: state.pre_feature_commit.clone(),
         };
         let res = run_bounded(
             &self.stop_signal,
@@ -2864,5 +2899,90 @@ mod tests {
         let r1 = "# Evaluator Feedback: 001-F001 (Round 1 — FAIL)\n\n## Summary\nMissing error handling\n";
         let r2 = "# Evaluator Feedback: 001-F001 (Round 2 — FAIL)\n\n## Summary\nMissing error handling\n";
         assert_eq!(normalize_and_hash_error(r1), normalize_and_hash_error(r2));
+    }
+
+    #[tokio::test]
+    async fn resume_advances_already_passing_feature_to_committing_without_rollback() {
+        let dir = TempDir::new().unwrap();
+        write_test_features(dir.path(), &[("F001", 1)]);
+        let fid = FeatureId::new("F001").unwrap();
+        // Flip F001 to passes=true on disk (as mark_passing/grade_sprint does before Committing).
+        mark_feature_passed_on_disk(dir.path(), &fid);
+
+        let mut persisted = RunState::new("Crash right after pass");
+        persisted.stage = RunStage::Building;
+        persisted.active_feature = Some(fid);
+        persisted.features_sha256 = compute_features_sha256(dir.path()).unwrap();
+        save_run_state_atomic(dir.path(), &persisted).unwrap();
+
+        let loaded = load_run_state(dir.path()).unwrap().unwrap();
+        let fake = FakeExecutor::new(dir.path());
+        let (tx, _rx) = mpsc::channel(64);
+        let ctrl = RunController::new(
+            dir.path(),
+            RunBudgets::default(),
+            fake,
+            tx,
+            RunStopSignal::new(),
+        );
+        let (final_state, _) = ctrl.resume(loaded, false).await.unwrap();
+        assert_eq!(final_state.stop_reason, Some(StopReason::AllFeaturesPassed));
+        assert!(final_state.skipped_features.is_empty());
+    }
+
+    #[tokio::test]
+    async fn force_resume_from_stalled_clears_skipped_features_and_retries() {
+        let dir = TempDir::new().unwrap();
+        write_test_features(dir.path(), &[("F001", 1)]);
+
+        let fid = FeatureId::new("F001").unwrap();
+        let mut persisted = RunState::new("Stalled retry");
+        persisted.stage = RunStage::Finished;
+        persisted.paused_stage = Some(RunStage::Building);
+        persisted.stop_reason = Some(StopReason::Stalled {
+            reason: "all features skipped".into(),
+        });
+        persisted.consecutive_skips = 1;
+        persisted.skipped_features.push(SkippedFeature {
+            id: fid.clone(),
+            reason: "failed earlier".into(),
+            attempts: 3,
+            patch_path: None,
+        });
+        persisted.feature_attempts.insert(
+            fid,
+            FeatureStats {
+                attempts: 3,
+                consecutive_same_errors: 2,
+                last_error_hash: Some("deadbeef".into()),
+                ..FeatureStats::default()
+            },
+        );
+        persisted.features_sha256 = compute_features_sha256(dir.path()).unwrap();
+        save_run_state_atomic(dir.path(), &persisted).unwrap();
+
+        let loaded = load_run_state(dir.path()).unwrap().unwrap();
+        let mut fake = FakeExecutor::new(dir.path());
+        fake.build_outcomes.push_back(BuildStageOutcome {
+            kind: BuildOutcomeKind::MarkedPassing {
+                summary: Some("fixed on retry".into()),
+            },
+            resets: 0,
+            flaky_detected: false,
+            flaky_detail: None,
+            usage: StageUsage::default(),
+        });
+
+        let (tx, _rx) = mpsc::channel(64);
+        let ctrl = RunController::new(
+            dir.path(),
+            RunBudgets::default(),
+            fake,
+            tx,
+            RunStopSignal::new(),
+        );
+        let (final_state, _) = ctrl.resume(loaded, true).await.unwrap();
+        assert_eq!(final_state.stop_reason, Some(StopReason::AllFeaturesPassed));
+        assert!(final_state.skipped_features.is_empty());
     }
 }

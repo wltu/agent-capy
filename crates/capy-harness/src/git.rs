@@ -279,19 +279,39 @@ pub async fn log_oneline(root: &Path, limit: usize) -> Result<Vec<String>, Harne
 
 /// Returns a concise summary of unstaged, staged, and untracked changes.
 pub async fn diff_stat(root: &Path) -> Result<String, HarnessError> {
+    diff_stat_since(root, None).await
+}
+
+/// Returns concise diff stats from `base_commit` (when present, capturing WIP commits
+/// across `--resume`) or against `HEAD` when `base_commit` is `None`.
+pub async fn diff_stat_since(
+    root: &Path,
+    base_commit: Option<&str>,
+) -> Result<String, HarnessError> {
     if !is_git_repo(root).await? {
         return Ok(String::new());
     }
     let mut sections = Vec::new();
 
-    let unstaged = run_git(root, &["diff", "--stat"]).await?;
-    if unstaged.success() && !unstaged.stdout.trim().is_empty() {
-        sections.push(unstaged.stdout.trim_end().to_string());
-    }
+    if let Some(base) = base_commit {
+        let diff = run_git(
+            root,
+            &["diff", "--stat", base, "--", ".", ":(exclude).capy"],
+        )
+        .await?;
+        if diff.success() && !diff.stdout.trim().is_empty() {
+            sections.push(diff.stdout.trim_end().to_string());
+        }
+    } else {
+        let unstaged = run_git(root, &["diff", "--stat"]).await?;
+        if unstaged.success() && !unstaged.stdout.trim().is_empty() {
+            sections.push(unstaged.stdout.trim_end().to_string());
+        }
 
-    let staged = run_git(root, &["diff", "--cached", "--stat"]).await?;
-    if staged.success() && !staged.stdout.trim().is_empty() {
-        sections.push(format!("staged:\n{}", staged.stdout.trim_end()));
+        let staged = run_git(root, &["diff", "--cached", "--stat"]).await?;
+        if staged.success() && !staged.stdout.trim().is_empty() {
+            sections.push(format!("staged:\n{}", staged.stdout.trim_end()));
+        }
     }
 
     let untracked = run_git(root, &["ls-files", "--others", "--exclude-standard"]).await?;
@@ -472,22 +492,23 @@ async fn working_tree_fingerprint_inner(
 /// Returns the untruncated unified diff of tracked unstaged + staged changes plus
 /// synthetic added-line hunks for untracked non-ignored files (excluding `.capy/`).
 pub async fn unified_diff(root: &Path) -> Result<String, HarnessError> {
+    unified_diff_since(root, None).await
+}
+
+/// Returns the unified diff since `base_commit` (capturing WIP commits across `--resume`)
+/// plus untracked non-ignored files (excluding `.capy/`), falling back to `HEAD` when
+/// `base_commit` is `None`.
+pub async fn unified_diff_since(
+    root: &Path,
+    base_commit: Option<&str>,
+) -> Result<String, HarnessError> {
     if !is_git_repo(root).await? {
         return Ok(String::new());
     }
     let mut combined = String::new();
-    for args in [
-        &["diff", "--no-color", "--", ".", ":(exclude).capy"][..],
-        &[
-            "diff",
-            "--cached",
-            "--no-color",
-            "--",
-            ".",
-            ":(exclude).capy",
-        ][..],
-    ] {
-        let (status, stdout, stderr) = run_git_untruncated(root, args).await?;
+    if let Some(base) = base_commit {
+        let args = ["diff", "--no-color", base, "--", ".", ":(exclude).capy"];
+        let (status, stdout, stderr) = run_git_untruncated(root, &args).await?;
         if !status.success() {
             return Err(HarnessError::Git(format!(
                 "git {} failed: {stderr}",
@@ -499,6 +520,33 @@ pub async fn unified_diff(root: &Path) -> Result<String, HarnessError> {
             combined.push_str(&chunk);
             if !combined.ends_with('\n') {
                 combined.push('\n');
+            }
+        }
+    } else {
+        for args in [
+            &["diff", "--no-color", "--", ".", ":(exclude).capy"][..],
+            &[
+                "diff",
+                "--cached",
+                "--no-color",
+                "--",
+                ".",
+                ":(exclude).capy",
+            ][..],
+        ] {
+            let (status, stdout, stderr) = run_git_untruncated(root, args).await?;
+            if !status.success() {
+                return Err(HarnessError::Git(format!(
+                    "git {} failed: {stderr}",
+                    args.join(" ")
+                )));
+            }
+            let chunk = String::from_utf8_lossy(&stdout);
+            if !chunk.is_empty() {
+                combined.push_str(&chunk);
+                if !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
             }
         }
     }
@@ -1027,5 +1075,23 @@ mod tests {
             let patch = fs::read_to_string(&patch_path).unwrap();
             assert!(!patch.contains("TOP_SECRET_HOST_KEY"), "{patch}");
         }
+    }
+
+    #[tokio::test]
+    async fn unified_diff_since_includes_wip_commits_after_base_commit() {
+        let dir = TempDir::new().unwrap();
+        init_repo(dir.path()).await;
+        fs::write(dir.path().join("lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        let base = commit_all(dir.path(), "init").await.unwrap();
+
+        fs::write(dir.path().join("lib.rs"), "pub fn a() -> i32 { todo!() }\n").unwrap();
+        let _wip = commit_all(dir.path(), "wip(F001): partial").await.unwrap();
+
+        // Plain unified_diff against HEAD is empty because WIP is committed.
+        assert!(unified_diff(dir.path()).await.unwrap().is_empty());
+
+        // unified_diff_since(base) still surfaces the committed stub for stub_scan / Evaluator.
+        let since = unified_diff_since(dir.path(), Some(&base)).await.unwrap();
+        assert!(since.contains("todo!()"), "{since}");
     }
 }
