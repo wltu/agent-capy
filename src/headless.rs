@@ -326,6 +326,7 @@ impl HeadlessCollector {
             }
             AgentEvent::ReasoningDelta(_)
             | AgentEvent::ApprovalNeeded { .. }
+            | AgentEvent::ContextStatus { .. }
             | AgentEvent::ContextWarning { .. }
             | AgentEvent::Compacted { .. }
             | AgentEvent::ResetRequested { .. } => {}
@@ -572,6 +573,7 @@ async fn render_text_into_writer(
             | AgentEvent::ReasoningDelta(_)
             | AgentEvent::ToolCallArguments { .. }
             | AgentEvent::ToolResult { .. }
+            | AgentEvent::ContextStatus { .. }
             | AgentEvent::ContextWarning { .. }
             | AgentEvent::Compacted { .. }
             | AgentEvent::ResetRequested { .. }
@@ -744,6 +746,7 @@ async fn render_stream_json_into_writer(
                 check_passed,
                 summary,
             }),
+            AgentEvent::ContextStatus { .. } => None,
             AgentEvent::TurnDone => Some(StreamJsonEvent::TurnDone),
             AgentEvent::ApprovalNeeded { tool, respond, .. } => {
                 let _ = tool;

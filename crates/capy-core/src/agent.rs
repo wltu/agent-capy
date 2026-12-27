@@ -92,6 +92,11 @@ pub enum AgentEvent {
         is_error: bool,
         malformed_kind: Option<MalformedKind>,
     },
+    ContextStatus {
+        estimated_tokens: u32,
+        threshold_tokens: u32,
+        context_window: u32,
+    },
     ContextWarning {
         estimated_tokens: u32,
         threshold_tokens: u32,
@@ -945,6 +950,19 @@ async fn run_inner(
                     completion_tokens,
                     ts: session::utc_now_rfc3339(),
                 });
+            }
+            let post_status = context.status(history, &specs);
+            if !emit(
+                &events,
+                AgentEvent::ContextStatus {
+                    estimated_tokens: post_status.estimated_tokens,
+                    threshold_tokens: post_status.threshold_tokens,
+                    context_window: post_status.context_window,
+                },
+            )
+            .await
+            {
+                return TurnOutcome::Completed(Ok(()));
             }
             if !emit(
                 &events,

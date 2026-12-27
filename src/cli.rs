@@ -252,6 +252,7 @@ pub async fn render_events_to(
                 text_since_diag = false;
                 writeln!(err, "{DIM}{}{RESET}", result_preview(&content))?;
             }
+            AgentEvent::ContextStatus { .. } => {}
             AgentEvent::ContextWarning {
                 estimated_tokens,
                 threshold_tokens,
@@ -352,18 +353,7 @@ pub fn prompt_approval(cmd: &str, allow_session: bool) -> ApprovalDecision {
 // control chars (\r, ANSI codes) and invisible or bidi chars that could
 // make `rm -rf ~` render as `ls`.
 fn shown(cmd: &str) -> String {
-    cmd.chars()
-        .map(|c| {
-            let hidden = (c.is_control() && c != '\n' && c != '\t')
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2069}' | '\u{feff}');
-            if hidden {
-                c.escape_unicode().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
+    capy_core::text::sanitize_terminal_text(cmd)
 }
 
 pub fn format_preview(preview: &str) -> String {
