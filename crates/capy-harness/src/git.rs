@@ -525,10 +525,13 @@ async fn append_untracked_diffs(root: &Path, combined: &mut String) -> Result<()
             break;
         }
         let full = root.join(&rel);
-        let Ok(meta) = fs::metadata(&full) else {
+        let Ok(meta) = fs::symlink_metadata(&full) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES {
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES
+        {
             continue;
         }
         let Ok(bytes) = fs::read(&full) else {
@@ -626,6 +629,11 @@ pub async fn save_failed_patch(
         )));
     }
     let mut combined = String::from_utf8_lossy(&stdout).into_owned();
+    if combined.len() > MAX_UNIFIED_DIFF_BYTES {
+        let cut = combined.floor_char_boundary(MAX_UNIFIED_DIFF_BYTES);
+        combined.truncate(cut);
+        combined.push_str("\n... [diff truncated]\n");
+    }
     if !combined.is_empty() && !combined.ends_with('\n') {
         combined.push('\n');
     }
@@ -990,5 +998,34 @@ mod tests {
                 .unwrap()
                 .contains("- wip")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn untracked_symlinks_are_excluded_from_unified_diff_and_failed_patch() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let secret = outside.path().join("secret.key");
+        fs::write(&secret, "TOP_SECRET_HOST_KEY\n").unwrap();
+
+        init_repo(dir.path()).await;
+        fs::write(dir.path().join("lib.rs"), "pub fn a() {}\n").unwrap();
+        let c1 = commit_all(dir.path(), "init").await.unwrap();
+
+        std::os::unix::fs::symlink(&secret, dir.path().join("leak.txt")).unwrap();
+        let diff = unified_diff(dir.path()).await.unwrap();
+        assert!(
+            !diff.contains("TOP_SECRET_HOST_KEY"),
+            "untracked symlink leaked into unified_diff: {diff}"
+        );
+
+        let patch_path = dir.path().join(".capy/sprints/001/failed.patch");
+        let wrote = save_failed_patch(dir.path(), &c1, &patch_path)
+            .await
+            .unwrap();
+        if wrote {
+            let patch = fs::read_to_string(&patch_path).unwrap();
+            assert!(!patch.contains("TOP_SECRET_HOST_KEY"), "{patch}");
+        }
     }
 }

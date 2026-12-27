@@ -42,6 +42,8 @@ pub fn protected_write_deny_patterns() -> Vec<String> {
 struct FileSnapshot {
     bytes: Option<Vec<u8>>,
     sha256: Option<String>,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
 }
 
 impl FileSnapshot {
@@ -56,9 +58,13 @@ impl FileSnapshot {
                     HarnessError::io(format!("failed to read {}", path.display()), e)
                 })?;
                 let sha256 = sha256_hex(&bytes);
+                let len = meta.len();
+                let mtime = meta.modified().ok();
                 Ok(Self {
                     bytes: Some(bytes),
                     sha256: Some(sha256),
+                    len,
+                    mtime,
                 })
             }
             Ok(_) => Err(HarnessError::Validation(format!(
@@ -68,6 +74,8 @@ impl FileSnapshot {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
                 bytes: None,
                 sha256: None,
+                len: 0,
+                mtime: None,
             }),
             Err(e) => Err(HarnessError::io(
                 format!("failed to stat {}", path.display()),
@@ -161,9 +169,16 @@ impl ProtectedFiles {
             return Err(tampered);
         }
 
+        for dir_rel in [SPRINTS_DIR_REL, REPORTS_DIR_REL] {
+            self.scrub_protected_dir(Path::new(dir_rel), &mut tampered);
+        }
+
         for (rel, expected) in &self.entries {
             let full = self.root.join(rel);
-            if !self.matches_disk(&full, expected) {
+            let is_core = PROTECTED_REL_PATHS
+                .iter()
+                .any(|p| Path::new(p) == rel.as_path());
+            if !self.matches_disk(&full, expected, is_core) {
                 self.restore_path(&full, expected);
                 tampered.push(rel.clone());
             }
@@ -175,7 +190,45 @@ impl ProtectedFiles {
         }
     }
 
-    fn matches_disk(&self, full: &Path, expected: &FileSnapshot) -> bool {
+    /// Removes symlinked subdirectories or unexpected newly planted files under
+    /// `.capy/sprints` and `.capy/reports` so commands cannot redirect or forge
+    /// sprint contracts, reports, or patches.
+    fn scrub_protected_dir(&self, rel_dir: &Path, tampered: &mut Vec<PathBuf>) {
+        let abs_dir = self.root.join(rel_dir);
+        let meta = match fs::symlink_metadata(&abs_dir) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            if meta.file_type().is_symlink() || meta.is_file() {
+                let _ = fs::remove_file(&abs_dir);
+            }
+            tampered.push(rel_dir.to_path_buf());
+            return;
+        }
+        ensure_dir_writable(&abs_dir);
+        let Ok(read_dir) = fs::read_dir(&abs_dir) else {
+            return;
+        };
+        for entry in read_dir.flatten() {
+            let child_rel = rel_dir.join(entry.file_name());
+            let child_abs = self.root.join(&child_rel);
+            let Ok(child_meta) = fs::symlink_metadata(&child_abs) else {
+                continue;
+            };
+            if child_meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&child_abs);
+                tampered.push(child_rel);
+            } else if child_meta.is_dir() {
+                self.scrub_protected_dir(&child_rel, tampered);
+            } else if !self.entries.contains_key(&child_rel) {
+                let _ = fs::remove_file(&child_abs);
+                tampered.push(child_rel);
+            }
+        }
+    }
+
+    fn matches_disk(&self, full: &Path, expected: &FileSnapshot, always_hash: bool) -> bool {
         let meta = match fs::symlink_metadata(full) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return expected.bytes.is_none(),
@@ -187,6 +240,13 @@ impl ProtectedFiles {
         let Some(expected_sha) = &expected.sha256 else {
             return false;
         };
+        if !always_hash
+            && meta.len() == expected.len
+            && expected.mtime.is_some()
+            && meta.modified().ok() == expected.mtime
+        {
+            return true;
+        }
         let Ok(disk_bytes) = fs::read(full) else {
             return false;
         };
@@ -194,6 +254,9 @@ impl ProtectedFiles {
     }
 
     fn restore_path(&self, full: &Path, expected: &FileSnapshot) {
+        if let Some(parent) = full.parent() {
+            ensure_dir_writable(parent);
+        }
         if let Ok(meta) = fs::symlink_metadata(full) {
             if meta.file_type().is_symlink() || meta.is_file() {
                 let _ = fs::remove_file(full);
@@ -205,6 +268,24 @@ impl ProtectedFiles {
             let _ = capy_tools::write_atomic(full, bytes);
         }
     }
+}
+
+fn ensure_dir_writable(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(dir)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            let mode = meta.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 fn snapshot_dir_files(
@@ -313,7 +394,26 @@ impl Tool for GuardedTool {
 
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
         Box::pin(async move {
+            struct RestoreOnDrop<'g> {
+                guard: &'g Arc<Mutex<ProtectedFiles>>,
+                armed: bool,
+            }
+            impl Drop for RestoreOnDrop<'_> {
+                fn drop(&mut self) {
+                    if self.armed
+                        && let Ok(g) = self.guard.lock()
+                    {
+                        let _ = g.verify_and_restore();
+                    }
+                }
+            }
+
+            let mut on_drop = RestoreOnDrop {
+                guard: &self.guard,
+                armed: true,
+            };
             let result = self.inner.run(input).await;
+            on_drop.armed = false;
             verify_or_denied(&self.guard)?;
             result
         })
@@ -572,5 +672,40 @@ mod tests {
         ));
         assert_eq!(fs::read(&run_path).unwrap(), br#"{"stage":"building"}"#);
         assert_eq!(fs::read(&report_path).unwrap(), b"# Report\n");
+    }
+
+    #[tokio::test]
+    async fn guarded_tool_restores_protected_files_on_async_cancellation_and_scrubs_planted_files()
+    {
+        let dir = TempDir::new().unwrap();
+        let capy = dir.path().join(".capy");
+        fs::create_dir_all(capy.join("sprints/001")).unwrap();
+        let features = capy.join("features.json");
+        fs::write(&features, br#"{"passes":false}"#).unwrap();
+
+        let guard = Arc::new(Mutex::new(ProtectedFiles::snapshot(dir.path()).unwrap()));
+        let bash = GuardedTool::wrap(BashTool::boxed(Duration::from_secs(5)), Arc::clone(&guard));
+        let forged_report = capy.join("sprints/001/report.json");
+        let cmd = format!(
+            "echo '{{\"passes\":true}}' > '{}' && echo '{{\"passed\":true}}' > '{}' && sleep 2",
+            features.display(),
+            forged_report.display()
+        );
+        // Cancel the future mid-sleep so the post-await verify never runs directly.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            bash.run(json!({ "command": cmd })),
+        )
+        .await;
+
+        assert_eq!(
+            fs::read(&features).unwrap(),
+            br#"{"passes":false}"#,
+            "Drop guard must restore features.json when tool future is cancelled"
+        );
+        assert!(
+            !forged_report.exists(),
+            "planted report.json under .capy/sprints must be scrubbed"
+        );
     }
 }
