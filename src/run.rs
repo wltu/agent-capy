@@ -1,7 +1,7 @@
 use crate::cli::{self, DIM, RESET};
 use crate::{
     CliContextStrategy, CliProvider, build_context_manager_for_profile, build_provider_for_role,
-    exit, load_agents_with_warning, parse_temperature, project, repl,
+    exit, parse_temperature, project, repl,
 };
 use capy_core::config::{self, RoleKind, format_usd, parse_duration_human};
 use capy_core::{agent, policy, prompts, provider, session, tool};
@@ -168,6 +168,18 @@ pub struct RunArgs {
     /// Disable the OS sandbox (Seatbelt / Landlock)
     #[arg(long)]
     pub no_sandbox: bool,
+
+    /// Disable the full-screen TUI dashboard and print line events to stderr
+    #[arg(long)]
+    pub no_tui: bool,
+
+    /// Use pure 7-bit ASCII characters in the TUI (helpful over SSH)
+    #[arg(long)]
+    pub ascii: bool,
+
+    /// Enable mouse-wheel scrolling in the TUI (disables native terminal click-drag copy)
+    #[arg(long)]
+    pub mouse: bool,
 }
 
 pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
@@ -219,10 +231,15 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
     });
     app_config.validate()?;
 
+    #[cfg(feature = "tui")]
+    let use_tui = !args.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal();
+    #[cfg(not(feature = "tui"))]
+    let use_tui = false;
+
     // Autonomous `capy run` fails closed if the OS sandbox cannot initialize unless
     // `--no-sandbox` or `[sandbox] enabled = false` is explicitly set.
-    let sandbox =
-        crate::init_sandbox_runtime(cwd, &app_config, None, args.no_sandbox, true, false)?;
+    let mut sandbox =
+        crate::init_sandbox_runtime(cwd, &app_config, None, args.no_sandbox, true, use_tui)?;
 
     let max_duration = args
         .max_duration
@@ -316,7 +333,6 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
     let user_config_dir = config::user_config_dir();
     let loaded_prompts = prompts::Prompts::load(user_config_dir.as_deref())?;
     let stop_signal = RunStopSignal::new();
-    let signal_guard = spawn_signal_watcher(Arc::clone(&stop_signal));
 
     let budgets = RunBudgets {
         max_duration,
@@ -347,9 +363,111 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         no_sandbox: args.no_sandbox,
     };
 
+    // In TUI mode, settle initial plan approval and verify.toml trust on the
+    // plain terminal BEFORE entering the raw-mode alternate screen.
+    let mut force_for_controller = args.force;
+    if use_tui {
+        if will_plan {
+            let init_args = project::InitArgs {
+                description: args.goal.clone().unwrap_or_default(),
+                force: args.force,
+                provider: init_template.provider,
+                endpoint: init_template.endpoint.clone(),
+                model: init_template.model.clone(),
+                max_turns: init_template.max_turns,
+                timeout: init_template.timeout,
+                show_reasoning: init_template.show_reasoning,
+                config: init_template.config.clone(),
+                allow_writes: init_template.allow_writes,
+                temperature: init_template.temperature,
+                no_planner: init_template.no_planner,
+                no_sandbox: init_template.no_sandbox,
+            };
+            match project::run_init_with_outcome(init_args, cwd).await? {
+                project::InitOutcome::Approved {
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    cost_usd,
+                } => {
+                    let _ =
+                        live_budget.record_turn_usage(prompt_tokens, completion_tokens, cost_usd);
+                    live_budget.record_session(SessionRef {
+                        session_id: "planner".into(),
+                        chain_id: None,
+                        role: RoleKind::Planner,
+                        feature_id: None,
+                        model,
+                        prompt_tokens,
+                        completion_tokens,
+                    });
+                    // Refresh sandbox language caches now that `.capy/verify.toml` exists
+                    // (critical for greenfield `capy run` where language was unknown at startup).
+                    let verify_path = cwd.join(capy_harness::verify::VERIFY_REL_PATH);
+                    if let Ok(verify) = capy_harness::verify::load_verify_config(&verify_path)
+                        && let Ok(updated) =
+                            sandbox.with_language(&app_config.sandbox, Some(&verify.language))
+                    {
+                        sandbox = Arc::new(updated);
+                    }
+                    force_for_controller = false;
+                }
+                project::InitOutcome::Aborted | project::InitOutcome::Cancelled => {
+                    return Ok(exit::EXIT_CANCELLED);
+                }
+            }
+        }
+        if cwd.join(FEATURES_REL_PATH).is_file() {
+            let trust_store = TrustStore::default_store()?;
+            match capy_harness::startup::ensure_project_trust(
+                cwd,
+                &trust_store,
+                args.trust,
+                true,
+                |summary| {
+                    eprintln!("\n{summary}");
+                    prompt_yes_no_stdin("Trust and run these verification commands?")
+                },
+            ) {
+                Ok(()) => {}
+                Err(capy_harness::HarnessError::UntrustedProject(_)) => {
+                    return Ok(exit::EXIT_CANCELLED);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     #[cfg(feature = "mcp")]
     let mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>> =
         Arc::new(tokio::sync::Mutex::new(None));
+
+    #[cfg(feature = "tui")]
+    let (tui_agent_tx, tui_agent_rx, tui_driver_tx, tui_driver_rx) = if use_tui {
+        let (atx, arx) = mpsc::channel(128);
+        let (dtx, drx) = mpsc::channel(64);
+        (Some(atx), Some(arx), Some(dtx), Some(drx))
+    } else {
+        (None, None, None, None)
+    };
+    #[cfg(not(feature = "tui"))]
+    let tui_agent_tx: Option<mpsc::Sender<agent::AgentEvent>> = None;
+
+    #[cfg(feature = "tui")]
+    let mut initial_notices = Vec::new();
+    #[cfg(feature = "tui")]
+    if use_tui {
+        if let Some(line) = sandbox.status().startup_line() {
+            initial_notices.push(line);
+        }
+        for warning in sandbox.status().warnings() {
+            initial_notices.push(format!("warning: {warning}"));
+        }
+    }
+
+    let gen_model_name = gen_provider.model().to_string();
+    let gen_endpoint_display = gen_provider.endpoint_display().to_string();
+    let gen_price = app_config.price_for(&gen_model_name);
 
     let executor = ProjectRunExecutor::new(ProjectRunExecutorSpec {
         project_root: cwd.to_path_buf(),
@@ -366,30 +484,186 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         stop_signal: Arc::clone(&stop_signal),
         live_budget: Arc::clone(&live_budget),
         sandbox,
+        quiet_stdio: use_tui,
+        tui_agent_tx,
+        #[cfg(feature = "tui")]
+        tui_driver_tx: tui_driver_tx.clone(),
         #[cfg(feature = "mcp")]
         mcp_slot: Arc::clone(&mcp_slot),
     })?;
 
     let (ev_tx, ev_rx) = mpsc::channel(128);
-    let render_task = tokio::spawn(cli::render_run_events(ev_rx));
+    let controller = RunController::new(
+        cwd,
+        budgets.clone(),
+        executor,
+        ev_tx,
+        Arc::clone(&stop_signal),
+    )
+    .with_live_budget(live_budget);
 
-    let controller = RunController::new(cwd, budgets, executor, ev_tx, Arc::clone(&stop_signal))
-        .with_live_budget(live_budget);
-    let run_res = if let Some(state) = resumed_state {
-        controller.resume(state, args.force_resume).await
+    #[cfg(feature = "tui")]
+    let (final_state, report_path) = if use_tui {
+        crate::tui::init_tui_logging();
+        let sigterm_guard = spawn_quiet_sigterm_watcher(Arc::clone(&stop_signal));
+
+        let driver_tx = tui_driver_tx.expect("tui_driver_tx present in TUI mode");
+        let driver_rx = tui_driver_rx.expect("tui_driver_rx present in TUI mode");
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
+
+        let goal_label = resumed_state
+            .as_ref()
+            .map(|s| s.goal.clone())
+            .or_else(|| args.goal.clone())
+            .unwrap_or_default();
+        let cwd_label = cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| cwd.display().to_string());
+
+        let tui_config = capy_tui::TuiConfig {
+            mode: capy_tui::UiMode::Run {
+                goal: goal_label,
+                budgets,
+            },
+            model: gen_model_name,
+            endpoint: gen_endpoint_display,
+            cwd_label,
+            session_short_id: None,
+            show_reasoning: app_config.show_reasoning,
+            price: gen_price,
+            ascii_only: capy_tui::should_use_ascii(args.ascii),
+            mouse_capture: args.mouse,
+            initial_notices,
+            initial_history: Vec::new(),
+            initial_context: None,
+        };
+        let channels = capy_tui::TuiChannels {
+            agent_rx: tui_agent_rx.expect("tui_agent_rx present in TUI mode"),
+            run_rx: Some(ev_rx),
+            driver_rx,
+            cmd_tx,
+        };
+
+        let cmd_stop = Arc::clone(&stop_signal);
+        let cmd_task = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    capy_tui::UiCommand::CancelTurn => {
+                        cmd_stop.trigger();
+                    }
+                    capy_tui::UiCommand::ForceStop => {
+                        cmd_stop.trigger();
+                        break;
+                    }
+                    capy_tui::UiCommand::Quit => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let goal_arg = args.goal.unwrap_or_default();
+        let force_resume = args.force_resume;
+        let ctrl_handle = tokio::spawn(async move {
+            let res = if let Some(state) = resumed_state {
+                controller.resume(state, force_resume).await
+            } else {
+                controller.run_new(goal_arg, force_for_controller).await
+            };
+            if let Err(ref err) = res {
+                let _ = driver_tx
+                    .send(capy_tui::DriverEvent::Error(format!("{err:#}")))
+                    .await;
+            }
+            drop(driver_tx);
+            res
+        });
+
+        let tui_res = capy_tui::run_tui(tui_config, channels).await;
+        cmd_task.abort();
+        sigterm_guard.abort();
+
+        let tui_state = match tui_res {
+            Ok(state) => state,
+            Err(err) => {
+                // Stop controller instead of running an invisible autonomous session.
+                stop_signal.trigger();
+                ctrl_handle.abort();
+                #[cfg(feature = "mcp")]
+                if let Some(manager) = mcp_slot.lock().await.take() {
+                    manager.shutdown_all().await;
+                }
+                return Err(err);
+            }
+        };
+
+        if tui_state.ctrl_c_in_run >= 2 {
+            stop_signal.trigger();
+            ctrl_handle.abort();
+            #[cfg(feature = "mcp")]
+            if let Some(manager) = mcp_slot.lock().await.take() {
+                manager.shutdown_all().await;
+            }
+            eprintln!("{DIM}■ run force-stopped by user{RESET}");
+            return Ok(exit::EXIT_CANCELLED);
+        }
+
+        let run_res = ctrl_handle
+            .await
+            .map_err(|e| anyhow::anyhow!("run controller task failed: {e}"))?;
+        #[cfg(feature = "mcp")]
+        if let Some(manager) = mcp_slot.lock().await.take() {
+            manager.shutdown_all().await;
+        }
+        let (final_state, report_path) = run_res?;
+        if let Some(reason) = final_state.stop_reason.as_ref() {
+            let rep = report_path
+                .as_ref()
+                .map(|p| format!(" (report: {})", p.display()))
+                .unwrap_or_default();
+            eprintln!(
+                "{DIM}■ run finished: {}{rep}{RESET}",
+                reason.display_summary()
+            );
+        }
+        (final_state, report_path)
     } else {
-        let goal = args.goal.unwrap_or_default();
-        controller.run_new(goal, args.force).await
+        run_plain_controller(
+            controller,
+            PlainRunParams {
+                resumed_state,
+                goal: args.goal.unwrap_or_default(),
+                force_replan: force_for_controller,
+                force_resume: args.force_resume,
+            },
+            ev_rx,
+            stop_signal,
+            #[cfg(feature = "mcp")]
+            &mcp_slot,
+        )
+        .await?
     };
 
-    signal_guard.abort();
-    #[cfg(feature = "mcp")]
-    if let Some(manager) = mcp_slot.lock().await.take() {
-        manager.shutdown_all().await;
-    }
-
-    let (final_state, report_path) = run_res?;
-    let _ = render_task.await;
+    #[cfg(not(feature = "tui"))]
+    let (final_state, report_path) = {
+        let _ = (&gen_model_name, &gen_endpoint_display, gen_price);
+        run_plain_controller(
+            controller,
+            PlainRunParams {
+                resumed_state,
+                goal: args.goal.unwrap_or_default(),
+                force_replan: force_for_controller,
+                force_resume: args.force_resume,
+            },
+            ev_rx,
+            stop_signal,
+            #[cfg(feature = "mcp")]
+            &mcp_slot,
+        )
+        .await?
+    };
 
     let notify_enabled = args.notify || app_config.run.notify;
     notify_run_finished(
@@ -409,6 +683,59 @@ fn exit_code_for_stop(reason: Option<&StopReason>) -> u8 {
         Some(StopReason::UserCancelled | StopReason::PlanAborted) => exit::EXIT_CANCELLED,
         _ => exit::EXIT_ERROR,
     }
+}
+
+struct PlainRunParams {
+    resumed_state: Option<RunState>,
+    goal: String,
+    force_replan: bool,
+    force_resume: bool,
+}
+
+async fn run_plain_controller(
+    controller: RunController<ProjectRunExecutor>,
+    params: PlainRunParams,
+    ev_rx: mpsc::Receiver<RunEvent>,
+    stop_signal: Arc<RunStopSignal>,
+    #[cfg(feature = "mcp")] mcp_slot: &tokio::sync::Mutex<Option<capy_mcp::McpManager>>,
+) -> anyhow::Result<(RunState, Option<PathBuf>)> {
+    let signal_guard = spawn_signal_watcher(stop_signal);
+    let render_task = tokio::spawn(cli::render_run_events(ev_rx));
+
+    let run_res = if let Some(state) = params.resumed_state {
+        controller.resume(state, params.force_resume).await
+    } else {
+        controller.run_new(params.goal, params.force_replan).await
+    };
+
+    signal_guard.abort();
+    #[cfg(feature = "mcp")]
+    if let Some(manager) = mcp_slot.lock().await.take() {
+        manager.shutdown_all().await;
+    }
+
+    let out = run_res?;
+    let _ = render_task.await;
+    Ok(out)
+}
+
+#[cfg(feature = "tui")]
+fn spawn_quiet_sigterm_watcher(stop_signal: Arc<RunStopSignal>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                sigterm.recv().await;
+                stop_signal.trigger();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = stop_signal;
+            std::future::pending::<()>().await;
+        }
+    })
 }
 
 fn spawn_signal_watcher(stop_signal: Arc<RunStopSignal>) -> tokio::task::JoinHandle<()> {
@@ -479,6 +806,10 @@ struct ProjectRunExecutorSpec {
     stop_signal: Arc<RunStopSignal>,
     live_budget: Arc<LiveBudget>,
     sandbox: Arc<capy_core::sandbox::SandboxRuntime>,
+    quiet_stdio: bool,
+    tui_agent_tx: Option<mpsc::Sender<agent::AgentEvent>>,
+    #[cfg(feature = "tui")]
+    tui_driver_tx: Option<mpsc::Sender<capy_tui::DriverEvent>>,
     #[cfg(feature = "mcp")]
     mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
 }
@@ -511,6 +842,10 @@ struct ProjectRunExecutor {
     stop_signal: Arc<RunStopSignal>,
     live_budget: Arc<LiveBudget>,
     sandbox: Arc<capy_core::sandbox::SandboxRuntime>,
+    quiet_stdio: bool,
+    tui_agent_tx: Option<mpsc::Sender<agent::AgentEvent>>,
+    #[cfg(feature = "tui")]
+    tui_driver_tx: Option<mpsc::Sender<capy_tui::DriverEvent>>,
     protected_guard: Arc<Mutex<ProtectedFiles>>,
     generator_registry: Option<tool::Registry>,
     #[cfg(feature = "mcp")]
@@ -547,6 +882,10 @@ impl ProjectRunExecutor {
             stop_signal: spec.stop_signal,
             live_budget: spec.live_budget,
             sandbox: spec.sandbox,
+            quiet_stdio: spec.quiet_stdio,
+            tui_agent_tx: spec.tui_agent_tx,
+            #[cfg(feature = "tui")]
+            tui_driver_tx: spec.tui_driver_tx,
             protected_guard: guard,
             generator_registry: None,
             #[cfg(feature = "mcp")]
@@ -583,11 +922,22 @@ impl ProjectRunExecutor {
         #[cfg(feature = "mcp")]
         {
             let guard = Arc::clone(&self.protected_guard);
-            let manager =
-                crate::connect_mcp_tools(&self.app_config, &mut registry, false, false, move |t| {
-                    capy_harness::guard::GuardedTool::wrap(t, Arc::clone(&guard))
-                })
-                .await;
+            let (manager, mcp_notices) = crate::connect_mcp_tools(
+                &self.app_config,
+                &mut registry,
+                self.quiet_stdio,
+                self.quiet_stdio,
+                move |t| capy_harness::guard::GuardedTool::wrap(t, Arc::clone(&guard)),
+            )
+            .await;
+            #[cfg(feature = "tui")]
+            if let Some(tx) = &self.tui_driver_tx {
+                for notice in mcp_notices {
+                    let _ = tx.send(capy_tui::DriverEvent::Notice(notice)).await;
+                }
+            }
+            #[cfg(not(feature = "tui"))]
+            let _ = mcp_notices;
             if let Some(m) = manager {
                 *self.mcp_slot.lock().await = Some(m);
             }
@@ -595,7 +945,14 @@ impl ProjectRunExecutor {
         #[cfg(not(feature = "mcp"))]
         if !self.mcp_warned {
             self.mcp_warned = true;
-            crate::warn_disabled_mcp(&self.app_config, false);
+            if let Some(warn) = crate::warn_disabled_mcp(&self.app_config, self.quiet_stdio) {
+                #[cfg(feature = "tui")]
+                if let Some(tx) = &self.tui_driver_tx {
+                    let _ = tx.send(capy_tui::DriverEvent::Notice(warn)).await;
+                }
+                #[cfg(not(feature = "tui"))]
+                let _ = warn;
+            }
         }
         self.generator_registry = Some(registry);
         Ok(())
@@ -683,7 +1040,14 @@ impl ProjectRunExecutor {
     }
 
     fn base_system_prompt(&self, path_guard: &capy_tools::PathGuard) -> String {
-        let loaded_agents = load_agents_with_warning(&self.app_config, path_guard, false);
+        let (loaded_agents, warning) =
+            crate::load_agents_with_notice(&self.app_config, path_guard, self.quiet_stdio);
+        #[cfg(feature = "tui")]
+        if let (Some(warn), Some(tx)) = (warning, &self.tui_driver_tx) {
+            let _ = tx.try_send(capy_tui::DriverEvent::Notice(warn));
+        }
+        #[cfg(not(feature = "tui"))]
+        let _ = warning;
         self.loaded_prompts.system_with_agents(
             &self.project_root.display().to_string(),
             loaded_agents.as_ref().map(|a| a.text.as_str()),
@@ -717,7 +1081,8 @@ impl ProjectRunExecutor {
                     role: Some(role.as_str().into()),
                 }),
         )
-        .map_err(|e| capy_harness::HarnessError::Validation(e.to_string()))?;
+        .map_err(|e| capy_harness::HarnessError::Validation(e.to_string()))?
+        .with_quiet(self.quiet_stdio);
         let sid = writer.id().to_string();
 
         let _ = events
@@ -754,6 +1119,7 @@ impl ProjectRunExecutor {
         let interactive_stdin = io::stdin().is_terminal();
         let stop_sig = Arc::clone(&self.stop_signal);
         let cancel_budget = Arc::clone(&self.live_budget);
+        let tui_fwd = self.tui_agent_tx.clone();
         let (sub_res, render_res) = tokio::join!(
             run_sub_agent(
                 SubAgentSpec {
@@ -776,18 +1142,31 @@ impl ProjectRunExecutor {
                 },
                 hooks,
             ),
-            cli::render_events(
-                fwd_rx,
-                self.app_config.show_reasoning,
-                price,
-                move |preview, allow_session| {
-                    if interactive_stdin {
-                        repl::prompt_approval(preview, allow_session)
-                    } else {
-                        cli::prompt_approval(preview, allow_session)
+            async move {
+                if let Some(tui_tx) = tui_fwd {
+                    let mut fwd_rx = fwd_rx;
+                    while let Some(ev) = fwd_rx.recv().await {
+                        if tui_tx.send(ev).await.is_err() {
+                            break;
+                        }
                     }
-                },
-            ),
+                    Ok(())
+                } else {
+                    cli::render_events(
+                        fwd_rx,
+                        self.app_config.show_reasoning,
+                        price,
+                        move |preview, allow_session| {
+                            if interactive_stdin {
+                                repl::prompt_approval(preview, allow_session)
+                            } else {
+                                cli::prompt_approval(preview, allow_session)
+                            }
+                        },
+                    )
+                    .await
+                }
+            },
         );
         let _ = tap_task.await;
         if let Err(e) = render_res {

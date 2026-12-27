@@ -701,7 +701,7 @@ impl ChainState {
 
         #[cfg(feature = "mcp")]
         {
-            self.mcp_manager = crate::connect_mcp_tools(
+            let (manager, _) = crate::connect_mcp_tools(
                 env.app_config,
                 &mut registry,
                 env.quiet_banners,
@@ -709,9 +709,10 @@ impl ChainState {
                 |t| GuardedTool::wrap(t, Arc::clone(&guard)),
             )
             .await;
+            self.mcp_manager = manager;
         }
         #[cfg(not(feature = "mcp"))]
-        crate::warn_disabled_mcp(env.app_config, env.quiet_warnings);
+        let _ = crate::warn_disabled_mcp(env.app_config, env.quiet_warnings);
 
         self.protected_guard = Some(Arc::clone(&guard));
         self.path_guard = Some(path_guard);
