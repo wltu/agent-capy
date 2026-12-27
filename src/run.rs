@@ -440,7 +440,7 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
                 args.trust,
                 true,
                 |summary| {
-                    eprintln!("\n{summary}");
+                    eprintln!("\n{}", capy_core::text::sanitize_terminal_text(summary));
                     prompt_yes_no_stdin("Trust and run these verification commands?")
                 },
             ) {
@@ -984,8 +984,7 @@ impl ProjectRunExecutor {
     }
 
     fn resets_enabled(&self) -> bool {
-        self.app_config.v2.use_resets
-            && self.gen_role.profile.strategy == capy_core::context::ContextStrategy::Reset
+        self.gen_role.profile.strategy == capy_core::context::ContextStrategy::Reset
     }
 
     fn build_path_guard(&self) -> Result<capy_tools::PathGuard, capy_harness::HarnessError> {
@@ -1016,7 +1015,7 @@ impl ProjectRunExecutor {
                 sandbox: Some(Arc::clone(&self.sandbox)),
             },
             |summary| {
-                eprintln!("\n{summary}");
+                eprintln!("\n{}", capy_core::text::sanitize_terminal_text(summary));
                 prompt_yes_no_stdin("Trust and run these verification commands?")
             },
         )
