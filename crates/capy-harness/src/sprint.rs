@@ -8,6 +8,7 @@ use crate::features_tool::{
 };
 use crate::guard::{ProtectedFiles, verify_or_denied};
 use crate::verify::VerifyConfig;
+use capy_core::sandbox::SandboxRuntime;
 use capy_core::tool::{Tool, ToolError, ToolFuture, ToolSpec, Typed, TypedTool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -685,6 +686,7 @@ pub struct SubmitReportTool {
     pub outcome: Arc<Mutex<SessionFeatureOutcome>>,
     pub out: Arc<Mutex<Option<SprintReport>>>,
     pub stop_flag: Arc<AtomicBool>,
+    pub sandbox: Option<Arc<SandboxRuntime>>,
 }
 
 impl SubmitReportTool {
@@ -729,6 +731,7 @@ impl TypedTool for SubmitReportTool {
                 &self.verify.smoke,
                 smoke_timeout,
                 &self.guard,
+                self.sandbox.as_deref(),
             )
             .await?
             {

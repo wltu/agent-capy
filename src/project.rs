@@ -91,6 +91,10 @@ pub struct InitArgs {
     /// Disable the read-only Planner role (falls back to Phase 7 scaffolding init)
     #[arg(long)]
     pub no_planner: bool,
+
+    /// Disable the OS sandbox (Seatbelt / Landlock)
+    #[arg(long)]
+    pub no_sandbox: bool,
 }
 
 pub struct ProjectSessionOptions {
@@ -101,6 +105,7 @@ pub struct ProjectSessionOptions {
     pub print: bool,
     pub output_format: headless::OutputFormat,
     pub temperature: Option<f32>,
+    pub no_sandbox: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,9 +208,16 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
             use_planner: Some(false),
             ..config::PartialV2Config::default()
         }),
+        sandbox: args.no_sandbox.then_some(config::PartialSandboxConfig {
+            enabled: Some(false),
+            ..config::PartialSandboxConfig::default()
+        }),
         ..config::PartialConfig::default()
     });
     app_config.validate()?;
+
+    let sandbox =
+        crate::init_sandbox_runtime(cwd, &app_config, None, args.no_sandbox, false, false)?;
 
     let user_cfg_dir = config::user_config_dir();
     let loaded_prompts = prompts::Prompts::load(user_cfg_dir.as_deref())?;
@@ -238,6 +250,7 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
                     Arc::clone(&draft_slot),
                     Arc::clone(&stop_flag),
                 )],
+                sandbox: Some(Arc::clone(&sandbox)),
             });
             let loaded_agents = load_agents_with_warning(&app_config, &path_guard, false);
             let base_system = loaded_prompts.system_with_agents(
@@ -283,6 +296,7 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
                 &path_guard,
                 &loaded_prompts,
                 app_config.timeout_secs,
+                Arc::clone(&sandbox),
                 |t| GuardedTool::wrap(t, Arc::clone(&protected_guard)),
             );
             registry.register(ProposeInitTool::boxed(
@@ -621,6 +635,7 @@ struct ChainEnv<'a> {
     max_resets: u32,
     quiet_banners: bool,
     quiet_warnings: bool,
+    sandbox: Arc<capy_core::sandbox::SandboxRuntime>,
 }
 
 struct ChainState {
@@ -681,6 +696,7 @@ impl ChainState {
             protected_guard: Arc::clone(&guard),
             evaluator_command_log: None,
             extra_tools: Vec::new(),
+            sandbox: Some(Arc::clone(&env.sandbox)),
         });
 
         #[cfg(feature = "mcp")]
@@ -934,6 +950,7 @@ async fn negotiate_sprint_contract(
                 }
                 .boxed(),
             ],
+            sandbox: Some(Arc::clone(&env.sandbox)),
         });
         let mut gen_session = session::SessionWriter::create_with_chain(
             &ctx.project_root,
@@ -1047,6 +1064,7 @@ async fn negotiate_sprint_contract(
                 }
                 .boxed(),
             ],
+            sandbox: Some(Arc::clone(&env.sandbox)),
         });
         let mut eval_session = session::SessionWriter::create_with_chain(
             &ctx.project_root,
@@ -1258,6 +1276,7 @@ async fn run_evaluator_grade(
             }
             .boxed(),
         ],
+        sandbox: Some(Arc::clone(&env.sandbox)),
     });
 
     let mut eval_session = session::SessionWriter::create_with_chain(
@@ -1454,6 +1473,7 @@ async fn run_chain_attempt(
             outcome: Arc::clone(&feature_outcome),
             stop_flag: Arc::clone(&stop_flag),
             evaluator_enabled,
+            sandbox: Some(Arc::clone(&env.sandbox)),
         }
         .boxed(),
     );
@@ -1472,6 +1492,7 @@ async fn run_chain_attempt(
                 outcome: Arc::clone(&feature_outcome),
                 out: Arc::clone(&submitted_report),
                 stop_flag: Arc::clone(&stop_flag),
+                sandbox: Some(Arc::clone(&env.sandbox)),
             }
             .boxed(),
         );
@@ -1539,7 +1560,8 @@ async fn run_chain_attempt(
         Arc::clone(&feature_outcome),
         Arc::clone(&state.wrap_up_counter),
     )
-    .with_evaluator_enabled(evaluator_enabled);
+    .with_evaluator_enabled(evaluator_enabled)
+    .with_sandbox(Arc::clone(&env.sandbox));
 
     let phase = phase.begin_work()?;
 
@@ -1750,6 +1772,14 @@ pub async fn run_project_session(
     emitted_json: &mut bool,
 ) -> anyhow::Result<u8> {
     let (provider, role_config) = generator;
+    let sandbox = crate::init_sandbox_runtime(
+        cwd,
+        app_config,
+        None,
+        opts.no_sandbox,
+        opts.print,
+        opts.print,
+    )?;
     let env = ChainEnv {
         app_config,
         loaded_prompts,
@@ -1764,6 +1794,7 @@ pub async fn run_project_session(
         quiet_banners: opts.print,
         quiet_warnings: opts.output_format.is_json(),
         opts,
+        sandbox,
     };
 
     let locked_feature = env
@@ -1821,6 +1852,7 @@ pub async fn run_project_session(
                             session::utc_now_rfc3339()
                         )),
                         resets_enabled: env.resets_enabled,
+                        sandbox: Some(Arc::clone(&env.sandbox)),
                     },
                     |summary| {
                         eprintln!("\n{summary}");

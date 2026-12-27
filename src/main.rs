@@ -189,6 +189,10 @@ struct Args {
     #[arg(long, value_name = "MODEL")]
     evaluator_model: Option<String>,
 
+    /// Disable the OS sandbox (Seatbelt / Landlock) and run commands without kernel isolation
+    #[arg(long)]
+    no_sandbox: bool,
+
     /// The task for capy, e.g. "what does this repo do?" (omit to start project mode or REPL)
     task: Option<String>,
 }
@@ -276,6 +280,10 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         compact_threshold_pct: None,
         context_strategy: args.context_strategy.map(Into::into),
         permissions: None,
+        sandbox: args.no_sandbox.then_some(config::PartialSandboxConfig {
+            enabled: Some(false),
+            ..config::PartialSandboxConfig::default()
+        }),
     }
 }
 
@@ -539,11 +547,109 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Emits startup status/warnings for `status` and enforces fail-closed behavior in
+/// non-interactive modes when the OS sandbox fell back due to a runtime probe failure.
+#[cfg(any(feature = "sandbox", test))]
+fn report_and_check_sandbox_status(
+    status: &capy_core::sandbox::SandboxStatus,
+    fail_closed_on_fallback: bool,
+    quiet_banners: bool,
+) -> anyhow::Result<()> {
+    use capy_core::sandbox::SandboxStatus;
+
+    if !quiet_banners && let Some(line) = status.startup_line() {
+        eprintln!("{DIM}→ {line}{RESET}");
+    }
+    // High-visibility runtime warnings are never silenced, even under `-p` quiet mode.
+    for warning in status.warnings() {
+        eprintln!("{}⚠ {warning}{RESET}", cli::RED);
+    }
+
+    if fail_closed_on_fallback && matches!(status, SandboxStatus::Fallback { .. }) {
+        anyhow::bail!(
+            "OS sandbox could not initialize in non-interactive mode; pass --no-sandbox or set `[sandbox] enabled = false` in user config to proceed without kernel isolation"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn init_sandbox_runtime(
+    project_root: &Path,
+    app_config: &config::AppConfig,
+    explicit_language: Option<&str>,
+    no_sandbox_flag: bool,
+    fail_closed_on_fallback: bool,
+    quiet_banners: bool,
+) -> anyhow::Result<std::sync::Arc<capy_core::sandbox::SandboxRuntime>> {
+    let resolved_lang: Option<String> = explicit_language
+        .map(ToString::to_string)
+        .or_else(|| {
+            let verify_path = project_root.join(capy_harness::verify::VERIFY_REL_PATH);
+            capy_harness::verify::load_verify_config(&verify_path)
+                .ok()
+                .map(|v| v.language)
+        })
+        .or_else(
+            || match capy_harness::verify::detect_language(project_root) {
+                capy_harness::verify::Detection::Detected(lang, _) => {
+                    Some(lang.as_str().to_string())
+                }
+                capy_harness::verify::Detection::Ambiguous(_)
+                | capy_harness::verify::Detection::Unknown => None,
+            },
+        );
+
+    let disable_reason = no_sandbox_flag.then_some("--no-sandbox");
+
+    #[cfg(feature = "sandbox")]
+    {
+        let runtime = capy_sandbox::init_sandbox(
+            project_root,
+            &app_config.sandbox,
+            resolved_lang.as_deref(),
+            disable_reason,
+        )?;
+        report_and_check_sandbox_status(runtime.status(), fail_closed_on_fallback, quiet_banners)?;
+        Ok(std::sync::Arc::new(runtime))
+    }
+
+    #[cfg(not(feature = "sandbox"))]
+    {
+        use capy_core::sandbox::{SandboxRuntime, SandboxStatus};
+
+        let _ = (resolved_lang, fail_closed_on_fallback);
+        let status = if let Some(reason) = disable_reason {
+            SandboxStatus::Disabled {
+                reason: reason.to_string(),
+            }
+        } else if !app_config.sandbox.enabled {
+            SandboxStatus::Disabled {
+                reason: "[sandbox] enabled = false in user config".into(),
+            }
+        } else {
+            // Compiled explicitly without the `sandbox` feature (e.g. `--no-default-features`).
+            // Warn in interactive mode without breaking minimal-feature headless builds.
+            if !quiet_banners {
+                eprintln!(
+                    "{DIM}⚠ this capy binary was built without the `sandbox` feature; \
+                     running commands without kernel isolation (rebuild with `--features sandbox`){RESET}"
+                );
+            }
+            SandboxStatus::Disabled {
+                reason: "built without the `sandbox` feature".into(),
+            }
+        };
+        let runtime = SandboxRuntime::passthrough(project_root, status)?;
+        Ok(std::sync::Arc::new(runtime))
+    }
+}
+
 pub(crate) fn register_builtin_tools(
     registry: &mut tool::Registry,
     guard: &tools::PathGuard,
     loaded_prompts: &prompts::Prompts,
     timeout_secs: u64,
+    sandbox: std::sync::Arc<capy_core::sandbox::SandboxRuntime>,
     wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
 ) {
     let timeout = Duration::from_secs(timeout_secs);
@@ -552,15 +658,17 @@ pub(crate) fn register_builtin_tools(
         guard.clone(),
         loaded_prompts.tool("read_file", timeout_secs),
     ));
-    registry.register(wrap_cmd(tools::RunTool::boxed_in_dir(
+    registry.register(wrap_cmd(tools::RunTool::boxed_in_dir_sandboxed(
         root.clone(),
         timeout,
         loaded_prompts.tool("run", timeout_secs),
+        std::sync::Arc::clone(&sandbox),
     )));
-    registry.register(wrap_cmd(tools::BashTool::boxed_in_dir(
+    registry.register(wrap_cmd(tools::BashTool::boxed_in_dir_sandboxed(
         root,
         timeout,
         loaded_prompts.tool("bash", timeout_secs),
+        sandbox,
     )));
     registry.register(tools::GlobTool::boxed_with_description(
         guard.clone(),
@@ -913,9 +1021,25 @@ async fn build_runtime(
         }
     }
 
+    let sandbox = init_sandbox_runtime(
+        &cwd_path,
+        &app_config,
+        None,
+        args.no_sandbox,
+        args.print && !args.dry_run,
+        quiet_banners,
+    )?;
+
     let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
     let mut registry = tool::Registry::new();
-    register_builtin_tools(&mut registry, &guard, &loaded_prompts, timeout_secs, |t| t);
+    register_builtin_tools(
+        &mut registry,
+        &guard,
+        &loaded_prompts,
+        timeout_secs,
+        sandbox,
+        |t| t,
+    );
     let loaded_agents = load_agents_with_warning(&app_config, &guard, quiet_warnings);
 
     let provider = build_provider(&app_config, args.dry_run)?;
@@ -1231,6 +1355,7 @@ async fn run_cli(
                     print: args.print,
                     output_format: args.output_format,
                     temperature: args.temperature,
+                    no_sandbox: args.no_sandbox,
                 },
                 emitted_json,
             )
@@ -1707,5 +1832,73 @@ mod tests {
         };
         let err = build_provider(&cfg, true).err().unwrap();
         assert!(err.to_string().contains("--features gemini"), "{err}");
+    }
+
+    #[test]
+    fn no_sandbox_flag_parses_across_commands_and_overrides_config() {
+        let top = Args::try_parse_from(["capy", "--no-sandbox", "hi"]).unwrap();
+        assert!(top.no_sandbox);
+        let mut cfg = config::AppConfig::default();
+        assert!(cfg.sandbox.enabled);
+        cfg.apply_cli(cli_overrides(&top));
+        assert!(!cfg.sandbox.enabled);
+
+        let init = Args::try_parse_from(["capy", "init", "--no-sandbox", "demo"]).unwrap();
+        match init.command {
+            Some(Command::Init(a)) => assert!(a.no_sandbox),
+            other => panic!("expected Init, got {other:?}"),
+        }
+
+        let run = Args::try_parse_from(["capy", "run", "--no-sandbox", "goal"]).unwrap();
+        match run.command {
+            Some(Command::Run(a)) => assert!(a.no_sandbox),
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn init_sandbox_runtime_respects_no_sandbox_and_config_disabled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = config::AppConfig::default();
+
+        // Explicit `--no-sandbox` succeeds even when fail_closed_on_fallback is true.
+        let rt = init_sandbox_runtime(dir.path(), &cfg, None, true, true, true).unwrap();
+        assert!(!rt.is_enforcing());
+        assert!(matches!(
+            rt.status(),
+            capy_core::sandbox::SandboxStatus::Disabled { .. }
+        ));
+
+        // Explicit `[sandbox] enabled = false` also succeeds with fail_closed_on_fallback = true.
+        let mut cfg_off = config::AppConfig::default();
+        cfg_off.sandbox.enabled = false;
+        let rt2 = init_sandbox_runtime(dir.path(), &cfg_off, None, false, true, true).unwrap();
+        assert!(!rt2.is_enforcing());
+        assert!(matches!(
+            rt2.status(),
+            capy_core::sandbox::SandboxStatus::Disabled { .. }
+        ));
+    }
+
+    #[test]
+    fn fallback_status_allows_interactive_and_fails_closed_when_requested() {
+        let fallback = capy_core::sandbox::SandboxStatus::Fallback {
+            reason: "sandbox binary unavailable".into(),
+        };
+        assert!(report_and_check_sandbox_status(&fallback, false, true).is_ok());
+        let err = report_and_check_sandbox_status(&fallback, true, true).unwrap_err();
+        assert!(err.to_string().contains("--no-sandbox"), "{err}");
+
+        let disabled = capy_core::sandbox::SandboxStatus::Disabled {
+            reason: "--no-sandbox".into(),
+        };
+        assert!(report_and_check_sandbox_status(&disabled, true, true).is_ok());
+
+        let active = capy_core::sandbox::SandboxStatus::Active {
+            backend: "macOS Seatbelt",
+            detail: "network off".into(),
+            warnings: vec![],
+        };
+        assert!(report_and_check_sandbox_status(&active, true, true).is_ok());
     }
 }

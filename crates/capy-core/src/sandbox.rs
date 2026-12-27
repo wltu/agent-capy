@@ -1,0 +1,740 @@
+use crate::config::SandboxConfig;
+use crate::policy::match_argv_prefix;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use thiserror::Error;
+
+/// Default subpaths inside `project_root` that sandboxed commands can read but never modify.
+pub const DEFAULT_READ_ONLY_SUBPATHS: &[&str] = &[".git", ".capy"];
+
+/// Sensitive home-directory paths denied for reads unless explicitly allowed via
+/// `[sandbox].extra_readable_paths`.
+pub const DEFAULT_DENIED_READ_HOME_SUBPATHS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+];
+
+#[derive(Debug, Error)]
+pub enum SandboxError {
+    #[error("OS sandbox unavailable: {0}")]
+    Unavailable(String),
+    #[error("invalid sandbox policy: {0}")]
+    InvalidPolicy(String),
+    #[error("sandbox I/O error ({context}): {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+impl SandboxError {
+    pub fn io(context: impl Into<String>, source: std::io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+}
+
+/// Startup status of the OS sandbox layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxStatus {
+    /// OS sandbox is active and enforcing restrictions.
+    Active {
+        backend: &'static str,
+        detail: String,
+        warnings: Vec<String>,
+    },
+    /// OS sandbox could not initialize; fell back to permission prompts only.
+    Fallback { reason: String },
+    /// Explicitly disabled by user config (`[sandbox] enabled = false`) or `--no-sandbox`.
+    Disabled { reason: String },
+}
+
+impl SandboxStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    /// Dimmed startup info line (respects `-p` / quiet banners).
+    pub fn startup_line(&self) -> Option<String> {
+        match self {
+            Self::Active {
+                backend, detail, ..
+            } => Some(format!("sandbox: {backend} ({detail})")),
+            Self::Fallback { .. } | Self::Disabled { .. } => None,
+        }
+    }
+
+    /// High-visibility stderr warnings that must never be silenced.
+    pub fn warnings(&self) -> Vec<String> {
+        match self {
+            Self::Active { warnings, .. } => warnings.clone(),
+            Self::Fallback { reason } => vec![format!(
+                "OS sandbox unavailable ({reason}); falling back to permission prompts only"
+            )],
+            Self::Disabled { reason } => {
+                vec![format!(
+                    "OS sandbox disabled ({reason}); running commands without kernel isolation"
+                )]
+            }
+        }
+    }
+}
+
+/// Kernel isolation policy applied to a single sandboxed child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxPolicy {
+    /// Canonicalized project root. Commands may write inside this tree except `read_only_subpaths`.
+    pub project_root: PathBuf,
+    /// User-configured additional writable directories outside `project_root`.
+    pub writable_paths: Vec<PathBuf>,
+    /// Trusted built-in language toolchain cache directories (e.g. `~/.cargo`, `~/.cache/go-build`).
+    /// On Linux Landlock, missing cache directories may be created before opening a `PathFd` so
+    /// compilers succeed on fresh machines without opening all of `$HOME` or `~/.cache`.
+    pub trusted_cache_paths: Vec<PathBuf>,
+    /// Canonicalized (or normalized) paths inside `project_root` kept read-only (`.git`, `.capy`).
+    pub read_only_subpaths: Vec<PathBuf>,
+    /// Sensitive paths explicitly denied for reading (macOS Seatbelt).
+    pub denied_read_paths: Vec<PathBuf>,
+    /// User-configured extra readable paths (also overrides overlapping `denied_read_paths`).
+    pub extra_readable_paths: Vec<PathBuf>,
+    /// Whether outbound/inbound IP networking is allowed (`false` by default).
+    pub allow_network: bool,
+    /// Optional per-command private scratch directory exposed via `TMPDIR`.
+    pub temp_dir: Option<PathBuf>,
+}
+
+impl SandboxPolicy {
+    /// Constructs a baseline policy confined to `project_root` with `.git` and `.capy`
+    /// read-only, sensitive home dirs read-denied, and network off.
+    pub fn for_project(project_root: &Path) -> Result<Self, SandboxError> {
+        let canonical_root = canonicalize_or_normalize(project_root).map_err(|e| {
+            SandboxError::InvalidPolicy(format!(
+                "failed to resolve project root `{}`: {e}",
+                project_root.display()
+            ))
+        })?;
+        if !canonical_root.is_dir() {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "project root `{}` is not a directory",
+                canonical_root.display()
+            )));
+        }
+
+        let read_only_subpaths = DEFAULT_READ_ONLY_SUBPATHS
+            .iter()
+            .map(|rel| canonical_root.join(rel))
+            .collect();
+
+        let denied_read_paths = user_home_dir()
+            .map(|home| default_denied_read_paths(&home))
+            .unwrap_or_default();
+
+        Ok(Self {
+            project_root: canonical_root,
+            writable_paths: Vec::new(),
+            trusted_cache_paths: Vec::new(),
+            read_only_subpaths,
+            denied_read_paths,
+            extra_readable_paths: Vec::new(),
+            allow_network: false,
+            temp_dir: None,
+        })
+    }
+
+    /// Builds a policy from user `[sandbox]` config and an optional detected/configured language.
+    pub fn from_config(
+        project_root: &Path,
+        config: &SandboxConfig,
+        language: Option<&str>,
+    ) -> Result<Self, SandboxError> {
+        let mut policy = Self::for_project(project_root)?;
+        policy.allow_network = config.network;
+
+        let home = user_home_dir();
+        if let (Some(lang), Some(home_dir)) = (language, home.as_deref()) {
+            for cache in trusted_language_caches(lang, home_dir) {
+                push_unique_path(&mut policy.trusted_cache_paths, cache);
+            }
+        }
+
+        for raw in &config.extra_writable_paths {
+            let expanded = expand_user_path(raw, home.as_deref());
+            push_unique_path(&mut policy.writable_paths, expanded);
+        }
+
+        for raw in &config.extra_readable_paths {
+            let expanded = expand_user_path(raw, home.as_deref());
+            push_unique_path(&mut policy.extra_readable_paths, expanded);
+        }
+
+        // If user explicitly granted read access to a sensitive dir itself (e.g. ~/.aws),
+        // remove that exact entry from the default read-deny list. Do NOT match parent
+        // prefixes (e.g. `~` must not silently disable ~/.ssh / ~/.aws / ~/.gnupg denies).
+        // Narrow subpaths inside a denied dir (e.g. ~/.ssh/known_hosts) stay in
+        // `extra_readable_paths` so backends re-allow only that subpath after denies.
+        if !policy.extra_readable_paths.is_empty() {
+            policy.denied_read_paths.retain(|denied| {
+                !policy
+                    .extra_readable_paths
+                    .iter()
+                    .any(|allowed| denied == allowed)
+            });
+        }
+
+        Ok(policy)
+    }
+
+    pub fn with_allow_network(&self, allow_network: bool) -> Self {
+        let mut cloned = self.clone();
+        cloned.allow_network = allow_network;
+        cloned
+    }
+
+    pub fn with_temp_dir(&self, temp_dir: PathBuf) -> Self {
+        let mut cloned = self.clone();
+        let resolved = canonicalize_or_normalize(&temp_dir).unwrap_or(temp_dir);
+        cloned.temp_dir = Some(resolved);
+        cloned
+    }
+
+    /// All writable paths outside `project_root`, including trusted caches and per-command `temp_dir`.
+    pub fn effective_writable_paths(&self) -> Vec<PathBuf> {
+        let mut paths = self.trusted_cache_paths.clone();
+        for p in &self.writable_paths {
+            push_unique_path(&mut paths, p.clone());
+        }
+        if let Some(tmp) = &self.temp_dir {
+            push_unique_path(&mut paths, tmp.clone());
+        }
+        paths
+    }
+}
+
+/// OS-level process isolation backend.
+pub trait Sandbox: Send + Sync {
+    /// Human-readable backend identifier (e.g. `"macOS Seatbelt"`, `"Linux Landlock"`).
+    fn name(&self) -> &'static str;
+
+    /// Whether this implementation enforces kernel restrictions (false for `PassThroughSandbox`).
+    fn is_enforcing(&self) -> bool {
+        true
+    }
+
+    /// Builds a `tokio::process::Command` that runs `program` with `args` inside `policy`.
+    ///
+    /// Returning a fresh `Command` accommodates both macOS (`/usr/bin/sandbox-exec ... -- program args`)
+    /// and Linux (`Command::new(program).args(args)` + `pre_exec` Landlock restriction).
+    fn wrap_command(
+        &self,
+        program: &str,
+        args: &[String],
+        policy: &SandboxPolicy,
+    ) -> Result<tokio::process::Command, SandboxError>;
+}
+
+/// No-op sandbox used when sandboxing is disabled, unavailable (fallback), or in unit tests.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PassThroughSandbox;
+
+impl Sandbox for PassThroughSandbox {
+    fn name(&self) -> &'static str {
+        "none"
+    }
+
+    fn is_enforcing(&self) -> bool {
+        false
+    }
+
+    fn wrap_command(
+        &self,
+        program: &str,
+        args: &[String],
+        _policy: &SandboxPolicy,
+    ) -> Result<tokio::process::Command, SandboxError> {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args);
+        Ok(cmd)
+    }
+}
+
+/// Shared runtime handle combining the active `Sandbox` backend, base `SandboxPolicy`,
+/// per-command network allowlist, and startup diagnostics.
+#[derive(Clone)]
+pub struct SandboxRuntime {
+    sandbox: Arc<dyn Sandbox>,
+    base_policy: SandboxPolicy,
+    allow_network_for: Vec<Vec<String>>,
+    status: SandboxStatus,
+}
+
+impl std::fmt::Debug for SandboxRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxRuntime")
+            .field("backend", &self.sandbox.name())
+            .field("enforcing", &self.sandbox.is_enforcing())
+            .field("status", &self.status)
+            .field("base_policy", &self.base_policy)
+            .field("allow_network_for", &self.allow_network_for)
+            .finish()
+    }
+}
+
+impl SandboxRuntime {
+    pub fn new(
+        sandbox: Arc<dyn Sandbox>,
+        base_policy: SandboxPolicy,
+        allow_network_for: Vec<Vec<String>>,
+        status: SandboxStatus,
+    ) -> Self {
+        Self {
+            sandbox,
+            base_policy,
+            allow_network_for,
+            status,
+        }
+    }
+
+    /// Creates a non-enforcing pass-through runtime for tests or explicit fallback/disabled states.
+    pub fn passthrough(project_root: &Path, status: SandboxStatus) -> Result<Self, SandboxError> {
+        let policy = SandboxPolicy::for_project(project_root)?;
+        Ok(Self {
+            sandbox: Arc::new(PassThroughSandbox),
+            base_policy: policy,
+            allow_network_for: Vec::new(),
+            status,
+        })
+    }
+
+    pub fn sandbox(&self) -> &dyn Sandbox {
+        self.sandbox.as_ref()
+    }
+
+    pub fn base_policy(&self) -> &SandboxPolicy {
+        &self.base_policy
+    }
+
+    pub fn status(&self) -> &SandboxStatus {
+        &self.status
+    }
+
+    pub fn is_enforcing(&self) -> bool {
+        self.sandbox.is_enforcing()
+    }
+
+    /// Returns a copy of this runtime with its base policy rebuilt for `language`
+    /// (for example after `capy run` planning writes `.capy/verify.toml` in a fresh repo).
+    pub fn with_language(
+        &self,
+        config: &SandboxConfig,
+        language: Option<&str>,
+    ) -> Result<Self, SandboxError> {
+        let base_policy =
+            SandboxPolicy::from_config(&self.base_policy.project_root, config, language)?;
+        Ok(Self {
+            sandbox: Arc::clone(&self.sandbox),
+            base_policy,
+            allow_network_for: self.allow_network_for.clone(),
+            status: self.status.clone(),
+        })
+    }
+
+    /// Computes the effective policy for a specific command invocation.
+    ///
+    /// `allow_network_rules` must be `true` only for structured argv commands (`run` and verify
+    /// checks) and `false` for freeform `bash` strings so shell chaining cannot bypass rules.
+    pub fn policy_for_command(
+        &self,
+        program: &str,
+        args: &[String],
+        allow_network_rules: bool,
+    ) -> SandboxPolicy {
+        if self.base_policy.allow_network || !allow_network_rules {
+            return self.base_policy.clone();
+        }
+        let mut argv = Vec::with_capacity(args.len() + 1);
+        argv.push(program.to_string());
+        argv.extend(args.iter().cloned());
+
+        let allowed = self
+            .allow_network_for
+            .iter()
+            .any(|pattern| match_argv_prefix(pattern, &argv));
+
+        self.base_policy.with_allow_network(allowed)
+    }
+}
+
+/// Returns the trusted built-in external cache directories for a known language identifier.
+///
+/// External caches are intentionally derived from a trusted allowlist (and user env vars)
+/// rather than `.capy/verify.toml` paths so untrusted repositories cannot request write
+/// access to sensitive directories like `~/.ssh`.
+pub fn trusted_language_caches(language: &str, home: &Path) -> Vec<PathBuf> {
+    let mut caches = Vec::new();
+    let canonical_home = canonicalize_or_normalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let mut add = |p: PathBuf| {
+        if !is_sensitive_path(&p, &canonical_home) {
+            let resolved = canonicalize_or_normalize(&p).unwrap_or(p);
+            push_unique_path(&mut caches, resolved);
+        }
+    };
+
+    match language.to_ascii_lowercase().as_str() {
+        "rust" => {
+            // Never grant write access to all of `$CARGO_HOME`: `$CARGO_HOME/bin` is on `$PATH`
+            // and `$CARGO_HOME/config.toml` supports `rustc-wrapper`/`linker` hooks. Confine
+            // Cargo writes strictly to its cache directories and package-cache lock files.
+            let cargo_home =
+                env_path("CARGO_HOME").unwrap_or_else(|| canonical_home.join(".cargo"));
+            add(cargo_home.join("registry"));
+            add(cargo_home.join("git"));
+            add(cargo_home.join(".package-cache"));
+            add(cargo_home.join(".package-cache-mutate"));
+        }
+        "go" => {
+            if let Some(gomodcache) = env_path("GOMODCACHE") {
+                add(gomodcache);
+            } else if let Some(gopath) = env_path("GOPATH") {
+                add(gopath.join("pkg"));
+            } else {
+                add(canonical_home.join("go").join("pkg"));
+            }
+
+            if let Some(gocache) = env_path("GOCACHE") {
+                add(gocache);
+            } else {
+                #[cfg(target_os = "macos")]
+                add(canonical_home
+                    .join("Library")
+                    .join("Caches")
+                    .join("go-build"));
+                add(canonical_home.join(".cache").join("go-build"));
+            }
+        }
+        "python" => {
+            #[cfg(target_os = "macos")]
+            add(canonical_home.join("Library").join("Caches").join("pip"));
+            add(canonical_home.join(".cache").join("pip"));
+            add(canonical_home.join(".cache").join("uv"));
+        }
+        "node" | "javascript" | "typescript" => {
+            add(canonical_home.join(".npm"));
+            add(canonical_home.join(".cache").join("npm"));
+            add(canonical_home.join(".cache").join("yarn"));
+        }
+        "cpp" | "c" | "c++" => {
+            #[cfg(target_os = "macos")]
+            add(canonical_home.join("Library").join("Caches").join("ccache"));
+            add(canonical_home.join(".cache").join("ccache"));
+        }
+        _ => {}
+    }
+
+    caches
+}
+
+fn default_denied_read_paths(home: &Path) -> Vec<PathBuf> {
+    let canonical_home = canonicalize_or_normalize(home).unwrap_or_else(|_| home.to_path_buf());
+    DEFAULT_DENIED_READ_HOME_SUBPATHS
+        .iter()
+        .map(|rel| {
+            let p = canonical_home.join(rel);
+            canonicalize_or_normalize(&p).unwrap_or(p)
+        })
+        .collect()
+}
+
+fn is_sensitive_path(path: &Path, home: &Path) -> bool {
+    let resolved = canonicalize_or_normalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for rel in DEFAULT_DENIED_READ_HOME_SUBPATHS {
+        let sensitive = home.join(rel);
+        if resolved == sensitive || resolved.starts_with(&sensitive) {
+            return true;
+        }
+    }
+    false
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn user_home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+}
+
+/// Expands a leading `~` or `~/` using `home`, then canonicalizes if the path exists
+/// (or canonicalizes the deepest existing ancestor so macOS `/tmp` -> `/private/tmp` holds).
+pub fn expand_user_path(raw: &str, home: Option<&Path>) -> PathBuf {
+    let trimmed = raw.trim();
+    let expanded = if trimmed == "~" {
+        home.map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else {
+        PathBuf::from(trimmed)
+    };
+    canonicalize_or_normalize(&expanded).unwrap_or(expanded)
+}
+
+/// Canonicalizes `path` if it exists; otherwise canonicalizes the nearest existing ancestor
+/// and appends the remaining components so symlinks like `/tmp` -> `/private/tmp` and
+/// `/var` -> `/private/var` are always resolved even for not-yet-created paths.
+pub fn canonicalize_or_normalize(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Ok(canon);
+    }
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return Ok(abs);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(abs);
+        };
+        cur = parent;
+    }
+
+    let mut base = std::fs::canonicalize(cur)?;
+    for comp in tail.into_iter().rev() {
+        base.push(comp);
+    }
+    Ok(base)
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.contains(&candidate) {
+        paths.push(candidate);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn for_project_canonicalizes_root_and_protects_git_and_capy() {
+        let dir = TempDir::new("sandbox_policy");
+        let canon = dir.root.canonicalize().unwrap();
+        let policy = SandboxPolicy::for_project(&dir.root).unwrap();
+        assert_eq!(policy.project_root, canon);
+        assert!(!policy.allow_network);
+        assert!(policy.read_only_subpaths.contains(&canon.join(".git")));
+        assert!(policy.read_only_subpaths.contains(&canon.join(".capy")));
+    }
+
+    #[test]
+    fn from_config_applies_extra_paths_and_overrides_denied_reads() {
+        let dir = TempDir::new("sandbox_from_cfg");
+        let extra_w = dir.root.join("extra_w");
+        std::fs::create_dir_all(&extra_w).unwrap();
+        let extra_w_canon = extra_w.canonicalize().unwrap();
+
+        let cfg = SandboxConfig {
+            enabled: true,
+            network: false,
+            allow_network_for: vec![vec!["cargo".into(), "fetch".into()]],
+            extra_writable_paths: vec![extra_w.display().to_string()],
+            extra_readable_paths: vec!["~/.aws".into()],
+        };
+        let policy = SandboxPolicy::from_config(&dir.root, &cfg, Some("rust")).unwrap();
+        assert!(policy.writable_paths.contains(&extra_w_canon));
+        assert!(
+            !policy.denied_read_paths.iter().any(|p| p.ends_with(".aws")),
+            "explicit extra_readable_paths should clear ~/.aws from denied_read_paths: {:?}",
+            policy.denied_read_paths
+        );
+    }
+
+    #[test]
+    fn policy_for_command_matches_allow_network_for_only_when_structured() {
+        let dir = TempDir::new("sandbox_net_rules");
+        let policy = SandboxPolicy::for_project(&dir.root).unwrap();
+        let runtime = SandboxRuntime::new(
+            Arc::new(PassThroughSandbox),
+            policy,
+            vec![
+                vec!["cargo".into(), "fetch".into()],
+                vec!["npm".into(), "install".into(), "*".into()],
+            ],
+            SandboxStatus::Active {
+                backend: "test",
+                detail: "network off".into(),
+                warnings: vec![],
+            },
+        );
+
+        // Structured `run` matching prefix (with or without extra flags)
+        assert!(
+            runtime
+                .policy_for_command("cargo", &["fetch".into()], true)
+                .allow_network
+        );
+        assert!(
+            runtime
+                .policy_for_command("cargo", &["fetch".into(), "--locked".into()], true)
+                .allow_network
+        );
+        assert!(
+            runtime
+                .policy_for_command("npm", &["install".into(), "lodash".into()], true)
+                .allow_network
+        );
+        // Non-matching structured command stays offline
+        assert!(
+            !runtime
+                .policy_for_command("cargo", &["test".into()], true)
+                .allow_network
+        );
+        // Freeform bash never matches allow_network_for
+        assert!(
+            !runtime
+                .policy_for_command("cargo", &["fetch".into()], false)
+                .allow_network
+        );
+    }
+
+    #[test]
+    fn from_config_parent_extra_readable_does_not_clear_credential_denies() {
+        let dir = TempDir::new("sandbox_parent_read");
+        let cfg = SandboxConfig {
+            extra_readable_paths: vec!["~".into(), "~/.ssh/known_hosts".into()],
+            ..SandboxConfig::default()
+        };
+        let policy = SandboxPolicy::from_config(&dir.root, &cfg, None).unwrap();
+        assert!(
+            policy.denied_read_paths.iter().any(|p| p.ends_with(".ssh")),
+            "parent `~` or child `~/.ssh/known_hosts` must not drop ~/.ssh from denied_read_paths: {:?}",
+            policy.denied_read_paths
+        );
+        assert!(
+            policy.denied_read_paths.iter().any(|p| p.ends_with(".aws")),
+            "parent `~` must not drop ~/.aws from denied_read_paths"
+        );
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| p.ends_with(".gnupg")),
+            "parent `~` must not drop ~/.gnupg from denied_read_paths"
+        );
+        assert!(
+            policy
+                .extra_readable_paths
+                .iter()
+                .any(|p| p.ends_with("known_hosts"))
+        );
+    }
+
+    #[test]
+    fn runtime_with_language_refreshes_trusted_caches() {
+        let dir = TempDir::new("sandbox_with_lang");
+        let cfg = SandboxConfig::default();
+        let initial = SandboxPolicy::from_config(&dir.root, &cfg, None).unwrap();
+        assert!(initial.trusted_cache_paths.is_empty());
+
+        let rt = SandboxRuntime::new(
+            Arc::new(PassThroughSandbox),
+            initial,
+            vec![vec!["go".into(), "mod".into()]],
+            SandboxStatus::Active {
+                backend: "test",
+                detail: "network off".into(),
+                warnings: vec![],
+            },
+        );
+        let updated = rt.with_language(&cfg, Some("go")).unwrap();
+        assert!(
+            !updated.base_policy().trusted_cache_paths.is_empty(),
+            "with_language should populate Go cache paths"
+        );
+        assert!(
+            updated
+                .policy_for_command("go", &["mod".into(), "download".into()], true)
+                .allow_network
+        );
+    }
+
+    #[test]
+    fn trusted_language_caches_returns_expected_paths() {
+        let dir = TempDir::new("sandbox_caches");
+        let rust = trusted_language_caches("rust", &dir.root);
+        assert!(rust.iter().any(|p| p.ends_with("registry")));
+        assert!(rust.iter().any(|p| p.ends_with("git")));
+        assert!(
+            !rust.iter().any(|p| p.ends_with(".cargo")),
+            "must not grant write access to entire ~/.cargo: {rust:?}"
+        );
+        assert!(
+            !rust.iter().any(|p| p.ends_with("bin")),
+            "must not grant write access to ~/.cargo/bin: {rust:?}"
+        );
+
+        let go = trusted_language_caches("go", &dir.root);
+        assert!(!go.is_empty());
+
+        let py = trusted_language_caches("python", &dir.root);
+        assert!(py.iter().any(|p| p.ends_with("pip")));
+
+        let node = trusted_language_caches("node", &dir.root);
+        assert!(node.iter().any(|p| p.ends_with(".npm")));
+
+        assert!(trusted_language_caches("unknown", &dir.root).is_empty());
+    }
+
+    #[test]
+    fn status_warnings_and_startup_line_behave_as_designed() {
+        let active = SandboxStatus::Active {
+            backend: "macOS Seatbelt",
+            detail: "network off".into(),
+            warnings: vec![],
+        };
+        assert_eq!(
+            active.startup_line().as_deref(),
+            Some("sandbox: macOS Seatbelt (network off)")
+        );
+        assert!(active.warnings().is_empty());
+
+        let fallback = SandboxStatus::Fallback {
+            reason: "sandbox-exec missing".into(),
+        };
+        assert_eq!(fallback.startup_line(), None);
+        assert_eq!(fallback.warnings().len(), 1);
+        assert!(fallback.warnings()[0].contains("sandbox-exec missing"));
+
+        let disabled = SandboxStatus::Disabled {
+            reason: "--no-sandbox".into(),
+        };
+        assert_eq!(disabled.startup_line(), None);
+        assert!(disabled.warnings()[0].contains("--no-sandbox"));
+    }
+
+    #[test]
+    fn canonicalize_or_normalize_resolves_nonexistent_children() {
+        let dir = TempDir::new("sandbox_canon");
+        let canon = dir.root.canonicalize().unwrap();
+        let future = dir.root.join("does").join("not").join("exist");
+        let resolved = canonicalize_or_normalize(&future).unwrap();
+        assert_eq!(resolved, canon.join("does/not/exist"));
+    }
+}

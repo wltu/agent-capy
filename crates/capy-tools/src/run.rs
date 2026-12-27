@@ -1,13 +1,16 @@
-use super::exec::exec_command_in;
+use super::exec::exec_command_sandboxed;
 use super::{Tool, ToolError, ToolFuture, Typed, TypedTool};
+use capy_core::sandbox::SandboxRuntime;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub struct RunTool {
     timeout: Duration,
     cwd: Option<PathBuf>,
+    sandbox: Option<Arc<SandboxRuntime>>,
 }
 
 impl RunTool {
@@ -25,7 +28,11 @@ impl RunTool {
         Box::new(Typed::new(
             "run",
             description,
-            RunTool { timeout, cwd: None },
+            RunTool {
+                timeout,
+                cwd: None,
+                sandbox: None,
+            },
         ))
     }
 
@@ -40,6 +47,24 @@ impl RunTool {
             RunTool {
                 timeout,
                 cwd: Some(cwd),
+                sandbox: None,
+            },
+        ))
+    }
+
+    pub fn boxed_in_dir_sandboxed(
+        cwd: PathBuf,
+        timeout: Duration,
+        description: impl Into<String>,
+        sandbox: Arc<SandboxRuntime>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new(
+            "run",
+            description,
+            RunTool {
+                timeout,
+                cwd: Some(cwd),
+                sandbox: Some(sandbox),
             },
         ))
     }
@@ -50,11 +75,13 @@ impl TypedTool for RunTool {
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
         Box::pin(async move {
-            exec_command_in(
+            exec_command_sandboxed(
                 self.cwd.as_deref(),
                 &input.program,
                 &input.args,
                 self.timeout,
+                self.sandbox.as_deref(),
+                true,
             )
             .await
         })

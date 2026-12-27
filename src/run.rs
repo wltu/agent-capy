@@ -164,6 +164,10 @@ pub struct RunArgs {
     /// Sampling temperature (0.0..=2.0)
     #[arg(long, value_parser = parse_temperature)]
     pub temperature: Option<f32>,
+
+    /// Disable the OS sandbox (Seatbelt / Landlock)
+    #[arg(long)]
+    pub no_sandbox: bool,
 }
 
 pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
@@ -207,9 +211,18 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         roles,
         v2,
         run: Some(run_overrides),
+        sandbox: args.no_sandbox.then_some(config::PartialSandboxConfig {
+            enabled: Some(false),
+            ..config::PartialSandboxConfig::default()
+        }),
         ..config::PartialConfig::default()
     });
     app_config.validate()?;
+
+    // Autonomous `capy run` fails closed if the OS sandbox cannot initialize unless
+    // `--no-sandbox` or `[sandbox] enabled = false` is explicitly set.
+    let sandbox =
+        crate::init_sandbox_runtime(cwd, &app_config, None, args.no_sandbox, true, false)?;
 
     let max_duration = args
         .max_duration
@@ -331,6 +344,7 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         allow_writes: args.allow_writes,
         temperature: args.temperature,
         no_planner: args.no_planner,
+        no_sandbox: args.no_sandbox,
     };
 
     #[cfg(feature = "mcp")]
@@ -351,6 +365,7 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         init_template,
         stop_signal: Arc::clone(&stop_signal),
         live_budget: Arc::clone(&live_budget),
+        sandbox,
         #[cfg(feature = "mcp")]
         mcp_slot: Arc::clone(&mcp_slot),
     })?;
@@ -446,6 +461,7 @@ struct InitTemplate {
     allow_writes: bool,
     temperature: Option<f32>,
     no_planner: bool,
+    no_sandbox: bool,
 }
 
 struct ProjectRunExecutorSpec {
@@ -462,6 +478,7 @@ struct ProjectRunExecutorSpec {
     init_template: InitTemplate,
     stop_signal: Arc<RunStopSignal>,
     live_budget: Arc<LiveBudget>,
+    sandbox: Arc<capy_core::sandbox::SandboxRuntime>,
     #[cfg(feature = "mcp")]
     mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
 }
@@ -493,6 +510,7 @@ struct ProjectRunExecutor {
     init_template: InitTemplate,
     stop_signal: Arc<RunStopSignal>,
     live_budget: Arc<LiveBudget>,
+    sandbox: Arc<capy_core::sandbox::SandboxRuntime>,
     protected_guard: Arc<Mutex<ProtectedFiles>>,
     generator_registry: Option<tool::Registry>,
     #[cfg(feature = "mcp")]
@@ -528,6 +546,7 @@ impl ProjectRunExecutor {
             init_template: spec.init_template,
             stop_signal: spec.stop_signal,
             live_budget: spec.live_budget,
+            sandbox: spec.sandbox,
             protected_guard: guard,
             generator_registry: None,
             #[cfg(feature = "mcp")]
@@ -559,6 +578,7 @@ impl ProjectRunExecutor {
             protected_guard: Arc::clone(&self.protected_guard),
             evaluator_command_log: None,
             extra_tools: Vec::new(),
+            sandbox: Some(Arc::clone(&self.sandbox)),
         });
         #[cfg(feature = "mcp")]
         {
@@ -615,6 +635,7 @@ impl ProjectRunExecutor {
                 handoff_archive_dir: None,
                 handoff_archive_label: None,
                 resets_enabled: self.resets_enabled(),
+                sandbox: Some(Arc::clone(&self.sandbox)),
             },
             |summary| {
                 eprintln!("\n{summary}");
@@ -861,6 +882,7 @@ impl RunExecutor for ProjectRunExecutor {
                 allow_writes: self.init_template.allow_writes,
                 temperature: self.init_template.temperature,
                 no_planner: self.init_template.no_planner,
+                no_sandbox: self.init_template.no_sandbox,
             };
             match project::run_init_with_outcome(init_args, &self.project_root).await {
                 Ok(project::InitOutcome::Approved {
@@ -874,6 +896,19 @@ impl RunExecutor for ProjectRunExecutor {
                         .lock()
                         .expect("protected files mutex poisoned") =
                         ProtectedFiles::snapshot(&self.project_root)?;
+                    // Refresh sandbox language caches now that `.capy/verify.toml` exists
+                    // (critical for greenfield `capy run` where language was unknown at startup).
+                    let verify_path = self
+                        .project_root
+                        .join(capy_harness::verify::VERIFY_REL_PATH);
+                    if let Ok(verify) = capy_harness::verify::load_verify_config(&verify_path)
+                        && let Ok(updated) = self
+                            .sandbox
+                            .with_language(&self.app_config.sandbox, Some(&verify.language))
+                    {
+                        self.sandbox = Arc::new(updated);
+                        self.generator_registry = None;
+                    }
                     let _ = self.live_budget.record_turn_usage(
                         prompt_tokens,
                         completion_tokens,
@@ -969,6 +1004,7 @@ impl RunExecutor for ProjectRunExecutor {
                         }
                         .boxed(),
                     ],
+                    sandbox: Some(Arc::clone(&self.sandbox)),
                 });
                 let mut gen_policy = policy::Policy::from_config(&self.app_config.permissions)
                     .with_headless(!io::stdin().is_terminal())
@@ -1039,6 +1075,7 @@ impl RunExecutor for ProjectRunExecutor {
                         }
                         .boxed(),
                     ],
+                    sandbox: Some(Arc::clone(&self.sandbox)),
                 });
                 let mut eval_policy = policy::Policy::from_config(&self.app_config.permissions)
                     .with_headless(!io::stdin().is_terminal())
@@ -1191,6 +1228,7 @@ impl RunExecutor for ProjectRunExecutor {
                             outcome: Arc::clone(&feature_outcome),
                             stop_flag: Arc::clone(&stop_flag),
                             evaluator_enabled,
+                            sandbox: Some(Arc::clone(&self.sandbox)),
                         }
                         .boxed(),
                     );
@@ -1209,6 +1247,7 @@ impl RunExecutor for ProjectRunExecutor {
                                 outcome: Arc::clone(&feature_outcome),
                                 out: Arc::clone(&submitted_report),
                                 stop_flag: Arc::clone(&stop_flag),
+                                sandbox: Some(Arc::clone(&self.sandbox)),
                             }
                             .boxed(),
                         );
@@ -1259,7 +1298,8 @@ impl RunExecutor for ProjectRunExecutor {
                     Arc::clone(&feature_outcome),
                     wrap_up_counter,
                 )
-                .with_evaluator_enabled(evaluator_enabled);
+                .with_evaluator_enabled(evaluator_enabled)
+                .with_sandbox(Arc::clone(&self.sandbox));
 
                 let registry = self
                     .generator_registry
@@ -1508,6 +1548,7 @@ impl RunExecutor for ProjectRunExecutor {
                     }
                     .boxed(),
                 ],
+                sandbox: Some(Arc::clone(&self.sandbox)),
             });
             let mut eval_policy = build_evaluator_policy(
                 &self.app_config.permissions,

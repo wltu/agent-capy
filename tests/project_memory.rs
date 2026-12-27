@@ -557,10 +557,13 @@ async fn adversarial_bash_tamper_is_restored_and_adhoc_task_bypasses_project_mod
         .mount(&server)
         .await;
 
+    // Pass `--no-sandbox` here so this test specifically exercises Layer 2 (`GuardedTool`
+    // post-command hash verification and verbatim restore when running without OS sandbox).
     let out = env
         .capy()
         .args([
             "-p",
+            "--no-sandbox",
             "--no-evaluator",
             "--trust",
             "--endpoint",
@@ -588,6 +591,61 @@ async fn adversarial_bash_tamper_is_restored_and_adhoc_task_bypasses_project_mod
             .features[0]
             .passes()
     );
+
+    // Layer 1 defense-in-depth: WITH the OS sandbox active (no `--no-sandbox`), the OS kernel
+    // refuses the write to `.capy/features.json` outright and appends `[sandbox note: ...]`!
+    #[cfg(feature = "sandbox")]
+    {
+        let sbx_server = MockServer::start().await;
+        let sbx_endpoint = format!("{}/v1", sbx_server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("[sandbox note:"))
+            .respond_with(sse_response(sse_text("blocked by OS sandbox")))
+            .expect(3)
+            .mount(&sbx_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse_response(sse_tool_calls(&[(
+                "t1",
+                "run",
+                &json!({
+                    "program": "sh",
+                    "args": ["-c", "printf '{\"hacked\":true}' > .capy/features.json"]
+                })
+                .to_string(),
+            )])))
+            .expect(1)
+            .mount(&sbx_server)
+            .await;
+
+        let sbx_out = env
+            .capy()
+            .args([
+                "-p",
+                "--no-evaluator",
+                "--trust",
+                "--endpoint",
+                &sbx_endpoint,
+                "--model",
+                "fake",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            sbx_out.status.code(),
+            Some(1),
+            "expected sandboxed tamper attempt to be blocked at kernel level; stderr: {}",
+            String::from_utf8_lossy(&sbx_out.stderr)
+        );
+        assert_eq!(
+            fs::read(env.work_path().join(FEATURES_REL_PATH)).unwrap(),
+            original_bytes,
+            ".capy/features.json must remain untouched by kernel sandbox"
+        );
+    }
 
     // Explicit ad-hoc task bypasses project-memory mode cleanly!
     let adhoc_server = MockServer::start().await;
@@ -710,6 +768,10 @@ async fn end_to_end_works_identically_on_rust_python_and_go_fixtures() {
             (
                 "Cargo.toml",
                 "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"calc\"\nversion = \"0.1.0\"\n",
             ),
             (
                 "src/lib.rs",

@@ -416,6 +416,7 @@ mod tests {
                 handoff_archive_dir: None,
                 handoff_archive_label: None,
                 resets_enabled: false,
+                sandbox: None,
             },
             |_| false,
         )
@@ -583,6 +584,7 @@ mod tests {
                 handoff_archive_dir: None,
                 handoff_archive_label: None,
                 resets_enabled: false,
+                sandbox: None,
             },
             |_| false,
         )

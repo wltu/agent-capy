@@ -1,13 +1,16 @@
-use super::exec::exec_command_in;
+use super::exec::exec_command_sandboxed;
 use super::{Tool, ToolError, ToolFuture, Typed, TypedTool};
+use capy_core::sandbox::SandboxRuntime;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub struct BashTool {
     timeout: Duration,
     cwd: Option<PathBuf>,
+    sandbox: Option<Arc<SandboxRuntime>>,
 }
 
 impl BashTool {
@@ -25,7 +28,11 @@ impl BashTool {
         Box::new(Typed::new(
             "bash",
             description,
-            BashTool { timeout, cwd: None },
+            BashTool {
+                timeout,
+                cwd: None,
+                sandbox: None,
+            },
         ))
     }
 
@@ -40,6 +47,24 @@ impl BashTool {
             BashTool {
                 timeout,
                 cwd: Some(cwd),
+                sandbox: None,
+            },
+        ))
+    }
+
+    pub fn boxed_in_dir_sandboxed(
+        cwd: PathBuf,
+        timeout: Duration,
+        description: impl Into<String>,
+        sandbox: Arc<SandboxRuntime>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new(
+            "bash",
+            description,
+            BashTool {
+                timeout,
+                cwd: Some(cwd),
+                sandbox: Some(sandbox),
             },
         ))
     }
@@ -49,9 +74,15 @@ impl TypedTool for BashTool {
     type Input = BashArgs;
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
-        Box::pin(
-            async move { run_command_in(self.cwd.as_deref(), &input.command, self.timeout).await },
-        )
+        Box::pin(async move {
+            run_command_in(
+                self.cwd.as_deref(),
+                &input.command,
+                self.timeout,
+                self.sandbox.as_deref(),
+            )
+            .await
+        })
     }
 
     // The command itself is what the user approves.
@@ -74,16 +105,18 @@ pub struct BashArgs {
 
 #[cfg(test)]
 async fn run_command(cmd: &str, timeout: Duration) -> Result<String, ToolError> {
-    run_command_in(None, cmd, timeout).await
+    run_command_in(None, cmd, timeout, None).await
 }
 
 async fn run_command_in(
     cwd: Option<&Path>,
     cmd: &str,
     timeout: Duration,
+    sandbox: Option<&SandboxRuntime>,
 ) -> Result<String, ToolError> {
     let args = ["-c".to_string(), cmd.to_string()];
-    exec_command_in(cwd, "bash", &args, timeout).await
+    // Freeform `bash` commands never match `allow_network_for` rules (prevents shell chaining).
+    exec_command_sandboxed(cwd, "bash", &args, timeout, sandbox, false).await
 }
 
 #[cfg(test)]
