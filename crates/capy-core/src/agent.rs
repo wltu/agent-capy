@@ -819,13 +819,25 @@ async fn run_inner(
                             Ok(summary_reply) => {
                                 if let Some((prompt_tokens, completion_tokens)) =
                                     summary_reply.usage
-                                    && let Some(writer) = session.as_deref_mut()
                                 {
-                                    writer.append_or_warn(&SessionEvent::Usage {
-                                        prompt_tokens,
-                                        completion_tokens,
-                                        ts: session::utc_now_rfc3339(),
-                                    });
+                                    if let Some(writer) = session.as_deref_mut() {
+                                        writer.append_or_warn(&SessionEvent::Usage {
+                                            prompt_tokens,
+                                            completion_tokens,
+                                            ts: session::utc_now_rfc3339(),
+                                        });
+                                    }
+                                    if !emit(
+                                        &events,
+                                        AgentEvent::Usage {
+                                            prompt_tokens,
+                                            completion_tokens,
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        return TurnOutcome::Completed(Ok(()));
+                                    }
                                 }
                                 if let Some(summary_text) =
                                     summary_reply.text.filter(|text| !text.trim().is_empty())
@@ -1067,18 +1079,6 @@ async fn run_inner(
 
             if ro_batch.len() >= 2 {
                 for &(_, tc, _, _) in &ro_batch {
-                    if tc.name.is_empty()
-                        && !emit(
-                            &events,
-                            AgentEvent::ToolCallStarted {
-                                id: tc.id.clone(),
-                                name: tc.name.clone(),
-                            },
-                        )
-                        .await
-                    {
-                        return TurnOutcome::Completed(Ok(()));
-                    }
                     if !emit(
                         &events,
                         AgentEvent::ToolCallArguments {

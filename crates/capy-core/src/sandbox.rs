@@ -23,21 +23,6 @@ pub enum SandboxError {
     Unavailable(String),
     #[error("invalid sandbox policy: {0}")]
     InvalidPolicy(String),
-    #[error("sandbox I/O error ({context}): {source}")]
-    Io {
-        context: String,
-        #[source]
-        source: std::io::Error,
-    },
-}
-
-impl SandboxError {
-    pub fn io(context: impl Into<String>, source: std::io::Error) -> Self {
-        Self::Io {
-            context: context.into(),
-            source,
-        }
-    }
 }
 
 /// Startup status of the OS sandbox layer.

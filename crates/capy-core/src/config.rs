@@ -919,13 +919,6 @@ impl AppConfig {
         provider.default_endpoint()
     }
 
-    pub fn resolved_max_tokens_for(&self, provider: ProviderKind) -> u32 {
-        self.providers
-            .get(provider)
-            .max_tokens
-            .unwrap_or_else(|| self.effective_reserve_output_tokens())
-    }
-
     pub fn resolved_model_for_role(&self, role: RoleKind) -> Option<&str> {
         let cfg = self.roles.get(role);
         let provider = cfg.provider.unwrap_or(self.provider);
@@ -975,13 +968,7 @@ impl AppConfig {
     }
 
     pub fn resolved_endpoint(&self) -> &str {
-        if let Some(ep) = self.providers.get(self.provider).endpoint.as_deref() {
-            return ep;
-        }
-        if self.provider == ProviderKind::Ollama {
-            return &self.endpoint;
-        }
-        self.provider.default_endpoint()
+        self.resolved_endpoint_for(self.provider)
     }
 
     pub fn resolved_max_tokens(&self) -> u32 {
