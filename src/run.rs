@@ -309,7 +309,7 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         }
     }
 
-    let resumed_state = if args.resume {
+    let mut resumed_state = if args.resume {
         let Some(state) = load_run_state(cwd)? else {
             return Err(exit::UsageError::new(
                 "no .capy/run.json found in this directory to resume",
@@ -366,10 +366,18 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
     // In TUI mode, settle initial plan approval and verify.toml trust on the
     // plain terminal BEFORE entering the raw-mode alternate screen.
     let mut force_for_controller = args.force;
+    let resuming_planning = resumed_state.as_ref().is_some_and(|s| {
+        s.stage == capy_harness::runner::RunStage::Planning
+            || s.paused_stage == Some(capy_harness::runner::RunStage::Planning)
+    });
     if use_tui {
-        if will_plan {
+        if will_plan || resuming_planning {
             let init_args = project::InitArgs {
-                description: args.goal.clone().unwrap_or_default(),
+                description: resumed_state
+                    .as_ref()
+                    .map(|s| s.goal.clone())
+                    .or_else(|| args.goal.clone())
+                    .unwrap_or_default(),
                 force: args.force,
                 provider: init_template.provider,
                 endpoint: init_template.endpoint.clone(),
@@ -409,6 +417,13 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
                             sandbox.with_language(&app_config.sandbox, Some(&verify.language))
                     {
                         sandbox = Arc::new(updated);
+                    }
+                    if let Some(ref mut state) = resumed_state
+                        && (state.stage == capy_harness::runner::RunStage::Planning
+                            || state.paused_stage == Some(capy_harness::runner::RunStage::Planning))
+                    {
+                        state.stage = capy_harness::runner::RunStage::Building;
+                        state.paused_stage = None;
                     }
                     force_for_controller = false;
                 }
@@ -608,6 +623,12 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
             }
             eprintln!("{DIM}■ run force-stopped by user{RESET}");
             return Ok(exit::EXIT_CANCELLED);
+        }
+
+        // If the TUI exited before the run finished (e.g. TTY/SSH disconnect),
+        // signal a graceful WIP stop instead of leaving the run executing invisibly.
+        if !tui_state.is_run_finished() {
+            stop_signal.trigger();
         }
 
         let run_res = ctrl_handle
@@ -987,7 +1008,7 @@ impl ProjectRunExecutor {
             StartupOptions {
                 requested_feature: Some(feature_id.clone()),
                 trust_override: self.trust,
-                interactive: io::stdin().is_terminal(),
+                interactive: !self.quiet_stdio && io::stdin().is_terminal(),
                 default_timeout: self.timeout(),
                 handoff_archive_dir: None,
                 handoff_archive_label: None,
@@ -1248,6 +1269,11 @@ impl RunExecutor for ProjectRunExecutor {
         _events: &'a mpsc::Sender<RunEvent>,
     ) -> RunFuture<'a, Result<PlanStageOutcome, capy_harness::HarnessError>> {
         Box::pin(async move {
+            if self.quiet_stdio {
+                return Err(capy_harness::HarnessError::Validation(
+                    "planning cannot prompt on stdin while the full-screen TUI is active; re-run with --no-tui".into(),
+                ));
+            }
             let init_args = project::InitArgs {
                 description: goal.to_string(),
                 force,
@@ -1505,9 +1531,9 @@ impl RunExecutor for ProjectRunExecutor {
                 prev_feedback = Some((review.feedback, review.requested_changes));
             }
 
-            // Escalate to human if interactive, otherwise accept latest draft or fail cleanly.
+            // Escalate to human if interactive (never touch raw stdin inside active TUI).
             let mut final_draft = latest_draft.expect("at least 1 contract round ran");
-            if io::stdin().is_terminal() {
+            if !self.quiet_stdio && io::stdin().is_terminal() {
                 eprintln!(
                     "\n{DIM}⚠ Sprint contract not agreed after {max_rounds} round(s).{RESET}\n{}",
                     final_draft.render_markdown()
