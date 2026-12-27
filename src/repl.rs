@@ -1,16 +1,24 @@
 use crate::cli::{self, DIM, RED, RESET};
+use crate::diagnostics;
+use crate::project;
+use crate::run;
 use capy_core::agent::{self, ApprovalDecision, TurnOutcome};
-use capy_core::config::ModelPrice;
+use capy_core::catalog::ModelCatalog;
+use capy_core::config::{AppConfig, ModelPrice};
 use capy_core::context::ContextManager;
 use capy_core::message::Message;
 use capy_core::policy;
+use capy_core::prompts::Prompts;
+use capy_core::provider::Provider;
 use capy_core::session::{self, SessionEvent, SessionWriter};
+use capy_core::text::sanitize_terminal_text;
+use capy_core::tool::Registry;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use reedline::{Prompt, PromptEditMode, PromptHistorySearch, Reedline, Signal};
 use std::borrow::Cow;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 struct CapyPrompt {
@@ -66,17 +74,58 @@ enum ReplInput<'a> {
     Exit,
     Clear,
     Usage,
+    Setup,
+    Help(Option<&'a str>),
+    Model(&'a str),
+    Sessions(&'a str),
+    Resume(&'a str),
+    Continue,
+    Rename(&'a str),
+    Compact,
+    Config,
+    Doctor,
+    Mcp,
+    Sandbox,
+    Permissions,
+    Reasoning,
+    Plan(&'a str),
+    Features,
+    Feature(&'a str),
+    Run(&'a str),
     Task(&'a str),
 }
 
 fn classify_input(line: &str) -> ReplInput<'_> {
     let trimmed = line.trim();
-    match trimmed {
-        "" => ReplInput::Empty,
+    if trimmed.is_empty() {
+        return ReplInput::Empty;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let cmd = parts.next().unwrap_or("");
+    let rest = trimmed[cmd.len()..].trim();
+    match cmd {
         "/exit" | "/quit" => ReplInput::Exit,
-        "/clear" => ReplInput::Clear,
+        "/clear" | "/new" => ReplInput::Clear,
         "/usage" => ReplInput::Usage,
-        other => ReplInput::Task(other),
+        "/setup" => ReplInput::Setup,
+        "/help" => ReplInput::Help((!rest.is_empty()).then_some(rest)),
+        "/model" => ReplInput::Model(rest),
+        "/sessions" => ReplInput::Sessions(rest),
+        "/resume" => ReplInput::Resume(rest),
+        "/continue" => ReplInput::Continue,
+        "/rename" | "/name" => ReplInput::Rename(rest),
+        "/compact" => ReplInput::Compact,
+        "/config" => ReplInput::Config,
+        "/doctor" => ReplInput::Doctor,
+        "/mcp" => ReplInput::Mcp,
+        "/sandbox" => ReplInput::Sandbox,
+        "/permissions" => ReplInput::Permissions,
+        "/reasoning" => ReplInput::Reasoning,
+        "/plan" => ReplInput::Plan(rest),
+        "/features" => ReplInput::Features,
+        "/feature" => ReplInput::Feature(rest),
+        "/run" => ReplInput::Run(rest),
+        _ => ReplInput::Task(trimmed),
     }
 }
 
@@ -165,28 +214,35 @@ pub struct ReplState {
     pub context: ContextManager,
 }
 
-pub async fn run(
-    rt: agent::Runtime<'_>,
-    cwd: &Path,
-    mut state: ReplState,
-    show_reasoning: bool,
-    price: Option<ModelPrice>,
-) -> anyhow::Result<()> {
+pub struct ReplRuntime {
+    pub provider: Box<dyn Provider>,
+    pub agent_config: agent::Config,
+    pub registry: Registry,
+    pub app_config: AppConfig,
+    pub loaded_prompts: Prompts,
+    pub explicit_config_path: Option<PathBuf>,
+    pub sandbox_backend: String,
+    pub price: Option<ModelPrice>,
+    pub cli_no_sandbox: bool,
+}
+
+pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyhow::Result<()> {
     let prompt = CapyPrompt::from_cwd(cwd);
-    let specs = rt.registry.specs();
+    let specs = env.registry.specs();
+    let mut show_reasoning = env.app_config.show_reasoning;
 
     match &state.session {
         Some(session) => eprintln!(
-            "{DIM}→ {} @ {} ({}) · session {} · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
-            rt.provider.model(),
-            rt.provider.endpoint_display(),
+            "{DIM}→ {} @ {} ({}) · session {} · /help for commands · Ctrl-C cancels · Ctrl-D exits{RESET}",
+            env.provider.model(),
+            env.provider.endpoint_display(),
             cwd.display(),
             session.short_id()
         ),
         None => eprintln!(
-            "{DIM}→ {} @ {} ({}) · Ctrl-C cancels a turn · Ctrl-D exits{RESET}",
-            rt.provider.model(),
-            rt.provider.endpoint_display(),
+            "{DIM}→ {} @ {} ({}) · /help for commands · Ctrl-C cancels · Ctrl-D exits{RESET}",
+            env.provider.model(),
+            env.provider.endpoint_display(),
             cwd.display(),
         ),
     }
@@ -207,7 +263,7 @@ pub async fn run(
                     state.history = vec![Message::System(state.system_prompt.clone())];
                     state.context.invalidate_anchor();
                     state.session = None;
-                    eprintln!("{DIM}history cleared{RESET}");
+                    eprintln!("{DIM}started a fresh session{RESET}");
                 }
                 ReplInput::Usage => {
                     let usage = state
@@ -216,26 +272,423 @@ pub async fn run(
                         .map(SessionWriter::usage)
                         .unwrap_or_default();
                     let status = state.context.status(&state.history, &specs);
-                    if usage.model_calls == 0 {
+                    eprintln!(
+                        "{DIM}{}{RESET}",
+                        diagnostics::format_usage_summary(&usage, env.price, &status)
+                    );
+                }
+                ReplInput::Help(_) => {
+                    eprintln!(
+                        "{DIM}Commands: /setup  /plan <goal> [--force]  /features  /feature [id]  /run [goal|resume]  /model [provider:model] [--global]  /sessions [chain <id>]  /rename <name>  /resume <name-or-id>  /continue  /new  /compact  /usage  /config  /doctor  /mcp  /sandbox  /permissions  /reasoning  /exit{RESET}"
+                    );
+                }
+                ReplInput::Reasoning => {
+                    show_reasoning = !show_reasoning;
+                    eprintln!(
+                        "{DIM}reasoning {}{RESET}",
+                        if show_reasoning { "visible" } else { "hidden" }
+                    );
+                }
+                ReplInput::Setup => {
+                    match crate::setup::run_plain_terminal_setup(
+                        env.explicit_config_path.as_deref(),
+                        None,
+                        cwd,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            let reload = (|| -> anyhow::Result<_> {
+                                let loaded = capy_core::config::load(
+                                    cwd,
+                                    env.explicit_config_path.as_deref(),
+                                )?;
+                                let mut effective = loaded.config;
+                                if env.cli_no_sandbox {
+                                    effective.sandbox.enabled = false;
+                                }
+                                effective.validate()?;
+                                let new_provider = crate::build_provider(&effective, false)?;
+                                let sandbox = crate::init_sandbox_runtime(
+                                    cwd,
+                                    &effective,
+                                    None,
+                                    env.cli_no_sandbox,
+                                    false,
+                                    crate::SandboxVerbosity::Normal,
+                                )?;
+                                let guard = capy_tools::PathGuard::with_extra_denies(
+                                    cwd,
+                                    &effective.permissions.deny_paths,
+                                )?;
+                                Ok((effective, new_provider, sandbox, guard))
+                            })();
+                            match reload {
+                                Ok((effective, new_provider, sandbox, guard)) => {
+                                    let catalog = ModelCatalog::load_best();
+                                    env.price = effective.price_for_with_catalog(
+                                        effective.provider,
+                                        new_provider.model(),
+                                        &catalog,
+                                    );
+                                    env.agent_config.max_turns = effective.max_turns;
+                                    show_reasoning = effective.show_reasoning;
+                                    state.policy.set_rules(effective.permissions.clone());
+                                    state.context = crate::build_context_manager(
+                                        &effective,
+                                        &env.loaded_prompts,
+                                    );
+                                    env.sandbox_backend = sandbox
+                                        .status()
+                                        .startup_line()
+                                        .unwrap_or_else(|| "disabled".into());
+                                    crate::register_builtin_tools(
+                                        &mut env.registry,
+                                        &guard,
+                                        &env.loaded_prompts,
+                                        effective.timeout_secs,
+                                        sandbox,
+                                        |t| t,
+                                    );
+                                    eprintln!(
+                                        "{DIM}→ applied live: {} @ {}{RESET}",
+                                        sanitize_terminal_text(new_provider.model()),
+                                        sanitize_terminal_text(new_provider.endpoint_display())
+                                    );
+                                    env.provider = new_provider;
+                                    env.app_config = effective;
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "{DIM}saved, but live reload failed ({err:#}); restart to apply.{RESET}"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(false) => {
+                            eprintln!("{DIM}setup cancelled{RESET}");
+                        }
+                        Err(err) => {
+                            eprintln!("{RED}setup error: {err:#}{RESET}");
+                        }
+                    }
+                }
+                ReplInput::Model(raw) => {
+                    if raw.is_empty() {
                         eprintln!(
-                            "{DIM}no model calls yet · context: ~{} / {} tokens ({}%){RESET}",
-                            status.estimated_tokens,
-                            status.context_window,
-                            status.pct_of_window()
+                            "{DIM}active: {}:{} · usage: /model [provider:]<model> [--global]{RESET}",
+                            env.app_config.provider.as_str(),
+                            env.provider.model()
                         );
+                        continue;
+                    }
+                    let mut global = false;
+                    let mut parts = Vec::new();
+                    for tok in raw.split_whitespace() {
+                        if tok == "--global" || tok == "-g" {
+                            global = true;
+                        } else {
+                            parts.push(tok);
+                        }
+                    }
+                    if parts.is_empty() {
+                        eprintln!("{RED}usage: /model [provider:]<model> [--global]{RESET}");
+                        continue;
+                    }
+                    let (target_provider, target_model) =
+                        diagnostics::parse_model_spec(&parts.join(" "));
+                    let next_kind = target_provider.unwrap_or(env.app_config.provider);
+                    let mut candidate = env.app_config.clone();
+                    candidate.provider = next_kind;
+                    candidate.providers.get_mut(next_kind).model = Some(target_model.clone());
+                    match candidate
+                        .validate()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|()| crate::build_provider(&candidate, false))
+                    {
+                        Ok(new_provider) => {
+                            let catalog = ModelCatalog::load_best();
+                            env.price = candidate.price_for_with_catalog(
+                                candidate.provider,
+                                new_provider.model(),
+                                &catalog,
+                            );
+                            state.context =
+                                crate::build_context_manager(&candidate, &env.loaded_prompts);
+                            state.context.invalidate_anchor();
+                            if let Some(s) = state.session.as_mut() {
+                                s.append_or_warn(&SessionEvent::SessionResumed {
+                                    model: new_provider.model().to_string(),
+                                    ts: session::utc_now_rfc3339(),
+                                });
+                            }
+                            let msg = diagnostics::persist_model_switch(
+                                cwd,
+                                env.explicit_config_path.as_deref(),
+                                next_kind,
+                                new_provider.model(),
+                                global,
+                            )
+                            .unwrap_or_else(|e| format!("switched (save warning: {e:#})"));
+                            env.provider = new_provider;
+                            env.app_config = candidate;
+                            eprintln!("{DIM}→ {}{RESET}", sanitize_terminal_text(&msg));
+                        }
+                        Err(err) => eprintln!("{RED}cannot switch model: {err:#}{RESET}"),
+                    }
+                }
+                ReplInput::Sessions(rest) => {
+                    let mut args = rest.split_whitespace();
+                    if args.next() == Some("chain") {
+                        if let Some(cid) = args.next() {
+                            match diagnostics::format_session_chain(cwd, cid) {
+                                Ok(report) => eprintln!("{DIM}{report}{RESET}"),
+                                Err(err) => eprintln!("{RED}{err:#}{RESET}"),
+                            }
+                        } else {
+                            eprintln!("{RED}usage: /sessions chain <id-or-prefix>{RESET}");
+                        }
                     } else {
-                        eprintln!(
-                            "{DIM}{} · context: ~{} / {} tokens ({}%){RESET}",
-                            usage.format_with_price(price),
-                            status.estimated_tokens,
-                            status.context_window,
-                            status.pct_of_window()
+                        match session::list(cwd) {
+                            Ok((list, _)) if list.is_empty() => {
+                                eprintln!("{DIM}no saved sessions for this project{RESET}");
+                            }
+                            Ok((list, _)) => {
+                                for s in list.iter().take(20) {
+                                    let label = s
+                                        .name
+                                        .as_deref()
+                                        .map(|n| format!("[{}]", sanitize_terminal_text(n)))
+                                        .or_else(|| {
+                                            s.first_prompt.as_deref().map(sanitize_terminal_text)
+                                        })
+                                        .unwrap_or_else(|| "(empty)".into());
+                                    let model =
+                                        sanitize_terminal_text(s.model.as_deref().unwrap_or("-"));
+                                    eprintln!(
+                                        "{DIM}  {}  {:>2}t  {model}  {label}{RESET}",
+                                        session::short_id_str(&s.id),
+                                        s.turns,
+                                    );
+                                }
+                            }
+                            Err(err) => eprintln!("{RED}{err:#}{RESET}"),
+                        }
+                    }
+                }
+                ReplInput::Resume(query) => {
+                    if query.is_empty() {
+                        eprintln!("{RED}usage: /resume <name-or-id>{RESET}");
+                        continue;
+                    }
+                    let res =
+                        session::resolve_id(cwd, query).and_then(|p| session::load_session(&p));
+                    apply_repl_resume(res, Vec::new(), &mut state, env.provider.model(), "session");
+                }
+                ReplInput::Continue => match session::find_latest(cwd) {
+                    Ok((p, find_warns)) => {
+                        let res = session::load_session(&p);
+                        apply_repl_resume(
+                            res,
+                            find_warns,
+                            &mut state,
+                            env.provider.model(),
+                            "latest session",
                         );
+                    }
+                    Err(err) => eprintln!("{RED}{err:#}{RESET}"),
+                },
+                ReplInput::Rename(name) => {
+                    if name.is_empty() {
+                        eprintln!("{RED}usage: /rename <name>{RESET}");
+                        continue;
+                    }
+                    if state.session.is_none() {
+                        match SessionWriter::create(cwd, env.provider.model()) {
+                            Ok(new_s) => state.session = Some(new_s),
+                            Err(err) => {
+                                eprintln!("{RED}failed to create session file: {err:#}{RESET}");
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(s) = state.session.as_mut() {
+                        match s.rename(name) {
+                            Ok(cleaned) => {
+                                eprintln!(
+                                    "{DIM}→ session renamed to \"{}\"{RESET}",
+                                    sanitize_terminal_text(&cleaned)
+                                );
+                            }
+                            Err(err) => eprintln!("{RED}{err:#}{RESET}"),
+                        }
+                    }
+                }
+                ReplInput::Compact => {
+                    match diagnostics::compact_now(
+                        &*env.provider,
+                        &mut state.context,
+                        &mut state.history,
+                        state.session.as_mut(),
+                        &specs,
+                    )
+                    .await
+                    {
+                        Ok(msg) => eprintln!("{DIM}→ {msg}{RESET}"),
+                        Err(err) => eprintln!("{RED}compact failed: {err:#}{RESET}"),
+                    }
+                }
+                ReplInput::Config => {
+                    let report = diagnostics::format_config_report(
+                        cwd,
+                        env.explicit_config_path.as_deref(),
+                        &env.app_config,
+                        env.provider.model(),
+                        env.provider.endpoint_display(),
+                    );
+                    eprintln!("{DIM}{report}{RESET}");
+                }
+                ReplInput::Doctor => {
+                    let names = env.registry.names();
+                    let mcp_summary = diagnostics::mcp_server_summaries(&env.app_config, &names);
+                    let report = diagnostics::run_doctor_report(
+                        cwd,
+                        env.explicit_config_path.as_deref(),
+                        &env.app_config,
+                        &env.sandbox_backend,
+                        &mcp_summary,
+                    )
+                    .await;
+                    eprintln!("{DIM}{report}{RESET}");
+                }
+                ReplInput::Mcp => {
+                    let names = env.registry.names();
+                    eprintln!(
+                        "{DIM}{}{RESET}",
+                        diagnostics::format_mcp_report(&env.app_config, &names)
+                    );
+                }
+                ReplInput::Sandbox => {
+                    eprintln!(
+                        "{DIM}{}{RESET}",
+                        diagnostics::format_sandbox_report(&env.app_config, &env.sandbox_backend)
+                    );
+                }
+                ReplInput::Permissions => {
+                    eprintln!(
+                        "{DIM}{}{RESET}",
+                        diagnostics::format_permissions_report(&state.policy)
+                    );
+                }
+                ReplInput::Plan(raw) => {
+                    let mut force = false;
+                    let mut goal_parts = Vec::new();
+                    for tok in raw.split_whitespace() {
+                        if tok == "--force" || tok == "-f" {
+                            force = true;
+                        } else {
+                            goal_parts.push(tok);
+                        }
+                    }
+                    let goal = goal_parts.join(" ");
+                    if goal.is_empty() {
+                        eprintln!("{RED}usage: /plan <goal> [--force]{RESET}");
+                        continue;
+                    }
+                    let init_args = project::InitArgs {
+                        description: goal,
+                        force,
+                        provider: Some(env.app_config.provider.into()),
+                        endpoint: Some(env.app_config.resolved_endpoint().to_string()),
+                        model: env.app_config.resolved_model().map(ToString::to_string),
+                        max_turns: Some(env.app_config.max_turns),
+                        timeout: Some(env.app_config.timeout_secs),
+                        show_reasoning: Some(show_reasoning),
+                        config: env.explicit_config_path.clone(),
+                        allow_writes: state.policy.allow_writes(),
+                        temperature: env.agent_config.temperature,
+                        no_planner: !env.app_config.v2.use_planner,
+                        no_sandbox: !env.app_config.sandbox.enabled,
+                        auto_approve: false,
+                    };
+                    if let Err(err) = project::run_init(init_args, cwd).await {
+                        eprintln!("{RED}/plan error: {err:#}{RESET}");
+                    }
+                }
+                ReplInput::Features => {
+                    let path = cwd.join(capy_harness::features::FEATURES_REL_PATH);
+                    if !path.is_file() {
+                        eprintln!(
+                            "{RED}no .capy/features.json found — run /plan <goal> first{RESET}"
+                        );
+                        continue;
+                    }
+                    match capy_harness::features::load_features(&path) {
+                        Ok(list) => {
+                            eprintln!("{DIM}{}{RESET}", diagnostics::format_features_plain(&list));
+                        }
+                        Err(err) => eprintln!("{RED}{err:#}{RESET}"),
+                    }
+                }
+                ReplInput::Feature(raw) => {
+                    let feat_args = match crate::parse_feature_slash_args(raw) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            eprintln!("{RED}{msg}{RESET}");
+                            continue;
+                        }
+                    };
+                    let mut feature_cfg = env.app_config.clone();
+                    crate::apply_feature_slash_overrides(&mut feature_cfg, &feat_args);
+                    match project::build_feature_roles(&feature_cfg) {
+                        Ok(((gen_p, gen_r), eval_pair)) => {
+                            let mut emitted = false;
+                            if let Err(err) = project::run_project_session(
+                                cwd,
+                                &feature_cfg,
+                                &env.loaded_prompts,
+                                (&*gen_p, &gen_r),
+                                eval_pair.as_ref().map(|(p, r)| (p.as_ref(), r)),
+                                project::ProjectSessionOptions {
+                                    requested_feature: feat_args.feature_id,
+                                    trust_override: false,
+                                    auto_commit: feat_args.auto_commit,
+                                    allow_writes: state.policy.allow_writes(),
+                                    print: false,
+                                    output_format: crate::headless::OutputFormat::Text,
+                                    temperature: env.agent_config.temperature,
+                                    no_sandbox: !feature_cfg.sandbox.enabled,
+                                },
+                                &mut emitted,
+                            )
+                            .await
+                            {
+                                eprintln!("{RED}/feature error: {err:#}{RESET}");
+                            }
+                        }
+                        Err(err) => eprintln!("{RED}/feature error: {err:#}{RESET}"),
+                    }
+                }
+                ReplInput::Run(raw) => {
+                    match run::parse_run_slash_args(raw, env.explicit_config_path.clone()) {
+                        Ok(mut run_args) => {
+                            run::apply_session_defaults_to_run_args(
+                                &mut run_args,
+                                &env.app_config,
+                                state.policy.allow_writes(),
+                                env.agent_config.temperature,
+                                Some(show_reasoning),
+                            );
+                            if let Err(err) = run::run_long(run_args, cwd).await {
+                                eprintln!("{RED}/run error: {err:#}{RESET}");
+                            }
+                        }
+                        Err(msg) => eprintln!("{RED}{msg}{RESET}"),
                     }
                 }
                 ReplInput::Task(task) => {
                     if state.session.is_none() {
-                        match SessionWriter::create(cwd, rt.provider.model()) {
+                        match SessionWriter::create(cwd, env.provider.model()) {
                             Ok(new_session) => {
                                 eprintln!("{DIM}→ session {}{RESET}", new_session.short_id());
                                 state.session = Some(new_session);
@@ -255,6 +708,11 @@ pub async fn run(
                         });
                     }
                     let (tx, rx) = mpsc::channel(64);
+                    let rt = agent::Runtime {
+                        provider: &*env.provider,
+                        config: &env.agent_config,
+                        registry: &env.registry,
+                    };
                     let turn_state = agent::TurnState {
                         policy: &mut state.policy,
                         history: &mut state.history,
@@ -263,7 +721,7 @@ pub async fn run(
                     };
                     let (outcome, render_res) = tokio::join!(
                         agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
-                        cli::render_events(rx, show_reasoning, price, prompt_approval),
+                        cli::render_events(rx, show_reasoning, env.price, prompt_approval),
                     );
                     if let Err(e) = render_res {
                         eprintln!("\n{RED}output error: {e:#}{RESET}");
@@ -290,9 +748,41 @@ pub async fn run(
     if let Some(session) = state.session.as_ref()
         && session.usage().model_calls > 0
     {
-        eprintln!("{DIM}{}{RESET}", session.usage().format_with_price(price));
+        eprintln!(
+            "{DIM}{}{RESET}",
+            session.usage().format_with_price(env.price)
+        );
     }
     Ok(())
+}
+
+fn apply_repl_resume(
+    loaded: Result<session::LoadedSession, session::SessionError>,
+    extra_warnings: Vec<String>,
+    state: &mut ReplState,
+    active_model: &str,
+    label: &str,
+) {
+    match loaded {
+        Ok(loaded) => match SessionWriter::open_append(&loaded, active_model) {
+            Ok(writer) => {
+                let short = writer.short_id().to_string();
+                state.history = vec![Message::System(state.system_prompt.clone())];
+                state.history.extend(loaded.messages.iter().cloned());
+                state.context.invalidate_anchor();
+                state.session = Some(writer);
+                eprintln!(
+                    "{DIM}→ resumed {label} {short} ({} messages){RESET}",
+                    loaded.messages.len()
+                );
+                for w in extra_warnings.into_iter().chain(loaded.warnings) {
+                    eprintln!("{DIM}warning: {}{RESET}", sanitize_terminal_text(&w));
+                }
+            }
+            Err(err) => eprintln!("{RED}{err:#}{RESET}"),
+        },
+        Err(err) => eprintln!("{RED}{err:#}{RESET}"),
+    }
 }
 
 #[cfg(test)]
@@ -319,7 +809,34 @@ mod tests {
         assert_eq!(classify_input("/exit"), ReplInput::Exit);
         assert_eq!(classify_input(" /quit "), ReplInput::Exit);
         assert_eq!(classify_input("/clear"), ReplInput::Clear);
+        assert_eq!(classify_input("/new"), ReplInput::Clear);
         assert_eq!(classify_input("/usage"), ReplInput::Usage);
+        assert_eq!(classify_input("/setup"), ReplInput::Setup);
+        assert_eq!(classify_input("/model gpt-4o"), ReplInput::Model("gpt-4o"));
+        assert_eq!(
+            classify_input("/sessions chain abc"),
+            ReplInput::Sessions("chain abc")
+        );
+        assert_eq!(classify_input("/resume auth"), ReplInput::Resume("auth"));
+        assert_eq!(classify_input("/continue"), ReplInput::Continue);
+        assert_eq!(classify_input("/rename fix"), ReplInput::Rename("fix"));
+        assert_eq!(classify_input("/compact"), ReplInput::Compact);
+        assert_eq!(classify_input("/config"), ReplInput::Config);
+        assert_eq!(classify_input("/doctor"), ReplInput::Doctor);
+        assert_eq!(classify_input("/mcp"), ReplInput::Mcp);
+        assert_eq!(classify_input("/sandbox"), ReplInput::Sandbox);
+        assert_eq!(classify_input("/permissions"), ReplInput::Permissions);
+        assert_eq!(classify_input("/reasoning"), ReplInput::Reasoning);
+        assert_eq!(
+            classify_input("/plan Build CLI"),
+            ReplInput::Plan("Build CLI")
+        );
+        assert_eq!(classify_input("/features"), ReplInput::Features);
+        assert_eq!(
+            classify_input("/feature F001 --auto-commit"),
+            ReplInput::Feature("F001 --auto-commit")
+        );
+        assert_eq!(classify_input("/run --trust"), ReplInput::Run("--trust"));
         assert_eq!(
             classify_input("  read Cargo.toml  "),
             ReplInput::Task("read Cargo.toml")

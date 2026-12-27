@@ -94,3 +94,7 @@ wiremock.workspace = true
 [[bin]]
 name = "capy"
 path = "src/main.rs"
+
+[[bin]]
+name = "capy-eval"
+path = "src/bin/capy_eval.rs"

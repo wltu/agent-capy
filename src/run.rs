@@ -1,8 +1,9 @@
 use crate::cli::{self, DIM, RESET};
 use crate::{
-    CliContextStrategy, CliProvider, build_context_manager_for_profile, build_provider_for_role,
-    exit, parse_temperature, project, repl,
+    CliContextStrategy, CliProvider, SandboxVerbosity, build_context_manager_for_profile, exit,
+    project, repl,
 };
+use capy_core::catalog::ModelCatalog;
 use capy_core::config::{self, RoleKind, format_usd, parse_duration_human};
 use capy_core::{agent, policy, prompts, provider, session, tool};
 use capy_harness::features::{FEATURES_REL_PATH, Feature, FeatureId};
@@ -37,7 +38,6 @@ use capy_harness::startup::{StartupContext, StartupOptions, StartupOutcome, prep
 use capy_harness::stub_scan::{compile_stub_patterns, stub_scan};
 use capy_harness::trust::TrustStore;
 use capy_harness::wrap_up::FeatureWrapUpChecker;
-use clap::Args as ClapArgs;
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -47,142 +47,258 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-#[derive(ClapArgs, Debug)]
+#[derive(Debug, Default)]
 pub struct RunArgs {
     /// One-paragraph project description (omit to run an existing .capy/features.json)
-    #[arg(conflicts_with = "resume")]
     pub goal: Option<String>,
-
     /// Resume a stopped or crashed run from .capy/run.json
-    #[arg(long, conflicts_with = "force")]
     pub resume: bool,
-
     /// Override external drift or terminal-state checks when resuming
-    #[arg(long, requires = "resume")]
     pub force_resume: bool,
-
     /// Re-plan even when .capy/features.json already exists
-    #[arg(long)]
     pub force: bool,
-
     /// Wall-clock budget for this run (e.g. 30m, 1h, 2h30m) [default: 1h]
-    #[arg(long, value_parser = parse_duration_human)]
     pub max_duration: Option<Duration>,
-
     /// Per-feature wall-clock budget before skipping (e.g. 15m) [default: 15m]
-    #[arg(long, value_parser = parse_duration_human)]
     pub max_feature_duration: Option<Duration>,
-
     /// Total token budget for this run
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub max_tokens: Option<u64>,
-
     /// Per-feature token budget before skipping
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub max_feature_tokens: Option<u64>,
-
-    /// Optional USD cost cap for this run (requires [pricing] for active models)
-    #[arg(long)]
+    /// Optional USD cost cap for this run (requires [pricing] or catalog pricing for active models)
     pub max_cost_usd: Option<f64>,
-
     /// Explicitly permit attended runs longer than 1h (up to 4h max)
-    #[arg(long)]
     pub allow_long_run: bool,
-
     /// Refused until Real isolation (#5) exists
-    #[arg(long)]
     pub unattended: bool,
-
     /// Send desktop notification on run completion
-    #[arg(long)]
     pub notify: bool,
-
     /// Allow write_file and edit_file without prompting (deny rules still win)
-    #[arg(long)]
     pub allow_writes: bool,
-
     /// Trust project .capy/verify.toml and .capy/features.json non-interactively
-    #[arg(long)]
     pub trust: bool,
-
     /// Disable the Planner role
-    #[arg(long)]
     pub no_planner: bool,
-
     /// Disable the Evaluator role
-    #[arg(long)]
     pub no_evaluator: bool,
-
     /// Disable sprint contract negotiation
-    #[arg(long)]
     pub no_contracts: bool,
-
     /// Override Evaluator role model
-    #[arg(long, value_name = "MODEL")]
     pub evaluator_model: Option<String>,
-
     /// Model provider override
-    #[arg(long, value_enum)]
     pub provider: Option<CliProvider>,
-
     /// Provider API base URL override
-    #[arg(short, long)]
     pub endpoint: Option<String>,
-
     /// Model name override
-    #[arg(short, long)]
     pub model: Option<String>,
-
     /// Model calls per session turn loop
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_turns: Option<u32>,
-
     /// Command timeout in seconds
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: Option<u64>,
-
     /// Context window override in tokens
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1024..))]
     pub context_window: Option<u32>,
-
     /// Maximum context resets per feature
-    #[arg(long)]
     pub max_resets: Option<u32>,
-
     /// Context strategy override: compact or reset
-    #[arg(long, value_enum)]
     pub context_strategy: Option<CliContextStrategy>,
-
     /// Show dimmed model reasoning on stderr
-    #[arg(long, action = clap::ArgAction::Set)]
     pub show_reasoning: Option<bool>,
-
     /// Path to a user config TOML file
-    #[arg(long)]
     pub config: Option<PathBuf>,
-
     /// Sampling temperature (0.0..=2.0)
-    #[arg(long, value_parser = parse_temperature)]
     pub temperature: Option<f32>,
-
     /// Disable the OS sandbox (Seatbelt / Landlock)
-    #[arg(long)]
     pub no_sandbox: bool,
-
-    /// Disable the full-screen TUI dashboard and print line events to stderr
-    #[arg(long)]
-    pub no_tui: bool,
-
-    /// Use pure 7-bit ASCII characters in the TUI (helpful over SSH)
-    #[arg(long)]
-    pub ascii: bool,
-
-    /// Enable mouse-wheel scrolling in the TUI (disables native terminal click-drag copy)
-    #[arg(long)]
-    pub mouse: bool,
+    /// Headless (`-p`) execution: never prompt on stdin or enter raw terminal mode
+    pub headless: bool,
 }
 
-pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
+/// Fills unset fields of `RunArgs` from the active interactive session configuration.
+pub fn apply_session_defaults_to_run_args(
+    run_args: &mut RunArgs,
+    app_config: &config::AppConfig,
+    allow_writes: bool,
+    temperature: Option<f32>,
+    show_reasoning: Option<bool>,
+) {
+    if run_args.provider.is_none() {
+        run_args.provider = Some(app_config.provider.into());
+    }
+    if run_args.endpoint.is_none() {
+        run_args.endpoint = Some(app_config.resolved_endpoint().to_string());
+    }
+    if run_args.model.is_none() {
+        run_args.model = app_config.resolved_model().map(ToString::to_string);
+    }
+    if run_args.max_turns.is_none() {
+        run_args.max_turns = Some(app_config.max_turns);
+    }
+    if run_args.timeout.is_none() {
+        run_args.timeout = Some(app_config.timeout_secs);
+    }
+    if run_args.context_window.is_none() {
+        run_args.context_window = Some(app_config.context_window);
+    }
+    if run_args.show_reasoning.is_none() {
+        run_args.show_reasoning = show_reasoning.or(Some(app_config.show_reasoning));
+    }
+    if run_args.temperature.is_none() {
+        run_args.temperature = temperature;
+    }
+    run_args.allow_writes |= allow_writes;
+    run_args.no_sandbox |= !app_config.sandbox.enabled;
+}
+
+/// Parses slash-command arguments for `/run ...` (in TUI, `--no-tui` REPL, and `-p "/run ..."`).
+pub fn parse_run_slash_args(raw: &str, config_path: Option<PathBuf>) -> Result<RunArgs, String> {
+    let mut args = RunArgs {
+        config: config_path,
+        ..RunArgs::default()
+    };
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut i = 0;
+    let mut goal_parts: Vec<&str> = Vec::new();
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if i == 0 && tok == "resume" {
+            args.resume = true;
+            i += 1;
+            continue;
+        }
+        let (flag, inline_val) = match tok.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+            _ => (tok, None),
+        };
+        let next_val = |idx: &mut usize, name: &str| -> Result<&str, String> {
+            if let Some(v) = inline_val {
+                return Ok(v);
+            }
+            *idx += 1;
+            tokens
+                .get(*idx)
+                .copied()
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        match flag {
+            "--resume" => args.resume = crate::parse_bool_flag(flag, inline_val)?,
+            "--force" => args.force = crate::parse_bool_flag(flag, inline_val)?,
+            "--force-resume" => {
+                let enabled = crate::parse_bool_flag(flag, inline_val)?;
+                args.force_resume = enabled;
+                if enabled {
+                    args.resume = true;
+                }
+            }
+            "--allow-long-run" => args.allow_long_run = crate::parse_bool_flag(flag, inline_val)?,
+            "--allow-writes" => args.allow_writes = crate::parse_bool_flag(flag, inline_val)?,
+            "--trust" => args.trust = crate::parse_bool_flag(flag, inline_val)?,
+            "--notify" => args.notify = crate::parse_bool_flag(flag, inline_val)?,
+            "--no-planner" => args.no_planner = crate::parse_bool_flag(flag, inline_val)?,
+            "--no-evaluator" => args.no_evaluator = crate::parse_bool_flag(flag, inline_val)?,
+            "--no-contracts" => args.no_contracts = crate::parse_bool_flag(flag, inline_val)?,
+            "--no-sandbox" => args.no_sandbox = crate::parse_bool_flag(flag, inline_val)?,
+            "--unattended" => args.unattended = crate::parse_bool_flag(flag, inline_val)?,
+            "--max-duration" => {
+                let v = next_val(&mut i, "--max-duration")?;
+                args.max_duration = Some(parse_duration_human(v).map_err(|e| e.to_string())?);
+            }
+            "--max-feature-duration" => {
+                let v = next_val(&mut i, "--max-feature-duration")?;
+                args.max_feature_duration =
+                    Some(parse_duration_human(v).map_err(|e| e.to_string())?);
+            }
+            "--max-tokens" => {
+                let v = next_val(&mut i, "--max-tokens")?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-tokens value: {v}"))?;
+                if n == 0 {
+                    return Err("--max-tokens must be >= 1".into());
+                }
+                args.max_tokens = Some(n);
+            }
+            "--max-feature-tokens" => {
+                let v = next_val(&mut i, "--max-feature-tokens")?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-feature-tokens value: {v}"))?;
+                if n == 0 {
+                    return Err("--max-feature-tokens must be >= 1".into());
+                }
+                args.max_feature_tokens = Some(n);
+            }
+            "--max-cost-usd" => {
+                let v = next_val(&mut i, "--max-cost-usd")?;
+                let c: f64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-cost-usd value: {v}"))?;
+                args.max_cost_usd = Some(c);
+            }
+            "--evaluator-model" => {
+                let v = next_val(&mut i, "--evaluator-model")?;
+                args.evaluator_model = Some(v.to_string());
+            }
+            "--context-strategy" => {
+                let v = next_val(&mut i, "--context-strategy")?;
+                args.context_strategy = Some(match v {
+                    "compact" => CliContextStrategy::Compact,
+                    "reset" => CliContextStrategy::Reset,
+                    other => {
+                        return Err(format!(
+                            "invalid --context-strategy `{other}` (expected compact or reset)"
+                        ));
+                    }
+                });
+            }
+            "--max-resets" => {
+                let v = next_val(&mut i, "--max-resets")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-resets value: {v}"))?;
+                args.max_resets = Some(n);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown /run option: {other}"));
+            }
+            _ => goal_parts.push(tok),
+        }
+        i += 1;
+    }
+
+    if !goal_parts.is_empty() {
+        args.goal = Some(goal_parts.join(" "));
+    }
+    if args.resume && args.goal.is_some() {
+        return Err("/run resume cannot be combined with a <goal>".into());
+    }
+    if args.resume && args.force {
+        return Err("/run --resume cannot be combined with --force".into());
+    }
+    Ok(args)
+}
+
+struct PreparedRunContext {
+    app_config: config::AppConfig,
+    model_catalog: ModelCatalog,
+    sandbox: Arc<capy_core::sandbox::SandboxRuntime>,
+    #[cfg(feature = "tui")]
+    will_plan: bool,
+    resumed_state: Option<RunState>,
+    gen_provider: Box<dyn provider::Provider>,
+    gen_role: config::ResolvedRoleConfig,
+    evaluator: Option<(Box<dyn provider::Provider>, config::ResolvedRoleConfig)>,
+    user_config_dir: Option<PathBuf>,
+    loaded_prompts: prompts::Prompts,
+    budgets: RunBudgets,
+    live_budget: Arc<LiveBudget>,
+    init_template: InitTemplate,
+}
+
+async fn prepare_run_context(
+    args: &RunArgs,
+    cwd: &Path,
+    sandbox_verbosity: SandboxVerbosity,
+) -> anyhow::Result<PreparedRunContext> {
     let loaded = config::load(cwd, args.config.as_deref())?;
     let mut app_config = loaded.config;
 
@@ -231,16 +347,18 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
     });
     app_config.validate()?;
 
-    #[cfg(feature = "tui")]
-    let use_tui = !args.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal();
-    #[cfg(not(feature = "tui"))]
-    let use_tui = false;
-
-    // Autonomous `capy run` fails closed if the OS sandbox cannot initialize unless
+    // Autonomous `/run` fails closed if the OS sandbox cannot initialize unless
     // `--no-sandbox` or `[sandbox] enabled = false` is explicitly set.
-    let mut sandbox =
-        crate::init_sandbox_runtime(cwd, &app_config, None, args.no_sandbox, true, use_tui)?;
+    let sandbox = crate::init_sandbox_runtime(
+        cwd,
+        &app_config,
+        None,
+        args.no_sandbox,
+        true,
+        sandbox_verbosity,
+    )?;
 
+    let model_catalog = ModelCatalog::load_best();
     let max_duration = args
         .max_duration
         .unwrap_or_else(|| Duration::from_secs(app_config.run.max_duration_secs));
@@ -252,7 +370,7 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
     let features_exist = cwd.join(FEATURES_REL_PATH).is_file();
     let will_plan = !args.resume && (!features_exist || args.force);
 
-    // Collect any active role models missing `[pricing]` when `--max-cost-usd` is set.
+    // Collect any active role models missing pricing (explicit `[pricing]` or catalog) when `--max-cost-usd` is set.
     let mut unpriced_models = Vec::new();
     if max_cost_usd.is_some() {
         let mut active_roles = vec![RoleKind::Generator];
@@ -264,7 +382,9 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         }
         for role in active_roles {
             let resolved = app_config.resolve_role(role);
-            if app_config.price_for(&resolved.model).is_none()
+            if app_config
+                .price_for_with_catalog(resolved.provider, &resolved.model, &model_catalog)
+                .is_none()
                 && !unpriced_models.contains(&resolved.model)
             {
                 unpriced_models.push(resolved.model);
@@ -295,7 +415,7 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
                 .is_none_or(str::is_empty)
         {
             return Err(exit::UsageError::new(
-                "capy run requires a <goal> description when .capy/features.json does not exist",
+                "/run requires a <goal> description when .capy/features.json does not exist (or run /plan <goal> first)",
             )
             .into());
         }
@@ -303,13 +423,13 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         if !dirty.trim().is_empty() {
             return Err(exit::UsageError::new(
                 "working tree has uncommitted changes; commit or stash them before starting \
-                 `capy run` (stalled features roll back with `git reset --hard`)",
+                 /run (stalled features roll back with `git reset --hard`)",
             )
             .into());
         }
     }
 
-    let mut resumed_state = if args.resume {
+    let resumed_state = if args.resume {
         let Some(state) = load_run_state(cwd)? else {
             return Err(exit::UsageError::new(
                 "no .capy/run.json found in this directory to resume",
@@ -321,18 +441,9 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         None
     };
 
-    let (gen_provider, gen_role) =
-        build_provider_for_role(&app_config, RoleKind::Generator, false)?;
-    let evaluator = if app_config.v2.use_evaluator {
-        let (ep, er) = build_provider_for_role(&app_config, RoleKind::Evaluator, false)?;
-        Some((ep, er))
-    } else {
-        None
-    };
-
+    let ((gen_provider, gen_role), evaluator) = project::build_feature_roles(&app_config)?;
     let user_config_dir = config::user_config_dir();
     let loaded_prompts = prompts::Prompts::load(user_config_dir.as_deref())?;
-    let stop_signal = RunStopSignal::new();
 
     let budgets = RunBudgets {
         max_duration,
@@ -363,130 +474,270 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         no_sandbox: args.no_sandbox,
     };
 
-    // In TUI mode, settle initial plan approval and verify.toml trust on the
-    // plain terminal BEFORE entering the raw-mode alternate screen.
+    Ok(PreparedRunContext {
+        app_config,
+        model_catalog,
+        sandbox,
+        #[cfg(feature = "tui")]
+        will_plan,
+        resumed_state,
+        gen_provider,
+        gen_role,
+        evaluator,
+        user_config_dir,
+        loaded_prompts,
+        budgets,
+        live_budget,
+        init_template,
+    })
+}
+
+/// Aborts a spawned Tokio task automatically when dropped (e.g. if `run_long_in_tui` is cancelled).
+#[cfg(feature = "tui")]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(feature = "tui")]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs an autonomous multi-feature session inside an ALREADY-RUNNING interactive TUI,
+/// switching live into the Run Dashboard via `DriverEvent::RunEntered` and forwarding
+/// `RunEvent`s through `DriverEvent::RunEventPush`.
+#[cfg(feature = "tui")]
+pub async fn run_long_in_tui(
+    args: RunArgs,
+    cwd: &Path,
+    agent_tx: mpsc::Sender<agent::AgentEvent>,
+    driver_tx: mpsc::Sender<capy_tui::DriverEvent>,
+    stop_signal: Arc<RunStopSignal>,
+    cancel_plan: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "mcp")] mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
+) -> anyhow::Result<u8> {
+    let PreparedRunContext {
+        app_config,
+        model_catalog,
+        mut sandbox,
+        will_plan,
+        mut resumed_state,
+        gen_provider,
+        gen_role,
+        evaluator,
+        user_config_dir,
+        loaded_prompts,
+        budgets,
+        live_budget,
+        init_template,
+    } = prepare_run_context(&args, cwd, SandboxVerbosity::Silent).await?;
+
+    let bridge = project::TuiProjectBridge {
+        agent_tx: agent_tx.clone(),
+        driver_tx: driver_tx.clone(),
+        cancel: cancel_plan,
+    };
+    for warning in sandbox.status().warnings() {
+        bridge.notice(format!("warning: {warning}")).await;
+    }
+
     let mut force_for_controller = args.force;
     let resuming_planning = resumed_state.as_ref().is_some_and(|s| {
         s.stage == capy_harness::runner::RunStage::Planning
             || s.paused_stage == Some(capy_harness::runner::RunStage::Planning)
     });
-    if use_tui {
-        if will_plan || resuming_planning {
-            let init_args = project::InitArgs {
-                description: resumed_state
-                    .as_ref()
-                    .map(|s| s.goal.clone())
-                    .or_else(|| args.goal.clone())
-                    .unwrap_or_default(),
-                force: args.force,
-                provider: init_template.provider,
-                endpoint: init_template.endpoint.clone(),
-                model: init_template.model.clone(),
-                max_turns: init_template.max_turns,
-                timeout: init_template.timeout,
-                show_reasoning: init_template.show_reasoning,
-                config: init_template.config.clone(),
-                allow_writes: init_template.allow_writes,
-                temperature: init_template.temperature,
-                no_planner: init_template.no_planner,
-                no_sandbox: init_template.no_sandbox,
-            };
-            match project::run_init_with_outcome(init_args, cwd).await? {
-                project::InitOutcome::Approved {
+
+    if will_plan || resuming_planning {
+        let init_args = project::InitArgs {
+            description: resumed_state
+                .as_ref()
+                .map(|s| s.goal.clone())
+                .or_else(|| args.goal.clone())
+                .unwrap_or_default(),
+            force: args.force,
+            provider: init_template.provider,
+            endpoint: init_template.endpoint.clone(),
+            model: init_template.model.clone(),
+            max_turns: init_template.max_turns,
+            timeout: init_template.timeout,
+            show_reasoning: init_template.show_reasoning,
+            config: init_template.config.clone(),
+            allow_writes: init_template.allow_writes,
+            temperature: init_template.temperature,
+            no_planner: init_template.no_planner,
+            no_sandbox: init_template.no_sandbox,
+            auto_approve: false,
+        };
+        match project::run_init_with_bridge(init_args, cwd, Some(bridge.clone())).await? {
+            project::InitOutcome::Approved {
+                model,
+                prompt_tokens,
+                completion_tokens,
+                cost_usd,
+            } => {
+                let _ = live_budget.record_turn_usage(prompt_tokens, completion_tokens, cost_usd);
+                live_budget.record_session(SessionRef {
+                    session_id: "planner".into(),
+                    chain_id: None,
+                    role: RoleKind::Planner,
+                    feature_id: None,
                     model,
                     prompt_tokens,
                     completion_tokens,
-                    cost_usd,
-                } => {
-                    let _ =
-                        live_budget.record_turn_usage(prompt_tokens, completion_tokens, cost_usd);
-                    live_budget.record_session(SessionRef {
-                        session_id: "planner".into(),
-                        chain_id: None,
-                        role: RoleKind::Planner,
-                        feature_id: None,
-                        model,
-                        prompt_tokens,
-                        completion_tokens,
-                    });
-                    // Refresh sandbox language caches now that `.capy/verify.toml` exists
-                    // (critical for greenfield `capy run` where language was unknown at startup).
-                    let verify_path = cwd.join(capy_harness::verify::VERIFY_REL_PATH);
-                    if let Ok(verify) = capy_harness::verify::load_verify_config(&verify_path)
-                        && let Ok(updated) =
-                            sandbox.with_language(&app_config.sandbox, Some(&verify.language))
-                    {
-                        sandbox = Arc::new(updated);
-                    }
-                    if let Some(ref mut state) = resumed_state
-                        && (state.stage == capy_harness::runner::RunStage::Planning
-                            || state.paused_stage == Some(capy_harness::runner::RunStage::Planning))
-                    {
-                        state.stage = capy_harness::runner::RunStage::Building;
-                        state.paused_stage = None;
-                    }
-                    force_for_controller = false;
+                });
+                let verify_path = cwd.join(capy_harness::verify::VERIFY_REL_PATH);
+                if let Ok(verify) = capy_harness::verify::load_verify_config(&verify_path)
+                    && let Ok(updated) =
+                        sandbox.with_language(&app_config.sandbox, Some(&verify.language))
+                {
+                    sandbox = Arc::new(updated);
                 }
-                project::InitOutcome::Aborted | project::InitOutcome::Cancelled => {
-                    return Ok(exit::EXIT_CANCELLED);
+                if let Some(ref mut state) = resumed_state
+                    && (state.stage == capy_harness::runner::RunStage::Planning
+                        || state.paused_stage == Some(capy_harness::runner::RunStage::Planning))
+                {
+                    state.stage = capy_harness::runner::RunStage::Building;
+                    state.paused_stage = None;
                 }
+                force_for_controller = false;
             }
-        }
-        if cwd.join(FEATURES_REL_PATH).is_file() {
-            let trust_store = TrustStore::default_store()?;
-            match capy_harness::startup::ensure_project_trust(
-                cwd,
-                &trust_store,
-                args.trust,
-                true,
-                |summary| {
-                    eprintln!("\n{}", capy_core::text::sanitize_terminal_text(summary));
-                    prompt_yes_no_stdin("Trust and run these verification commands?")
-                },
-            ) {
-                Ok(()) => {}
-                Err(capy_harness::HarnessError::UntrustedProject(_)) => {
-                    return Ok(exit::EXIT_CANCELLED);
-                }
-                Err(e) => return Err(e.into()),
+            project::InitOutcome::Aborted | project::InitOutcome::Cancelled => {
+                return Ok(exit::EXIT_CANCELLED);
             }
         }
     }
+
+    if cwd.join(FEATURES_REL_PATH).is_file()
+        && !project::ensure_project_trust_via_tui(cwd, args.trust, &bridge).await?
+    {
+        bridge
+            .notice("project verification commands were not trusted — /run cancelled")
+            .await;
+        return Ok(exit::EXIT_CANCELLED);
+    }
+
+    let goal_label = resumed_state
+        .as_ref()
+        .map(|s| s.goal.clone())
+        .or_else(|| args.goal.clone())
+        .unwrap_or_default();
+
+    let _ = driver_tx
+        .send(capy_tui::DriverEvent::RunEntered {
+            goal: goal_label,
+            budgets: budgets.clone(),
+        })
+        .await;
+
+    let executor = ProjectRunExecutor::new(ProjectRunExecutorSpec {
+        project_root: cwd.to_path_buf(),
+        app_config: app_config.clone(),
+        model_catalog,
+        loaded_prompts,
+        user_config_dir,
+        gen_provider,
+        gen_role,
+        evaluator,
+        allow_writes: args.allow_writes,
+        trust: true,
+        headless: false,
+        temperature: args.temperature,
+        init_template,
+        stop_signal: Arc::clone(&stop_signal),
+        live_budget: Arc::clone(&live_budget),
+        sandbox,
+        quiet_stdio: true,
+        tui_agent_tx: Some(agent_tx),
+        tui_driver_tx: Some(driver_tx.clone()),
+        #[cfg(feature = "mcp")]
+        mcp_slot: Arc::clone(&mcp_slot),
+    })?;
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(128);
+    let controller = RunController::new(cwd, budgets, executor, ev_tx, Arc::clone(&stop_signal))
+        .with_live_budget(live_budget);
+
+    let fwd_driver = driver_tx.clone();
+    let fwd_task = tokio::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            if fwd_driver
+                .send(capy_tui::DriverEvent::RunEventPush(ev))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let _sigterm_guard = AbortOnDrop(spawn_quiet_sigterm_watcher(Arc::clone(&stop_signal)));
+    let goal_arg = args.goal.unwrap_or_default();
+    let force_resume = args.force_resume;
+    let run_res = if let Some(state) = resumed_state {
+        controller.resume(state, force_resume).await
+    } else {
+        controller.run_new(goal_arg, force_for_controller).await
+    };
+    drop(_sigterm_guard);
+    // `controller` was consumed by `run_new`/`resume`, closing `ev_tx` so `fwd_task` drains cleanly.
+    let _ = fwd_task.await;
+
+    #[cfg(feature = "mcp")]
+    if let Some(manager) = mcp_slot.lock().await.take() {
+        manager.shutdown_all().await;
+    }
+
+    let (final_state, report_path) = run_res?;
+    let summary = format_run_summary(&final_state, report_path.as_deref());
+    let _ = driver_tx
+        .send(capy_tui::DriverEvent::Notice(summary.trim().to_string()))
+        .await;
+    let notify_enabled = args.notify || app_config.run.notify;
+    notify_run_finished(
+        &final_state,
+        report_path.as_deref(),
+        notify_enabled,
+        false,
+        true,
+    )
+    .await;
+
+    Ok(exit_code_for_stop(final_state.stop_reason.as_ref()))
+}
+
+pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
+    let verbosity = if args.headless {
+        SandboxVerbosity::QuietBanners
+    } else {
+        SandboxVerbosity::Normal
+    };
+    let PreparedRunContext {
+        app_config,
+        model_catalog,
+        sandbox,
+        #[cfg(feature = "tui")]
+            will_plan: _,
+        resumed_state,
+        gen_provider,
+        gen_role,
+        evaluator,
+        user_config_dir,
+        loaded_prompts,
+        budgets,
+        live_budget,
+        init_template,
+    } = prepare_run_context(&args, cwd, verbosity).await?;
+
+    let stop_signal = RunStopSignal::new();
 
     #[cfg(feature = "mcp")]
     let mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>> =
         Arc::new(tokio::sync::Mutex::new(None));
 
-    #[cfg(feature = "tui")]
-    let (tui_agent_tx, tui_agent_rx, tui_driver_tx, tui_driver_rx) = if use_tui {
-        let (atx, arx) = mpsc::channel(128);
-        let (dtx, drx) = mpsc::channel(64);
-        (Some(atx), Some(arx), Some(dtx), Some(drx))
-    } else {
-        (None, None, None, None)
-    };
-    #[cfg(not(feature = "tui"))]
-    let tui_agent_tx: Option<mpsc::Sender<agent::AgentEvent>> = None;
-
-    #[cfg(feature = "tui")]
-    let mut initial_notices = Vec::new();
-    #[cfg(feature = "tui")]
-    if use_tui {
-        if let Some(line) = sandbox.status().startup_line() {
-            initial_notices.push(line);
-        }
-        for warning in sandbox.status().warnings() {
-            initial_notices.push(format!("warning: {warning}"));
-        }
-    }
-
-    let gen_model_name = gen_provider.model().to_string();
-    let gen_endpoint_display = gen_provider.endpoint_display().to_string();
-    let gen_price = app_config.price_for(&gen_model_name);
-
     let executor = ProjectRunExecutor::new(ProjectRunExecutorSpec {
         project_root: cwd.to_path_buf(),
         app_config: app_config.clone(),
+        model_catalog,
         loaded_prompts,
         user_config_dir,
         gen_provider,
@@ -494,204 +745,46 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         evaluator,
         allow_writes: args.allow_writes,
         trust: args.trust,
+        headless: args.headless,
         temperature: args.temperature,
         init_template,
         stop_signal: Arc::clone(&stop_signal),
         live_budget: Arc::clone(&live_budget),
         sandbox,
-        quiet_stdio: use_tui,
-        tui_agent_tx,
+        quiet_stdio: false,
+        tui_agent_tx: None,
         #[cfg(feature = "tui")]
-        tui_driver_tx: tui_driver_tx.clone(),
+        tui_driver_tx: None,
         #[cfg(feature = "mcp")]
         mcp_slot: Arc::clone(&mcp_slot),
     })?;
 
     let (ev_tx, ev_rx) = mpsc::channel(128);
-    let controller = RunController::new(
-        cwd,
-        budgets.clone(),
-        executor,
-        ev_tx,
-        Arc::clone(&stop_signal),
-    )
-    .with_live_budget(live_budget);
+    let controller = RunController::new(cwd, budgets, executor, ev_tx, Arc::clone(&stop_signal))
+        .with_live_budget(live_budget);
 
-    #[cfg(feature = "tui")]
-    let (final_state, report_path) = if use_tui {
-        crate::tui::init_tui_logging();
-        let sigterm_guard = spawn_quiet_sigterm_watcher(Arc::clone(&stop_signal));
-
-        let driver_tx = tui_driver_tx.expect("tui_driver_tx present in TUI mode");
-        let driver_rx = tui_driver_rx.expect("tui_driver_rx present in TUI mode");
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
-
-        let goal_label = resumed_state
-            .as_ref()
-            .map(|s| s.goal.clone())
-            .or_else(|| args.goal.clone())
-            .unwrap_or_default();
-        let cwd_label = cwd
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| cwd.display().to_string());
-
-        let tui_config = capy_tui::TuiConfig {
-            mode: capy_tui::UiMode::Run {
-                goal: goal_label,
-                budgets,
-            },
-            model: gen_model_name,
-            endpoint: gen_endpoint_display,
-            cwd_label,
-            session_short_id: None,
-            show_reasoning: app_config.show_reasoning,
-            price: gen_price,
-            ascii_only: capy_tui::should_use_ascii(args.ascii),
-            mouse_capture: args.mouse,
-            initial_notices,
-            initial_history: Vec::new(),
-            initial_context: None,
-        };
-        let channels = capy_tui::TuiChannels {
-            agent_rx: tui_agent_rx.expect("tui_agent_rx present in TUI mode"),
-            run_rx: Some(ev_rx),
-            driver_rx,
-            cmd_tx,
-        };
-
-        let cmd_stop = Arc::clone(&stop_signal);
-        let cmd_task = tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    capy_tui::UiCommand::CancelTurn => {
-                        cmd_stop.trigger();
-                    }
-                    capy_tui::UiCommand::ForceStop => {
-                        cmd_stop.trigger();
-                        break;
-                    }
-                    capy_tui::UiCommand::Quit => break,
-                    _ => {}
-                }
-            }
-        });
-
-        let goal_arg = args.goal.unwrap_or_default();
-        let force_resume = args.force_resume;
-        let ctrl_handle = tokio::spawn(async move {
-            let res = if let Some(state) = resumed_state {
-                controller.resume(state, force_resume).await
-            } else {
-                controller.run_new(goal_arg, force_for_controller).await
-            };
-            if let Err(ref err) = res {
-                let _ = driver_tx
-                    .send(capy_tui::DriverEvent::Error(format!("{err:#}")))
-                    .await;
-            }
-            drop(driver_tx);
-            res
-        });
-
-        let tui_res = capy_tui::run_tui(tui_config, channels).await;
-        cmd_task.abort();
-        sigterm_guard.abort();
-
-        let tui_state = match tui_res {
-            Ok(state) => state,
-            Err(err) => {
-                // Stop controller instead of running an invisible autonomous session.
-                stop_signal.trigger();
-                ctrl_handle.abort();
-                #[cfg(feature = "mcp")]
-                if let Some(manager) = mcp_slot.lock().await.take() {
-                    manager.shutdown_all().await;
-                }
-                return Err(err);
-            }
-        };
-
-        if tui_state.ctrl_c_in_run >= 2 {
-            stop_signal.trigger();
-            ctrl_handle.abort();
-            #[cfg(feature = "mcp")]
-            if let Some(manager) = mcp_slot.lock().await.take() {
-                manager.shutdown_all().await;
-            }
-            eprintln!("{DIM}■ run force-stopped by user{RESET}");
-            return Ok(exit::EXIT_CANCELLED);
-        }
-
-        // If the TUI exited before the run finished (e.g. TTY/SSH disconnect),
-        // signal a graceful WIP stop instead of leaving the run executing invisibly.
-        if !tui_state.is_run_finished() {
-            stop_signal.trigger();
-        }
-
-        let run_res = ctrl_handle
-            .await
-            .map_err(|e| anyhow::anyhow!("run controller task failed: {e}"))?;
+    let (final_state, report_path) = run_plain_controller(
+        controller,
+        PlainRunParams {
+            resumed_state,
+            goal: args.goal.unwrap_or_default(),
+            force_replan: args.force,
+            force_resume: args.force_resume,
+        },
+        ev_rx,
+        stop_signal,
         #[cfg(feature = "mcp")]
-        if let Some(manager) = mcp_slot.lock().await.take() {
-            manager.shutdown_all().await;
-        }
-        let (final_state, report_path) = run_res?;
-        if let Some(reason) = final_state.stop_reason.as_ref() {
-            let rep = report_path
-                .as_ref()
-                .map(|p| format!(" (report: {})", p.display()))
-                .unwrap_or_default();
-            eprintln!(
-                "{DIM}■ run finished: {}{rep}{RESET}",
-                reason.display_summary()
-            );
-        }
-        (final_state, report_path)
-    } else {
-        run_plain_controller(
-            controller,
-            PlainRunParams {
-                resumed_state,
-                goal: args.goal.unwrap_or_default(),
-                force_replan: force_for_controller,
-                force_resume: args.force_resume,
-            },
-            ev_rx,
-            stop_signal,
-            #[cfg(feature = "mcp")]
-            &mcp_slot,
-        )
-        .await?
-    };
-
-    #[cfg(not(feature = "tui"))]
-    let (final_state, report_path) = {
-        let _ = (&gen_model_name, &gen_endpoint_display, gen_price);
-        run_plain_controller(
-            controller,
-            PlainRunParams {
-                resumed_state,
-                goal: args.goal.unwrap_or_default(),
-                force_replan: force_for_controller,
-                force_resume: args.force_resume,
-            },
-            ev_rx,
-            stop_signal,
-            #[cfg(feature = "mcp")]
-            &mcp_slot,
-        )
-        .await?
-    };
+        &mcp_slot,
+    )
+    .await?;
 
     let notify_enabled = args.notify || app_config.run.notify;
     notify_run_finished(
         &final_state,
         report_path.as_deref(),
         notify_enabled,
-        io::stderr().is_terminal(),
+        !args.headless && io::stderr().is_terminal(),
+        false,
     )
     .await;
 
@@ -815,6 +908,7 @@ struct InitTemplate {
 struct ProjectRunExecutorSpec {
     project_root: PathBuf,
     app_config: config::AppConfig,
+    model_catalog: ModelCatalog,
     loaded_prompts: prompts::Prompts,
     user_config_dir: Option<PathBuf>,
     gen_provider: Box<dyn provider::Provider>,
@@ -822,6 +916,7 @@ struct ProjectRunExecutorSpec {
     evaluator: Option<(Box<dyn provider::Provider>, config::ResolvedRoleConfig)>,
     allow_writes: bool,
     trust: bool,
+    headless: bool,
     temperature: Option<f32>,
     init_template: InitTemplate,
     stop_signal: Arc<RunStopSignal>,
@@ -851,6 +946,7 @@ struct SubAgentRunParams<'a> {
 struct ProjectRunExecutor {
     project_root: PathBuf,
     app_config: config::AppConfig,
+    model_catalog: ModelCatalog,
     loaded_prompts: prompts::Prompts,
     user_config_dir: Option<PathBuf>,
     gen_provider: Box<dyn provider::Provider>,
@@ -858,6 +954,7 @@ struct ProjectRunExecutor {
     evaluator: Option<(Box<dyn provider::Provider>, config::ResolvedRoleConfig)>,
     allow_writes: bool,
     trust: bool,
+    headless: bool,
     temperature: Option<f32>,
     init_template: InitTemplate,
     stop_signal: Arc<RunStopSignal>,
@@ -891,6 +988,7 @@ impl ProjectRunExecutor {
         Ok(Self {
             project_root: canonical,
             app_config: spec.app_config,
+            model_catalog: spec.model_catalog,
             loaded_prompts: spec.loaded_prompts,
             user_config_dir: spec.user_config_dir,
             gen_provider: spec.gen_provider,
@@ -898,6 +996,7 @@ impl ProjectRunExecutor {
             evaluator: spec.evaluator,
             allow_writes: spec.allow_writes,
             trust: spec.trust,
+            headless: spec.headless,
             temperature: spec.temperature,
             init_template: spec.init_template,
             stop_signal: spec.stop_signal,
@@ -920,6 +1019,14 @@ impl ProjectRunExecutor {
             active_files_seen: Vec::new(),
             active_last_check_output: None,
         })
+    }
+
+    fn is_interactive_stdin(&self) -> bool {
+        !self.headless && !self.quiet_stdio && io::stdin().is_terminal()
+    }
+
+    fn is_policy_headless(&self) -> bool {
+        self.headless || !io::stdin().is_terminal()
     }
 
     async fn ensure_generator_registry(
@@ -1007,7 +1114,7 @@ impl ProjectRunExecutor {
             StartupOptions {
                 requested_feature: Some(feature_id.clone()),
                 trust_override: self.trust,
-                interactive: !self.quiet_stdio && io::stdin().is_terminal(),
+                interactive: self.is_interactive_stdin(),
                 default_timeout: self.timeout(),
                 handoff_archive_dir: None,
                 handoff_archive_label: None,
@@ -1122,7 +1229,11 @@ impl ProjectRunExecutor {
             max_turns: role_cfg.max_turns,
             temperature: self.temperature.or(role_cfg.temperature),
         };
-        let price = self.app_config.price_for(provider.model());
+        let price = self.app_config.price_for_with_catalog(
+            role_cfg.provider,
+            provider.model(),
+            &self.model_catalog,
+        );
 
         let (raw_tx, raw_rx) = mpsc::channel(64);
         let (fwd_tx, fwd_rx) = mpsc::channel(64);
@@ -1136,7 +1247,7 @@ impl ProjectRunExecutor {
             raw_rx, fwd_tx, tap_usage, tap_files, price, tap_budget,
         ));
 
-        let interactive_stdin = io::stdin().is_terminal();
+        let interactive_stdin = !self.headless && io::stdin().is_terminal();
         let stop_sig = Arc::clone(&self.stop_signal);
         let cancel_budget = Arc::clone(&self.live_budget);
         let tui_fwd = self.tui_agent_tx.clone();
@@ -1287,6 +1398,7 @@ impl RunExecutor for ProjectRunExecutor {
                 temperature: self.init_template.temperature,
                 no_planner: self.init_template.no_planner,
                 no_sandbox: self.init_template.no_sandbox,
+                auto_approve: self.headless && self.trust,
             };
             match project::run_init_with_outcome(init_args, &self.project_root).await {
                 Ok(project::InitOutcome::Approved {
@@ -1411,7 +1523,7 @@ impl RunExecutor for ProjectRunExecutor {
                     sandbox: Some(Arc::clone(&self.sandbox)),
                 });
                 let mut gen_policy = policy::Policy::from_config(&self.app_config.permissions)
-                    .with_headless(!io::stdin().is_terminal())
+                    .with_headless(self.is_policy_headless())
                     .with_override("propose_contract", policy::Decision::Allow);
                 let prop_prompt = build_contract_proposal_prompt(
                     &req.feature,
@@ -1482,7 +1594,7 @@ impl RunExecutor for ProjectRunExecutor {
                     sandbox: Some(Arc::clone(&self.sandbox)),
                 });
                 let mut eval_policy = policy::Policy::from_config(&self.app_config.permissions)
-                    .with_headless(!io::stdin().is_terminal())
+                    .with_headless(self.is_policy_headless())
                     .with_override("review_contract", policy::Decision::Allow);
                 let review_prompt = build_contract_review_prompt(&req.feature, &draft);
                 let (eval_outcome, _, eval_sid) = self
@@ -1530,9 +1642,9 @@ impl RunExecutor for ProjectRunExecutor {
                 prev_feedback = Some((review.feedback, review.requested_changes));
             }
 
-            // Escalate to human if interactive (never touch raw stdin inside active TUI).
+            // Escalate to human if interactive (never touch raw stdin inside active TUI or headless mode).
             let mut final_draft = latest_draft.expect("at least 1 contract round ran");
-            if !self.quiet_stdio && io::stdin().is_terminal() {
+            if self.is_interactive_stdin() {
                 eprintln!(
                     "\n{DIM}⚠ Sprint contract not agreed after {max_rounds} round(s).{RESET}\n{}",
                     final_draft.render_markdown()
@@ -1687,7 +1799,7 @@ impl RunExecutor for ProjectRunExecutor {
                     }
                 }
                 let mut policy = policy::Policy::from_config(&gen_perms)
-                    .with_headless(!io::stdin().is_terminal())
+                    .with_headless(self.is_policy_headless())
                     .with_allow_writes(self.allow_writes)
                     .with_override("features", policy::Decision::Allow)
                     .with_override("handoff", policy::Decision::Allow)
@@ -1960,7 +2072,7 @@ impl RunExecutor for ProjectRunExecutor {
                 &self.app_config.permissions,
                 &ctx.verify,
                 &req.feature,
-                !io::stdin().is_terminal(),
+                self.is_policy_headless(),
             );
             let prompt = build_evaluator_grade_prompt(
                 &req.feature,
@@ -2362,13 +2474,16 @@ async fn notify_run_finished(
     state: &RunState,
     report_path: Option<&Path>,
     enable_desktop: bool,
-    stderr_is_tty: bool,
+    ring_bell: bool,
+    quiet_stdio: bool,
 ) {
-    let summary = format_run_summary(state, report_path);
-    eprintln!("{summary}");
-    if stderr_is_tty {
-        eprint!("\x07");
-        let _ = io::stderr().flush();
+    if !quiet_stdio {
+        let summary = format_run_summary(state, report_path);
+        eprintln!("{summary}");
+        if ring_bell {
+            eprint!("\x07");
+            let _ = io::stderr().flush();
+        }
     }
     if enable_desktop {
         let stop = state
@@ -2436,5 +2551,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parse_run_slash_args_handles_bool_values_and_budgets() {
+        let parsed = parse_run_slash_args(
+            "--trust=false --allow-writes=true --max-duration=45m --max-feature-duration 10m --max-tokens=50000 --max-feature-tokens 5000 --max-cost-usd=2.5 build demo app",
+            None,
+        )
+        .unwrap();
+        assert!(!parsed.trust);
+        assert!(parsed.allow_writes);
+        assert_eq!(parsed.max_duration, Some(Duration::from_secs(45 * 60)));
+        assert_eq!(
+            parsed.max_feature_duration,
+            Some(Duration::from_secs(10 * 60))
+        );
+        assert_eq!(parsed.max_tokens, Some(50_000));
+        assert_eq!(parsed.max_feature_tokens, Some(5_000));
+        assert_eq!(parsed.max_cost_usd, Some(2.5));
+        assert_eq!(parsed.goal.as_deref(), Some("build demo app"));
+
+        let no_force = parse_run_slash_args("--force-resume=false", None).unwrap();
+        assert!(!no_force.force_resume);
+        assert!(!no_force.resume);
+
+        let err = parse_run_slash_args("--trust=maybe", None).unwrap_err();
+        assert!(err.contains("expected `true` or `false`"), "{err}");
     }
 }
