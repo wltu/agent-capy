@@ -1,5 +1,6 @@
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
+pub mod discovery;
 #[cfg(feature = "gemini")]
 pub mod gemini;
 pub mod ollama;

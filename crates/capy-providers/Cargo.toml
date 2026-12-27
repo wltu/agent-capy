@@ -19,3 +19,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 capy-tools.workspace = true
+wiremock.workspace = true

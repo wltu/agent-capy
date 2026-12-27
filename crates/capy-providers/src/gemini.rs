@@ -65,7 +65,9 @@ impl GeminiProvider {
 }
 
 pub fn api_key_from_env() -> Result<String, ProviderError> {
-    crate::api_key_from_value(API_KEY_ENV, std::env::var(API_KEY_ENV).ok())
+    let resolved = capy_core::credentials::resolve_api_key(capy_core::config::ProviderKind::Gemini)
+        .map(|(k, _)| k);
+    crate::api_key_from_value(API_KEY_ENV, resolved)
 }
 
 impl Provider for GeminiProvider {
