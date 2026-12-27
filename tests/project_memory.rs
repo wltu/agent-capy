@@ -189,13 +189,12 @@ async fn capy_init_decline_revise_and_approve_without_auto_commit() {
         .capy()
         .stdin(Stdio::piped())
         .args([
-            "init",
-            "Build a small demo",
-            "--no-planner",
+            "-p",
             "--endpoint",
             &endpoint,
             "--model",
             "fake",
+            "/plan --no-planner Build a small demo",
         ])
         .spawn()
         .unwrap();
@@ -237,13 +236,12 @@ async fn capy_init_decline_revise_and_approve_without_auto_commit() {
         .capy()
         .stdin(Stdio::piped())
         .args([
-            "init",
-            "Build a small demo",
-            "--no-planner",
+            "-p",
             "--endpoint",
             &endpoint,
             "--model",
             "fake",
+            "/plan --no-planner Build a small demo",
         ])
         .spawn()
         .unwrap();
@@ -282,7 +280,14 @@ async fn capy_init_decline_revise_and_approve_without_auto_commit() {
     // 3. Re-running init without --force exits 2.
     let rerun = env
         .capy()
-        .args(["init", "Again", "--endpoint", &endpoint, "--model", "fake"])
+        .args([
+            "-p",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+            "/plan Again",
+        ])
         .output()
         .await
         .unwrap();
@@ -364,16 +369,15 @@ async fn two_session_handoff_one_feature_stop_and_no_auto_commit_default() {
         .capy()
         .args([
             "-p",
-            "--no-evaluator",
             "--output-format",
             "json",
             "--trust",
             "--allow-writes",
-            "--auto-commit",
             "--endpoint",
             &endpoint1,
             "--model",
             "fake",
+            "/feature --no-evaluator --auto-commit",
         ])
         .output()
         .await
@@ -428,13 +432,13 @@ async fn two_session_handoff_one_feature_stop_and_no_auto_commit_default() {
         .capy()
         .args([
             "-p",
-            "--no-evaluator",
             "--trust",
             "--allow-writes",
             "--endpoint",
             &endpoint2,
             "--model",
             "fake",
+            "/feature --no-evaluator",
         ])
         .output()
         .await
@@ -477,6 +481,7 @@ async fn two_session_handoff_one_feature_stop_and_no_auto_commit_default() {
             &endpoint3,
             "--model",
             "fake",
+            "/feature",
         ])
         .output()
         .await
@@ -564,12 +569,12 @@ async fn adversarial_bash_tamper_is_restored_and_adhoc_task_bypasses_project_mod
         .args([
             "-p",
             "--no-sandbox",
-            "--no-evaluator",
             "--trust",
             "--endpoint",
             &endpoint,
             "--model",
             "fake",
+            "/feature --no-evaluator",
         ])
         .output()
         .await
@@ -624,12 +629,12 @@ async fn adversarial_bash_tamper_is_restored_and_adhoc_task_bypasses_project_mod
             .capy()
             .args([
                 "-p",
-                "--no-evaluator",
                 "--trust",
                 "--endpoint",
                 &sbx_endpoint,
                 "--model",
                 "fake",
+                "/feature --no-evaluator",
             ])
             .output()
             .await
@@ -868,14 +873,13 @@ async fn run_language_fixture(
         .capy()
         .args([
             "-p",
-            "--no-evaluator",
             "--trust",
             "--allow-writes",
-            "--auto-commit",
             "--endpoint",
             &endpoint,
             "--model",
             "fake",
+            "/feature --no-evaluator --auto-commit",
         ])
         .output()
         .await
@@ -1060,19 +1064,17 @@ async fn cooperative_reset_seeds_cold_session_links_chain_and_archives_handoff()
         .capy()
         .args([
             "-p",
-            "--no-evaluator",
             "--output-format",
             "json",
             "--trust",
             "--allow-writes",
             "--context-window",
             "8192",
-            "--context-strategy",
-            "reset",
             "--endpoint",
             &endpoint,
             "--model",
             "fake",
+            "/feature --no-evaluator --context-strategy reset",
         ])
         .output()
         .await
@@ -1098,20 +1100,16 @@ async fn cooperative_reset_seeds_cold_session_links_chain_and_archives_handoff()
     let handoffs_root = env.xdg_dir.path().join("data/capy/handoffs");
     assert!(handoffs_root.is_dir(), "expected archive dir");
 
-    // Verify `capy sessions` annotates the 2-session chain and `--chain` lists both chronologically.
-    let sessions_out = env.capy().args(["sessions"]).output().await.unwrap();
+    // Verify `capy -p "/sessions"` annotates the 2-session chain and `chain <id>` lists both chronologically.
+    let sessions_out = env.capy().args(["-p", "/sessions"]).output().await.unwrap();
     let sessions_txt = String::from_utf8_lossy(&sessions_out.stdout);
     assert!(
         sessions_txt.contains("2/2") && sessions_txt.contains("1/2"),
         "{sessions_txt}"
     );
 
-    let chain_out = env
-        .capy()
-        .args(["sessions", "--chain", &chain_id[..21]])
-        .output()
-        .await
-        .unwrap();
+    let chain_cmd = format!("/sessions chain {}", &chain_id[..21]);
+    let chain_out = env.capy().args(["-p", &chain_cmd]).output().await.unwrap();
     let chain_txt = String::from_utf8_lossy(&chain_out.stdout);
     assert!(
         chain_txt.contains("#1") && chain_txt.contains("(root)"),
@@ -1149,20 +1147,16 @@ async fn forced_fallback_reset_and_max_resets_cap_leaves_handoff_and_exits_one()
         .capy()
         .args([
             "-p",
-            "--no-evaluator",
             "--output-format",
             "json",
             "--trust",
             "--context-window",
             "2048",
-            "--context-strategy",
-            "reset",
-            "--max-resets",
-            "1",
             "--endpoint",
             &endpoint,
             "--model",
             "fake",
+            "/feature --no-evaluator --context-strategy reset --max-resets 1",
         ])
         .output()
         .await
@@ -1218,16 +1212,14 @@ async fn early_wrap_up_nudges_with_failing_check_and_exits_one_when_exhausted() 
         .capy()
         .args([
             "-p",
-            "--no-evaluator",
             "--output-format",
             "json",
             "--trust",
-            "--context-strategy",
-            "compact",
             "--endpoint",
             &endpoint,
             "--model",
             "fake",
+            "/feature --no-evaluator --context-strategy compact",
         ])
         .output()
         .await
@@ -1298,12 +1290,12 @@ async fn phase9_planner_init_generates_spec_and_features_read_only() {
         .capy()
         .stdin(Stdio::piped())
         .args([
-            "init",
-            "Build a tiny key-value CLI",
+            "-p",
             "--endpoint",
             &endpoint,
             "--model",
             "planner-m",
+            "/plan Build a tiny key-value CLI",
         ])
         .spawn()
         .unwrap();
@@ -1568,8 +1560,7 @@ async fn phase9_roles_contract_stub_catch_retry_and_pass_with_distinct_models() 
             &endpoint,
             "--model",
             "gen-small",
-            "--evaluator-model",
-            "eval-big",
+            "/feature --evaluator-model eval-big",
         ])
         .output()
         .await

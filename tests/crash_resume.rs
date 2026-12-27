@@ -150,7 +150,12 @@ async fn sigkill_mid_turn_preserves_flushed_tool_turn_and_resumes_cleanly() {
     let mut child = Command::new(bin)
         .current_dir(&project)
         .env("XDG_DATA_HOME", &data_home)
-        .args(["--config", cfg_path.to_str().unwrap(), "read hello.txt"])
+        .args([
+            "-p",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "read hello.txt",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -186,11 +191,12 @@ async fn sigkill_mid_turn_preserves_flushed_tool_turn_and_resumes_cleanly() {
     );
     assert!(raw_before.contains("secret-value-42"), "{raw_before}");
 
-    // Resume with --continue "finish up" and verify clean completion.
+    // Resume with -p --continue "finish up" and verify clean completion.
     let output = Command::new(bin)
         .current_dir(&project)
         .env("XDG_DATA_HOME", &data_home)
         .args([
+            "-p",
             "--config",
             cfg_path.to_str().unwrap(),
             "--continue",

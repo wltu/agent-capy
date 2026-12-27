@@ -894,10 +894,13 @@ dst = "verify.py"
     let endpoint = format!("{}/v1", server.uri());
     let out1_path = env.work_path().join("results/run1.jsonl");
 
-    let run1 = env
-        .capy()
+    let run1 = Command::new(env!("CARGO_BIN_EXE_capy-eval"))
+        .current_dir(env.work_path())
+        .env("CAPY_BIN", env!("CARGO_BIN_EXE_capy"))
+        .env("XDG_CONFIG_HOME", env.xdg_dir.path().join("config"))
+        .env("XDG_DATA_HOME", env.xdg_dir.path().join("data"))
+        .stdin(Stdio::null())
         .args([
-            "eval",
             "--suite",
             suite.to_str().unwrap(),
             "--runs",
@@ -976,10 +979,13 @@ dst = "verify.py"
 
     let endpoint2 = format!("{}/v1", server2.uri());
     let out2_path = env.work_path().join("results/run2.jsonl");
-    let run2 = env
-        .capy()
+    let run2 = Command::new(env!("CARGO_BIN_EXE_capy-eval"))
+        .current_dir(env.work_path())
+        .env("CAPY_BIN", env!("CARGO_BIN_EXE_capy"))
+        .env("XDG_CONFIG_HOME", env.xdg_dir.path().join("config"))
+        .env("XDG_DATA_HOME", env.xdg_dir.path().join("data"))
+        .stdin(Stdio::null())
         .args([
-            "eval",
             "--suite",
             suite.to_str().unwrap(),
             "--runs",
@@ -1003,10 +1009,12 @@ dst = "verify.py"
     assert!(run2_stdout.contains("REGRESSION"), "{run2_stdout}");
 
     // Offline compare works with zero model/provider/config!
-    let cmp_out = env
-        .capy()
+    let cmp_out = Command::new(env!("CARGO_BIN_EXE_capy-eval"))
+        .current_dir(env.work_path())
+        .env("XDG_CONFIG_HOME", env.xdg_dir.path().join("config"))
+        .env("XDG_DATA_HOME", env.xdg_dir.path().join("data"))
+        .stdin(Stdio::null())
         .args([
-            "eval",
             "compare",
             out1_path.to_str().unwrap(),
             out2_path.to_str().unwrap(),
