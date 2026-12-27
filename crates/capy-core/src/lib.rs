@@ -7,6 +7,7 @@ pub mod prompts;
 pub mod provider;
 pub mod sandbox;
 pub mod session;
+pub mod text;
 pub mod tool;
 
 #[cfg(test)]

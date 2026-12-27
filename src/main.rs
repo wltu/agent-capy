@@ -5,6 +5,8 @@ mod headless;
 mod project;
 mod repl;
 mod run;
+#[cfg(feature = "tui")]
+mod tui;
 
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
 #[cfg(feature = "anthropic")]
@@ -192,6 +194,18 @@ struct Args {
     /// Disable the OS sandbox (Seatbelt / Landlock) and run commands without kernel isolation
     #[arg(long)]
     no_sandbox: bool,
+
+    /// Disable the full-screen TUI and use the plain line REPL
+    #[arg(long)]
+    no_tui: bool,
+
+    /// Use pure 7-bit ASCII characters in the TUI (helpful over SSH)
+    #[arg(long)]
+    ascii: bool,
+
+    /// Enable mouse-wheel scrolling in the TUI (disables native terminal click-drag copy)
+    #[arg(long)]
+    mouse: bool,
 
     /// The task for capy, e.g. "what does this repo do?" (omit to start project mode or REPL)
     task: Option<String>,
@@ -688,23 +702,31 @@ pub(crate) fn register_builtin_tools(
     ));
 }
 
+pub(crate) fn load_agents_with_notice(
+    app_config: &config::AppConfig,
+    guard: &tools::PathGuard,
+    quiet_warnings: bool,
+) -> (Option<tools::LoadedAgentsMd>, Option<String>) {
+    if !app_config.load_agents_md {
+        return (None, None);
+    }
+    match tools::load_agents_md(guard) {
+        Ok(loaded) => (loaded, None),
+        Err(warning) => {
+            if !quiet_warnings {
+                eprintln!("{DIM}warning: {warning}{RESET}");
+            }
+            (None, Some(format!("warning: {warning}")))
+        }
+    }
+}
+
 pub(crate) fn load_agents_with_warning(
     app_config: &config::AppConfig,
     guard: &tools::PathGuard,
     quiet_warnings: bool,
 ) -> Option<tools::LoadedAgentsMd> {
-    if !app_config.load_agents_md {
-        return None;
-    }
-    match tools::load_agents_md(guard) {
-        Ok(loaded) => loaded,
-        Err(warning) => {
-            if !quiet_warnings {
-                eprintln!("{DIM}warning: {warning}{RESET}");
-            }
-            None
-        }
-    }
+    load_agents_with_notice(app_config, guard, quiet_warnings).0
 }
 
 pub(crate) fn build_context_manager(
@@ -753,9 +775,9 @@ pub(crate) async fn connect_mcp_tools(
     quiet_banners: bool,
     quiet_warnings: bool,
     wrap_tool: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
-) -> Option<capy_mcp::McpManager> {
+) -> (Option<capy_mcp::McpManager>, Vec<String>) {
     if app_config.mcp_servers.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     let log_dir = config::user_data_dir()
         .unwrap_or_else(|| std::env::temp_dir().join("capy"))
@@ -770,39 +792,47 @@ pub(crate) async fn connect_mcp_tools(
         &existing_names,
     )
     .await;
-    if !quiet_banners {
-        for srv in &report.connected {
-            let word = if srv.tool_count == 1 { "tool" } else { "tools" };
-            eprintln!(
-                "{DIM}→ mcp: connected `{}` ({} {word}){RESET}",
-                srv.name, srv.tool_count
-            );
+    let mut notices = Vec::new();
+    for srv in &report.connected {
+        let word = if srv.tool_count == 1 { "tool" } else { "tools" };
+        let msg = format!("mcp: connected `{}` ({} {word})", srv.name, srv.tool_count);
+        if !quiet_banners {
+            eprintln!("{DIM}→ {msg}{RESET}");
         }
+        notices.push(msg);
     }
-    if !quiet_warnings {
-        for warn in &report.warnings {
-            eprintln!(
-                "{DIM}⚠ MCP server `{}`: {} (log: {}){RESET}",
-                warn.server,
-                warn.message,
-                warn.log_path.display()
-            );
+    for warn in &report.warnings {
+        let msg = format!(
+            "MCP server `{}`: {} (log: {})",
+            warn.server,
+            warn.message,
+            warn.log_path.display()
+        );
+        if !quiet_warnings {
+            eprintln!("{DIM}⚠ {msg}{RESET}");
         }
+        notices.push(format!("warning: {msg}"));
     }
     for mcp_tool in report.tools {
         registry.register(wrap_tool(mcp_tool));
     }
-    Some(report.manager)
+    (Some(report.manager), notices)
 }
 
 #[cfg(not(feature = "mcp"))]
-pub(crate) fn warn_disabled_mcp(app_config: &config::AppConfig, quiet_warnings: bool) {
-    if !app_config.mcp_servers.is_empty() && !quiet_warnings {
-        eprintln!(
-            "{DIM}⚠ this capy binary was built without the `mcp` feature; \
-             ignoring [mcp_servers.*] (rebuild with `--features mcp`){RESET}"
-        );
+pub(crate) fn warn_disabled_mcp(
+    app_config: &config::AppConfig,
+    quiet_warnings: bool,
+) -> Option<String> {
+    if app_config.mcp_servers.is_empty() {
+        return None;
     }
+    let msg = "this capy binary was built without the `mcp` feature; \
+               ignoring [mcp_servers.*] (rebuild with `--features mcp`)";
+    if !quiet_warnings {
+        eprintln!("{DIM}⚠ {msg}{RESET}");
+    }
+    Some(format!("warning: {msg}"))
 }
 
 pub(crate) struct HeadlessTurnOptions {
@@ -986,6 +1016,8 @@ struct AppRuntime {
     price: Option<config::ModelPrice>,
     quiet_banners: bool,
     quiet_warnings: bool,
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    startup_notices: Vec<String>,
     #[cfg(feature = "mcp")]
     mcp_manager: Option<capy_mcp::McpManager>,
 }
@@ -994,11 +1026,27 @@ async fn build_runtime(
     args: &Args,
     cwd_path: PathBuf,
     has_task: bool,
+    collect_notices: bool,
     fallback_provider: &mut String,
     fallback_model: &mut String,
 ) -> anyhow::Result<AppRuntime> {
-    let quiet_banners = args.print;
-    let quiet_warnings = args.output_format.is_json();
+    let quiet_banners = args.print || collect_notices;
+    let quiet_warnings = args.output_format.is_json() || collect_notices;
+    let mut startup_notices = Vec::new();
+    let emit_notice = |notices: &mut Vec<String>, msg: String| {
+        if collect_notices {
+            notices.push(msg);
+        } else if !quiet_banners {
+            eprintln!("{DIM}→ {msg}{RESET}");
+        }
+    };
+    let emit_warning = |notices: &mut Vec<String>, msg: String| {
+        if collect_notices {
+            notices.push(format!("warning: {msg}"));
+        } else if !quiet_warnings {
+            eprintln!("{DIM}warning: {msg}{RESET}");
+        }
+    };
 
     let loaded = config::load(&cwd_path, args.config.as_deref())?;
     let mut app_config = loaded.config;
@@ -1009,16 +1057,17 @@ async fn build_runtime(
     }
     app_config.validate()?;
 
-    if loaded.project_file.is_some() && !quiet_banners {
-        eprintln!("{DIM}→ config: .capy/config.toml{RESET}");
+    if loaded.project_file.is_some() {
+        emit_notice(&mut startup_notices, "config: .capy/config.toml".into());
     }
 
     let timeout_secs = app_config.timeout_secs;
     let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
-    if !quiet_banners {
-        for path in loaded_prompts.overrides() {
-            eprintln!("{DIM}→ prompt override: {}{RESET}", path.display());
-        }
+    for path in loaded_prompts.overrides() {
+        emit_notice(
+            &mut startup_notices,
+            format!("prompt override: {}", path.display()),
+        );
     }
 
     let sandbox = init_sandbox_runtime(
@@ -1029,6 +1078,14 @@ async fn build_runtime(
         args.print && !args.dry_run,
         quiet_banners,
     )?;
+    if collect_notices {
+        if let Some(line) = sandbox.status().startup_line() {
+            startup_notices.push(line);
+        }
+        for warning in sandbox.status().warnings() {
+            startup_notices.push(format!("warning: {warning}"));
+        }
+    }
 
     let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
     let mut registry = tool::Registry::new();
@@ -1040,7 +1097,11 @@ async fn build_runtime(
         sandbox,
         |t| t,
     );
-    let loaded_agents = load_agents_with_warning(&app_config, &guard, quiet_warnings);
+    let (loaded_agents, agents_warning) =
+        load_agents_with_notice(&app_config, &guard, quiet_warnings);
+    if collect_notices && let Some(warn) = agents_warning {
+        startup_notices.push(warn);
+    }
 
     let provider = build_provider(&app_config, args.dry_run)?;
     let price = app_config.price_for(provider.model());
@@ -1057,10 +1118,8 @@ async fn build_runtime(
 
     let resumed = if args.r#continue {
         let (path, warnings) = session::find_latest(&cwd_path)?;
-        if !quiet_warnings {
-            for warning in warnings {
-                eprintln!("{DIM}warning: {warning}{RESET}");
-            }
+        for warning in warnings {
+            emit_warning(&mut startup_notices, warning);
         }
         Some(session::load_session(&path)?)
     } else if let Some(prefix) = args.resume.as_deref() {
@@ -1071,23 +1130,36 @@ async fn build_runtime(
     };
 
     #[cfg(feature = "mcp")]
-    let mcp_manager = connect_mcp_tools(
-        &app_config,
-        &mut registry,
-        quiet_banners,
-        quiet_warnings,
-        |t| t,
-    )
-    .await;
+    let mcp_manager = {
+        let (manager, mcp_notices) = connect_mcp_tools(
+            &app_config,
+            &mut registry,
+            quiet_banners,
+            quiet_warnings,
+            |t| t,
+        )
+        .await;
+        if collect_notices {
+            startup_notices.extend(mcp_notices);
+        }
+        manager
+    };
 
     #[cfg(not(feature = "mcp"))]
-    warn_disabled_mcp(&app_config, quiet_warnings);
+    if let Some(warn) = warn_disabled_mcp(&app_config, quiet_warnings)
+        && collect_notices
+    {
+        startup_notices.push(warn);
+    }
 
-    if !quiet_banners && let Some(ref agents) = loaded_agents {
+    if let Some(ref agents) = loaded_agents {
         let note = if agents.truncated { ", truncated" } else { "" };
-        eprintln!(
-            "{DIM}→ project instructions: AGENTS.md ({} bytes{note}){RESET}",
-            agents.total_bytes
+        emit_notice(
+            &mut startup_notices,
+            format!(
+                "project instructions: AGENTS.md ({} bytes{note})",
+                agents.total_bytes
+            ),
         );
     }
     let system_prompt = loaded_prompts.system_with_agents(
@@ -1096,28 +1168,32 @@ async fn build_runtime(
     );
 
     if let Some(ref loaded_session) = resumed {
-        if !quiet_banners {
-            let msg_count = loaded_session.messages.len();
-            eprintln!(
-                "{DIM}→ resumed session {} ({msg_count} messages){RESET}",
+        let msg_count = loaded_session.messages.len();
+        emit_notice(
+            &mut startup_notices,
+            format!(
+                "resumed session {} ({msg_count} messages)",
                 session::short_id_str(&loaded_session.id)
+            ),
+        );
+        if loaded_session.usage.model_calls > 0 {
+            emit_notice(
+                &mut startup_notices,
+                format!("prior {}", loaded_session.usage),
             );
-            if loaded_session.usage.model_calls > 0 {
-                eprintln!("{DIM}→ prior {}{RESET}", loaded_session.usage);
-            }
         }
-        if !quiet_warnings {
-            for warning in &loaded_session.warnings {
-                eprintln!("{DIM}warning: {warning}{RESET}");
-            }
+        for warning in &loaded_session.warnings {
+            emit_warning(&mut startup_notices, warning.clone());
         }
-        if !quiet_banners
-            && let Some(prev_model) = loaded_session.model.as_deref()
+        if let Some(prev_model) = loaded_session.model.as_deref()
             && prev_model != provider.model()
         {
-            eprintln!(
-                "{DIM}→ note: session last used `{prev_model}`, now using `{}`{RESET}",
-                provider.model()
+            emit_notice(
+                &mut startup_notices,
+                format!(
+                    "note: session last used `{prev_model}`, now using `{}`",
+                    provider.model()
+                ),
             );
         }
     }
@@ -1142,6 +1218,7 @@ async fn build_runtime(
         price,
         quiet_banners,
         quiet_warnings,
+        startup_notices,
         #[cfg(feature = "mcp")]
         mcp_manager,
     })
@@ -1376,10 +1453,20 @@ async fn run_cli(
         args.task.clone()
     };
 
+    #[cfg(feature = "tui")]
+    let use_tui = resolved_task.is_none()
+        && !args.no_tui
+        && !args.print
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    #[cfg(not(feature = "tui"))]
+    let use_tui = false;
+
     let mut app = build_runtime(
         &args,
         cwd_path,
         resolved_task.is_some(),
+        use_tui,
         fallback_provider,
         fallback_model,
     )
@@ -1424,6 +1511,7 @@ async fn run_cli(
                     .as_ref()
                     .map(|loaded_session| {
                         session::SessionWriter::open_append(loaded_session, app.provider.model())
+                            .map(|w| w.with_quiet(use_tui))
                     })
                     .transpose()?;
                 let rt = agent::Runtime {
@@ -1439,6 +1527,23 @@ async fn run_cli(
                     session,
                     context: app.context,
                 };
+                #[cfg(feature = "tui")]
+                if use_tui {
+                    return tui::run_repl_tui(
+                        rt,
+                        &app.cwd_path,
+                        state,
+                        tui::ReplTuiOptions {
+                            show_reasoning: app.app_config.show_reasoning,
+                            price: app.price,
+                            ascii: args.ascii,
+                            mouse: args.mouse,
+                            initial_notices: app.startup_notices,
+                        },
+                    )
+                    .await
+                    .map(|()| exit::EXIT_OK);
+                }
                 repl::run(
                     rt,
                     &app.cwd_path,
@@ -1900,5 +2005,24 @@ mod tests {
             warnings: vec![],
         };
         assert!(report_and_check_sandbox_status(&active, true, true).is_ok());
+    }
+
+    #[test]
+    fn tui_flags_parse_on_root_and_run_subcommand() {
+        let root = Args::try_parse_from(["capy", "--no-tui", "--ascii", "--mouse"]).unwrap();
+        assert!(root.no_tui);
+        assert!(root.ascii);
+        assert!(root.mouse);
+
+        let run = Args::try_parse_from(["capy", "run", "--no-tui", "--ascii", "--mouse", "goal"])
+            .unwrap();
+        match run.command {
+            Some(Command::Run(a)) => {
+                assert!(a.no_tui);
+                assert!(a.ascii);
+                assert!(a.mouse);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
     }
 }

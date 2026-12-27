@@ -1,0 +1,30 @@
+# Gate 12 eval: the capybara TUI (`ratatui`)
+
+## Environment & Test Matrix
+
+- **Host:** macOS 27.3 (`aarch64-apple-darwin`), Rust `1.99.1`, Python `3.15.2` (live PTY harness)
+- **Workspace tests:** **506 passing tests** across 8 crates (`cargo test --workspace`; 0 failed, 1 ignored live Ollama test), including 18 `capy-tui` unit/render/snapshot/resize-storm tests
+- **Feature & lint checks:**
+  - `cargo fmt --all -- --check`: clean
+  - `cargo clippy --workspace --all-targets -- -D warnings`: clean
+  - `cargo clippy --no-default-features --all-targets -- -D warnings`: clean
+  - `cargo clippy --no-default-features --features tui --all-targets -- -D warnings` + `cargo test --no-default-features --features tui` (138 passed): clean
+- **Live PTY end-to-end suite:** 5/5 real pseudo-terminal checks against `target/debug/capy` attached to a real macOS PTY (`pty.openpty()` + `TIOCSWINSZ` + `termios.tcgetattr`)
+
+## Gate 12 checklist
+
+| # | Check | Result | Evidence |
+| --- | --- | --- | --- |
+| 1 | Everything the REPL does works in the TUI: streaming text/reasoning, diff approvals (`y`/`n`/`a`), Ctrl-C turn cancellation, prompt input history, `/clear`, `/usage`, `/exit` | **Pass (live PTY + unit/snapshot)** | Live PTY Check 1 drove `capy` on a 120×34 PTY against a local SSE server: verified streamed reasoning + text, `edit_file` diff approval modal (`j`/`k` scroll + `y` approve applying the edit to disk), `/usage` context report, Ctrl-C cancellation during approval (`[cancelled]`), `Up` arrow history recall, `/clear`, `/exit`, post-exit usage summary, and `$XDG_DATA_HOME/capy/logs/tui.log` creation. Unit tests in `capy-tui::event_loop::tests` and `capy-tui::state::tests` lock multiline input, history draft preservation, slash commands, and modal `y`/`n`/`Esc`/`a`/`Ctrl-C` (with `Enter` ignored to prevent accidental declines). |
+| 2 | Live `capy run` dashboard displays features passing, active sprint, active role, resets, and time/token/cost budget burn (from `RunEvent`, never by scraping text) | **Pass (live PTY + snapshot)** | Live PTY Check 2 ran `capy run --trust --allow-writes` in a fresh git repo on a 120×36 PTY: verified `Run Dashboard` updated directly from `RunEvent` (`1/1`, `F001`, `building`→`committing`→`finished`, `generator`, token/time burn), stayed open on `Run complete` with yuzu across live resizes (`120×36` → `80×24` → `50×12`), exited cleanly on `q`, and printed `■ run finished: all features passed` on stderr. `TestBackend` snapshots (`run_dashboard_wide`, `run_dashboard_medium_80x24`, `run_dashboard_tiny_50x12`) lock every field across all three breakpoints. |
+| 3 | The original capybara mascot reflects live state: soaking when idle, steam while thinking/streaming, small animals on its back while tools run, perked ears awaiting approval, a yuzu on its head when done — with bath water level as live context meter | **Pass (live PTY + unit/snapshot)** | `capy-tui::mascot::tests::every_mascot_frame_has_exact_unicode_display_width` verifies exact 17-cell display width (`unicode-width`) across all 5 states, animation phases, and both Unicode and `--ascii` modes. Live PTY Check 1 & 2 observed `[soaking]` → thinking steam → `[running tool]` → perked ears on approval → `[done (yuzu!)]` with the Bath meter rising live from `AgentEvent::ContextStatus`. Locked by `insta` snapshots (`repl_wide_streaming_and_tools`, `repl_done_yuzu`, `approval_modal_diff`). |
+| 4 | Resizing, tiny terminals (`< 80×24`), and SSH sessions all render cleanly without panicking, and a forced panic restores cooked terminal mode cleanly | **Pass (live PTY + resize storm)** | `render_snapshots::resize_storm_never_panics_across_all_sizes_and_states` swept `(20, 8)`..`(240, 80)` across idle, modal, active run, and finished ASCII states with zero panics; `ascii_mode_emits_only_7bit_ascii_characters` verified pure 7-bit output under `--ascii`. Live PTY Check 4 ran both `TERM=dumb` and `--ascii` on a `50×12` PTY with live `TIOCSWINSZ` resizes (`24×9` → `70×16` → `80×24` → `120×36` → `40×10`) and clean `Ctrl-D` exit. Live PTY Check 3 ran `CAPY_TUI_TEST_PANIC=1 capy` and verified exit `101`, `LeaveAlternateScreen` (`\x1b[?1049l`) before the panic output, and `termios.tcgetattr` confirming `ICANON` and `ECHO` were restored. |
+| 5 | `capy --no-tui` keeps the plain `reedline` REPL, and headless `-p` mode is completely unaffected | **Pass (live PTY + integration)** | Live PTY Check 5 ran `capy --no-tui` on a real 80×24 PTY and verified the `reedline` `capy (...)>` prompt, `/usage`, `/exit`, and absence of `\x1b[?1049h` (never entered alternate screen). Headless `-p --output-format json` and `stream-json` returned strict valid JSON/NDJSON with zero TUI escape codes, and all 14 `headless_cli` integration tests pass untouched. |
+
+---
+
+## Architecture & Real-World Catch During Gate 12
+
+- **Strict separation (`crates/capy-tui`):** `capy-tui` depends only on event/config types (`AgentEvent`, `ApprovalDecision`, `RunEvent`, `RunBudgets`) and communicates with the CLI drivers ([`src/tui.rs`](../src/tui.rs), [`src/run.rs`](../src/run.rs)) strictly through typed `UiCommand` / `DriverEvent` channels. `capy-core` has zero `ratatui` or terminal dependencies, and `--no-default-features` compiles cleanly without `ratatui`.
+- **Non-blocking approvals & shared security guard:** `sanitize_terminal_text` moved into `capy-core::text` so both `src/cli.rs` and `capy-tui`'s diff approval modal escape ANSI/control/bidi characters identically. Pre-run trust (`ensure_project_trust`) and plan approval run on the plain terminal before `capy run` enters raw mode.
+- **DSR cursor-position catch on `TERM=dumb` / bare PTYs:** During live PTY testing, `ratatui::Terminal::clear()` triggered a `crossterm` `\x1b[6n` cursor-position query that timed out (`The cursor position could not be read within a normal duration`) on non-DSR terminals. Switching `TerminalGuard::enter` to clear via `crossterm::terminal::Clear(ClearType::All)` + `MoveTo(0, 0)` right after `EnterAlternateScreen` eliminated the DSR query completely so `TERM=dumb`, bare PTYs, and high-latency SSH sessions open instantaneously.

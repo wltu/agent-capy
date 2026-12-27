@@ -315,6 +315,59 @@ struct TrustCheck<'a> {
     features: &'a FeatureList,
 }
 
+/// Verifies (and optionally prompts to approve) `.capy/verify.toml` and
+/// `.capy/features.json` trust without running smoke checks or consuming
+/// handoff notes. Used by `capy run` to settle trust prompts on the plain
+/// terminal before entering the full-screen TUI.
+pub fn ensure_project_trust<F>(
+    project_root: &Path,
+    trust_store: &TrustStore,
+    trust_override: bool,
+    interactive: bool,
+    confirm_trust: F,
+) -> Result<(), HarnessError>
+where
+    F: FnOnce(&str) -> bool,
+{
+    let project_root = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
+    let features = load_features(&project_root.join(FEATURES_REL_PATH))?;
+    let verify = load_or_detect_verify(&project_root)?;
+    let verify_path = project_root.join(VERIFY_REL_PATH);
+    let verify_bytes = match fs::read(&verify_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(HarnessError::io(
+                format!("failed to read {}", verify_path.display()),
+                e,
+            ));
+        }
+    };
+    let opts = StartupOptions {
+        requested_feature: None,
+        trust_override,
+        interactive,
+        default_timeout: Duration::from_secs(30),
+        handoff_archive_dir: None,
+        handoff_archive_label: None,
+        resets_enabled: false,
+        sandbox: None,
+    };
+    verify_project_trust(
+        &TrustCheck {
+            project_root: &project_root,
+            verify: &verify,
+            verify_bytes: &verify_bytes,
+            features: &features,
+        },
+        trust_store,
+        &opts,
+        confirm_trust,
+    )
+}
+
 fn verify_project_trust<F>(
     check: &TrustCheck<'_>,
     trust_store: &TrustStore,

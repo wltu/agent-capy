@@ -656,7 +656,8 @@ async fn collect_run(
                         content,
                         is_error,
                     },
-                    AgentEvent::ContextWarning { .. }
+                    AgentEvent::ContextStatus { .. }
+                    | AgentEvent::ContextWarning { .. }
                     | AgentEvent::Compacted { .. }
                     | AgentEvent::ResetRequested { .. }
                     | AgentEvent::EarlyWrapUp { .. } => {

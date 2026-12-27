@@ -15,6 +15,7 @@ capy-harness = { path = "crates/capy-harness" }
 capy-providers = { path = "crates/capy-providers" }
 capy-mcp = { path = "crates/capy-mcp" }
 capy-sandbox = { path = "crates/capy-sandbox" }
+capy-tui = { path = "crates/capy-tui" }
 rmcp = { version = "3.17.0", default-features = false }
 anyhow = "1.0.105"
 thiserror = "2.0.24"
@@ -31,6 +32,11 @@ regex = "1.13.2"
 similar = "3.3.0"
 reedline = "0.54.0"
 crossterm = "0.29.0"
+ratatui = "0.30.0"
+unicode-width = "0.2.3"
+futures-util = "0.3.34"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 toml = "1.2.3"
 directories = "6.0.0"
 uuid = { version = "1.30.0", features = ["v7"] }
@@ -48,12 +54,13 @@ rust-version.workspace = true
 default-run = "capy"
 
 [features]
-default = ["openai", "anthropic", "gemini", "mcp", "sandbox"]
+default = ["openai", "anthropic", "gemini", "mcp", "sandbox", "tui"]
 openai = ["capy-providers/openai"]
 anthropic = ["capy-providers/anthropic"]
 gemini = ["capy-providers/gemini"]
 mcp = ["dep:capy-mcp"]
 sandbox = ["dep:capy-sandbox"]
+tui = ["dep:capy-tui"]
 
 [dependencies]
 capy-core.workspace = true
@@ -62,6 +69,7 @@ capy-harness.workspace = true
 capy-providers = { workspace = true, default-features = false }
 capy-mcp = { workspace = true, optional = true }
 capy-sandbox = { workspace = true, optional = true }
+capy-tui = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 regex.workspace = true
