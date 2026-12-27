@@ -1,9 +1,8 @@
 use super::{MAX_FILE_BYTES, ToolError, truncate_line};
 use similar::TextDiff;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAX_DIFF_LINES: usize = 100;
 
@@ -16,6 +15,11 @@ pub(super) fn read_existing_utf8(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ToolError::io(format!("failed to read {display_path}"), e)),
     };
+    if !meta.is_file() {
+        return Err(ToolError::InvalidInput(format!(
+            "{display_path} is not a regular file"
+        )));
+    }
     let size = meta.len();
     if size > MAX_FILE_BYTES {
         return Err(ToolError::TooLarge {
@@ -46,50 +50,39 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), ToolError> {
 
     let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
 
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".capy_tmp_{}_{}", std::process::id(), seq));
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".capy_tmp_")
+        .tempfile_in(parent)
         .map_err(|e| {
             ToolError::io(
-                format!("failed to create temp file {}", tmp_path.display()),
+                format!("failed to create temp file in {}", parent.display()),
                 e,
             )
         })?;
 
-    let res = (|| {
-        if let Some(perms) = existing_perms {
-            file.set_permissions(perms).map_err(|e| {
-                ToolError::io(
-                    format!("failed to copy permissions for {}", target.display()),
-                    e,
-                )
-            })?;
-        }
-
-        file.write_all(bytes)
-            .map_err(|e| ToolError::io(format!("failed to write {}", target.display()), e))?;
-        file.sync_all()
-            .map_err(|e| ToolError::io(format!("failed to sync {}", target.display()), e))?;
-        drop(file);
-
-        fs::rename(&tmp_path, target).map_err(|e| {
+    if let Some(perms) = existing_perms {
+        tmp.as_file().set_permissions(perms).map_err(|e| {
             ToolError::io(
-                format!("failed to rename temp file to {}", target.display()),
+                format!("failed to copy permissions for {}", target.display()),
                 e,
             )
         })?;
-        Ok(())
-    })();
-
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
     }
-    res
+
+    tmp.as_file_mut()
+        .write_all(bytes)
+        .map_err(|e| ToolError::io(format!("failed to write {}", target.display()), e))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| ToolError::io(format!("failed to sync {}", target.display()), e))?;
+
+    tmp.persist(target).map_err(|e| {
+        ToolError::io(
+            format!("failed to rename temp file to {}", target.display()),
+            e.error,
+        )
+    })?;
+    Ok(())
 }
 
 pub(super) fn unified_diff(rel_path: &str, old: &str, new: &str, is_new: bool) -> String {

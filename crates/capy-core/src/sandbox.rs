@@ -454,7 +454,10 @@ fn is_sensitive_path(path: &Path, home: &Path) -> bool {
     let resolved = canonicalize_or_normalize(path).unwrap_or_else(|_| path.to_path_buf());
     for rel in DEFAULT_DENIED_READ_HOME_SUBPATHS {
         let sensitive = home.join(rel);
-        if resolved == sensitive || resolved.starts_with(&sensitive) {
+        if resolved == sensitive
+            || resolved.starts_with(&sensitive)
+            || sensitive.starts_with(&resolved)
+        {
             return true;
         }
     }
@@ -495,11 +498,15 @@ pub fn canonicalize_or_normalize(path: &Path) -> std::io::Result<PathBuf> {
         return Ok(canon);
     }
 
-    let abs = if path.is_absolute() {
+    let raw_abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
     };
+    let abs = lexically_normalize(&raw_abs);
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
 
     let mut tail = Vec::new();
     let mut cur = abs.as_path();
@@ -519,6 +526,21 @@ pub fn canonicalize_or_normalize(path: &Path) -> std::io::Result<PathBuf> {
         base.push(comp);
     }
     Ok(base)
+}
+
+fn lexically_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -736,5 +758,14 @@ mod tests {
         let future = dir.root.join("does").join("not").join("exist");
         let resolved = canonicalize_or_normalize(&future).unwrap();
         assert_eq!(resolved, canon.join("does/not/exist"));
+
+        // Non-existent path containing `..` must collapse lexically and still canonicalize ancestors.
+        let dotdot = dir.root.join("missing").join("..").join(".ssh");
+        let resolved_dotdot = canonicalize_or_normalize(&dotdot).unwrap();
+        assert_eq!(resolved_dotdot, canon.join(".ssh"));
+        assert!(is_sensitive_path(&dotdot, &canon));
+
+        // Broad ancestor like `$HOME` covering `~/.ssh` must also be flagged as sensitive.
+        assert!(is_sensitive_path(&canon, &canon));
     }
 }

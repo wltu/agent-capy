@@ -29,7 +29,13 @@ pub struct PathGuard {
 fn compile_glob_set(patterns: &[String]) -> Result<GlobSet, ToolError> {
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
-        let glob = GlobBuilder::new(pat)
+        let norm = pat.trim().trim_start_matches("./").trim_end_matches('/');
+        if norm.is_empty() {
+            return Err(ToolError::InvalidInput(format!(
+                "invalid deny path pattern `{pat}`: must not be empty"
+            )));
+        }
+        let glob = GlobBuilder::new(norm)
             .literal_separator(true)
             .case_insensitive(true)
             .build()
@@ -660,5 +666,28 @@ mod tests {
             let err = guard.resolve_write("alias.json").unwrap_err();
             assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
         }
+    }
+
+    #[test]
+    fn deny_paths_normalize_trailing_slash_and_leading_dot_slash() {
+        let tree = TempTree::new("deny_norm");
+        tree.write("secrets/api.key", "secret");
+        tree.write(".env.prod", "TOKEN=1");
+
+        let guard =
+            PathGuard::with_extra_denies(&tree.root, &["secrets/".into(), "./.env.prod".into()])
+                .unwrap();
+        assert!(matches!(
+            guard.resolve_existing("secrets/api.key"),
+            Err(ToolError::Denied(_))
+        ));
+        assert!(matches!(
+            guard.resolve_write("secrets/new.key"),
+            Err(ToolError::Denied(_))
+        ));
+        assert!(matches!(
+            guard.resolve_existing(".env.prod"),
+            Err(ToolError::Denied(_))
+        ));
     }
 }

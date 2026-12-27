@@ -256,7 +256,25 @@ impl LandlockSandbox {
             }
         }
         for writable in policy.effective_writable_paths() {
-            add_path(&mut created, &writable, all_fs, file_write_fs);
+            let w_canon = canonicalize_or_normalize(&writable).unwrap_or(writable);
+            let overlaps_restricted = has_nested_path(&w_canon, &policy.denied_read_paths)
+                || has_nested_path(&w_canon, &protected)
+                || is_denied_read(&w_canon, &policy.denied_read_paths, &home_for_extra)
+                || protected
+                    .iter()
+                    .any(|p| w_canon == *p || w_canon.starts_with(p));
+            if overlaps_restricted {
+                add_writable_excluding_restricted(
+                    &mut created,
+                    &w_canon,
+                    policy,
+                    &protected,
+                    &home_for_extra,
+                    abi,
+                );
+            } else {
+                add_path(&mut created, &w_canon, all_fs, file_write_fs);
+            }
         }
 
         // Extract the OwnedFd from `RulesetCreated` so `pre_exec` holds it alive until
@@ -280,11 +298,66 @@ fn is_cache_lock_file(path: &Path) -> bool {
         .is_some_and(|name| name == ".package-cache" || name == ".package-cache-mutate")
 }
 
-fn has_nested_denied_read(dir: &Path, denied_paths: &[PathBuf]) -> bool {
+fn has_nested_path(dir: &Path, targets: &[PathBuf]) -> bool {
     let resolved = canonicalize_or_normalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    denied_paths
+    targets
         .iter()
-        .any(|d| d != &resolved && d.starts_with(&resolved))
+        .any(|t| t != &resolved && t.starts_with(&resolved))
+}
+
+fn has_nested_denied_read(dir: &Path, denied_paths: &[PathBuf]) -> bool {
+    has_nested_path(dir, denied_paths)
+}
+
+fn add_writable_excluding_restricted(
+    created: &mut RulesetCreated,
+    dir: &Path,
+    policy: &SandboxPolicy,
+    protected: &[PathBuf],
+    home: &Path,
+    abi: ABI,
+) {
+    let all_fs = AccessFs::from_all(abi);
+    let file_write_fs = all_fs & AccessFs::from_file(abi);
+    if is_denied_read(dir, &policy.denied_read_paths, home)
+        || protected.iter().any(|p| dir == p || dir.starts_with(p))
+    {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let resolved = canonicalize_or_normalize(&path).unwrap_or_else(|_| path.clone());
+        if is_denied_read(&resolved, &policy.denied_read_paths, home)
+            || protected
+                .iter()
+                .any(|p| resolved == *p || resolved.starts_with(p))
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&resolved) else {
+            continue;
+        };
+        if meta.is_dir()
+            && (has_nested_path(&resolved, &policy.denied_read_paths)
+                || has_nested_path(&resolved, protected))
+        {
+            add_writable_excluding_restricted(created, &resolved, policy, protected, home, abi);
+            continue;
+        }
+        let access = if meta.is_dir() { all_fs } else { file_write_fs };
+        if let Ok(fd) = PathFd::new(&resolved) {
+            let _ = created.add_rule(PathBeneath::new(fd, access));
+        }
+    }
 }
 
 fn add_read_only_excluding_denied(
