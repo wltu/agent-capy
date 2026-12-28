@@ -1,13 +1,16 @@
 use anyhow::{Context, Result};
 use capy_infer::engine::{Engine, GenerateParams};
-use capy_infer::server::{run_server, ServeConfig};
+use capy_infer::server::{ServeConfig, run_server};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "capy-infer", about = "Local MLX inference daemon for Apple Silicon")]
+#[command(
+    name = "capy-infer",
+    about = "Local MLX inference daemon for Apple Silicon"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -75,6 +78,8 @@ enum Commands {
         draft_block_size: usize,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         draft_adaptive: bool,
+        #[arg(long, default_value_t = 0)]
+        interleave_prefill_chunk: usize,
     },
 }
 
@@ -96,22 +101,20 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| "capy_infer=info".into()),
         )
-        .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
     match cli.command {
         Commands::Info => {
-            let active = mlx_rs::memory::active_memory()?;
-            let cache = mlx_rs::memory::cache_memory()?;
-            let peak = mlx_rs::memory::peak_memory()?;
+            let active = mlx_rs::memory::active_memory()? as f64 / (1u64 << 30) as f64;
+            let limit = mlx_rs::memory::memory_limit()? as f64 / (1u64 << 30) as f64;
             println!(
-                "capy-infer (mlx-rs): active={:.2} MiB, cache={:.2} MiB, peak={:.2} MiB",
-                active as f64 / (1024.0 * 1024.0),
-                cache as f64 / (1024.0 * 1024.0),
-                peak as f64 / (1024.0 * 1024.0),
+                "capy-infer v{} | mlx active={:.3} GiB limit={:.2} GiB",
+                env!("CARGO_PKG_VERSION"),
+                active,
+                limit
             );
         }
         Commands::Generate {
@@ -121,19 +124,15 @@ async fn main() -> Result<()> {
             temp,
         } => {
             let engine = Engine::load(&model)?;
-            eprintln!(
-                "loaded {} in {:.2}s (mlx active={:.2} GiB)",
-                model.display(),
-                engine.load_s,
-                mlx_rs::memory::active_memory()? as f64 / (1u64 << 30) as f64
-            );
+            eprintln!("loaded model in {:.2}s", engine.load_s);
             let prompt_ids = engine.encode_prompt(&prompt)?;
             let params = GenerateParams {
                 max_tokens,
                 temperature: temp,
+                stop_token_ids: Vec::new(),
                 ..Default::default()
             };
-            let res = engine.generate_ids(&prompt_ids, &params, |_, delta| {
+            let res = engine.generate_ids(&prompt_ids, &params, |_tok, delta| {
                 print!("{delta}");
                 let _ = std::io::stdout().flush();
                 true
@@ -211,7 +210,10 @@ async fn main() -> Result<()> {
             let peak_gib = mlx_rs::memory::peak_memory()? as f64 / (1u64 << 30) as f64;
             println!("peak mlx memory: {:.2} GiB", peak_gib);
             anyhow::ensure!(all_ok, "greedy parity check failed on one or more cases");
-            println!("ALL {} GREEDY PARITY CASES MATCHED TOKEN-FOR-TOKEN!", ref_data.cases.len());
+            println!(
+                "ALL {} GREEDY PARITY CASES MATCHED TOKEN-FOR-TOKEN!",
+                ref_data.cases.len()
+            );
         }
         Commands::Serve {
             model,
@@ -233,12 +235,15 @@ async fn main() -> Result<()> {
             draft_model,
             draft_block_size,
             draft_adaptive,
+            interleave_prefill_chunk,
         } => {
+            let http_addr = http.filter(|s| !s.trim().is_empty());
+            let socket_path = socket.filter(|p| !p.as_os_str().is_empty());
             run_server(ServeConfig {
                 model_dir: model,
                 model_name,
-                http_addr: http,
-                socket_path: socket,
+                http_addr,
+                socket_path,
                 kv_budget_gb,
                 kv_disk_dir,
                 kv_disk_budget_gb,
@@ -254,6 +259,7 @@ async fn main() -> Result<()> {
                 draft_model_dir: draft_model,
                 draft_block_size,
                 draft_adaptive,
+                interleave_prefill_chunk,
             })
             .await?;
         }
