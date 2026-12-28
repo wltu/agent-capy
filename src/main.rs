@@ -174,6 +174,7 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         roles: None,
         v2: None,
         run: None,
+        checkpoints: None,
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
         max_turns: args.max_turns,

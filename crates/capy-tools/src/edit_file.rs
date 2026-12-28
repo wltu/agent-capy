@@ -46,6 +46,10 @@ impl TypedTool for EditFileTool {
             &input.new_string,
         )
     }
+
+    fn side_effect(&self) -> capy_core::tool::SideEffect {
+        capy_core::tool::SideEffect::WorkspaceFiles
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]

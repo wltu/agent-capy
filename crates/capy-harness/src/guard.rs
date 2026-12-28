@@ -392,6 +392,10 @@ impl Tool for GuardedTool {
         self.inner.is_read_only()
     }
 
+    fn side_effect(&self) -> capy_core::tool::SideEffect {
+        self.inner.side_effect()
+    }
+
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
         Box::pin(async move {
             struct RestoreOnDrop<'g> {

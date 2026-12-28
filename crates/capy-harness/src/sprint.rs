@@ -440,6 +440,10 @@ impl Tool for CommandLogTool {
         self.inner.is_read_only()
     }
 
+    fn side_effect(&self) -> capy_core::tool::SideEffect {
+        self.inner.side_effect()
+    }
+
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
         let denied_git = evaluator_unsafe_git_flag(self.inner.name(), &input);
         let recorded = extract_command_string(self.inner.name(), &input);

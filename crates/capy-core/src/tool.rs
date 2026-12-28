@@ -1,6 +1,6 @@
 use schemars::JsonSchema;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
@@ -86,7 +86,19 @@ impl ToolError {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Classifies whether a tool's effects can be undone by restoring workspace files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideEffect {
+    /// Strictly read-only (safe to run concurrently and requires no checkpoint).
+    ReadOnly,
+    /// Modifies only files inside the workspace (reversible via checkpoint restore).
+    WorkspaceFiles,
+    /// May have external or irreversible side effects (`bash`, `run`, MCP, etc.).
+    External,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
@@ -124,6 +136,16 @@ pub trait TypedTool {
     fn is_read_only(&self) -> bool {
         false
     }
+    /// Side-effect classification used by checkpoints and `/undo` warnings.
+    /// Non-read-only tools default to `SideEffect::External` unless they
+    /// explicitly declare `SideEffect::WorkspaceFiles`.
+    fn side_effect(&self) -> SideEffect {
+        if self.is_read_only() {
+            SideEffect::ReadOnly
+        } else {
+            SideEffect::External
+        }
+    }
 }
 
 pub trait Tool: Send + Sync {
@@ -137,6 +159,14 @@ pub trait Tool: Send + Sync {
     /// Whether this tool is strictly read-only and safe to execute in parallel.
     fn is_read_only(&self) -> bool {
         false
+    }
+    /// Side-effect classification used by checkpoints and `/undo` warnings.
+    fn side_effect(&self) -> SideEffect {
+        if self.is_read_only() {
+            SideEffect::ReadOnly
+        } else {
+            SideEffect::External
+        }
     }
 }
 
@@ -166,6 +196,10 @@ where
 
     fn is_read_only(&self) -> bool {
         self.inner.is_read_only()
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        self.inner.side_effect()
     }
 }
 

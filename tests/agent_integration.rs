@@ -2269,13 +2269,21 @@ async fn session_writer_logs_full_tool_turn_in_order() {
             SessionEvent::SessionStarted { .. } => "started",
             SessionEvent::SessionResumed { .. } => "resumed",
             SessionEvent::SessionRenamed { .. } => "renamed",
+            SessionEvent::SessionSnapshot { .. } => "snapshot",
+            SessionEvent::RequestSent { .. } => "request_sent",
+            SessionEvent::ApprovalRecorded { .. } => "approval",
             SessionEvent::UserMessage { .. } => "user",
             SessionEvent::AssistantMessage { .. } => "assistant",
             SessionEvent::ToolResult { .. } => "tool",
             SessionEvent::Usage { .. } => "usage",
+            SessionEvent::CompactionStage1 { .. } => "compaction_stage1",
             SessionEvent::Compaction { .. } => "compaction",
+            SessionEvent::Checkpoint { .. } => "checkpoint",
+            SessionEvent::Rewind { .. } => "rewind",
+            SessionEvent::Redo { .. } => "redo",
             SessionEvent::Handoff { .. } => "handoff",
             SessionEvent::EarlyWrapUp { .. } => "early_wrap_up",
+            SessionEvent::Unknown => "unknown",
         })
         .collect();
     assert_eq!(
@@ -2283,9 +2291,12 @@ async fn session_writer_logs_full_tool_turn_in_order() {
         vec![
             "started",
             "user",
+            "snapshot",
+            "request_sent",
             "usage",
             "assistant",
             "tool",
+            "request_sent",
             "usage",
             "assistant"
         ]

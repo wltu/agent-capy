@@ -1836,6 +1836,7 @@ impl RunExecutor for ProjectRunExecutor {
                             reset_requested: Some(Arc::clone(&reset_requested)),
                             reset_grace_turns: agent::DEFAULT_RESET_GRACE_TURNS,
                             wrap_up_checker: Some(&mut wrap_up_checker),
+                            checkpoint_hook: None,
                         },
                         events,
                     })

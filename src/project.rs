@@ -2070,6 +2070,7 @@ async fn run_chain_attempt(
         reset_requested: Some(Arc::clone(&reset_requested)),
         reset_grace_turns: agent::DEFAULT_RESET_GRACE_TURNS,
         wrap_up_checker: Some(&mut wrap_up_checker),
+        checkpoint_hook: None,
     };
     let meta = headless::RunMeta {
         session_id: Some(session_id.clone()),

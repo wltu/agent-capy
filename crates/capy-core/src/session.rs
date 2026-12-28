@@ -1,8 +1,12 @@
-use crate::agent;
+use crate::agent::{self, ApprovalDecision};
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
 use crate::message::{Message, ToolCall};
+use crate::tool::ToolSpec;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -40,7 +44,29 @@ pub enum SessionError {
     },
 }
 
+/// Fork lineage recorded on a session created via `/fork`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkOrigin {
+    pub session_id: String,
+    pub step: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    Main,
+    Stage2Summary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointKind {
+    GitRef,
+    Cow,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEvent {
     SessionStarted {
@@ -55,6 +81,8 @@ pub enum SessionEvent {
         parent_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forked_from: Option<ForkOrigin>,
     },
     SessionResumed {
         model: String,
@@ -62,6 +90,30 @@ pub enum SessionEvent {
     },
     SessionRenamed {
         name: String,
+        ts: String,
+    },
+    SessionSnapshot {
+        system_prompt: String,
+        tool_specs: Vec<ToolSpec>,
+        ts: String,
+    },
+    RequestSent {
+        step: u32,
+        kind: RequestKind,
+        messages_hash: String,
+        tools_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temperature: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_json: Option<Value>,
+        ts: String,
+    },
+    ApprovalRecorded {
+        call_id: String,
+        tool: String,
+        decision: ApprovalDecision,
         ts: String,
     },
     UserMessage {
@@ -84,9 +136,36 @@ pub enum SessionEvent {
         completion_tokens: u32,
         ts: String,
     },
+    CompactionStage1 {
+        elided_count: usize,
+        kept_recent: usize,
+        ts: String,
+    },
     Compaction {
         summary: String,
         kept_tail: usize,
+        ts: String,
+    },
+    Checkpoint {
+        step: u32,
+        kind: CheckpointKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cow_path: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        external_tools: Vec<String>,
+        ts: String,
+    },
+    Rewind {
+        to_step: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safety_checkpoint: Option<String>,
+        ts: String,
+    },
+    Redo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restored_checkpoint: Option<String>,
         ts: String,
     },
     Handoff {
@@ -101,6 +180,53 @@ pub enum SessionEvent {
         summary: String,
         ts: String,
     },
+    /// Forward-compatibility catch-all so newer event types in transcripts are
+    /// skipped cleanly instead of failing deserialization as corrupt.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Recursively canonicalizes JSON values with sorted object keys.
+pub fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn canonical_json_string(value: &Value) -> String {
+    serde_json::to_string(&canonicalize_json(value)).expect("canonical JSON always serializes")
+}
+
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn hash_messages(messages: &[Message]) -> String {
+    let val = serde_json::to_value(messages).expect("messages serialize to JSON");
+    sha256_hex_bytes(canonical_json_string(&val).as_bytes())
+}
+
+pub fn hash_tool_specs(specs: &[ToolSpec]) -> String {
+    let val = serde_json::to_value(specs).expect("tool specs serialize to JSON");
+    sha256_hex_bytes(canonical_json_string(&val).as_bytes())
 }
 
 /// Chain lineage metadata attached when spawning a linked project-memory or role session.
@@ -170,6 +296,7 @@ pub struct SessionSummary {
     pub chain_id: Option<String>,
     pub parent_session_id: Option<String>,
     pub role: Option<String>,
+    pub forked_from: Option<ForkOrigin>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -223,14 +350,44 @@ impl std::fmt::Display for TokenTotals {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedCheckpoint {
+    pub step: u32,
+    pub git_ref: Option<String>,
+    pub cow_path: Option<PathBuf>,
+    pub external_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UndoneSlice {
+    pub events: Vec<SessionEvent>,
+    pub from_step: u32,
+    pub safety_checkpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveTimeline {
+    pub events: Vec<SessionEvent>,
+    pub active_step: u32,
+    pub undone_stack: Vec<UndoneSlice>,
+    pub checkpoints: Vec<RecordedCheckpoint>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoadedSession {
     pub id: String,
     pub name: Option<String>,
     pub path: PathBuf,
+    pub project_root: Option<PathBuf>,
     pub model: Option<String>,
     pub chain_id: Option<String>,
     pub parent_session_id: Option<String>,
     pub role: Option<String>,
+    pub forked_from: Option<ForkOrigin>,
+    pub active_step: u32,
+    pub system_prompt: Option<String>,
+    pub tool_specs: Vec<ToolSpec>,
+    pub checkpoints: Vec<RecordedCheckpoint>,
+    pub redo_depth: usize,
     pub messages: Vec<Message>,
     pub usage: TokenTotals,
     pub warnings: Vec<String>,
@@ -353,6 +510,8 @@ enum SummaryEvent {
         parent_session_id: Option<String>,
         #[serde(default)]
         role: Option<String>,
+        #[serde(default)]
+        forked_from: Option<ForkOrigin>,
     },
     SessionResumed {
         model: String,
@@ -360,6 +519,15 @@ enum SummaryEvent {
     },
     SessionRenamed {
         name: String,
+        ts: String,
+    },
+    SessionSnapshot {
+        ts: String,
+    },
+    RequestSent {
+        ts: String,
+    },
+    ApprovalRecorded {
         ts: String,
     },
     UserMessage {
@@ -375,7 +543,19 @@ enum SummaryEvent {
     Usage {
         ts: String,
     },
+    CompactionStage1 {
+        ts: String,
+    },
     Compaction {
+        ts: String,
+    },
+    Checkpoint {
+        ts: String,
+    },
+    Rewind {
+        ts: String,
+    },
+    Redo {
         ts: String,
     },
     Handoff {
@@ -384,6 +564,8 @@ enum SummaryEvent {
     EarlyWrapUp {
         ts: String,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 pub fn list(project_root: &Path) -> Result<(Vec<SessionSummary>, Vec<String>), SessionError> {
@@ -584,83 +766,343 @@ pub fn resolve_id_in(
     }
 }
 
+pub type RawTranscript = (Vec<SessionEvent>, Vec<String>, Option<u64>);
+
+/// Reads all valid raw `SessionEvent`s from a JSONL transcript, returning
+/// `(events, warnings, truncate_to)`.
+pub fn read_raw_events(path: &Path) -> Result<RawTranscript, SessionError> {
+    let mut raw = Vec::new();
+    let meta = stream_raw_events::<SessionEvent, _>(path, |ev| raw.push(ev))?;
+    Ok((raw, meta.warnings, meta.truncate_to))
+}
+
+fn snapshot_hash(system_prompt: &str, tool_specs: &[ToolSpec]) -> String {
+    let mut h = Sha256::new();
+    h.update(system_prompt.as_bytes());
+    h.update(b"\0");
+    h.update(hash_tool_specs(tool_specs).as_bytes());
+    sha256_hex_bytes(&h.finalize())
+}
+
+fn count_assistant_steps(events: &[SessionEvent]) -> u32 {
+    events
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::AssistantMessage { .. }))
+        .count() as u32
+}
+
+/// Returns the index in `events` right after the end of `target_step`.
+/// - `target_step == 0`: index right before the first `UserMessage` (keeping session metadata).
+/// - `target_step == k`: index after the `k`-th `AssistantMessage` and its trailing
+///   `ToolResult` / `Usage` / `ApprovalRecorded` / `Checkpoint(<=k)` / `Handoff` / `EarlyWrapUp`.
+pub fn step_split_index(events: &[SessionEvent], target_step: u32) -> usize {
+    if target_step == 0 {
+        return events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    SessionEvent::UserMessage { .. }
+                        | SessionEvent::RequestSent { .. }
+                        | SessionEvent::AssistantMessage { .. }
+                )
+            })
+            .unwrap_or(events.len());
+    }
+
+    let mut seen_steps = 0u32;
+    let mut idx = 0usize;
+    while idx < events.len() {
+        if matches!(events[idx], SessionEvent::AssistantMessage { .. }) {
+            seen_steps += 1;
+            if seen_steps == target_step {
+                idx += 1;
+                while idx < events.len() {
+                    match &events[idx] {
+                        SessionEvent::ToolResult { .. }
+                        | SessionEvent::ApprovalRecorded { .. }
+                        | SessionEvent::Handoff { .. }
+                        | SessionEvent::EarlyWrapUp { .. } => idx += 1,
+                        // Legacy v1 transcripts write `Usage` right before the next
+                        // `AssistantMessage`, so don't swallow the next step's usage.
+                        SessionEvent::Usage { .. }
+                            if !matches!(
+                                events.get(idx + 1),
+                                Some(SessionEvent::AssistantMessage { .. })
+                            ) =>
+                        {
+                            idx += 1;
+                        }
+                        SessionEvent::Checkpoint { step, .. } if *step <= target_step => idx += 1,
+                        _ => break,
+                    }
+                }
+                return idx;
+            }
+        }
+        idx += 1;
+    }
+    events.len()
+}
+
+/// Resolves an append-only raw event log containing `Rewind` and `Redo` events
+/// into the active post-rewind timeline, remaining redo stack, and checkpoints.
+pub fn resolve_active_timeline(raw: &[SessionEvent]) -> ActiveTimeline {
+    let mut committed: Vec<SessionEvent> = Vec::with_capacity(raw.len());
+    let mut undone_stack: Vec<UndoneSlice> = Vec::new();
+    let mut step0_checkpoint: Option<RecordedCheckpoint> = None;
+
+    for ev in raw {
+        match ev {
+            SessionEvent::Unknown => {}
+            SessionEvent::Rewind {
+                to_step,
+                safety_checkpoint,
+                ..
+            } => {
+                let from_step = count_assistant_steps(&committed);
+                let split = step_split_index(&committed, *to_step);
+                let mut popped = Vec::new();
+                let mut preserved_meta = Vec::new();
+                for pev in committed.drain(split..) {
+                    if let SessionEvent::Checkpoint {
+                        step: 0,
+                        git_ref,
+                        cow_path,
+                        external_tools,
+                        ..
+                    } = &pev
+                        && step0_checkpoint.is_none()
+                        && (git_ref.is_some() || cow_path.is_some())
+                    {
+                        step0_checkpoint = Some(RecordedCheckpoint {
+                            step: 0,
+                            git_ref: git_ref.clone(),
+                            cow_path: cow_path.clone(),
+                            external_tools: external_tools.clone(),
+                        });
+                    }
+                    // Session renames apply to the session header, not to a specific turn.
+                    if matches!(pev, SessionEvent::SessionRenamed { .. }) {
+                        preserved_meta.push(pev);
+                    } else {
+                        popped.push(pev);
+                    }
+                }
+                committed.extend(preserved_meta);
+                undone_stack.push(UndoneSlice {
+                    events: popped,
+                    from_step,
+                    safety_checkpoint: safety_checkpoint.clone(),
+                });
+            }
+            SessionEvent::Redo { .. } => {
+                if let Some(slice) = undone_stack.pop() {
+                    committed.extend(slice.events);
+                }
+            }
+            other => {
+                if matches!(other, SessionEvent::UserMessage { .. }) {
+                    undone_stack.clear();
+                }
+                if let SessionEvent::Checkpoint {
+                    step: 0,
+                    git_ref,
+                    cow_path,
+                    external_tools,
+                    ..
+                } = other
+                    && step0_checkpoint.is_none()
+                    && (git_ref.is_some() || cow_path.is_some())
+                {
+                    step0_checkpoint = Some(RecordedCheckpoint {
+                        step: 0,
+                        git_ref: git_ref.clone(),
+                        cow_path: cow_path.clone(),
+                        external_tools: external_tools.clone(),
+                    });
+                }
+                committed.push(other.clone());
+            }
+        }
+    }
+
+    let active_step = count_assistant_steps(&committed);
+    let mut checkpoints = Vec::new();
+    let mut has_step0 = false;
+    for ev in &committed {
+        if let SessionEvent::Checkpoint {
+            step,
+            git_ref,
+            cow_path,
+            external_tools,
+            ..
+        } = ev
+        {
+            if *step == 0 && (git_ref.is_some() || cow_path.is_some()) {
+                has_step0 = true;
+            }
+            checkpoints.push(RecordedCheckpoint {
+                step: *step,
+                git_ref: git_ref.clone(),
+                cow_path: cow_path.clone(),
+                external_tools: external_tools.clone(),
+            });
+        }
+    }
+    if !has_step0 && let Some(cp0) = step0_checkpoint {
+        checkpoints.insert(0, cp0);
+    }
+
+    ActiveTimeline {
+        events: committed,
+        active_step,
+        undone_stack,
+        checkpoints,
+    }
+}
+
+/// Computes the target `to_step` to rewind `n_prompts` user prompts in `active_events`.
+/// Returns `None` if `n_prompts == 0` or there are no user prompts to undo.
+pub fn prompt_rewind_target(active_events: &[SessionEvent], n_prompts: usize) -> Option<u32> {
+    if n_prompts == 0 {
+        return None;
+    }
+    let mut step = 0u32;
+    let mut step_before_prompt = Vec::new();
+    for ev in active_events {
+        match ev {
+            SessionEvent::UserMessage { .. } => step_before_prompt.push(step),
+            SessionEvent::AssistantMessage { .. } => step += 1,
+            _ => {}
+        }
+    }
+    if step_before_prompt.is_empty() {
+        return None;
+    }
+    if n_prompts >= step_before_prompt.len() {
+        Some(0)
+    } else {
+        Some(step_before_prompt[step_before_prompt.len() - n_prompts])
+    }
+}
+
+/// Computes the target `to_step` to rewind `n_steps` model steps in `active_events`.
+pub fn step_rewind_target(active_events: &[SessionEvent], n_steps: usize) -> Option<u32> {
+    if n_steps == 0 {
+        return None;
+    }
+    let current = count_assistant_steps(active_events);
+    if current == 0 {
+        return None;
+    }
+    Some(current.saturating_sub(n_steps as u32))
+}
+
 pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
+    let (raw_events, mut warnings, truncate_to) = read_raw_events(path)?;
+    let timeline = resolve_active_timeline(&raw_events);
+
     let mut id = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
     let mut name = None;
+    let mut project_root = None;
     let mut model = None;
     let mut chain_id = None;
     let mut parent_session_id = None;
     let mut role = None;
+    let mut forked_from = None;
+    let mut system_prompt = None;
+    let mut tool_specs = Vec::new();
     let mut messages = Vec::new();
     let mut usage = TokenTotals::default();
 
-    let StreamMeta {
-        mut warnings,
-        truncate_to,
-        ..
-    } = stream_raw_events::<SessionEvent, _>(path, |event| match event {
-        SessionEvent::SessionStarted {
-            id: started_id,
-            model: started_model,
-            chain_id: started_chain,
-            parent_session_id: started_parent,
-            role: started_role,
-            ..
-        } => {
-            id = started_id;
-            model = Some(started_model);
-            chain_id = started_chain;
-            parent_session_id = started_parent;
-            role = started_role;
-        }
-        SessionEvent::SessionResumed {
-            model: resumed_model,
-            ..
-        } => {
-            model = Some(resumed_model);
-        }
-        SessionEvent::SessionRenamed { name: renamed, .. } => {
-            let trimmed = renamed.trim();
-            name = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        }
-        SessionEvent::UserMessage { text, .. } => {
-            messages.push(Message::User(text));
-        }
-        SessionEvent::AssistantMessage {
-            text, tool_calls, ..
-        } => {
-            messages.push(Message::Assistant { text, tool_calls });
-        }
-        SessionEvent::ToolResult {
-            call_id,
-            content,
-            is_error,
-            ..
-        } => {
-            messages.push(Message::ToolResult {
+    for event in timeline.events {
+        match event {
+            SessionEvent::SessionStarted {
+                id: started_id,
+                project_root: started_root,
+                model: started_model,
+                chain_id: started_chain,
+                parent_session_id: started_parent,
+                role: started_role,
+                forked_from: started_fork,
+                ..
+            } => {
+                id = started_id;
+                project_root = Some(started_root);
+                model = Some(started_model);
+                chain_id = started_chain;
+                parent_session_id = started_parent;
+                role = started_role;
+                forked_from = started_fork;
+            }
+            SessionEvent::SessionResumed {
+                model: resumed_model,
+                ..
+            } => {
+                model = Some(resumed_model);
+            }
+            SessionEvent::SessionRenamed { name: renamed, .. } => {
+                let trimmed = renamed.trim();
+                name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            SessionEvent::SessionSnapshot {
+                system_prompt: sp,
+                tool_specs: specs,
+                ..
+            } => {
+                system_prompt = Some(sp);
+                tool_specs = specs;
+            }
+            SessionEvent::UserMessage { text, .. } => {
+                messages.push(Message::User(text));
+            }
+            SessionEvent::AssistantMessage {
+                text, tool_calls, ..
+            } => {
+                messages.push(Message::Assistant { text, tool_calls });
+            }
+            SessionEvent::ToolResult {
                 call_id,
                 content,
                 is_error,
-            });
+                ..
+            } => {
+                messages.push(Message::ToolResult {
+                    call_id,
+                    content,
+                    is_error,
+                });
+            }
+            SessionEvent::Usage {
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => {
+                usage.record(prompt_tokens, completion_tokens);
+            }
+            SessionEvent::CompactionStage1 { kept_recent, .. } => {
+                crate::context::elide_old_tool_outputs(&mut messages, kept_recent);
+            }
+            SessionEvent::Compaction {
+                summary, kept_tail, ..
+            } => {
+                crate::context::apply_compaction_to_messages(&mut messages, kept_tail, &summary);
+            }
+            SessionEvent::RequestSent { .. }
+            | SessionEvent::ApprovalRecorded { .. }
+            | SessionEvent::Checkpoint { .. }
+            | SessionEvent::Rewind { .. }
+            | SessionEvent::Redo { .. }
+            | SessionEvent::Handoff { .. }
+            | SessionEvent::EarlyWrapUp { .. }
+            | SessionEvent::Unknown => {}
         }
-        SessionEvent::Usage {
-            prompt_tokens,
-            completion_tokens,
-            ..
-        } => {
-            usage.record(prompt_tokens, completion_tokens);
-        }
-        SessionEvent::Compaction {
-            summary, kept_tail, ..
-        } => {
-            crate::context::apply_compaction_to_messages(&mut messages, kept_tail, &summary);
-        }
-        SessionEvent::Handoff { .. } | SessionEvent::EarlyWrapUp { .. } => {}
-    })?;
+    }
 
     let repair = agent::repair_resumed_history(&mut messages);
     warnings.extend(repair.warnings);
@@ -669,10 +1111,17 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         id,
         name,
         path: path.to_path_buf(),
+        project_root,
         model,
         chain_id,
         parent_session_id,
         role,
+        forked_from,
+        active_step: timeline.active_step,
+        system_prompt,
+        tool_specs,
+        checkpoints: timeline.checkpoints,
+        redo_depth: timeline.undone_stack.len(),
         messages,
         usage,
         warnings,
@@ -723,6 +1172,7 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
         chain_id: None,
         parent_session_id: None,
         role: None,
+        forked_from: None,
     };
 
     let meta = stream_raw_events::<SummaryEvent, _>(path, |event| match event {
@@ -733,12 +1183,14 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
             chain_id,
             parent_session_id,
             role,
+            forked_from,
         } => {
             summary.id = started_id;
             summary.model = Some(model);
             summary.chain_id = chain_id;
             summary.parent_session_id = parent_session_id;
             summary.role = role;
+            summary.forked_from = forked_from;
             if summary.started_at.is_none() {
                 summary.started_at = Some(ts.clone());
             }
@@ -760,14 +1212,22 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
             }
             summary.updated_at = Some(ts);
         }
-        SummaryEvent::AssistantMessage { ts }
+        SummaryEvent::SessionSnapshot { ts }
+        | SummaryEvent::RequestSent { ts }
+        | SummaryEvent::ApprovalRecorded { ts }
+        | SummaryEvent::AssistantMessage { ts }
         | SummaryEvent::ToolResult { ts }
         | SummaryEvent::Usage { ts }
+        | SummaryEvent::CompactionStage1 { ts }
         | SummaryEvent::Compaction { ts }
+        | SummaryEvent::Checkpoint { ts }
+        | SummaryEvent::Rewind { ts }
+        | SummaryEvent::Redo { ts }
         | SummaryEvent::Handoff { ts }
         | SummaryEvent::EarlyWrapUp { ts } => {
             summary.updated_at = Some(ts);
         }
+        SummaryEvent::Unknown => {}
     })?;
 
     if meta.count == 0 {
@@ -807,6 +1267,10 @@ pub struct SessionWriter {
     path: PathBuf,
     writer: BufWriter<File>,
     usage: TokenTotals,
+    current_step: u32,
+    last_snapshot_hash: Option<String>,
+    record_full_requests: bool,
+    has_step0_checkpoint: bool,
     warned_write_err: bool,
     quiet: bool,
 }
@@ -970,12 +1434,24 @@ impl SessionWriter {
             }
         }
 
+        let last_snapshot_hash = loaded
+            .system_prompt
+            .as_deref()
+            .map(|sp| snapshot_hash(sp, &loaded.tool_specs));
+        let has_step0_checkpoint = loaded
+            .checkpoints
+            .iter()
+            .any(|cp| cp.step == 0 && (cp.git_ref.is_some() || cp.cow_path.is_some()));
         let mut session = Self {
             id: loaded.id.clone(),
             name: loaded.name.clone(),
             path: path.clone(),
             writer: BufWriter::new(file),
             usage: loaded.usage,
+            current_step: loaded.active_step,
+            last_snapshot_hash,
+            record_full_requests: false,
+            has_step0_checkpoint,
             warned_write_err: false,
             quiet: false,
         };
@@ -1044,6 +1520,10 @@ impl SessionWriter {
             path,
             writer: BufWriter::new(file),
             usage: TokenTotals::default(),
+            current_step: 0,
+            last_snapshot_hash: None,
+            record_full_requests: false,
+            has_step0_checkpoint: false,
             warned_write_err: false,
             quiet: false,
         };
@@ -1060,8 +1540,147 @@ impl SessionWriter {
             chain_id,
             parent_session_id,
             role,
+            forked_from: None,
         })?;
         Ok(session)
+    }
+
+    /// Creates a brand-new forked session containing `SessionStarted` with `forked_from`
+    /// lineage followed by `prefix_events` (skipping any prior `SessionStarted` header).
+    pub fn create_fork_in(
+        base_dir: &Path,
+        project_root: &Path,
+        model: &str,
+        origin: ForkOrigin,
+        prefix_events: &[SessionEvent],
+    ) -> Result<Self, SessionError> {
+        let dir = sessions_dir_for(base_dir, project_root);
+        fs::create_dir_all(&dir).map_err(|source| SessionError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(sessions_root) = dir.parent() {
+                let _ = fs::set_permissions(sessions_root, fs::Permissions::from_mode(0o700));
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
+                SessionError::Io {
+                    path: dir.clone(),
+                    source,
+                }
+            })?;
+        }
+
+        let id = Uuid::now_v7().to_string();
+        let path = dir.join(format!("{id}.jsonl"));
+        let mut open_opts = OpenOptions::new();
+        open_opts.create_new(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let file = open_opts.open(&path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+
+        let canonical_root =
+            fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let mut session = Self {
+            id: id.clone(),
+            name: None,
+            path,
+            writer: BufWriter::new(file),
+            usage: TokenTotals::default(),
+            current_step: 0,
+            last_snapshot_hash: None,
+            record_full_requests: false,
+            has_step0_checkpoint: false,
+            warned_write_err: false,
+            quiet: false,
+        };
+        session.append(&SessionEvent::SessionStarted {
+            v: SCHEMA_VERSION,
+            id,
+            project_root: canonical_root,
+            model: model.to_string(),
+            ts: utc_now_rfc3339(),
+            chain_id: None,
+            parent_session_id: None,
+            role: None,
+            forked_from: Some(origin),
+        })?;
+        for ev in prefix_events {
+            if matches!(
+                ev,
+                SessionEvent::SessionStarted { .. }
+                    | SessionEvent::SessionRenamed { .. }
+                    | SessionEvent::SessionResumed { .. }
+            ) {
+                continue;
+            }
+            if let SessionEvent::SessionSnapshot {
+                system_prompt,
+                tool_specs,
+                ..
+            } = ev
+            {
+                session.last_snapshot_hash = Some(snapshot_hash(system_prompt, tool_specs));
+            }
+            session.append(ev)?;
+        }
+        Ok(session)
+    }
+
+    /// Synchronizes in-memory writer state (`current_step`, `usage`, `last_snapshot_hash`,
+    /// `has_step0_checkpoint`, `name`) with a freshly loaded post-rewind/redo session.
+    pub fn sync_from_loaded(&mut self, loaded: &LoadedSession) {
+        self.current_step = loaded.active_step;
+        self.usage = loaded.usage;
+        self.name = loaded.name.clone();
+        self.has_step0_checkpoint = loaded
+            .checkpoints
+            .iter()
+            .any(|cp| cp.step == 0 && (cp.git_ref.is_some() || cp.cow_path.is_some()));
+        self.last_snapshot_hash = loaded
+            .system_prompt
+            .as_deref()
+            .map(|sp| snapshot_hash(sp, &loaded.tool_specs));
+    }
+
+    pub fn with_record_full_requests(mut self, enabled: bool) -> Self {
+        self.record_full_requests = enabled;
+        self
+    }
+
+    pub fn record_full_requests(&self) -> bool {
+        self.record_full_requests
+    }
+
+    pub fn current_step(&self) -> u32 {
+        self.current_step
+    }
+
+    pub fn has_step0_checkpoint(&self) -> bool {
+        self.has_step0_checkpoint
+    }
+
+    /// Emits `SessionEvent::SessionSnapshot` only if `(system_prompt, tool_specs)` has not
+    /// been recorded yet or changed since the last snapshot.
+    pub fn ensure_snapshot(&mut self, system_prompt: &str, tool_specs: &[ToolSpec]) {
+        let digest = snapshot_hash(system_prompt, tool_specs);
+        if self.last_snapshot_hash.as_deref() == Some(digest.as_str()) {
+            return;
+        }
+        self.last_snapshot_hash = Some(digest);
+        self.append_or_warn(&SessionEvent::SessionSnapshot {
+            system_prompt: system_prompt.to_string(),
+            tool_specs: tool_specs.to_vec(),
+            ts: utc_now_rfc3339(),
+        });
     }
 
     pub fn name(&self) -> Option<&str> {
@@ -1079,13 +1698,29 @@ impl SessionWriter {
     }
 
     pub fn append(&mut self, event: &SessionEvent) -> Result<(), SessionError> {
-        if let SessionEvent::Usage {
-            prompt_tokens,
-            completion_tokens,
-            ..
-        } = *event
-        {
-            self.usage.record(prompt_tokens, completion_tokens);
+        match event {
+            SessionEvent::Usage {
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => {
+                self.usage.record(*prompt_tokens, *completion_tokens);
+            }
+            SessionEvent::AssistantMessage { .. } => {
+                self.current_step = self.current_step.saturating_add(1);
+            }
+            SessionEvent::Rewind { .. } | SessionEvent::Redo { .. } => {
+                self.last_snapshot_hash = None;
+            }
+            SessionEvent::Checkpoint {
+                step: 0,
+                git_ref,
+                cow_path,
+                ..
+            } if git_ref.is_some() || cow_path.is_some() => {
+                self.has_step0_checkpoint = true;
+            }
+            _ => {}
         }
         let mut line = serde_json::to_string(event)?;
         line.push('\n');
@@ -1197,6 +1832,7 @@ mod tests {
                 chain_id,
                 parent_session_id,
                 role,
+                ..
             } => {
                 assert_eq!(v, SCHEMA_VERSION);
                 assert_eq!(id, writer.id());
@@ -2140,5 +2776,233 @@ mod tests {
             }
             other => panic!("expected Ambiguous, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unknown_event_types_are_skipped_cleanly_by_list_and_load() {
+        let dir = TempDir::new("unknown_events");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("proj");
+
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "qwen3:8b").unwrap();
+        let path = writer.path().to_path_buf();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "hello".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionEvent::AssistantMessage {
+                text: Some("hi".into()),
+                tool_calls: Vec::new(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        drop(writer);
+
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"future_v3_event","nested":{{"a":1}},"ts":"2026-12-27T00:00:00Z"}}"#
+        )
+        .unwrap();
+        drop(f);
+
+        let (listed, warnings) = list_in(&data_dir, &project).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].turns, 1);
+
+        let loaded = load_session(&path).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.active_step, 1);
+    }
+
+    #[test]
+    fn rewind_and_redo_resolve_active_timeline_and_clear_on_new_prompt() {
+        let dir = TempDir::new("rewind_redo");
+        let data_dir = dir.mkdir("data");
+        let project = dir.mkdir("proj");
+
+        let mut w = SessionWriter::create_in(&data_dir, &project, "qwen3:8b").unwrap();
+        let path = w.path().to_path_buf();
+        w.append(&SessionEvent::UserMessage {
+            text: "p1".into(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        w.append(&SessionEvent::AssistantMessage {
+            text: Some("a1".into()),
+            tool_calls: Vec::new(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        w.append(&SessionEvent::UserMessage {
+            text: "p2".into(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        w.append(&SessionEvent::AssistantMessage {
+            text: Some("a2".into()),
+            tool_calls: Vec::new(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+
+        let (raw, _, _) = read_raw_events(&path).unwrap();
+        let tl = resolve_active_timeline(&raw);
+        assert_eq!(tl.active_step, 2);
+        assert_eq!(prompt_rewind_target(&tl.events, 1), Some(1));
+        assert_eq!(prompt_rewind_target(&tl.events, 2), Some(0));
+        assert_eq!(step_rewind_target(&tl.events, 1), Some(1));
+
+        // Undo 1 prompt -> back to step 1
+        w.append(&SessionEvent::Rewind {
+            to_step: 1,
+            safety_checkpoint: Some("refs/capy/test/safety-1".into()),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.active_step, 1);
+        assert_eq!(loaded.redo_depth, 1);
+        assert_eq!(loaded.messages.len(), 2);
+
+        // Undo another prompt -> back to step 0
+        w.append(&SessionEvent::Rewind {
+            to_step: 0,
+            safety_checkpoint: Some("refs/capy/test/safety-2".into()),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.active_step, 0);
+        assert_eq!(loaded.redo_depth, 2);
+        assert!(loaded.messages.is_empty());
+
+        // Redo once -> back to step 1
+        w.append(&SessionEvent::Redo {
+            restored_checkpoint: Some("refs/capy/test/safety-2".into()),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.active_step, 1);
+        assert_eq!(loaded.redo_depth, 1);
+        assert_eq!(loaded.messages.len(), 2);
+
+        // New user prompt clears redo stack
+        w.append(&SessionEvent::UserMessage {
+            text: "p3".into(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        w.append(&SessionEvent::AssistantMessage {
+            text: Some("a3".into()),
+            tool_calls: Vec::new(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.active_step, 2);
+        assert_eq!(loaded.redo_depth, 0);
+        assert_eq!(loaded.messages.len(), 4);
+    }
+
+    #[test]
+    fn canonical_hashes_are_key_order_independent_and_deterministic() {
+        let a = serde_json::json!({"b": 1, "a": {"d": 4, "c": 3}});
+        let b = serde_json::json!({"a": {"c": 3, "d": 4}, "b": 1});
+        assert_eq!(canonical_json_string(&a), canonical_json_string(&b));
+
+        let msgs = vec![Message::System("sys".into()), Message::User("hello".into())];
+        assert_eq!(hash_messages(&msgs), hash_messages(&msgs));
+    }
+
+    #[test]
+    fn rewind_preserves_rename_legacy_usage_split_and_repair_step_count() {
+        let dir = TempDir::new("rewind_rename_repair");
+        let base = dir.root.join("data");
+        let project = dir.root.join("proj");
+        fs::create_dir_all(&project).unwrap();
+
+        // 1. Legacy v1 Usage right before next AssistantMessage must NOT be swallowed into step 1.
+        let legacy_events = vec![
+            SessionEvent::UserMessage {
+                text: "go".into(),
+                ts: utc_now_rfc3339(),
+            },
+            SessionEvent::Usage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                ts: utc_now_rfc3339(),
+            },
+            SessionEvent::AssistantMessage {
+                text: None,
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            },
+            SessionEvent::ToolResult {
+                call_id: "c1".into(),
+                content: "ok".into(),
+                is_error: false,
+                ts: utc_now_rfc3339(),
+            },
+            SessionEvent::Usage {
+                prompt_tokens: 20,
+                completion_tokens: 8,
+                ts: utc_now_rfc3339(),
+            },
+            SessionEvent::AssistantMessage {
+                text: Some("done".into()),
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            },
+        ];
+        let split = step_split_index(&legacy_events, 1);
+        assert_eq!(split, 4, "must stop before step 2's Usage at index 4");
+
+        // 2. Rename survives Rewind + new prompt; open_append advances current_step on repair_events.
+        let mut w = SessionWriter::create_in(&base, &project, "m1").unwrap();
+        let path = w.path().to_path_buf();
+        w.append(&SessionEvent::UserMessage {
+            text: "p1".into(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        w.append(&SessionEvent::AssistantMessage {
+            text: Some("a1".into()),
+            tool_calls: vec![],
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        w.rename("my-session").unwrap();
+        w.append(&SessionEvent::Rewind {
+            to_step: 0,
+            safety_checkpoint: None,
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        // Crash right after a UserMessage (no AssistantMessage yet).
+        w.append(&SessionEvent::UserMessage {
+            text: "crashed".into(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        drop(w);
+
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.name.as_deref(), Some("my-session"));
+        assert_eq!(loaded.active_step, 0);
+        assert!(!loaded.repair_events.is_empty());
+
+        let reopened = SessionWriter::open_append(&loaded, "m1").unwrap();
+        assert_eq!(
+            reopened.current_step(),
+            1,
+            "open_append must advance current_step for synthesized [interrupted] AssistantMessage"
+        );
     }
 }
