@@ -1525,12 +1525,17 @@ pub struct LoadedConfig {
     pub project_file: Option<PathBuf>,
 }
 
+/// Returns the current user's home directory, if determinable.
+pub fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+}
+
 /// Returns `$XDG_CONFIG_HOME/capy`, falling back to `~/.config/capy` on all platforms.
 pub fn user_config_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("capy"));
     }
-    directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".config").join("capy"))
+    home_dir().map(|h| h.join(".config").join("capy"))
 }
 
 /// Returns `$XDG_DATA_HOME/capy`, falling back to `~/.local/share/capy` on all platforms.
@@ -1538,8 +1543,7 @@ pub fn user_data_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("capy"));
     }
-    directories::BaseDirs::new()
-        .map(|dirs| dirs.home_dir().join(".local").join("share").join("capy"))
+    home_dir().map(|h| h.join(".local").join("share").join("capy"))
 }
 
 pub fn load(
