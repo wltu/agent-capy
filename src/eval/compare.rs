@@ -82,6 +82,10 @@ pub struct EvalComparison {
 }
 
 pub fn load_eval_run(path: &Path) -> Result<LoadedEvalRun> {
+    load_eval_run_with_trials(path).map(|(run, _)| run)
+}
+
+pub fn load_eval_run_with_trials(path: &Path) -> Result<(LoadedEvalRun, Vec<super::EvalTrial>)> {
     let file = fs::File::open(path)
         .with_context(|| format!("failed to open eval file {}", path.display()))?;
     let reader = BufReader::new(file);
@@ -133,11 +137,14 @@ pub fn load_eval_run(path: &Path) -> Result<LoadedEvalRun> {
     };
     backfill_pass_metrics(&header, &mut summary);
 
-    Ok(LoadedEvalRun {
-        path: path.to_path_buf(),
-        header,
-        summary,
-    })
+    Ok((
+        LoadedEvalRun {
+            path: path.to_path_buf(),
+            header,
+            summary,
+        },
+        trials,
+    ))
 }
 
 fn backfill_pass_metrics(header: &EvalHeader, summary: &mut EvalSummary) {
