@@ -1,6 +1,7 @@
 //! Offline deterministic replay, transcript branching (`/fork`), hidden git-ref
 //! & copy-on-write checkpoints, and `/undo` + `/redo` rollback for `agent-capy`.
 
+pub mod checkpoint;
 pub mod replay;
 
 use capy_core::session::SessionError;
@@ -38,6 +39,11 @@ impl ReplayError {
     }
 }
 
+pub use checkpoint::{
+    AgentCheckpointHook, CheckpointCreateOutcome, CheckpointManager, CheckpointTarget,
+    CowCheckpointStore, GitCheckpointStore, PruneReport, StoredCheckpointEntry,
+    copy_workspace_entries_naive,
+};
 pub use replay::{
     Divergence, DivergenceKind, ReplayOptions, ReplayOverrides, ReplayProvider, ReplayReport,
     ReplayToolRegistry, replay_transcript,
