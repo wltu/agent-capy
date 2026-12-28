@@ -5,7 +5,8 @@ use crate::ui;
 use capy_core::agent::{AgentEvent, ApprovalDecision};
 use capy_harness::runner::RunEvent;
 use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use futures_util::StreamExt;
 use std::time::Duration;
@@ -68,8 +69,9 @@ pub async fn run_tui(config: TuiConfig, mut channels: TuiChannels) -> anyhow::Re
                         let _ = channels.cmd_tx.try_send(UiCommand::TerminalFocused);
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        handle_mouse_event(&mut state, mouse);
-                        draw_now = true;
+                        if handle_mouse_event(&mut state, mouse) {
+                            draw_now = true;
+                        }
                     }
                     Some(Ok(Event::Resize(_, _))) => {
                         state.clamp_scrolls_on_resize();
@@ -138,8 +140,23 @@ async fn recv_optional<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
 /// Pure key-event handler returning an optional `UiCommand` to dispatch to the
 /// driver. Exposed for deterministic unit testing without a TTY.
 pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Option<UiCommand> {
+    handle_key_event_with_copy(state, key, crate::clipboard::copy_to_clipboard)
+}
+
+fn handle_key_event_with_copy<F>(
+    state: &mut AppState,
+    key: KeyEvent,
+    copy_fn: F,
+) -> Option<UiCommand>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
     if key.kind != KeyEventKind::Press {
         return None;
+    }
+
+    if state.selection.take().is_some() {
+        state.dirty = true;
     }
 
     // 0. Setup wizard / `/setup` overlay captures all keys while open.
@@ -268,6 +285,10 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Option<UiCommand
             });
             return None;
         }
+        KeyCode::Char('y' | 'Y') if alt => {
+            copy_target_into_clipboard(state, crate::clipboard::CopyTarget::Assistant(1), copy_fn);
+            return None;
+        }
         KeyCode::Char('t' | 'T') if alt => {
             state.show_activity = !state.show_activity;
             state.dirty = true;
@@ -328,29 +349,36 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Option<UiCommand
     }
 
     // 4. REPL controls & input box editing.
+    let is_ctrl_c = ctrl && matches!(key.code, KeyCode::Char('c' | 'C'));
+    if !is_ctrl_c && state.ctrl_c_exit_until.take().is_some() {
+        state.dirty = true;
+    }
+
     if ctrl {
         return match key.code {
             KeyCode::Char('c' | 'C') => {
+                if state.ctrl_c_exit_until.take().is_some() {
+                    state.should_quit = true;
+                    return Some(UiCommand::Quit);
+                }
+                // Arm a ~3s double-Ctrl-C window so pressing Ctrl-C twice exits cleanly.
+                state.ctrl_c_exit_until = Some(state.tick.wrapping_add(90));
                 if state.turn_active {
+                    state.set_status_toast("cancelling turn... press Ctrl-C again to exit");
                     state.push_notice("cancelling turn...");
                     Some(UiCommand::CancelTurn)
                 } else if !state.input.is_empty() {
                     state.input.clear();
-                    state.dirty = true;
+                    state.set_status_toast("press Ctrl-C again (or Ctrl-D) to exit");
                     None
                 } else {
+                    state.set_status_toast("press Ctrl-C again (or Ctrl-D) to exit");
                     None
                 }
             }
             KeyCode::Char('d' | 'D') => {
-                if state.input.is_empty() && !state.turn_active {
-                    state.should_quit = true;
-                    Some(UiCommand::Quit)
-                } else {
-                    let step = (state.conv_viewport_height / 2).max(1);
-                    state.scroll_conversation_down(step);
-                    None
-                }
+                state.should_quit = true;
+                Some(UiCommand::Quit)
             }
             KeyCode::Char('j' | 'J') => {
                 if !state.turn_active {
@@ -449,7 +477,7 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Option<UiCommand
                 state.slash_selected = 0;
                 state.slash_dismissed = false;
                 state.dirty = true;
-                return dispatch_slash_command(state, chosen.name).flatten();
+                return dispatch_slash_command(state, chosen.name, copy_fn).flatten();
             }
             _ => {}
         }
@@ -472,7 +500,7 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Option<UiCommand
             if trimmed.is_empty() {
                 return None;
             }
-            if let Some(handled) = dispatch_slash_command(state, trimmed) {
+            if let Some(handled) = dispatch_slash_command(state, trimmed, copy_fn) {
                 return handled;
             }
             let attachments = state.take_effective_attachments();
@@ -588,7 +616,14 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Option<UiCommand
 
 /// Dispatches a slash command. Returns `Some(maybe_ui_cmd)` if the input was handled
 /// as a slash command, or `None` if it should be submitted as a normal user prompt.
-fn dispatch_slash_command(state: &mut AppState, input: &str) -> Option<Option<UiCommand>> {
+fn dispatch_slash_command<F>(
+    state: &mut AppState,
+    input: &str,
+    copy_fn: F,
+) -> Option<Option<UiCommand>>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
     let mut parts = input.split_whitespace();
     let cmd = parts.next()?;
     let rest = input[cmd.len()..].trim();
@@ -731,6 +766,7 @@ fn dispatch_slash_command(state: &mut AppState, input: &str) -> Option<Option<Ui
                     .iter()
                     .position(|&t| t == state.theme)
                     .unwrap_or(0);
+                state.selection = None;
                 state.theme_picker = Some(crate::state::ThemePickerState {
                     original: state.theme,
                     selected,
@@ -758,6 +794,13 @@ fn dispatch_slash_command(state: &mut AppState, input: &str) -> Option<Option<Ui
             state.push_notice(crate::commands::format_help_text(filter));
             Some(None)
         }
+        "/copy" => {
+            match crate::clipboard::CopyTarget::parse(rest) {
+                Ok(target) => copy_target_into_clipboard(state, target, copy_fn),
+                Err(err) => state.push_error(err),
+            }
+            Some(None)
+        }
         "/reasoning" => {
             state.show_reasoning = !state.show_reasoning;
             state.push_notice(if state.show_reasoning {
@@ -768,6 +811,28 @@ fn dispatch_slash_command(state: &mut AppState, input: &str) -> Option<Option<Ui
             Some(None)
         }
         _ => None,
+    }
+}
+
+fn copy_target_into_clipboard<F>(
+    state: &mut AppState,
+    target: crate::clipboard::CopyTarget,
+    copy_fn: F,
+) where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    match crate::clipboard::extract_copy_payload(&state.messages, target) {
+        Ok((label, payload)) => match copy_fn(&payload) {
+            Ok(()) => {
+                let line_count = payload.lines().count().max(1);
+                let char_count = payload.chars().count();
+                state.push_notice(format!(
+                    "copied {label} ({line_count} lines, {char_count} chars) to clipboard"
+                ));
+            }
+            Err(err) => state.push_error(err),
+        },
+        Err(err) => state.push_error(err),
     }
 }
 
@@ -1285,35 +1350,185 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> Option<UiCommand> {
     None
 }
 
-fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) {
+/// Pure mouse-event handler returning `true` when the UI needs a redraw.
+/// Exposed for deterministic unit testing without a TTY.
+pub fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> bool {
+    handle_mouse_event_with_copy(state, mouse, crate::clipboard::copy_to_clipboard)
+}
+
+fn handle_mouse_event_with_copy<F>(state: &mut AppState, mouse: MouseEvent, copy_fn: F) -> bool
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
     match mouse.kind {
         MouseEventKind::ScrollUp => {
             if state.pending_approval.is_some() {
                 state.scroll_modal_up(3);
+                true
             } else if let Some(review) = state.pending_plan_review.as_mut() {
                 review.scroll = review.scroll.saturating_sub(3);
                 state.dirty = true;
+                true
             } else if let Some(confirm) = state.pending_confirm.as_mut() {
                 confirm.scroll = confirm.scroll.saturating_sub(3);
                 state.dirty = true;
+                true
+            } else if let Some(modal) = state.sessions_modal.as_mut() {
+                modal.selected = modal.selected.saturating_sub(1);
+                state.dirty = true;
+                true
+            } else if let Some(modal) = state.features_modal.as_mut() {
+                modal.selected = modal.selected.saturating_sub(1);
+                state.dirty = true;
+                true
+            } else if let Some(modal) = state.model_switcher.as_mut() {
+                modal.selected = modal.selected.saturating_sub(1);
+                state.dirty = true;
+                true
             } else if !state.has_modal_open() {
                 state.scroll_conversation_up(3);
+                true
+            } else {
+                false
             }
         }
         MouseEventKind::ScrollDown => {
             if state.pending_approval.is_some() {
                 state.scroll_modal_down(3);
+                true
             } else if let Some(review) = state.pending_plan_review.as_mut() {
                 review.scroll = review.scroll.saturating_add(3).min(review.max_scroll);
                 state.dirty = true;
+                true
             } else if let Some(confirm) = state.pending_confirm.as_mut() {
                 confirm.scroll = confirm.scroll.saturating_add(3).min(confirm.max_scroll);
                 state.dirty = true;
+                true
+            } else if let Some(modal) = state.sessions_modal.as_mut() {
+                let len = modal.filtered().len();
+                if len > 0 {
+                    modal.selected = (modal.selected + 1).min(len - 1);
+                    state.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(modal) = state.features_modal.as_mut() {
+                if !modal.items.is_empty() {
+                    modal.selected = (modal.selected + 1).min(modal.items.len() - 1);
+                    state.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(modal) = state.model_switcher.as_mut() {
+                let len = modal.filtered_entries(state.ascii_only).len();
+                if len > 0 {
+                    modal.selected = (modal.selected + 1).min(len - 1);
+                    state.dirty = true;
+                    true
+                } else {
+                    false
+                }
             } else if !state.has_modal_open() {
                 state.scroll_conversation_down(3);
+                true
+            } else {
+                false
             }
         }
-        _ => {}
+        MouseEventKind::Down(MouseButton::Left) => {
+            if state.has_modal_open() {
+                return false;
+            }
+            let area = state.conv_inner_area;
+            if area.width > 0
+                && area.height > 0
+                && mouse.column >= area.x
+                && mouse.column < area.x.saturating_add(area.width)
+                && mouse.row >= area.y
+                && mouse.row < area.y.saturating_add(area.height)
+            {
+                let rel = (mouse.column - area.x, mouse.row - area.y);
+                state.selection = Some(crate::state::TextSelection {
+                    anchor: rel,
+                    focus: rel,
+                    dragging: true,
+                });
+                state.dirty = true;
+                true
+            } else if state.selection.take().is_some() {
+                state.dirty = true;
+                true
+            } else {
+                false
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if state.has_modal_open() {
+                return false;
+            }
+            let area = state.conv_inner_area;
+            if area.width == 0 || area.height == 0 {
+                return false;
+            }
+            let Some(sel) = state.selection.as_mut() else {
+                return false;
+            };
+            if !sel.dragging {
+                return false;
+            }
+            let clamped_x = mouse
+                .column
+                .clamp(area.x, area.x.saturating_add(area.width - 1));
+            let clamped_y = mouse
+                .row
+                .clamp(area.y, area.y.saturating_add(area.height - 1));
+            let rel = (clamped_x - area.x, clamped_y - area.y);
+            if sel.focus != rel {
+                sel.focus = rel;
+                state.dirty = true;
+                true
+            } else {
+                false
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if state.has_modal_open() {
+                if state.selection.take().is_some() {
+                    state.dirty = true;
+                }
+                return false;
+            }
+            let Some(mut sel) = state.selection else {
+                return false;
+            };
+            if !sel.dragging {
+                return false;
+            }
+            sel.dragging = false;
+            if sel.is_non_empty() {
+                state.selection = Some(sel);
+                if let Some(text) = state.extract_selected_text() {
+                    match copy_fn(&text) {
+                        Ok(()) => {
+                            let line_count = text.lines().count().max(1);
+                            let char_count = text.chars().count();
+                            let icon = if state.ascii_only { "+" } else { "✓" };
+                            state.set_status_toast(format!(
+                                "{icon} copied {line_count} line(s) ({char_count} chars)"
+                            ));
+                        }
+                        Err(err) => state.set_status_toast(err),
+                    }
+                }
+            } else {
+                state.selection = None;
+            }
+            state.dirty = true;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1933,5 +2148,351 @@ mod tests {
         );
         state.apply_driver_event(DriverEvent::IdeLiveTrackingChanged(false));
         assert!(!state.has_context_chips());
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_chat_history_not_prompt_history_and_drag_copies_only_conversation() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = sample_state();
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        state.input.history.push("older prompt".into());
+        for ch in "current draft".chars() {
+            state.input.insert_char(ch);
+        }
+        for i in 1..=25 {
+            state.push_user_message(format!("question {i}"));
+            state.apply_agent_event(AgentEvent::TextDelta(format!(
+                "Answer line {i} with **bold** text."
+            )));
+            state.apply_driver_event(DriverEvent::TurnFinished {
+                cancelled: false,
+                summary: None,
+            });
+        }
+        state.apply_agent_event(AgentEvent::ToolCallStarted {
+            id: "t1".into(),
+            name: "read_file".into(),
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal
+            .draw(|frame| ui::render(frame, &mut state))
+            .unwrap();
+        let initial_scroll = state.conv_scroll;
+        assert!(initial_scroll > 0);
+
+        // Mouse motion must not request redundant redraws.
+        let moved = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!handle_mouse_event_with_copy(&mut state, moved, |_| Ok(())));
+
+        // ScrollUp scrolls chat history up and leaves prompt draft/history untouched.
+        let scroll_up = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse_event_with_copy(&mut state, scroll_up, |_| Ok(
+            ()
+        )));
+        assert!(state.conv_scroll < initial_scroll);
+        assert!(!state.conv_follow);
+        assert_eq!(state.input.text, "current draft");
+
+        // ScrollDown scrolls chat history back down.
+        let after_up = state.conv_scroll;
+        let scroll_down = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse_event_with_copy(
+            &mut state,
+            scroll_down,
+            |_| Ok(())
+        ));
+        assert!(state.conv_scroll > after_up);
+        assert_eq!(state.input.text, "current draft");
+
+        // Re-render at scrolled position and drag from conversation down past the Tools strip.
+        terminal
+            .draw(|frame| ui::render(frame, &mut state))
+            .unwrap();
+        let conv = state.conv_inner_area;
+        let mut copied: Option<String> = None;
+
+        handle_mouse_event_with_copy(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: conv.x,
+                row: conv.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            |_| Ok(()),
+        );
+        // Drag past bottom of conversation into Tools / status bar: must clamp to conv_inner_area.
+        handle_mouse_event_with_copy(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: conv.x + conv.width - 1,
+                row: 23,
+                modifiers: KeyModifiers::NONE,
+            },
+            |_| Ok(()),
+        );
+        handle_mouse_event_with_copy(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: conv.x + conv.width - 1,
+                row: 23,
+                modifiers: KeyModifiers::NONE,
+            },
+            |text| {
+                copied = Some(text.to_string());
+                Ok(())
+            },
+        );
+
+        let text = copied.expect("drag release must copy selected conversation text");
+        assert!(text.contains("Answer line"), "copied:\n{text}");
+        assert!(
+            !text.contains("read_file") && !text.contains("Tools ("),
+            "dragged copy must never capture Tools strip:\n{text}"
+        );
+        assert!(
+            !text.contains("capy> "),
+            "assistant replies must not include capy> prefix:\n{text}"
+        );
+        assert!(state.status_toast.is_some());
+
+        // Next keypress clears selection highlight cleanly.
+        handle_key_event(&mut state, press(KeyCode::Char('a')));
+        assert!(state.selection.is_none());
+    }
+
+    #[test]
+    fn ctrl_d_and_double_ctrl_c_exit_cleanly_in_repl() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+
+        // 1. Ctrl-D exits immediately even when prompt has text.
+        let mut state = sample_state();
+        state.input.insert_char('x');
+        assert_eq!(handle_key_event(&mut state, ctrl_d), Some(UiCommand::Quit));
+        assert!(state.should_quit);
+
+        // 2. First Ctrl-C when idle arms exit + shows toast; second Ctrl-C exits.
+        let mut state = sample_state();
+        assert_eq!(handle_key_event(&mut state, ctrl_c), None);
+        assert!(!state.should_quit);
+        assert!(state.ctrl_c_exit_armed());
+        assert!(state.status_toast.is_some());
+
+        assert_eq!(handle_key_event(&mut state, ctrl_c), Some(UiCommand::Quit));
+        assert!(state.should_quit);
+
+        // 3. First Ctrl-C with draft text clears draft + arms exit; typing disarms exit.
+        let mut state = sample_state();
+        state.input.insert_char('a');
+        assert_eq!(handle_key_event(&mut state, ctrl_c), None);
+        assert!(state.input.is_empty());
+        assert!(state.ctrl_c_exit_armed());
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+        );
+        assert!(!state.ctrl_c_exit_armed());
+        assert!(!state.should_quit);
+
+        // 4. Armed Ctrl-C expires after the ~3s tick window.
+        let mut state = sample_state();
+        assert_eq!(handle_key_event(&mut state, ctrl_c), None);
+        assert!(state.ctrl_c_exit_armed());
+        for _ in 0..95 {
+            state.on_tick();
+        }
+        assert!(!state.ctrl_c_exit_armed());
+        assert_eq!(handle_key_event(&mut state, ctrl_c), None);
+        assert!(!state.should_quit);
+
+        // 5. During an active turn: 1st Ctrl-C cancels, 2nd Ctrl-C exits.
+        let mut state = sample_state();
+        state.turn_active = true;
+        assert_eq!(
+            handle_key_event(&mut state, ctrl_c),
+            Some(UiCommand::CancelTurn)
+        );
+        assert!(!state.should_quit);
+        assert_eq!(handle_key_event(&mut state, ctrl_c), Some(UiCommand::Quit));
+        assert!(state.should_quit);
+    }
+
+    #[test]
+    fn copy_slash_command_and_alt_y_dispatch_payloads_without_touching_os_clipboard() {
+        let mut state = sample_state();
+        state
+            .messages
+            .push(crate::state::ConversationItem::User("how?".into()));
+        state
+            .messages
+            .push(crate::state::ConversationItem::Assistant {
+                text: "Use this:\n```rust\nlet x = 42;\n```".into(),
+                reasoning: String::new(),
+                complete: true,
+            });
+
+        // Alt+Y copies the latest assistant reply.
+        let mut captured = None;
+        let cmd = handle_key_event_with_copy(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
+            |text| {
+                captured = Some(text.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(cmd, None);
+        assert_eq!(
+            captured.as_deref(),
+            Some("Use this:\n```rust\nlet x = 42;\n```")
+        );
+
+        // `/copy code` copies just the fenced code block body.
+        state.input.text = "/copy code".into();
+        state.input.cursor = state.input.text.len();
+        captured = None;
+        handle_key_event_with_copy(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            |text| {
+                captured = Some(text.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(captured.as_deref(), Some("let x = 42;"));
+
+        // `/copy all` copies the full transcript.
+        state.input.text = "/copy all".into();
+        state.input.cursor = state.input.text.len();
+        captured = None;
+        handle_key_event_with_copy(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            |text| {
+                captured = Some(text.to_string());
+                Ok(())
+            },
+        );
+        let transcript = captured.expect("transcript copied");
+        assert!(transcript.contains("you:\nhow?") && transcript.contains("capy:\nUse this:"));
+
+        // Invalid `/copy` argument pushes an error without invoking the clipboard.
+        state.input.text = "/copy bogus".into();
+        state.input.cursor = state.input.text.len();
+        let mut called = false;
+        handle_key_event_with_copy(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            |_| {
+                called = true;
+                Ok(())
+            },
+        );
+        assert!(!called);
+        assert!(matches!(
+            state.messages.last(),
+            Some(crate::state::ConversationItem::Error(msg)) if msg.contains("usage: /copy")
+        ));
+    }
+
+    #[test]
+    fn modal_opening_mid_drag_cancels_selection_and_non_scrollable_modal_ignores_wheel() {
+        let mut state = sample_state();
+        state.conv_inner_area = ratatui::layout::Rect::new(0, 0, 20, 4);
+        state.conv_visible_cells = vec![vec![Some("h".into()), Some("i".into()), Some("!".into())]];
+
+        // Begin a drag inside the conversation pane.
+        handle_mouse_event_with_copy(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            |_| Ok(()),
+        );
+        handle_mouse_event_with_copy(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            |_| Ok(()),
+        );
+        assert!(state.selection.is_some());
+
+        // An approval modal pops up mid-drag -> clears selection immediately.
+        let (tx, _rx) = oneshot::channel();
+        state.apply_agent_event(capy_core::agent::AgentEvent::ApprovalNeeded {
+            tool: "run".into(),
+            preview: "ls".into(),
+            allow_session: true,
+            respond: tx,
+        });
+        assert!(state.selection.is_none());
+
+        // Mouse release while modal is open must NOT copy or set a toast.
+        let mut copied = false;
+        let redraw = handle_mouse_event_with_copy(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 2,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            |_| {
+                copied = true;
+                Ok(())
+            },
+        );
+        assert!(!redraw);
+        assert!(!copied);
+        assert!(state.status_toast.is_none());
+
+        // Non-scrollable theme picker modal returns false on mouse wheel (no noisy redraws).
+        state.pending_approval = None;
+        state.theme_picker = Some(crate::state::ThemePickerState {
+            original: state.theme,
+            selected: 0,
+        });
+        state.dirty = false;
+        let wheel = handle_mouse_event_with_copy(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            |_| Ok(()),
+        );
+        assert!(!wheel);
+        assert!(!state.dirty);
     }
 }

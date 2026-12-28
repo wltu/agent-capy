@@ -157,6 +157,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         needs_args: false,
     },
     SlashCommandSpec {
+        name: "/copy",
+        aliases: &[],
+        usage: "/copy [code | all | <n>]",
+        description: "Copy latest assistant reply (or code block / chat) to clipboard (Alt+Y)",
+        needs_args: false,
+    },
+    SlashCommandSpec {
         name: "/reasoning",
         aliases: &[],
         usage: "/reasoning",
@@ -250,7 +257,7 @@ pub fn format_help_text(filter: Option<&str>) -> String {
     }
     lines.push(String::new());
     lines.push(
-        "Shortcuts: Alt+R reasoning · F2/Alt+T tools · Ctrl+X remove chip · Cmd+Del word delete · PgUp/PgDn scroll · Ctrl-C cancel · Ctrl-D exit"
+        "Shortcuts: Alt+Y copy · Alt+R reasoning · F2/Alt+T tools · Ctrl+X remove chip · Cmd+Del word delete · PgUp/PgDn scroll · Ctrl-C cancel · Ctrl-D / 2x Ctrl-C exit"
             .to_string(),
     );
     lines.join("\n")

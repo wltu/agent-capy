@@ -13,7 +13,7 @@ pub mod terminal;
 pub mod theme;
 pub mod ui;
 
-pub use event_loop::{TuiChannels, handle_key_event, run_tui};
+pub use event_loop::{TuiChannels, handle_key_event, handle_mouse_event, run_tui};
 pub use mascot::MascotState;
 pub use protocol::{
     BathLevel, ContextAttachment, ContextMeter, DriverEvent, FeatureBoardItem, HistorySeed,
@@ -23,7 +23,7 @@ pub use protocol::{
 pub use setup::{SetupDiscoveredModel, SetupSnapshot, SetupState, SetupTab};
 pub use state::{
     AppState, ConversationItem, ModelSwitchModalState, PendingApproval, RunDashboardState,
-    SessionsModalState, ToolActivity, ToolStatus,
+    SessionsModalState, TextSelection, ToolActivity, ToolStatus,
 };
 pub use terminal::{
     TerminalGuard, TuiTerminal, init_file_logging, install_panic_hook, restore_terminal,
