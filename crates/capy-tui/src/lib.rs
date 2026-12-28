@@ -14,8 +14,9 @@ pub mod ui;
 pub use event_loop::{TuiChannels, handle_key_event, run_tui};
 pub use mascot::MascotState;
 pub use protocol::{
-    BathLevel, ContextMeter, DriverEvent, FeatureBoardItem, HistorySeed, ModelSwitchSnapshot,
-    PlanReviewDecision, ProbeApiKey, SessionListItem, TuiConfig, UiCommand, UiMode,
+    BathLevel, ContextAttachment, ContextMeter, DriverEvent, FeatureBoardItem, HistorySeed,
+    ModelSwitchSnapshot, PlanReviewDecision, ProbeApiKey, SessionListItem, TuiConfig, UiCommand,
+    UiMode,
 };
 pub use setup::{SetupDiscoveredModel, SetupSnapshot, SetupState, SetupTab};
 pub use state::{

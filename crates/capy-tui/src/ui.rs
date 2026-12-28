@@ -171,17 +171,26 @@ fn render_tiny(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &ThemeP
     }
 
     let input_h = if area.height >= 10 { 3 } else { 1 };
+    let chips_h = if state.has_context_chips() && area.height >= 6 {
+        1
+    } else {
+        0
+    };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(1),
             Constraint::Length(1),
+            Constraint::Length(chips_h),
             Constraint::Length(input_h),
         ])
         .split(area);
     render_conversation(frame, rows[0], state, true, pal);
     render_status_bar(frame, rows[1], state, pal);
-    render_input_box(frame, rows[2], state, input_h == 1, pal);
+    if chips_h > 0 {
+        render_context_chips(frame, rows[2], state, pal);
+    }
+    render_input_box(frame, rows[3], state, input_h == 1, pal);
     render_slash_popup(frame, rows[0], state, pal);
 }
 
@@ -206,20 +215,103 @@ fn render_left_column(
         render_run_footer(frame, rows[2], state, pal);
     } else {
         let line_count = state.input.text.split('\n').count().clamp(1, 5) as u16;
-        let input_h = (line_count + 2).min(area.height.saturating_sub(4).max(3));
+        let chips_h = if state.has_context_chips() { 1 } else { 0 };
+        let input_h = (line_count + 2).min(area.height.saturating_sub(4 + chips_h).max(3));
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(1),
                 Constraint::Length(1),
+                Constraint::Length(chips_h),
                 Constraint::Length(input_h),
             ])
             .split(area);
         render_conversation(frame, rows[0], state, compact, pal);
         render_status_bar(frame, rows[1], state, pal);
-        render_input_box(frame, rows[2], state, false, pal);
+        if chips_h > 0 {
+            render_context_chips(frame, rows[2], state, pal);
+        }
+        render_input_box(frame, rows[3], state, false, pal);
         render_slash_popup(frame, rows[0], state, pal);
     }
+}
+
+fn render_context_chips(frame: &mut Frame, area: Rect, state: &AppState, pal: &ThemePalette) {
+    use unicode_width::UnicodeWidthStr;
+
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let max_width = area.width as usize;
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    spans.push(Span::raw(" "));
+    let mut used = 1usize;
+
+    let pinned_style = Style::default()
+        .fg(pal.accent_fg)
+        .bg(pal.accent)
+        .add_modifier(Modifier::BOLD);
+    let total_pinned = state.pinned_context.len();
+    let mut shown_pinned = 0usize;
+    for (idx, att) in state.pinned_context.iter().enumerate() {
+        let chip = format!(" {} ", att.chip_label());
+        let chip_w = UnicodeWidthStr::width(chip.as_str());
+        let sep_w = usize::from(idx > 0);
+        let remaining_after = total_pinned - (idx + 1);
+        let overflow_reserve = if remaining_after > 0 {
+            // Reserve room for ` (+N more)` so overflow is always visible.
+            format!(" (+{remaining_after} more)").len()
+        } else {
+            0
+        };
+        if idx > 0 && used + sep_w + chip_w + overflow_reserve > max_width {
+            break;
+        }
+        if idx > 0 {
+            spans.push(Span::raw(" "));
+            used += 1;
+        }
+        spans.push(Span::styled(chip, pinned_style));
+        used += chip_w;
+        shown_pinned += 1;
+    }
+    if shown_pinned < total_pinned {
+        let hidden = total_pinned - shown_pinned;
+        let badge = format!(" (+{hidden} more)");
+        used += UnicodeWidthStr::width(badge.as_str());
+        spans.push(Span::styled(badge, Style::default().fg(pal.highlight)));
+    }
+    if let Some(live) = state.visible_live_selection() {
+        let prefix = if state.ascii_only { "*" } else { "✦" };
+        let live_text = format!(" {prefix} {} (selected) ", live.chip_label());
+        let live_w = UnicodeWidthStr::width(live_text.as_str());
+        let sep_w = usize::from(shown_pinned > 0);
+        if shown_pinned == 0 || used + sep_w + live_w <= max_width {
+            if shown_pinned > 0 {
+                spans.push(Span::raw(" "));
+                used += 1;
+            }
+            spans.push(Span::styled(
+                live_text,
+                Style::default()
+                    .fg(pal.secondary)
+                    .add_modifier(Modifier::ITALIC),
+            ));
+            used += live_w;
+        }
+    }
+    if !state.pinned_context.is_empty() {
+        let hint = if state.ascii_only {
+            "  Ctrl+X remove | /clear-context"
+        } else {
+            "  Ctrl+X remove · /clear-context"
+        };
+        let hint_w = UnicodeWidthStr::width(hint);
+        if used + hint_w <= max_width {
+            spans.push(Span::styled(hint, Style::default().fg(pal.muted)));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_slash_popup(frame: &mut Frame, conv_area: Rect, state: &AppState, pal: &ThemePalette) {

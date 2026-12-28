@@ -27,6 +27,7 @@ pub async fn run_tui(config: TuiConfig, mut channels: TuiChannels) -> anyhow::Re
     let mouse_capture = config.mouse_capture;
     let mut guard = TerminalGuard::enter(mouse_capture)?;
     let mut state = AppState::new(config);
+    guard.set_title(&format!("capy ({})", state.cwd_label));
 
     // Optional Gate 12 forced-panic hook to verify cooked-mode restoration.
     if std::env::var_os("CAPY_TUI_TEST_PANIC").is_some_and(|v| v == "1") {
@@ -44,6 +45,7 @@ pub async fn run_tui(config: TuiConfig, mut channels: TuiChannels) -> anyhow::Re
 
     let mut agent_open = true;
     let mut driver_open = true;
+    let mut last_focus_ping = std::time::Instant::now();
 
     while !state.should_quit {
         let mut draw_now = false;
@@ -52,10 +54,18 @@ pub async fn run_tui(config: TuiConfig, mut channels: TuiChannels) -> anyhow::Re
             maybe_term = term_events.next() => {
                 match maybe_term {
                     Some(Ok(Event::Key(key))) => {
+                        if last_focus_ping.elapsed() >= Duration::from_secs(10) {
+                            last_focus_ping = std::time::Instant::now();
+                            let _ = channels.cmd_tx.try_send(UiCommand::TerminalFocused);
+                        }
                         if let Some(cmd) = handle_key_event(&mut state, key) {
                             let _ = channels.cmd_tx.send(cmd).await;
                         }
                         draw_now = true;
+                    }
+                    Some(Ok(Event::FocusGained)) => {
+                        last_focus_ping = std::time::Instant::now();
+                        let _ = channels.cmd_tx.try_send(UiCommand::TerminalFocused);
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
                         handle_mouse_event(&mut state, mouse);
@@ -368,6 +378,18 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Option<UiCommand
                 state.dirty = true;
                 None
             }
+            KeyCode::Char('x' | 'X') => {
+                if !state.turn_active {
+                    if let Some(removed) = state.pop_pinned_context() {
+                        state.push_notice(format!("removed {}", removed.chip_label()));
+                    } else if state.visible_live_selection().is_some() {
+                        state.push_notice(
+                            "live editor highlight is active — unselect in editor or run /ide live off",
+                        );
+                    }
+                }
+                None
+            }
             _ => None,
         };
     }
@@ -453,10 +475,30 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Option<UiCommand
             if let Some(handled) = dispatch_slash_command(state, trimmed) {
                 return handled;
             }
-            state.push_user_message(trimmed.to_string());
-            Some(UiCommand::SubmitPrompt(trimmed.to_string()))
+            let attachments = state.take_effective_attachments();
+            if attachments.is_empty() {
+                state.push_user_message(trimmed.to_string());
+                Some(UiCommand::SubmitPrompt(trimmed.to_string()))
+            } else {
+                let chip_line = attachments
+                    .iter()
+                    .map(|a| format!("[{}]", a.chip_label()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                state.push_user_message(format!("{chip_line}\n{trimmed}"));
+                Some(UiCommand::SubmitPromptWithContext {
+                    prompt: trimmed.to_string(),
+                    attachments,
+                })
+            }
         }
         KeyCode::Backspace if alt || super_key => {
+            if state.input.is_empty() && !state.pinned_context.is_empty() {
+                if let Some(removed) = state.pop_pinned_context() {
+                    state.push_notice(format!("removed {}", removed.chip_label()));
+                }
+                return None;
+            }
             state.input.delete_word_backward();
             state.slash_dismissed = false;
             state.slash_selected = 0;
@@ -569,6 +611,17 @@ fn dispatch_slash_command(state: &mut AppState, input: &str) -> Option<Option<Ui
         "/mcp" => Some(Some(UiCommand::ShowMcp)),
         "/sandbox" => Some(Some(UiCommand::ShowSandbox)),
         "/permissions" => Some(Some(UiCommand::ShowPermissions)),
+        "/ide" => Some(Some(UiCommand::IdeCommand(rest.to_string()))),
+        "/clear-context" => {
+            let removed = state.clear_pinned_context();
+            if removed == 0 {
+                state.push_notice("no pinned context chips to clear");
+            } else {
+                let word = if removed == 1 { "chip" } else { "chips" };
+                state.push_notice(format!("cleared {removed} pinned context {word}"));
+            }
+            Some(None)
+        }
         "/plan" => {
             if rest.is_empty() {
                 state.push_error("usage: /plan [--force] <project goal description>");
@@ -1805,5 +1858,80 @@ mod tests {
             crate::protocol::PlanReviewDecision::Abort
         );
         assert!(!crx.try_recv().unwrap());
+    }
+
+    #[test]
+    fn ide_context_chips_stack_deduplicate_remove_and_submit() {
+        let mut state = sample_state();
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let sel1 = crate::protocol::ContextAttachment {
+            path: "/repo/src/main.rs".into(),
+            display_path: "src/main.rs".into(),
+            start_line: Some(10),
+            end_line: Some(20),
+            text: "fn main() {}".into(),
+            truncated: false,
+        };
+        let sel2 = crate::protocol::ContextAttachment {
+            path: "/repo/src/lib.rs".into(),
+            display_path: "src/lib.rs".into(),
+            start_line: Some(5),
+            end_line: Some(5),
+            text: "pub mod ide;".into(),
+            truncated: false,
+        };
+
+        // 1. Live selection appears when live tracking is enabled.
+        state.apply_driver_event(DriverEvent::LiveSelectionChanged(Some(sel1.clone())));
+        assert!(state.has_context_chips());
+        assert_eq!(
+            state.visible_live_selection().unwrap().chip_label(),
+            "@src/main.rs:L10-L20"
+        );
+
+        // 2. Pinning the exact same range deduplicates the live chip.
+        state.apply_driver_event(DriverEvent::SelectionPinned(sel1.clone()));
+        assert_eq!(state.pinned_context.len(), 1);
+        assert!(state.visible_live_selection().is_none());
+
+        // 3. Pinning a second file stacks both chips; Ctrl+X pops the last one.
+        state.apply_driver_event(DriverEvent::SelectionPinned(sel2.clone()));
+        assert_eq!(state.pinned_context.len(), 2);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.pinned_context.len(), 1);
+        assert_eq!(state.pinned_context[0].display_path, "src/main.rs");
+
+        // 4. Changing live selection to sel2 while sel1 is pinned submits BOTH on Enter.
+        state.apply_driver_event(DriverEvent::LiveSelectionChanged(Some(sel2.clone())));
+        for ch in "explain these".chars() {
+            handle_key_event(&mut state, press(KeyCode::Char(ch)));
+        }
+        let cmd = handle_key_event(&mut state, press(KeyCode::Enter));
+        assert_eq!(
+            cmd,
+            Some(UiCommand::SubmitPromptWithContext {
+                prompt: "explain these".into(),
+                attachments: vec![sel1.clone(), sel2.clone()],
+            })
+        );
+        assert!(state.pinned_context.is_empty());
+
+        // 5. `/ide live off` dispatches IdeCommand and DriverEvent hides live chip.
+        state.apply_driver_event(DriverEvent::TurnFinished {
+            cancelled: false,
+            summary: None,
+        });
+        for ch in "/ide live off".chars() {
+            handle_key_event(&mut state, press(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            handle_key_event(&mut state, press(KeyCode::Enter)),
+            Some(UiCommand::IdeCommand("live off".into()))
+        );
+        state.apply_driver_event(DriverEvent::IdeLiveTrackingChanged(false));
+        assert!(!state.has_context_chips());
     }
 }

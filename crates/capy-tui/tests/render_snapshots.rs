@@ -477,3 +477,47 @@ fn multiline_notices_render_separate_lines_and_new_modals_honor_ascii_and_small_
         let _ = render_to_string(&mut state, w, h);
     }
 }
+
+#[test]
+fn context_chips_bar_shows_overflow_and_honors_ascii_mode() {
+    use capy_tui::ContextAttachment;
+
+    let cfg = base_repl_config(true);
+    let mut state = AppState::new(cfg);
+    state.messages.clear();
+
+    for i in 1..=4 {
+        state.apply_driver_event(DriverEvent::SelectionPinned(ContextAttachment {
+            path: format!("/repo/crates/capy-tui/src/module_{i}.rs"),
+            display_path: format!("crates/capy-tui/src/module_{i}.rs"),
+            start_line: Some(i * 10),
+            end_line: Some(i * 10 + 5),
+            text: "fn demo() {}".into(),
+            truncated: false,
+        }));
+    }
+    state.apply_driver_event(DriverEvent::LiveSelectionChanged(Some(ContextAttachment {
+        path: "/repo/src/main.rs".into(),
+        display_path: "src/main.rs".into(),
+        start_line: Some(1),
+        end_line: Some(3),
+        text: "fn main() {}".into(),
+        truncated: false,
+    })));
+
+    let narrow = render_to_string(&mut state, 80, 18);
+    assert!(narrow.is_ascii(), "ascii mode must stay 7-bit:\n{narrow}");
+    assert!(
+        narrow.contains("(+") && narrow.contains("more)"),
+        "overflow badge must appear when chips exceed bar width:\n{narrow}"
+    );
+
+    // Unicode mode shows live chip prefix cleanly when width fits.
+    state.ascii_only = false;
+    state.clear_pinned_context();
+    let unicode = render_to_string(&mut state, 100, 18);
+    assert!(
+        unicode.contains("✦ @src/main.rs:L1-L3 (selected)"),
+        "{unicode}"
+    );
+}

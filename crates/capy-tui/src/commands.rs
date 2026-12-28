@@ -143,6 +143,20 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         needs_args: false,
     },
     SlashCommandSpec {
+        name: "/ide",
+        aliases: &[],
+        usage: "/ide [target | install <vscode|cursor|zed> | live <on|off>]",
+        description: "IDE selection bridge status, target claim, and Cmd+Shift+L setup",
+        needs_args: false,
+    },
+    SlashCommandSpec {
+        name: "/clear-context",
+        aliases: &[],
+        usage: "/clear-context",
+        description: "Clear pinned IDE code-selection context chips above the input box",
+        needs_args: false,
+    },
+    SlashCommandSpec {
         name: "/reasoning",
         aliases: &[],
         usage: "/reasoning",
@@ -236,7 +250,7 @@ pub fn format_help_text(filter: Option<&str>) -> String {
     }
     lines.push(String::new());
     lines.push(
-        "Shortcuts: Alt+R reasoning · F2/Alt+T tools · Cmd+Del word delete · PgUp/PgDn scroll · Ctrl-C cancel · Ctrl-D exit"
+        "Shortcuts: Alt+R reasoning · F2/Alt+T tools · Ctrl+X remove chip · Cmd+Del word delete · PgUp/PgDn scroll · Ctrl-C cancel · Ctrl-D exit"
             .to_string(),
     );
     lines.join("\n")

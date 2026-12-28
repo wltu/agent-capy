@@ -1,7 +1,7 @@
 use crate::mascot::MascotState;
 use crate::protocol::{
-    ContextMeter, DriverEvent, FeatureBoardItem, HistorySeed, ModelSwitchSnapshot,
-    PlanReviewDecision, SessionListItem, TuiConfig, UiMode,
+    ContextAttachment, ContextMeter, DriverEvent, FeatureBoardItem, HistorySeed,
+    ModelSwitchSnapshot, PlanReviewDecision, SessionListItem, TuiConfig, UiMode,
 };
 use crate::setup::{SetupDiscoveredModel, SetupState};
 use capy_core::agent::{AgentEvent, ApprovalDecision};
@@ -857,6 +857,9 @@ pub struct AppState {
     pub conv_viewport_height: u16,
 
     pub input: InputState,
+    pub pinned_context: Vec<ContextAttachment>,
+    pub live_selection: Option<ContextAttachment>,
+    pub ide_live_enabled: bool,
     pub slash_selected: usize,
     pub slash_dismissed: bool,
     pub turn_active: bool,
@@ -931,6 +934,9 @@ impl AppState {
             conv_max_scroll: 0,
             conv_viewport_height: 10,
             input: InputState::default(),
+            pinned_context: Vec::new(),
+            live_selection: None,
+            ide_live_enabled: true,
             slash_selected: 0,
             slash_dismissed: false,
             turn_active: is_run,
@@ -961,6 +967,78 @@ impl AppState {
 
     pub fn is_run_mode(&self) -> bool {
         self.run_dashboard.is_some()
+    }
+
+    pub fn has_context_chips(&self) -> bool {
+        !self.pinned_context.is_empty() || (self.ide_live_enabled && self.live_selection.is_some())
+    }
+
+    /// Returns the live selection chip if live tracking is enabled and it isn't
+    /// already duplicated by a pinned chip with the exact same file + line range.
+    pub fn visible_live_selection(&self) -> Option<&ContextAttachment> {
+        if !self.ide_live_enabled {
+            return None;
+        }
+        let live = self.live_selection.as_ref()?;
+        if self
+            .pinned_context
+            .iter()
+            .any(|p| p.dedup_key() == live.dedup_key())
+        {
+            return None;
+        }
+        Some(live)
+    }
+
+    pub fn pin_context(&mut self, mut att: ContextAttachment) {
+        const MAX_PINNED_CHIPS: usize = 10;
+        att.display_path = sanitize_single_line(&att.display_path);
+        if let Some(existing) = self
+            .pinned_context
+            .iter_mut()
+            .find(|p| p.dedup_key() == att.dedup_key())
+        {
+            *existing = att;
+        } else {
+            if self.pinned_context.len() >= MAX_PINNED_CHIPS {
+                self.pinned_context.remove(0);
+            }
+            self.pinned_context.push(att);
+        }
+        self.dirty = true;
+    }
+
+    pub fn pop_pinned_context(&mut self) -> Option<ContextAttachment> {
+        let removed = self.pinned_context.pop();
+        if removed.is_some() {
+            self.dirty = true;
+        }
+        removed
+    }
+
+    pub fn clear_pinned_context(&mut self) -> usize {
+        let n = self.pinned_context.len();
+        if n > 0 {
+            self.pinned_context.clear();
+            self.dirty = true;
+        }
+        n
+    }
+
+    /// Consumes all pinned chips and merges the current live highlight (if enabled
+    /// and not already pinned) for prompt submission.
+    pub fn take_effective_attachments(&mut self) -> Vec<ContextAttachment> {
+        let mut out = std::mem::take(&mut self.pinned_context);
+        if self.ide_live_enabled
+            && let Some(live) = self.live_selection.as_ref()
+            && !out.iter().any(|p| p.dedup_key() == live.dedup_key())
+        {
+            out.push(live.clone());
+        }
+        if !out.is_empty() {
+            self.dirty = true;
+        }
+        out
     }
 
     pub fn has_modal_open(&self) -> bool {
@@ -1380,6 +1458,7 @@ impl AppState {
             DriverEvent::Cleared => {
                 self.messages.clear();
                 self.tools.clear();
+                self.pinned_context.clear();
                 self.session_short_id = None;
                 self.session_name = None;
                 self.total_prompt_tokens = 0;
@@ -1583,6 +1662,38 @@ impl AppState {
             }
             DriverEvent::RunExitedToRepl => {
                 self.exit_run_to_repl(None);
+            }
+            DriverEvent::LiveSelectionChanged(maybe_sel) => {
+                self.live_selection = maybe_sel.map(|mut att| {
+                    att.display_path = sanitize_single_line(&att.display_path);
+                    att
+                });
+                self.dirty = true;
+            }
+            DriverEvent::SelectionPinned(att) => {
+                let label = sanitize_single_line(&att.chip_label());
+                let trunc = if att.truncated { " (truncated)" } else { "" };
+                self.pin_context(att);
+                self.push_notice(format!("attached {label}{trunc}"));
+            }
+            DriverEvent::RestorePinnedContext(attachments) => {
+                let live_key = self
+                    .ide_live_enabled
+                    .then(|| self.live_selection.as_ref().map(|l| l.dedup_key()))
+                    .flatten()
+                    .map(|(p, s, e)| (p.to_string(), s, e));
+                for att in attachments {
+                    let is_live = live_key.as_ref().is_some_and(|(lp, ls, le)| {
+                        lp == &att.path && *ls == att.start_line && *le == att.end_line
+                    });
+                    if !is_live {
+                        self.pin_context(att);
+                    }
+                }
+            }
+            DriverEvent::IdeLiveTrackingChanged(enabled) => {
+                self.ide_live_enabled = enabled;
+                self.dirty = true;
             }
         }
     }

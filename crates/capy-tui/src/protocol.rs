@@ -81,6 +81,40 @@ pub struct FeatureBoardItem {
     pub passes: bool,
 }
 
+/// A code selection attached from an IDE (VS Code, Cursor, Zed) or pinned by the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextAttachment {
+    /// Canonical or workspace path of the source file.
+    pub path: String,
+    /// Project-relative display path shown inside the chip (e.g. `src/main.rs`).
+    pub display_path: String,
+    /// 1-indexed start line, when known.
+    pub start_line: Option<u32>,
+    /// 1-indexed end line (inclusive), when known.
+    pub end_line: Option<u32>,
+    /// Highlighted source text (preserves unsaved editor buffer edits).
+    pub text: String,
+    /// True if the snippet was truncated to fit the per-attachment size cap.
+    pub truncated: bool,
+}
+
+impl ContextAttachment {
+    /// Compact chip label such as `@src/main.rs:L42-L68` or `@src/main.rs:L42`.
+    pub fn chip_label(&self) -> String {
+        match (self.start_line, self.end_line) {
+            (Some(s), Some(e)) if s == e => format!("@{}:L{s}", self.display_path),
+            (Some(s), Some(e)) => format!("@{}:L{s}-L{e}", self.display_path),
+            (Some(s), None) => format!("@{}:L{s}", self.display_path),
+            _ => format!("@{}", self.display_path),
+        }
+    }
+
+    /// Key used to deduplicate identical ranges when pinning or combining live + pinned chips.
+    pub fn dedup_key(&self) -> (&str, Option<u32>, Option<u32>) {
+        (&self.path, self.start_line, self.end_line)
+    }
+}
+
 /// One row displayed in the interactive `/sessions` browser modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionListItem {
@@ -142,6 +176,10 @@ impl fmt::Debug for ProbeApiKey {
 #[derive(Clone, PartialEq)]
 pub enum UiCommand {
     SubmitPrompt(String),
+    SubmitPromptWithContext {
+        prompt: String,
+        attachments: Vec<ContextAttachment>,
+    },
     CancelTurn,
     ForceStop,
     Clear,
@@ -183,6 +221,8 @@ pub enum UiCommand {
     ShowMcp,
     ShowSandbox,
     ShowPermissions,
+    IdeCommand(String),
+    TerminalFocused,
     PlanProject {
         goal: String,
         force: bool,
@@ -201,6 +241,14 @@ impl fmt::Debug for UiCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SubmitPrompt(p) => f.debug_tuple("SubmitPrompt").field(p).finish(),
+            Self::SubmitPromptWithContext {
+                prompt,
+                attachments,
+            } => f
+                .debug_struct("SubmitPromptWithContext")
+                .field("prompt", prompt)
+                .field("attachments", &attachments.len())
+                .finish(),
             Self::CancelTurn => f.write_str("CancelTurn"),
             Self::ForceStop => f.write_str("ForceStop"),
             Self::Clear => f.write_str("Clear"),
@@ -262,6 +310,8 @@ impl fmt::Debug for UiCommand {
             Self::ShowMcp => f.write_str("ShowMcp"),
             Self::ShowSandbox => f.write_str("ShowSandbox"),
             Self::ShowPermissions => f.write_str("ShowPermissions"),
+            Self::IdeCommand(args) => f.debug_tuple("IdeCommand").field(args).finish(),
+            Self::TerminalFocused => f.write_str("TerminalFocused"),
             Self::PlanProject { goal, force } => f
                 .debug_struct("PlanProject")
                 .field("goal", goal)
@@ -363,6 +413,10 @@ pub enum DriverEvent {
     },
     RunEventPush(RunEvent),
     RunExitedToRepl,
+    LiveSelectionChanged(Option<ContextAttachment>),
+    SelectionPinned(ContextAttachment),
+    RestorePinnedContext(Vec<ContextAttachment>),
+    IdeLiveTrackingChanged(bool),
 }
 
 #[cfg(test)]
