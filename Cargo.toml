@@ -23,6 +23,7 @@ capy-tui = { path = "crates/capy-tui" }
 capy-codeintel = { path = "crates/capy-codeintel" }
 capy-wasm = { path = "crates/capy-wasm" }
 capy-wasm-sdk = { path = "crates/capy-wasm-sdk" }
+capy-eval = { path = "crates/capy-eval" }
 wasmtime = "52.0.1"
 wasmtime-wasi = "52.0.1"
 wit-bindgen = "0.64.1"
@@ -97,6 +98,7 @@ wasm = ["dep:capy-wasm"]
 
 [dependencies]
 capy-core.workspace = true
+capy-eval.workspace = true
 capy-tools.workspace = true
 capy-harness.workspace = true
 capy-replay.workspace = true

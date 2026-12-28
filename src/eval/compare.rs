@@ -98,7 +98,7 @@ pub fn load_eval_run(path: &Path) -> Result<LoadedEvalRun> {
     let header = header.ok_or_else(|| {
         anyhow::anyhow!("eval file {} is missing a header record", path.display())
     })?;
-    let summary = match summary {
+    let mut summary = match summary {
         Some(s) => s,
         None => {
             if trials.is_empty() {
@@ -107,15 +107,60 @@ pub fn load_eval_run(path: &Path) -> Result<LoadedEvalRun> {
                     path.display()
                 );
             }
-            super::summarize_trials(&trials, header.response_format)
+            let ks = if header.k_values.is_empty() {
+                capy_eval::stats::default_k_values(header.runs_per_task)
+            } else {
+                header.k_values.clone()
+            };
+            super::summarize_trials_with_k(&trials, header.response_format, &ks)
         }
     };
+    backfill_pass_metrics(&header, &mut summary);
 
     Ok(LoadedEvalRun {
         path: path.to_path_buf(),
         header,
         summary,
     })
+}
+
+fn backfill_pass_metrics(header: &EvalHeader, summary: &mut EvalSummary) {
+    let ks = if !header.k_values.is_empty() {
+        header.k_values.clone()
+    } else {
+        let max_n = summary
+            .tasks
+            .iter()
+            .map(|t| t.total)
+            .max()
+            .unwrap_or(header.runs_per_task);
+        capy_eval::stats::default_k_values(max_n)
+    };
+    if ks.is_empty() {
+        return;
+    }
+    let mut task_nc = Vec::with_capacity(summary.tasks.len());
+    for task in &mut summary.tasks {
+        task_nc.push((task.total, task.passed));
+        if task.pass_at_k.is_empty() || task.all_at_k.is_empty() {
+            let m = capy_eval::stats::compute_task_pass_metrics(task.total, task.passed, &ks);
+            if task.pass_at_k.is_empty() {
+                task.pass_at_k = m.pass_at_k;
+            }
+            if task.all_at_k.is_empty() {
+                task.all_at_k = m.all_at_k;
+            }
+        }
+    }
+    if summary.pass_at_k.is_empty() || summary.all_at_k.is_empty() {
+        let m = capy_eval::stats::macro_average_pass_metrics(&task_nc, &ks);
+        if summary.pass_at_k.is_empty() {
+            summary.pass_at_k = m.pass_at_k;
+        }
+        if summary.all_at_k.is_empty() {
+            summary.all_at_k = m.all_at_k;
+        }
+    }
 }
 
 /// Finds the newest prior `.jsonl` eval file in `results_dir`, strictly excluding `exclude`.
@@ -471,6 +516,7 @@ mod tests {
             evaluator_model: None,
             attempts: None,
             codeintel_mode: None,
+            k_values: Vec::new(),
         }
     }
 
@@ -500,6 +546,8 @@ mod tests {
             total_features_total: 0,
             avg_features_per_hour: None,
             avg_features_per_million_tokens: None,
+            pass_at_k: BTreeMap::new(),
+            all_at_k: BTreeMap::new(),
         }
     }
 
@@ -598,6 +646,8 @@ mod tests {
                 total_features_total: 0,
                 avg_features_per_hour: None,
                 avg_features_per_million_tokens: None,
+                pass_at_k: BTreeMap::new(),
+                all_at_k: BTreeMap::new(),
             },
         };
         let current = LoadedEvalRun {
@@ -624,6 +674,8 @@ mod tests {
                 total_features_total: 0,
                 avg_features_per_hour: None,
                 avg_features_per_million_tokens: None,
+                pass_at_k: BTreeMap::new(),
+                all_at_k: BTreeMap::new(),
             },
         };
 

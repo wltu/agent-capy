@@ -53,6 +53,10 @@ pub struct EvalArgs {
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
     pub runs: u32,
 
+    /// Comma-separated k values for unbiased pass@k and all@k (defaults to {1,3,5,runs} <= runs)
+    #[arg(long, value_name = "K1,K2,...", value_parser = capy_eval::stats::parse_k_values)]
+    pub k: Option<Vec<u32>>,
+
     /// Model provider override (ollama, anthropic, openai, gemini)
     #[arg(long, value_enum)]
     pub provider: Option<CliProvider>,
@@ -308,6 +312,8 @@ pub struct EvalHeader {
     pub attempts: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codeintel_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub k_values: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -376,6 +382,10 @@ pub struct TaskSummary {
     pub avg_features_per_hour: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_features_per_million_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pass_at_k: BTreeMap<u32, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub all_at_k: BTreeMap<u32, f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -404,6 +414,10 @@ pub struct EvalSummary {
     pub avg_features_per_hour: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_features_per_million_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pass_at_k: BTreeMap<u32, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub all_at_k: BTreeMap<u32, f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -479,6 +493,26 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
             .with_context(|| format!("failed to create results directory {}", parent.display()))?;
     }
 
+    let k_values = match &args.k {
+        Some(ks) => {
+            if let Some(&bad_k) = ks.iter().find(|&&k| k > args.runs) {
+                return Err(UsageError::new(format!(
+                    "--k value {bad_k} exceeds --runs {}",
+                    args.runs
+                ))
+                .into());
+            }
+            ks.clone()
+        }
+        None => capy_eval::stats::default_k_values(args.runs),
+    };
+    if args.runs > 1 && args.temperature == 0.0 {
+        eprintln!(
+            "note: running {} trials/task at --temperature 0.0; greedy decoding has low variance (pass@k/all@k are most informative with temperature > 0)",
+            args.runs
+        );
+    }
+
     let strategy_label = args.context_strategy.map(|s| match s {
         CliContextStrategy::Compact => "compact".to_string(),
         CliContextStrategy::Reset => "reset".to_string(),
@@ -510,6 +544,7 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         attempts: (args.attempts > 1 && tasks.iter().any(|t| t.mode == TaskMode::Single))
             .then_some(args.attempts),
         codeintel_mode: codeintel_label,
+        k_values: k_values.clone(),
     };
 
     let out_file = File::create(&out_path)
@@ -574,7 +609,7 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         }
     }
 
-    let summary = summarize_trials(&trials, false);
+    let summary = summarize_trials_with_k(&trials, false, &k_values);
     write_record(&mut writer, &EvalRecord::Summary(summary.clone()))?;
     drop(writer);
 
@@ -1749,12 +1784,27 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
 }
 
 pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSummary {
+    let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
+    for t in trials {
+        *counts.entry(t.task.as_str()).or_insert(0) += 1;
+    }
+    let max_n = counts.values().copied().max().unwrap_or(0);
+    let ks = capy_eval::stats::default_k_values(max_n);
+    summarize_trials_with_k(trials, response_format, &ks)
+}
+
+pub fn summarize_trials_with_k(
+    trials: &[EvalTrial],
+    response_format: bool,
+    k_values: &[u32],
+) -> EvalSummary {
     let mut by_task: BTreeMap<&str, Vec<&EvalTrial>> = BTreeMap::new();
     for t in trials {
         by_task.entry(t.task.as_str()).or_default().push(t);
     }
 
     let mut tasks = Vec::with_capacity(by_task.len());
+    let mut task_nc: Vec<(u32, u32)> = Vec::with_capacity(by_task.len());
     let mut overall_passed = 0u32;
     let mut overall_total = 0u32;
     let mut total_tool_calls = 0u64;
@@ -1823,6 +1873,8 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
         });
 
         let denom = f64::from(total.max(1));
+        let task_metrics = capy_eval::stats::compute_task_pass_metrics(total, passed, k_values);
+        task_nc.push((total, passed));
         tasks.push(TaskSummary {
             task: task_name.to_string(),
             passed,
@@ -1840,8 +1892,12 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
             total_features_total: task_feat_total,
             avg_features_per_hour,
             avg_features_per_million_tokens,
+            pass_at_k: task_metrics.pass_at_k,
+            all_at_k: task_metrics.all_at_k,
         });
     }
+
+    let suite_metrics = capy_eval::stats::macro_average_pass_metrics(&task_nc, k_values);
 
     let avg_features_per_hour = (total_features_total > 0 && long_run_wall_ms > 0).then(|| {
         ((total_features_passed as f64 * 3_600_000.0 / long_run_wall_ms as f64) * 100.0).round()
@@ -1871,7 +1927,16 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
         total_features_total,
         avg_features_per_hour,
         avg_features_per_million_tokens,
+        pass_at_k: suite_metrics.pass_at_k,
+        all_at_k: suite_metrics.all_at_k,
     }
+}
+
+fn format_k_map(prefix: &str, map: &BTreeMap<u32, f64>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{prefix}@{k}={:.1}%", v * 100.0))
+        .collect::<Vec<_>>()
+        .join("  ")
 }
 
 pub fn format_run_report(header: &EvalHeader, summary: &EvalSummary, out_path: &Path) -> String {
@@ -1894,12 +1959,33 @@ pub fn format_run_report(header: &EvalHeader, summary: &EvalSummary, out_path: &
         header.temperature,
         if summary.response_format { "on" } else { "off" }
     ));
-    out.push_str(&format!(
-        "{:<22} {:<14} {:<10} {:<12} {:<10} {}\n",
-        "Task", "Pass Rate", "Avg Turns", "Avg Tokens", "Avg Time", "Malformed"
-    ));
-    out.push_str(&"-".repeat(86));
-    out.push('\n');
+    let extra_ks: Vec<u32> = summary
+        .pass_at_k
+        .keys()
+        .copied()
+        .filter(|&k| k > 1)
+        .collect();
+    if extra_ks.is_empty() {
+        out.push_str(&format!(
+            "{:<22} {:<14} {:<10} {:<12} {:<10} {}\n",
+            "Task", "Pass Rate", "Avg Turns", "Avg Tokens", "Avg Time", "Malformed"
+        ));
+        out.push_str(&"-".repeat(86));
+        out.push('\n');
+    } else {
+        out.push_str(&format!(
+            "{:<22} {:<14} {:<26} {:<10} {:<12} {:<10} {}\n",
+            "Task",
+            "Pass Rate",
+            "Unbiased pass@k / all@k",
+            "Avg Turns",
+            "Avg Tokens",
+            "Avg Time",
+            "Malformed"
+        ));
+        out.push_str(&"-".repeat(114));
+        out.push('\n');
+    }
 
     for t in &summary.tasks {
         let pass = format!("{}/{} ({:.0}%)", t.passed, t.total, t.pass_rate);
@@ -1915,23 +2001,59 @@ pub fn format_run_report(header: &EvalHeader, summary: &EvalSummary, out_path: &
                 t.malformed.top_category().unwrap_or("-")
             )
         };
-        out.push_str(&format!(
-            "{:<22} {:<14} {:<10.1} {:<12.0} {:<10} {}\n",
-            t.task,
-            pass,
-            t.avg_turns,
-            t.avg_tokens,
-            format!("{:.1}s", t.avg_wall_ms / 1000.0),
-            mal
-        ));
+        if extra_ks.is_empty() {
+            out.push_str(&format!(
+                "{:<22} {:<14} {:<10.1} {:<12.0} {:<10} {}\n",
+                t.task,
+                pass,
+                t.avg_turns,
+                t.avg_tokens,
+                format!("{:.1}s", t.avg_wall_ms / 1000.0),
+                mal
+            ));
+        } else {
+            let k_top = *extra_ks.last().unwrap();
+            let pk_str = t
+                .pass_at_k
+                .get(&k_top)
+                .map(|v| format!("p@{k_top}={:.0}%", v * 100.0))
+                .unwrap_or_else(|| "-".into());
+            let ak_str = t
+                .all_at_k
+                .get(&k_top)
+                .map(|v| format!("a@{k_top}={:.0}%", v * 100.0))
+                .unwrap_or_else(|| "-".into());
+            out.push_str(&format!(
+                "{:<22} {:<14} {:<26} {:<10.1} {:<12.0} {:<10} {}\n",
+                t.task,
+                pass,
+                format!("{pk_str} {ak_str}"),
+                t.avg_turns,
+                t.avg_tokens,
+                format!("{:.1}s", t.avg_wall_ms / 1000.0),
+                mal
+            ));
+        }
     }
 
-    out.push_str(&"-".repeat(86));
+    out.push_str(&"-".repeat(if extra_ks.is_empty() { 86 } else { 114 }));
     out.push('\n');
     out.push_str(&format!(
         "Overall:   {}/{} ({:.1}%)\n",
         summary.overall_passed, summary.overall_total, summary.overall_pass_rate
     ));
+    if !summary.pass_at_k.is_empty() {
+        out.push_str(&format!(
+            "Pass@k:    {} (macro-avg)\n",
+            format_k_map("pass", &summary.pass_at_k)
+        ));
+    }
+    if !summary.all_at_k.is_empty() {
+        out.push_str(&format!(
+            "All@k:     {} (macro-avg)\n",
+            format_k_map("all", &summary.all_at_k)
+        ));
+    }
     out.push_str(&format!(
         "Malformed: {}/{} ({:.1}%) [bad_json={}, unknown_tool={}, schema_mismatch={}, faked_call={}, truncated={}]\n",
         summary.malformed.total(),
@@ -2477,5 +2599,103 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
         let snap = snapshot_dir(dir.path()).unwrap();
         assert!(snap.contains_key(Path::new("src.txt")));
         assert!(!snap.keys().any(|k| k.starts_with(".git")));
+    }
+
+    #[test]
+    fn summarize_and_report_include_unbiased_pass_and_all_at_k() {
+        let mut trials = Vec::new();
+        // Task A: 2/5 passed -> pass@1=0.4, pass@3=0.9, pass@5=1.0, all@3=0.0, all@5=0.0
+        for run in 1..=5 {
+            trials.push(EvalTrial {
+                task: "task-a".into(),
+                run,
+                passed: run <= 2,
+                exit_code: Some(0),
+                timed_out: false,
+                turns: 3,
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                cost_usd: None,
+                wall_ms: 1000,
+                tool_calls: 2,
+                malformed: MalformedCounts::default(),
+                failure_reason: (run > 2).then(|| "check failed".into()),
+                resets: 0,
+                reorientation_turns: 0,
+                reorientation_tokens: 0,
+                early_wrap_ups: 0,
+                features_passed: None,
+                features_total: None,
+                features_per_hour: None,
+                features_per_million_tokens: None,
+                skipped_features: 0,
+                flaky_checks: 0,
+                stop_reason: None,
+            });
+        }
+        // Task B: 5/5 passed -> all 1.0
+        for run in 1..=5 {
+            trials.push(EvalTrial {
+                task: "task-b".into(),
+                run,
+                passed: true,
+                exit_code: Some(0),
+                timed_out: false,
+                turns: 2,
+                prompt_tokens: 80,
+                completion_tokens: 40,
+                cost_usd: None,
+                wall_ms: 800,
+                tool_calls: 1,
+                malformed: MalformedCounts::default(),
+                failure_reason: None,
+                resets: 0,
+                reorientation_turns: 0,
+                reorientation_tokens: 0,
+                early_wrap_ups: 0,
+                features_passed: None,
+                features_total: None,
+                features_per_hour: None,
+                features_per_million_tokens: None,
+                skipped_features: 0,
+                flaky_checks: 0,
+                stop_reason: None,
+            });
+        }
+
+        let ks = capy_eval::stats::default_k_values(5);
+        assert_eq!(ks, vec![1, 3, 5]);
+        let summary = summarize_trials_with_k(&trials, false, &ks);
+        assert!((summary.pass_at_k[&1] - 0.7).abs() < 1e-12);
+        assert!((summary.pass_at_k[&3] - 0.95).abs() < 1e-12);
+        assert!((summary.pass_at_k[&5] - 1.0).abs() < 1e-12);
+        assert!((summary.all_at_k[&3] - 0.5).abs() < 1e-12);
+        assert!((summary.all_at_k[&5] - 0.5).abs() < 1e-12);
+
+        let header = EvalHeader {
+            schema_version: EVAL_SCHEMA_VERSION,
+            timestamp: "2026-12-28T00:00:00Z".into(),
+            provider: "ollama".into(),
+            model: "qwen3.8-27b".into(),
+            endpoint: "http://localhost:11434/v1".into(),
+            temperature: 0.2,
+            runs_per_task: 5,
+            suite: "evals/suite".into(),
+            response_format: false,
+            context_strategy: None,
+            context_window: None,
+            use_evaluator: None,
+            use_sprint_contracts: None,
+            evaluator_model: None,
+            attempts: None,
+            codeintel_mode: None,
+            k_values: ks,
+        };
+        let report = format_run_report(&header, &summary, Path::new("evals/results/run.jsonl"));
+        assert!(report.contains("pass@1=70.0%"), "{report}");
+        assert!(report.contains("pass@3=95.0%"), "{report}");
+        assert!(report.contains("pass@5=100.0%"), "{report}");
+        assert!(report.contains("all@3=50.0%"), "{report}");
+        assert!(report.contains("all@5=50.0%"), "{report}");
     }
 }

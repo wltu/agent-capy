@@ -18,6 +18,7 @@ dependencies = [
  "anyhow",
  "capy-codeintel",
  "capy-core",
+ "capy-eval",
  "capy-harness",
  "capy-mcp",
  "capy-providers",
@@ -326,6 +327,15 @@ dependencies = [
  "toml",
  "toml_edit",
  "uuid",
+]
+
+[[package]]
+name = "capy-eval"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
