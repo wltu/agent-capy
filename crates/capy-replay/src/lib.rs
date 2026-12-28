@@ -2,7 +2,9 @@
 //! & copy-on-write checkpoints, and `/undo` + `/redo` rollback for `agent-capy`.
 
 pub mod checkpoint;
+pub mod fork;
 pub mod replay;
+pub mod undo;
 
 use capy_core::session::SessionError;
 use capy_core::tool::ToolError;
@@ -44,7 +46,12 @@ pub use checkpoint::{
     CowCheckpointStore, GitCheckpointStore, PruneReport, StoredCheckpointEntry,
     copy_workspace_entries_naive,
 };
+pub use fork::{ForkApplied, ForkPlan, apply_fork, plan_fork};
 pub use replay::{
     Divergence, DivergenceKind, ReplayOptions, ReplayOverrides, ReplayProvider, ReplayReport,
     ReplayToolRegistry, replay_transcript,
+};
+pub use undo::{
+    RedoApplied, RedoPlan, UndoApplied, UndoGranularity, UndoPlan, apply_redo, apply_undo,
+    plan_redo, plan_undo,
 };
