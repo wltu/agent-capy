@@ -169,7 +169,9 @@ impl Policy {
                     Decision::Ask
                 }
             }
-            "read_file" | "glob" | "grep" => Decision::Allow,
+            "read_file" | "glob" | "grep" | "outline" | "find_definition" | "find_references" => {
+                Decision::Allow
+            }
             "write_file" | "edit_file" if self.allow_writes || self.sandboxed_worktree => {
                 Decision::Allow
             }
