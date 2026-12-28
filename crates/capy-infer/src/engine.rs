@@ -1,10 +1,11 @@
 use crate::chat::{ChatTemplate, MuseStreamParser, ParsedEvent};
+use crate::grammar::{apply_mask_to_logits, sample_masked_logits, GrammarFactory, TwoStageGrammar};
 use crate::model::MuseGlimmer;
 use crate::prefix_cache::PrefixCache;
 use anyhow::{Context, Result};
 use mlx_rs::{
     ops::{self, indexing::IndexOp},
-    Array,
+    Array, Dtype,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -47,12 +48,16 @@ pub struct GenerateResult {
     pub decode_tok_s: f64,
     pub cache_bytes: usize,
     pub finish_reason: String,
+    pub grammar_masked_steps: usize,
+    pub grammar_avg_mask_us: f64,
+    pub ff_tokens_skipped: usize,
 }
 
 pub struct Engine {
     pub model: MuseGlimmer,
     pub tokenizer: Arc<Tokenizer>,
     pub chat_template: Option<ChatTemplate>,
+    pub grammar_factory: Option<GrammarFactory>,
     pub load_s: f64,
 }
 
@@ -70,11 +75,20 @@ impl Engine {
             None
         };
         let model = MuseGlimmer::load_dir(dir).context("loading MuseGlimmer weights")?;
+        let eos = model.config.eos_token_ids.first().copied().unwrap_or(200001);
+        let grammar_factory = match GrammarFactory::from_model_dir(dir, tokenizer.clone(), eos) {
+            Ok(gf) => Some(gf),
+            Err(e) => {
+                tracing::warn!(error = %e, "llguidance GrammarFactory unavailable; constrained decoding disabled");
+                None
+            }
+        };
         let load_s = t0.elapsed().as_secs_f64();
         Ok(Self {
             model,
             tokenizer,
             chat_template,
+            grammar_factory,
             load_s,
         })
     }
@@ -130,13 +144,15 @@ impl Engine {
             None,
             None,
             false,
+            None,
             cancel,
             |tok, raw_delta, _parsed| on_token(tok, raw_delta),
         )
     }
 
     /// Full streaming generation with optional LRU prefix cache, chunked prefill,
-    /// incremental Muse Glimmer parsing, and cooperative cancellation.
+    /// two-stage `llguidance` constrained decoding, incremental Muse Glimmer parsing,
+    /// and cooperative cancellation.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_ids_cached<F>(
         &self,
@@ -145,6 +161,7 @@ impl Engine {
         mut prefix_cache: Option<&mut PrefixCache>,
         session_key: Option<&str>,
         parse_muse_channels: bool,
+        mut grammar: Option<TwoStageGrammar>,
         cancel: Arc<AtomicBool>,
         mut on_step: F,
     ) -> Result<GenerateResult>
@@ -186,6 +203,9 @@ impl Engine {
                     decode_tok_s: 0.0,
                     cache_bytes: cache.nbytes(),
                     finish_reason: "cancelled".to_string(),
+                    grammar_masked_steps: 0,
+                    grammar_avg_mask_us: 0.0,
+                    ff_tokens_skipped: 0,
                 });
             }
             let end = (pos + step_size).min(uncached.len());
@@ -210,7 +230,11 @@ impl Engine {
         }
 
         let first_logits = last_logits.expect("uncached slice was non-empty");
-        let first_id = sample_single(&first_logits, params.temperature)?;
+        let first_id = sample_with_optional_grammar(
+            &first_logits,
+            params.temperature,
+            grammar.as_mut(),
+        )?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         let mut generated_ids = Vec::with_capacity(params.max_tokens);
@@ -224,8 +248,9 @@ impl Engine {
         let mut finish_reason = "length".to_string();
         generated_ids.push(first_id);
 
+        let need_raw_decode = parse_muse_channels || grammar.is_some();
         let decode_fn = |ids: &[u32]| -> Result<String> {
-            if parse_muse_channels {
+            if need_raw_decode {
                 self.decode_raw(ids)
             } else {
                 self.decode_tokens(ids)
@@ -234,6 +259,9 @@ impl Engine {
 
         let decoded = decode_fn(&generated_ids)?;
         let delta = &decoded[prev_decoded.len().min(decoded.len())..];
+        if let Some(g) = grammar.as_mut() {
+            let _ = g.on_token(first_id, delta);
+        }
         let parsed = parser.as_mut().map(|p| p.push(delta)).unwrap_or_default();
         let keep_going = on_step(first_id, delta, parsed);
         prev_decoded = decoded;
@@ -253,7 +281,11 @@ impl Engine {
                 let x_step = Array::from_slice(&[cur_id as i32], &[1, 1]);
                 let logits = self.model.forward(&x_step, &mut cache)?;
                 let step_logits = logits.index((0, 0, ..));
-                let next_id = sample_single(&step_logits, params.temperature)?;
+                let next_id = sample_with_optional_grammar(
+                    &step_logits,
+                    params.temperature,
+                    grammar.as_mut(),
+                )?;
                 generated_ids.push(next_id);
 
                 let decoded = decode_fn(&generated_ids)?;
@@ -264,6 +296,9 @@ impl Engine {
                 } else {
                     ""
                 };
+                if let Some(g) = grammar.as_mut() {
+                    let _ = g.on_token(next_id, delta);
+                }
                 let parsed = parser.as_mut().map(|p| p.push(delta)).unwrap_or_default();
                 let keep = on_step(next_id, delta, parsed);
                 prev_decoded = decoded;
@@ -317,6 +352,16 @@ impl Engine {
             0.0
         };
 
+        let (grammar_masked_steps, grammar_avg_mask_us, ff_tokens_skipped) = match &grammar {
+            Some(g) if g.masked_steps > 0 => (
+                g.masked_steps,
+                g.total_mask_us as f64 / g.masked_steps as f64,
+                g.ff_tokens_skipped,
+            ),
+            Some(g) => (0, 0.0, g.ff_tokens_skipped),
+            None => (0, 0.0, 0),
+        };
+
         Ok(GenerateResult {
             prompt_tokens: prompt_ids.len(),
             completion_tokens: generated_ids.len(),
@@ -329,18 +374,38 @@ impl Engine {
             decode_tok_s,
             cache_bytes,
             finish_reason,
+            grammar_masked_steps,
+            grammar_avg_mask_us,
+            ff_tokens_skipped,
         })
     }
 }
 
-fn sample_single(logits: &Array, temperature: f32) -> Result<u32> {
-    let next_arr = if temperature <= 0.0 {
-        ops::indexing::argmax(logits, None)?
+fn sample_with_optional_grammar(
+    logits: &Array,
+    temperature: f32,
+    grammar: Option<&mut TwoStageGrammar>,
+) -> Result<u32> {
+    if let Some(g) = grammar {
+        if let Some(mask) = g.compute_mask()? {
+            let logits_f32 = logits.as_dtype(Dtype::Float32)?;
+            logits_f32.eval()?;
+            let mut host = logits_f32.as_slice::<f32>().to_vec();
+            apply_mask_to_logits(&mut host, &mask);
+            return Ok(sample_masked_logits(&host, temperature));
+        }
+    }
+    let next_arr = sample_token(logits, temperature)?;
+    next_arr.eval()?;
+    Ok(next_arr.item_cast())
+}
+
+fn sample_token(logits: &Array, temperature: f32) -> Result<Array> {
+    if temperature <= 0.0 {
+        Ok(ops::indexing::argmax(logits, None)?)
     } else {
         let inv_temp = Array::from_f32(1.0 / temperature).as_dtype(logits.dtype())?;
         let scaled = logits.multiply(&inv_temp)?;
-        mlx_rs::random::categorical(&scaled, None, None, None)?
-    };
-    next_arr.eval()?;
-    Ok(next_arr.item_cast())
+        Ok(mlx_rs::random::categorical(&scaled, None, None, None)?)
+    }
 }

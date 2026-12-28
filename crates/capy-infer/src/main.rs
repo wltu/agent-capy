@@ -51,6 +51,8 @@ enum Commands {
         mem_cap_gb: f64,
         #[arg(long, default_value_t = 2048)]
         prefill_step_size: usize,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        ff_tokens: bool,
     },
 }
 
@@ -197,6 +199,7 @@ async fn main() -> Result<()> {
             kv_budget_gb,
             mem_cap_gb,
             prefill_step_size,
+            ff_tokens,
         } => {
             run_server(ServeConfig {
                 model_dir: model,
@@ -206,6 +209,7 @@ async fn main() -> Result<()> {
                 kv_budget_gb,
                 mem_cap_gb,
                 prefill_step_size,
+                ff_tokens,
             })
             .await?;
         }

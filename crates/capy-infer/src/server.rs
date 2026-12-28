@@ -1,5 +1,6 @@
-use crate::chat::{ChatMessage, ParsedEvent, TemplateOptions};
+use crate::chat::{ChatMessage, MuseStreamParser, ParsedEvent, TemplateOptions};
 use crate::engine::{Engine, GenerateParams, GenerateResult};
+use crate::grammar::{apply_mask_to_logits, sample_masked_logits, TwoStageGrammar};
 use crate::prefix_cache::PrefixCache;
 use anyhow::{Context, Result};
 use axum::{
@@ -13,6 +14,10 @@ use axum::{
     Json, Router,
 };
 use futures_util::stream::Stream;
+use mlx_rs::{
+    ops::{self, indexing::IndexOp},
+    Array, Dtype,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use std::convert::Infallible;
@@ -21,7 +26,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::mpsc;
@@ -35,6 +40,7 @@ pub struct ServeConfig {
     pub kv_budget_gb: f64,
     pub mem_cap_gb: f64,
     pub prefill_step_size: usize,
+    pub ff_tokens: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +90,7 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
     let model_dir = cfg.model_dir.clone();
     let kv_budget_bytes = (cfg.kv_budget_gb.max(0.0) * (1u64 << 30) as f64) as usize;
     let default_prefill_step = cfg.prefill_step_size.max(1);
+    let use_ff_tokens = cfg.ff_tokens;
     let (job_tx, mut job_rx) = mpsc::channel::<InferenceJob>(128);
 
     // Dedicated Metal GPU worker thread running single-session PrefixCache.
@@ -106,7 +113,7 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                 if job.cancel.load(Ordering::Relaxed) {
                     continue;
                 }
-                run_single_job(&engine, &mut prefix_cache, default_prefill_step, job);
+                run_single_job(&engine, &mut prefix_cache, default_prefill_step, use_ff_tokens, job);
             }
         })
         .context("spawning GPU worker thread")?;
@@ -195,6 +202,7 @@ fn run_single_job(
     engine: &Engine,
     prefix_cache: &mut PrefixCache,
     default_prefill_step: usize,
+    use_ff_tokens: bool,
     job: InferenceJob,
 ) {
     let InferenceJob {
@@ -251,36 +259,331 @@ fn run_single_job(
         return;
     }
 
-    let tx_step = tx.clone();
-    match engine.generate_ids_cached(
+    let prefilled_user = template_opts.enable_thinking == Some(false)
+        && tools.as_ref().map(|t| t.is_empty()).unwrap_or(true);
+
+    let mut grammar = match &engine.grammar_factory {
+        Some(gf) => match TwoStageGrammar::new(
+            gf,
+            tools.as_deref(),
+            template_opts.response_format.as_ref(),
+            prefilled_user,
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not compile llguidance grammar; continuing unconstrained");
+                None
+            }
+        },
+        None => None,
+    };
+
+    if let Err(e) = run_single_job_inner(
+        engine,
+        prefix_cache,
         &prompt_ids,
         &gen_params,
-        Some(prefix_cache),
         session_id.as_deref(),
         use_muse_parser,
+        prefilled_user,
+        &mut grammar,
+        use_ff_tokens,
         cancel,
-        |_tok, delta, parsed| {
-            if use_muse_parser {
-                for ev in parsed {
-                    if tx_step.send(WorkerEvent::Parsed(ev)).is_err() {
-                        return false;
-                    }
-                }
-            } else if !delta.is_empty() {
-                if tx_step.send(WorkerEvent::RawText(delta.to_string())).is_err() {
-                    return false;
+        &tx,
+    ) {
+        let _ = tx.send(WorkerEvent::Error(format!("inference error: {e:#}")));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_job_inner(
+    engine: &Engine,
+    prefix_cache: &mut PrefixCache,
+    prompt_ids: &[u32],
+    params: &GenerateParams,
+    session_key: Option<&str>,
+    use_muse_parser: bool,
+    prefilled_user: bool,
+    grammar: &mut Option<TwoStageGrammar>,
+    use_ff_tokens: bool,
+    cancel: Arc<AtomicBool>,
+    tx: &mpsc::UnboundedSender<WorkerEvent>,
+) -> Result<()> {
+    let stop_ids: &[u32] = if params.stop_token_ids.is_empty() {
+        &engine.model.config.eos_token_ids
+    } else {
+        &params.stop_token_ids
+    };
+
+    let (mut cache, cache_hit_tokens) = prefix_cache
+        .checkout(session_key, prompt_ids)
+        .unwrap_or_else(|| (engine.model.make_cache(), 0));
+
+    let uncached = &prompt_ids[cache_hit_tokens..];
+    let step_size = params.prefill_step_size.max(1);
+    let t_prefill = Instant::now();
+    let mut last_logits: Option<Array> = None;
+    let mut pos = 0;
+    while pos < uncached.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let end = (pos + step_size).min(uncached.len());
+        let chunk_i32: Vec<i32> = uncached[pos..end].iter().map(|&id| id as i32).collect();
+        let x = Array::from_slice(&chunk_i32, &[1, chunk_i32.len() as i32]);
+        let logits = engine.model.forward(&x, &mut cache)?;
+        if end == uncached.len() {
+            last_logits = Some(logits.index((0, (chunk_i32.len() - 1) as i32, ..)));
+        } else {
+            for lc in &cache.layers {
+                let kv = match lc {
+                    crate::kv_cache::LayerCache::Full(f) => f.keys_and_values().ok(),
+                    crate::kv_cache::LayerCache::Sliding(s) => s.keys_and_values().ok(),
+                };
+                if let Some((k, v)) = kv {
+                    k.eval()?;
+                    v.eval()?;
                 }
             }
-            true
-        },
-    ) {
-        Ok(res) => {
-            let _ = tx.send(WorkerEvent::Done(res));
         }
-        Err(e) => {
-            let _ = tx.send(WorkerEvent::Error(format!("inference error: {e:#}")));
+        pos = end;
+    }
+
+    let first_logits = last_logits.expect("uncached slice was non-empty");
+    let first_id = sample_row(&first_logits, params.temperature, grammar.as_mut())?;
+    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+    let max_tokens = params.max_tokens.max(1);
+    let mut generated_ids = Vec::with_capacity(max_tokens);
+    let mut prev_decoded = String::new();
+    let need_raw_decode = (use_muse_parser && !prefilled_user) || grammar.is_some();
+    let mut parser = if use_muse_parser {
+        Some(MuseStreamParser::new(prefilled_user))
+    } else {
+        None
+    };
+
+    let emit = |gen_ids: &[u32],
+                prev: &mut String,
+                parser: &mut Option<MuseStreamParser>,
+                grammar: Option<&mut TwoStageGrammar>,
+                tok: u32|
+     -> Result<bool> {
+        let decoded = if need_raw_decode {
+            engine.decode_raw(gen_ids)?
+        } else {
+            engine.decode_tokens(gen_ids)?
+        };
+        let delta = if decoded.len() >= prev.len() && decoded.is_char_boundary(prev.len()) {
+            decoded[prev.len()..].to_string()
+        } else {
+            String::new()
+        };
+        *prev = decoded;
+        if let Some(g) = grammar {
+            let _ = g.on_token(tok, &delta);
+        }
+        if let Some(p) = parser.as_mut() {
+            for ev in p.push(&delta) {
+                if tx.send(WorkerEvent::Parsed(ev)).is_err() {
+                    return Ok(false);
+                }
+            }
+        } else if !use_muse_parser && !delta.is_empty() {
+            if tx.send(WorkerEvent::RawText(delta)).is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+
+    generated_ids.push(first_id);
+    let mut keep = emit(
+        &generated_ids,
+        &mut prev_decoded,
+        &mut parser,
+        grammar.as_mut(),
+        first_id,
+    )?;
+    let mut finish_reason = if stop_ids.contains(&first_id) {
+        "stop"
+    } else if !keep || cancel.load(Ordering::Relaxed) {
+        "cancelled"
+    } else {
+        "length"
+    };
+
+    let t_decode = Instant::now();
+    while finish_reason == "length" && generated_ids.len() < max_tokens {
+        if cancel.load(Ordering::Relaxed) {
+            finish_reason = "cancelled";
+            break;
+        }
+
+        // Lever 2 (`--ff-tokens`): feed grammar-forced boilerplate tokens in ONE pass and
+        // sample the next token from the last position (k+1 tokens in 1 GPU forward pass).
+        if use_ff_tokens {
+            let ff = grammar
+                .as_mut()
+                .filter(|g| g.is_active())
+                .map(|g| g.consume_ff_tokens())
+                .unwrap_or_default();
+            if !ff.is_empty() {
+                let remaining = max_tokens.saturating_sub(generated_ids.len());
+                let take_ff: Vec<u32> = ff.into_iter().take(remaining).collect();
+                if !take_ff.is_empty() {
+                    let prev_tok = *generated_ids.last().unwrap() as i32;
+                    let can_sample_bonus = generated_ids.len() + take_ff.len() < max_tokens;
+                    let mut chunk_in = Vec::with_capacity(take_ff.len() + 1);
+                    chunk_in.push(prev_tok);
+                    if can_sample_bonus {
+                        for &t in &take_ff {
+                            chunk_in.push(t as i32);
+                        }
+                    } else {
+                        for &t in &take_ff[..take_ff.len() - 1] {
+                            chunk_in.push(t as i32);
+                        }
+                    }
+                    let x = Array::from_slice(&chunk_in, &[1, chunk_in.len() as i32]);
+                    let logits = engine.model.forward(&x, &mut cache)?;
+                    let mut hit_stop = false;
+                    for &tok in &take_ff {
+                        generated_ids.push(tok);
+                        keep = emit(&generated_ids, &mut prev_decoded, &mut parser, None, tok)?;
+                        if !keep {
+                            break;
+                        }
+                        if stop_ids.contains(&tok) {
+                            hit_stop = true;
+                            break;
+                        }
+                    }
+                    if can_sample_bonus && keep && !hit_stop && !cancel.load(Ordering::Relaxed) {
+                        let last_row = logits.index((0, (chunk_in.len() - 1) as i32, ..));
+                        let bonus_id =
+                            sample_row(&last_row, params.temperature, grammar.as_mut())?;
+                        generated_ids.push(bonus_id);
+                        keep = emit(
+                            &generated_ids,
+                            &mut prev_decoded,
+                            &mut parser,
+                            grammar.as_mut(),
+                            bonus_id,
+                        )?;
+                        if stop_ids.contains(&bonus_id) {
+                            hit_stop = true;
+                        }
+                    }
+                    if hit_stop {
+                        finish_reason = "stop";
+                    } else if !keep || cancel.load(Ordering::Relaxed) {
+                        finish_reason = "cancelled";
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let cur_id = *generated_ids.last().unwrap() as i32;
+        let x_step = Array::from_slice(&[cur_id], &[1, 1]);
+        let logits = engine.model.forward(&x_step, &mut cache)?;
+        let step_logits = logits.index((0, 0, ..));
+        let next_id = sample_row(&step_logits, params.temperature, grammar.as_mut())?;
+        generated_ids.push(next_id);
+        keep = emit(
+            &generated_ids,
+            &mut prev_decoded,
+            &mut parser,
+            grammar.as_mut(),
+            next_id,
+        )?;
+        if stop_ids.contains(&next_id) {
+            finish_reason = "stop";
+        } else if !keep || cancel.load(Ordering::Relaxed) {
+            finish_reason = "cancelled";
         }
     }
+    let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(p) = parser.as_mut() {
+        for ev in p.flush() {
+            let _ = tx.send(WorkerEvent::Parsed(ev));
+        }
+    }
+
+    let cache_bytes = cache.nbytes();
+    let mut cached_tokens = Vec::with_capacity(prompt_ids.len() + generated_ids.len());
+    cached_tokens.extend_from_slice(prompt_ids);
+    if generated_ids.len() > 1 {
+        cached_tokens.extend_from_slice(&generated_ids[..generated_ids.len() - 1]);
+    }
+    if cached_tokens.len() == cache.offset() as usize {
+        let key = session_key
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("anon-{}", uuid::Uuid::now_v7()));
+        prefix_cache.store(key, cached_tokens, cache);
+    }
+
+    let uncached_len = uncached.len().max(1);
+    let prefill_tok_s = if prefill_ms > 0.0 {
+        (uncached_len as f64) / (prefill_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let decode_tok_s = if generated_ids.len() > 1 && decode_ms > 0.0 {
+        ((generated_ids.len() - 1) as f64) / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let (grammar_masked_steps, grammar_avg_mask_us, ff_tokens_skipped) = match grammar {
+        Some(g) if g.masked_steps > 0 => (
+            g.masked_steps,
+            g.total_mask_us as f64 / g.masked_steps as f64,
+            g.ff_tokens_skipped,
+        ),
+        Some(g) => (0, 0.0, g.ff_tokens_skipped),
+        None => (0, 0.0, 0),
+    };
+
+    let _ = tx.send(WorkerEvent::Done(GenerateResult {
+        prompt_tokens: prompt_ids.len(),
+        completion_tokens: generated_ids.len(),
+        cache_hit_tokens,
+        generated_ids,
+        text: prev_decoded,
+        prefill_ms,
+        decode_ms,
+        prefill_tok_s,
+        decode_tok_s,
+        cache_bytes,
+        finish_reason: finish_reason.to_string(),
+        grammar_masked_steps,
+        grammar_avg_mask_us,
+        ff_tokens_skipped,
+    }));
+    Ok(())
+}
+
+fn sample_row(logits: &Array, temperature: f32, grammar: Option<&mut TwoStageGrammar>) -> Result<u32> {
+    if let Some(g) = grammar {
+        if let Some(mask) = g.compute_mask()? {
+            let logits_f32 = logits.as_dtype(Dtype::Float32)?;
+            logits_f32.eval()?;
+            let mut host = logits_f32.as_slice::<f32>().to_vec();
+            apply_mask_to_logits(&mut host, &mask);
+            return Ok(sample_masked_logits(&host, temperature));
+        }
+    }
+    let next_arr = if temperature <= 0.0 {
+        ops::indexing::argmax(logits, None)?
+    } else {
+        let inv_temp = Array::from_f32(1.0 / temperature).as_dtype(logits.dtype())?;
+        let scaled = logits.multiply(&inv_temp)?;
+        mlx_rs::random::categorical(&scaled, None, None, None)?
+    };
+    next_arr.eval()?;
+    Ok(next_arr.item_cast())
 }
 
 // ============================================================================
@@ -493,7 +796,10 @@ async fn http_chat_completions(
                 "prompt_eval_ms": done.prefill_ms,
                 "decode_ms": done.decode_ms,
                 "prefill_tok_s": done.prefill_tok_s,
-                "decode_tok_s": done.decode_tok_s
+                "decode_tok_s": done.decode_tok_s,
+                "grammar_masked_steps": done.grammar_masked_steps,
+                "grammar_avg_mask_us": done.grammar_avg_mask_us,
+                "ff_tokens_skipped": done.ff_tokens_skipped
             }
         }))
         .into_response()
@@ -666,6 +972,7 @@ enum UdsEvent {
         decode_ms: f64,
         cache_hit_tokens: usize,
         finish_reason: String,
+        grammar_masked_steps: usize,
     },
     Error { message: String },
 }
@@ -748,6 +1055,7 @@ async fn handle_uds_client(stream: tokio::net::UnixStream, state: AppState) -> R
                 decode_ms: done.decode_ms,
                 cache_hit_tokens: done.cache_hit_tokens,
                 finish_reason: done.finish_reason,
+                grammar_masked_steps: done.grammar_masked_steps,
             },
             WorkerEvent::Error(message) => UdsEvent::Error { message },
         };

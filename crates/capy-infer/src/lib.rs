@@ -1,6 +1,7 @@
 pub mod chat;
 pub mod config;
 pub mod engine;
+pub mod grammar;
 pub mod kv_cache;
 pub mod model;
 pub mod prefix_cache;
