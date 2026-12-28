@@ -8,7 +8,6 @@ use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -173,7 +172,27 @@ async fn capy_init_decline_revise_and_approve_without_auto_commit() {
     })
     .to_string();
 
-    // 1. Decline (`n`) leaves `.capy/` completely untouched.
+    // 1. Headless `-p /plan` without `--trust` exits 2 and leaves `.capy/` untouched.
+    let denied = env
+        .capy()
+        .args([
+            "-p",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+            "/plan --no-planner Build a small demo",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(2));
+    let denied_err = String::from_utf8_lossy(&denied.stderr);
+    assert!(denied_err.contains("--trust"), "{denied_err}");
+    assert!(!env.work_path().join(FEATURES_REL_PATH).exists());
+
+    // 2. Weak draft with `--trust` warns on stderr and writes `.capy/` without auto-commit;
+    //    re-running with `--force` and a strong draft replaces it cleanly.
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(sse_response(sse_tool_calls(&[(
@@ -185,34 +204,49 @@ async fn capy_init_decline_revise_and_approve_without_auto_commit() {
         .mount(&server)
         .await;
 
-    let mut child = env
+    let weak_out = env
         .capy()
-        .stdin(Stdio::piped())
         .args([
             "-p",
+            "--trust",
             "--endpoint",
             &endpoint,
             "--model",
             "fake",
             "/plan --no-planner Build a small demo",
         ])
-        .spawn()
+        .output()
+        .await
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"n\n").await.unwrap();
-    let out = child.wait_with_output().await.unwrap();
     assert!(
-        out.status.success(),
+        weak_out.status.success(),
         "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&weak_out.stderr)
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = String::from_utf8_lossy(&weak_out.stderr);
     assert!(stderr.contains("WARNING:"), "{stderr}");
-    assert!(!env.work_path().join(FEATURES_REL_PATH).exists());
+    assert!(env.work_path().join(FEATURES_REL_PATH).is_file());
 
-    // 2. Revise (`r` + feedback) → second `propose_init` → approve (`y`).
+    // 3. Re-running `/plan` without `--force` exits 2.
+    let rerun = env
+        .capy()
+        .args([
+            "-p",
+            "--trust",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fake",
+            "/plan Again",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(rerun.status.code(), Some(2));
+
+    // 4. Re-running with `--force --trust` writes strong draft without auto-commit.
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .and(body_string_contains("Use real unittest"))
         .respond_with(sse_response(sse_tool_calls(&[(
             "c2",
             "propose_init",
@@ -221,38 +255,21 @@ async fn capy_init_decline_revise_and_approve_without_auto_commit() {
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(sse_response(sse_tool_calls(&[(
-            "c1",
-            "propose_init",
-            &weak_draft,
-        )])))
-        .expect(1)
-        .mount(&server)
-        .await;
 
-    let mut child = env
+    let out = env
         .capy()
-        .stdin(Stdio::piped())
         .args([
             "-p",
+            "--trust",
             "--endpoint",
             &endpoint,
             "--model",
             "fake",
-            "/plan --no-planner Build a small demo",
+            "/plan --force --no-planner Build a small demo",
         ])
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"r\nUse real unittest\ny\n")
+        .output()
         .await
         .unwrap();
-    let out = child.wait_with_output().await.unwrap();
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -276,22 +293,6 @@ async fn capy_init_decline_revise_and_approve_without_auto_commit() {
         .await
         .unwrap();
     assert!(!head.status.success(), "capy init must not auto-commit");
-
-    // 3. Re-running init without --force exits 2.
-    let rerun = env
-        .capy()
-        .args([
-            "-p",
-            "--endpoint",
-            &endpoint,
-            "--model",
-            "fake",
-            "/plan Again",
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(rerun.status.code(), Some(2));
 }
 
 #[tokio::test]
@@ -1286,21 +1287,20 @@ async fn phase9_planner_init_generates_spec_and_features_read_only() {
         .mount(&server)
         .await;
 
-    let mut child = env
+    let out = env
         .capy()
-        .stdin(Stdio::piped())
         .args([
             "-p",
+            "--trust",
             "--endpoint",
             &endpoint,
             "--model",
             "planner-m",
             "/plan Build a tiny key-value CLI",
         ])
-        .spawn()
+        .output()
+        .await
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"y\n").await.unwrap();
-    let out = child.wait_with_output().await.unwrap();
     assert!(
         out.status.success(),
         "stderr: {}",

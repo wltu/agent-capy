@@ -23,7 +23,7 @@ const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(all(unix, any(feature = "tui", test)))]
 const MAX_CONCURRENT_IPC_CONNS: usize = 16;
 
-const VSCODE_EXT_DIR_NAME: &str = "capy.capy-ide-0.1.0";
+const VSCODE_EXT_DIR_NAME: &str = concat!("capy.capy-ide-", env!("CARGO_PKG_VERSION"));
 const VSCODE_PACKAGE_JSON: &str = include_str!("../editors/vscode/package.json");
 const VSCODE_EXTENSION_JS: &str = include_str!("../editors/vscode/extension.js");
 const VSCODE_README_MD: &str = include_str!("../editors/vscode/README.md");
@@ -103,7 +103,7 @@ fn parent_pid_of(pid: u32) -> Option<u32> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let after_comm = stat.rsplit_once(')')?.1;
         let ppid_str = after_comm.split_whitespace().nth(1)?;
-        return ppid_str.parse::<u32>().ok().filter(|&p| p > 1);
+        ppid_str.parse::<u32>().ok().filter(|&p| p > 1)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1344,6 +1344,24 @@ pub fn handle_ide_slash_command(
 }
 
 pub fn install_vscode_extension_in(extensions_root: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(extensions_root)
+        .with_context(|| format!("failed to create {}", extensions_root.display()))?;
+    // Remove older installed versions of `capy.capy-ide-*` so upgrades never
+    // leave duplicate extension directories behind.
+    if let Ok(entries) = fs::read_dir(extensions_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with("capy.capy-ide-") && name_str != VSCODE_EXT_DIR_NAME {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                }
+            }
+        }
+    }
     let ext_dir = extensions_root.join(VSCODE_EXT_DIR_NAME);
     fs::create_dir_all(&ext_dir)
         .with_context(|| format!("failed to create {}", ext_dir.display()))?;
@@ -1663,7 +1681,12 @@ mod tests {
     #[test]
     fn installs_vscode_extension_and_merges_zed_jsonc_idempotently() {
         let dir = TempDir::new().unwrap();
-        let ext_dir = install_vscode_extension_in(&dir.path().join("vscode-ext")).unwrap();
+        let ext_root = dir.path().join("vscode-ext");
+        let stale_dir = ext_root.join("capy.capy-ide-0.0.1");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("package.json"), "{}").unwrap();
+        let ext_dir = install_vscode_extension_in(&ext_root).unwrap();
+        assert!(!stale_dir.exists(), "older capy-ide version must be pruned");
         assert!(ext_dir.join("package.json").is_file());
         assert!(ext_dir.join("extension.js").is_file());
         assert!(ext_dir.join("README.md").is_file());

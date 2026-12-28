@@ -354,7 +354,7 @@ async fn run_init_impl(
     let quiet_stdio = false;
 
     if args.description.trim().is_empty() {
-        return Err(exit::UsageError::new("capy init requires a non-empty description").into());
+        return Err(exit::UsageError::new("/plan requires a non-empty description").into());
     }
     let features_path = cwd.join(FEATURES_REL_PATH);
     if features_path.exists() && !args.force {
@@ -685,6 +685,9 @@ async fn run_init_impl(
         let summary_text =
             capy_core::text::sanitize_terminal_text(&render_approval_summary(&draft));
         let choice = if args.auto_approve {
+            if !quiet_stdio {
+                eprintln!("\n{summary_text}");
+            }
             InitApprovalChoice::Approve
         } else {
             #[cfg(feature = "tui")]

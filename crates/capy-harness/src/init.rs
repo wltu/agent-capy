@@ -476,7 +476,7 @@ pub fn write_init_files(
 
     let ts = capy_core::session::utc_now_rfc3339();
     let progress = format!(
-        "# Progress — {}\n\n- {ts}: Initialized {} feature(s) via `capy init`.\n",
+        "# Progress — {}\n\n- {ts}: Initialized {} feature(s) via `/plan`.\n",
         draft.features.project,
         draft.features.features.len()
     );
