@@ -45,9 +45,17 @@ pub struct LedgerRecord {
     pub overlay_diff: String,
     pub overlay: TuningOverlay,
     pub train_pass_at_1: f64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::stats::u32_map_serde"
+    )]
     pub train_pass_at_k: BTreeMap<u32, f64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::stats::u32_map_serde"
+    )]
     pub train_all_at_k: BTreeMap<u32, f64>,
     pub multi_objective_score: f64,
     pub total_tokens: u64,

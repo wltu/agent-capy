@@ -1,4 +1,5 @@
 pub mod compare;
+pub mod tune;
 
 use crate::exit::{self, UsageError};
 use crate::headless::{JsonResult, StreamJsonEvent};
@@ -16,13 +17,14 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::task::JoinSet;
 
 pub const EVAL_SCHEMA_VERSION: u32 = 1;
 const CHECK_CMD_TIMEOUT_SECS: u64 = 60;
@@ -54,6 +56,10 @@ pub struct EvalArgs {
     /// Number of sequential trials per task
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
     pub runs: u32,
+
+    /// Maximum number of eval trials to run concurrently (default 1 = sequential)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub trial_concurrency: u32,
 
     /// Comma-separated k values for unbiased pass@k and all@k (defaults to {1,3,5,runs} <= runs)
     #[arg(long, value_name = "K1,K2,...", value_parser = capy_eval::stats::parse_k_values)]
@@ -164,7 +170,7 @@ pub struct EvalArgs {
     pub no_transcripts: bool,
 }
 
-#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone)]
 pub enum EvalSubcommand {
     /// Compare two saved eval JSONL files offline (no model needed)
     Compare {
@@ -211,6 +217,8 @@ pub enum EvalSubcommand {
         #[arg(long)]
         write: bool,
     },
+    /// Run a budgeted self-tuning loop on train/ (strictly isolated from held-out/)
+    Tune(Box<tune::TuneArgs>),
 }
 
 fn parse_threshold(raw: &str) -> Result<f64, String> {
@@ -427,6 +435,8 @@ pub struct EvalTrial {
     pub check_stderr_tail: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub check_flaky: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forbid_edits: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
 }
@@ -444,10 +454,11 @@ impl EvalTrial {
             same_file_edit_failures: self.same_file_edit_failures,
             policy_denials: self.policy_denials,
             modified_files: self.modified_files.clone(),
-            forbid_edits: self
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("forbid_edits")),
+            forbid_edits: self.forbid_edits
+                || self
+                    .failure_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("forbid_edits")),
             failure_reason: self.failure_reason.clone(),
             check_stderr_tail: self.check_stderr_tail.clone(),
             check_flaky: self.check_flaky,
@@ -481,9 +492,17 @@ pub struct TaskSummary {
     pub avg_features_per_hour: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_features_per_million_tokens: Option<f64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "capy_eval::stats::u32_map_serde"
+    )]
     pub pass_at_k: BTreeMap<u32, f64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "capy_eval::stats::u32_map_serde"
+    )]
     pub all_at_k: BTreeMap<u32, f64>,
 }
 
@@ -513,9 +532,17 @@ pub struct EvalSummary {
     pub avg_features_per_hour: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_features_per_million_tokens: Option<f64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "capy_eval::stats::u32_map_serde"
+    )]
     pub pass_at_k: BTreeMap<u32, f64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "capy_eval::stats::u32_map_serde"
+    )]
     pub all_at_k: BTreeMap<u32, f64>,
 }
 
@@ -621,6 +648,9 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
                 manifest.display()
             );
             return Ok(exit::EXIT_OK);
+        }
+        Some(EvalSubcommand::Tune(tune_args)) => {
+            return tune::run_tune_command(*tune_args, cwd).await;
         }
         None => {}
     }
@@ -753,14 +783,14 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
 
     let transcripts_dir = (!args.no_transcripts).then(|| transcripts_dir_for_results(&out_path));
     let exe = resolve_capy_exe(args.capy_bin.as_deref(), cwd)?;
-    let runner = TrialRunner {
-        exe: &exe,
+    let runner = Arc::new(TrialRunner {
+        exe,
         provider_kind,
-        endpoint: &endpoint,
-        model: &model,
+        endpoint: endpoint.clone(),
+        model: model.clone(),
         temperature: args.temperature,
         trial_timeout_secs: args.trial_timeout,
-        app_config: &app_config,
+        app_config: app_config.clone(),
         context_strategy: args.context_strategy,
         context_window_override: args.context_window,
         attempts: args.attempts,
@@ -771,46 +801,19 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         shared_target: args.shared_target,
         codeintel_mode: args.codeintel,
         verify_checks: args.verify_checks,
-        transcripts_dir: transcripts_dir.as_deref(),
-        overlay_path: resolved_overlay.as_deref(),
-    };
-    let total_trials = tasks.len() * (args.runs as usize);
-    let mut trial_idx = 0usize;
-    let mut trials = Vec::with_capacity(total_trials);
-
-    for task in &tasks {
-        for run_num in 1..=args.runs {
-            trial_idx += 1;
-            eprint!(
-                "[{trial_idx}/{total_trials}] {} (run {run_num}/{}) ... ",
-                task.manifest.name, args.runs
-            );
-            let _ = std::io::stderr().flush();
-
-            let trial = runner
-                .run_single_trial(
-                    task,
-                    run_num,
-                    args.max_turns.unwrap_or(task.manifest.max_turns),
-                )
-                .await?;
-
-            let status_label = if trial.passed { "PASS" } else { "FAIL" };
-            eprintln!(
-                "{status_label} ({} turns, {:.1}s){}",
-                trial.turns,
-                trial.wall_ms as f64 / 1000.0,
-                trial
-                    .failure_reason
-                    .as_deref()
-                    .map(|r| format!(" — {r}"))
-                    .unwrap_or_default()
-            );
-
-            write_record(&mut writer, &EvalRecord::Trial(trial.clone()))?;
-            trials.push(trial);
-        }
-    }
+        transcripts_dir,
+        overlay_path: resolved_overlay,
+    });
+    let trials = execute_trials_batch(
+        runner,
+        &tasks,
+        1,
+        args.runs,
+        args.max_turns,
+        args.trial_concurrency as usize,
+        |trial| write_record(&mut writer, &EvalRecord::Trial(trial.clone())),
+    )
+    .await?;
 
     let summary = summarize_trials_with_k(&trials, false, &k_values);
     write_record(&mut writer, &EvalRecord::Summary(summary.clone()))?;
@@ -1019,7 +1022,7 @@ pub fn summarize_transcript_excerpt(ndjson: &str, max_chars: usize) -> String {
     tail_chars(&lines.join("\n"), max_chars)
 }
 
-fn resolve_capy_exe(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_capy_exe(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     let resolve_candidate = |p: PathBuf| -> PathBuf {
         if !p.is_absolute() && p.components().count() > 1 {
             let joined = cwd.join(&p);
@@ -1071,11 +1074,122 @@ fn default_output_path(now: &OffsetDateTime, provider: &str, model: &str) -> Pat
     PathBuf::from(format!("evals/results/{ts}-{provider}-{safe_model}.jsonl"))
 }
 
-fn write_record(writer: &mut BufWriter<File>, rec: &EvalRecord) -> Result<()> {
+pub(crate) fn write_record(writer: &mut BufWriter<File>, rec: &EvalRecord) -> Result<()> {
     serde_json::to_writer(&mut *writer, rec)?;
     writeln!(writer)?;
     writer.flush()?;
     Ok(())
+}
+
+pub(crate) async fn execute_trials_batch<F>(
+    runner: Arc<TrialRunner>,
+    tasks: &[LoadedTask],
+    run_start: u32,
+    run_end: u32,
+    max_turns_override: Option<u32>,
+    concurrency: usize,
+    mut on_trial: F,
+) -> Result<Vec<EvalTrial>>
+where
+    F: FnMut(&EvalTrial) -> Result<()>,
+{
+    if run_start > run_end || tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let runs_in_batch = (run_end - run_start + 1) as usize;
+    let total_trials = tasks.len() * runs_in_batch;
+
+    if concurrency <= 1 {
+        let mut trials = Vec::with_capacity(total_trials);
+        let mut trial_idx = 0usize;
+        for task in tasks {
+            for run_num in run_start..=run_end {
+                trial_idx += 1;
+                eprint!(
+                    "[{trial_idx}/{total_trials}] {} (run {run_num}/{run_end}) ... ",
+                    task.manifest.name
+                );
+                let _ = std::io::stderr().flush();
+                let trial = runner
+                    .run_single_trial(
+                        task,
+                        run_num,
+                        max_turns_override.unwrap_or(task.manifest.max_turns),
+                    )
+                    .await?;
+                let status_label = if trial.passed { "PASS" } else { "FAIL" };
+                eprintln!(
+                    "{status_label} ({} turns, {:.1}s){}",
+                    trial.turns,
+                    trial.wall_ms as f64 / 1000.0,
+                    trial
+                        .failure_reason
+                        .as_deref()
+                        .map(|r| format!(" — {r}"))
+                        .unwrap_or_default()
+                );
+                on_trial(&trial)?;
+                trials.push(trial);
+            }
+        }
+        return Ok(trials);
+    }
+
+    let mut set: JoinSet<Result<(usize, EvalTrial)>> = JoinSet::new();
+    let mut indexed = Vec::with_capacity(total_trials);
+    let mut order = 0usize;
+    let mut done = 0usize;
+
+    for task in tasks {
+        for run_num in run_start..=run_end {
+            if set.len() >= concurrency
+                && let Some(joined) = set.join_next().await
+            {
+                let (slot, trial) = joined.context("eval trial worker panicked")??;
+                done += 1;
+                print_completed_trial(done, total_trials, run_end, &trial);
+                on_trial(&trial)?;
+                indexed.push((slot, trial));
+            }
+            let runner_clone = Arc::clone(&runner);
+            let task_clone = task.clone();
+            let max_turns = max_turns_override.unwrap_or(task.manifest.max_turns);
+            let slot = order;
+            order += 1;
+            set.spawn(async move {
+                let trial = runner_clone
+                    .run_single_trial(&task_clone, run_num, max_turns)
+                    .await?;
+                Ok((slot, trial))
+            });
+        }
+    }
+
+    while let Some(joined) = set.join_next().await {
+        let (slot, trial) = joined.context("eval trial worker panicked")??;
+        done += 1;
+        print_completed_trial(done, total_trials, run_end, &trial);
+        on_trial(&trial)?;
+        indexed.push((slot, trial));
+    }
+    indexed.sort_by_key(|(slot, _)| *slot);
+    Ok(indexed.into_iter().map(|(_, t)| t).collect())
+}
+
+fn print_completed_trial(done: usize, total_trials: usize, run_end: u32, trial: &EvalTrial) {
+    let status_label = if trial.passed { "PASS" } else { "FAIL" };
+    eprintln!(
+        "[{done}/{total_trials}] {} (run {}/{run_end}) ... {status_label} ({} turns, {:.1}s){}",
+        trial.task,
+        trial.run,
+        trial.turns,
+        trial.wall_ms as f64 / 1000.0,
+        trial
+            .failure_reason
+            .as_deref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default()
+    );
 }
 
 pub fn load_suite(suite_dir: &Path, filter_task: Option<&str>) -> Result<Vec<LoadedTask>> {
@@ -1224,43 +1338,48 @@ struct TrialPermissions<'a> {
     allow_run: &'a [Vec<String>],
 }
 
-struct TrialRunner<'a> {
-    exe: &'a Path,
-    provider_kind: ProviderKind,
-    endpoint: &'a str,
-    model: &'a str,
-    temperature: f32,
-    trial_timeout_secs: u64,
-    app_config: &'a AppConfig,
-    context_strategy: Option<CliContextStrategy>,
-    context_window_override: Option<u32>,
-    attempts: u32,
-    concurrency: Option<u32>,
-    model_concurrency: Option<u32>,
-    diversity: capy_harness::parallel::DiversityMode,
-    wait_all: bool,
-    shared_target: bool,
-    codeintel_mode: Option<CliCodeIntelMode>,
-    verify_checks: bool,
-    transcripts_dir: Option<&'a Path>,
-    overlay_path: Option<&'a Path>,
+#[derive(Clone)]
+pub(crate) struct TrialRunner {
+    pub(crate) exe: PathBuf,
+    pub(crate) provider_kind: ProviderKind,
+    pub(crate) endpoint: String,
+    pub(crate) model: String,
+    pub(crate) temperature: f32,
+    pub(crate) trial_timeout_secs: u64,
+    pub(crate) app_config: AppConfig,
+    pub(crate) context_strategy: Option<CliContextStrategy>,
+    pub(crate) context_window_override: Option<u32>,
+    pub(crate) attempts: u32,
+    pub(crate) concurrency: Option<u32>,
+    pub(crate) model_concurrency: Option<u32>,
+    pub(crate) diversity: capy_harness::parallel::DiversityMode,
+    pub(crate) wait_all: bool,
+    pub(crate) shared_target: bool,
+    pub(crate) codeintel_mode: Option<CliCodeIntelMode>,
+    pub(crate) verify_checks: bool,
+    pub(crate) transcripts_dir: Option<PathBuf>,
+    pub(crate) overlay_path: Option<PathBuf>,
 }
 
-impl<'a> TrialRunner<'a> {
+impl TrialRunner {
     fn effective_context_window(&self, task: &LoadedTask) -> u32 {
         self.context_window_override
             .or(task.manifest.context_window)
             .unwrap_or(self.app_config.context_window)
     }
 
-    fn build_trial_config(&self, task: &'a LoadedTask, max_turns: u32) -> TrialConfigFile<'a> {
+    fn build_trial_config<'a>(
+        &'a self,
+        task: &'a LoadedTask,
+        max_turns: u32,
+    ) -> TrialConfigFile<'a> {
         let provider_name = crate::provider_kind_name(self.provider_kind);
         let mut providers = BTreeMap::new();
         providers.insert(
             provider_name,
             TrialProviderSettings {
-                endpoint: self.endpoint,
-                model: self.model,
+                endpoint: &self.endpoint,
+                model: &self.model,
                 max_tokens: self.app_config.providers.get(self.provider_kind).max_tokens,
             },
         );
@@ -1284,8 +1403,8 @@ impl<'a> TrialRunner<'a> {
             });
         TrialConfigFile {
             provider: provider_name,
-            endpoint: self.endpoint,
-            model: self.model,
+            endpoint: &self.endpoint,
+            model: &self.model,
             max_turns,
             timeout_secs: self.app_config.timeout_secs,
             show_reasoning: false,
@@ -1317,7 +1436,7 @@ impl<'a> TrialRunner<'a> {
         cfg_home: &Path,
         data_home: &Path,
     ) -> Command {
-        let mut cmd = Command::new(self.exe);
+        let mut cmd = Command::new(&self.exe);
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
@@ -1327,9 +1446,9 @@ impl<'a> TrialRunner<'a> {
             .arg("--provider")
             .arg(crate::provider_kind_name(self.provider_kind))
             .arg("--endpoint")
-            .arg(self.endpoint)
+            .arg(&self.endpoint)
             .arg("--model")
-            .arg(self.model);
+            .arg(&self.model);
         let use_parallel = self.attempts > 1 && task.mode == TaskMode::Single;
         if !use_parallel
             || self.temperature > 0.0
@@ -1357,7 +1476,7 @@ impl<'a> TrialRunner<'a> {
         if task.manifest.allow_writes {
             cmd.arg("--allow-writes");
         }
-        if let Some(ov_path) = self.overlay_path {
+        if let Some(ov_path) = &self.overlay_path {
             cmd.arg("--overlay").arg(ov_path);
         }
         if use_parallel {
@@ -1504,7 +1623,7 @@ impl<'a> TrialRunner<'a> {
         let _stderr_bytes = finish_pipe_task(&mut stderr_task).await;
         let stdout_str = String::from_utf8_lossy(&stdout_bytes);
 
-        let transcript_path = if let Some(dir) = self.transcripts_dir
+        let transcript_path = if let Some(dir) = &self.transcripts_dir
             && !stdout_str.is_empty()
         {
             fs::create_dir_all(dir)
@@ -1715,6 +1834,7 @@ impl<'a> TrialRunner<'a> {
             modified_files,
             check_stderr_tail,
             check_flaky,
+            forbid_edits: task.manifest.forbid_edits,
             transcript_path,
         })
     }
@@ -2153,7 +2273,12 @@ pub fn snapshot_dir(root: &Path) -> Result<BTreeMap<PathBuf, SnapshotEntry>> {
             let ty = entry.file_type()?;
             let rel = path.strip_prefix(base)?.to_path_buf();
             if ty.is_dir() {
-                if entry.file_name() == ".git" || entry.file_name() == "target" {
+                let name = entry.file_name();
+                if name == ".git"
+                    || name == "target"
+                    || name == "__pycache__"
+                    || name == ".pytest_cache"
+                {
                     continue;
                 }
                 out.insert(rel, SnapshotEntry::Dir);
@@ -2795,13 +2920,13 @@ mod tests {
             },
         };
         let runner = TrialRunner {
-            exe: Path::new("/tmp/capy"),
+            exe: PathBuf::from("/tmp/capy"),
             provider_kind: ProviderKind::Anthropic,
-            endpoint: "http://127.0.0.1:9999/v1",
-            model: "claude-sonnet-4-6",
+            endpoint: "http://127.0.0.1:9999/v1".into(),
+            model: "claude-sonnet-4-6".into(),
             temperature: 0.0,
             trial_timeout_secs: 60,
-            app_config: &app_cfg,
+            app_config: app_cfg.clone(),
             context_strategy: None,
             context_window_override: None,
             attempts: 1,
@@ -2878,13 +3003,13 @@ mod tests {
 
         let app_cfg = AppConfig::default();
         let runner = TrialRunner {
-            exe: Path::new("/tmp/capy"),
+            exe: PathBuf::from("/tmp/capy"),
             provider_kind: ProviderKind::Ollama,
-            endpoint: "http://127.0.0.1:11434/v1",
-            model: "qwen3:8b",
+            endpoint: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3:8b".into(),
             temperature: 0.0,
             trial_timeout_secs: 300,
-            app_config: &app_cfg,
+            app_config: app_cfg.clone(),
             context_strategy: Some(CliContextStrategy::Reset),
             context_window_override: None,
             attempts: 1,
@@ -2960,13 +3085,13 @@ mod tests {
 
         let app_cfg = AppConfig::default();
         let runner = TrialRunner {
-            exe: Path::new("/tmp/capy"),
+            exe: PathBuf::from("/tmp/capy"),
             provider_kind: ProviderKind::Ollama,
-            endpoint: "http://127.0.0.1:11434/v1",
-            model: "qwen3:8b",
+            endpoint: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3:8b".into(),
             temperature: 0.0,
             trial_timeout_secs: 300,
-            app_config: &app_cfg,
+            app_config: app_cfg.clone(),
             context_strategy: Some(CliContextStrategy::Reset),
             context_window_override: None,
             attempts: 1,
@@ -3169,6 +3294,7 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
                 modified_files: vec!["src/lib.rs".into()],
                 check_stderr_tail: None,
                 check_flaky: false,
+                forbid_edits: false,
                 transcript_path: None,
             });
         }
@@ -3207,6 +3333,7 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
                 modified_files: vec!["src/lib.rs".into()],
                 check_stderr_tail: None,
                 check_flaky: false,
+                forbid_edits: false,
                 transcript_path: None,
             });
         }

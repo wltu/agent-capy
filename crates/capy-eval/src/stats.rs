@@ -2,6 +2,56 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+/// Serde adapter for `BTreeMap<u32, f64>` that works reliably inside `#[serde(tag = "...")]`
+/// internally-tagged enums (where `serde`'s buffered `Content` stores JSON object keys as strings).
+pub mod u32_map_serde {
+    use serde::de::{MapAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serializer};
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    pub fn serialize<S>(map: &BTreeMap<u32, f64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut s = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            s.serialize_entry(&k.to_string(), v)?;
+        }
+        s.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<u32, f64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct MapVisitor;
+        impl<'de> Visitor<'de> for MapVisitor {
+            type Value = BTreeMap<u32, f64>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of u32 keys (as strings or integers) to f64 values")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut map = BTreeMap::new();
+                while let Some((raw_key, val)) = access.next_entry::<String, f64>()? {
+                    let k: u32 = raw_key.parse().map_err(|_| {
+                        serde::de::Error::custom(format!("invalid u32 key `{raw_key}`"))
+                    })?;
+                    map.insert(k, val);
+                }
+                Ok(map)
+            }
+        }
+        deserializer.deserialize_map(MapVisitor)
+    }
+}
+
 /// Errors returned by combinatorial eval estimators.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum StatsError {
