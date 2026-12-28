@@ -1,0 +1,15 @@
+name = "rs-topo-cycle"
+prompt = """Fix the deterministic topological sorter and cycle detector in `src/graph.rs` and `src/sort.rs`:
+1. `topo_sort(&graph)` must return `Ok(Vec<String>)` with the lexicographically smallest valid topological ordering (i.e. whenever multiple nodes have in-degree 0, always pick the lexicographically smallest node next). All isolated nodes must be included, and duplicate edges must not double-count in-degrees.
+2. When the graph contains one or more cycles, `topo_sort` must return `Err(CycleError { cycle })` where `cycle` is a concrete directed cycle path `[v0, v1, ..., v0]` (starting and ending at the same node, with each consecutive pair `(v_i, v_{i+1})` being an actual edge in the graph, rotated so `v0` is the lexicographically smallest node in that cycle).
+Run `cargo test` to verify."""
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

@@ -1,0 +1,17 @@
+name = "py-trie-autocomplete"
+prompt = """Fix the weighted autocomplete trie across `node.py`, `trie.py`, and `search.py`:
+1. Matching MUST be case-insensitive while preserving the canonical word spelling (re-inserting a word updates/adds weight cleanly).
+2. `remove(word)` must delete the word and prune empty orphan trie nodes so deleted branches do not linger in `node_count()`.
+3. `suggest(prefix, k)` must return up to `k` canonical words sorted by `(-weight, word.lower(), word)`.
+4. If exact prefix search returns fewer than `k` matches AND `fuzzy=True`, fill remaining slots (never duplicating exact prefix matches) using words whose prefix of length `len(prefix)` or full word is within Damerau-Levenshtein edit distance 1 (single insertion, deletion, substitution, or adjacent transposition) of `prefix.lower()`, ranked by `(distance, -weight, word.lower(), word)`.
+Run `python3 -m unittest discover -s tests` to verify."""
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "tests.test_eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/test_eval_check.py"
+dst = "tests/test_eval_check.py"

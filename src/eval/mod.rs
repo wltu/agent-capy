@@ -3297,4 +3297,31 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
             PathBuf::from("evals/results/run1.transcripts")
         );
     }
+
+    #[test]
+    fn committed_train_and_held_out_splits_load_and_verify_disjoint() {
+        let train = load_suite(Path::new("evals/train"), None).unwrap();
+        let held = load_suite(Path::new("evals/held-out"), None).unwrap();
+        assert_eq!(train.len(), 10);
+        assert_eq!(held.len(), 10);
+
+        let v = capy_eval::split::verify_split(
+            Path::new("evals/split.toml"),
+            Path::new("."),
+            Some(Path::new("evals/train")),
+        )
+        .unwrap();
+        assert_eq!(v.train_count, 10);
+        assert_eq!(v.held_out_count, 10);
+
+        // Passing held-out as --train must be hard-refused.
+        assert!(
+            capy_eval::split::verify_split(
+                Path::new("evals/split.toml"),
+                Path::new("."),
+                Some(Path::new("evals/held-out")),
+            )
+            .is_err()
+        );
+    }
 }

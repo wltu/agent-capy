@@ -1,0 +1,19 @@
+name = "py-json-patch"
+prompt = """Fix the RFC 6902 JSON Patch + RFC 6901 JSON Pointer implementation across `pointer.py`, `ops.py`, and `patch.py`:
+1. Unescape JSON Pointer tokens in RFC 6901 order: `~1` -> `/` BEFORE `~0` -> `~` (so `~01` becomes `~1`, NOT `/`). Reject pointers not starting with `/` (except empty string `""` meaning root).
+2. Support `add`, `remove`, `replace`, `move`, `copy`, and `test` operations:
+   - `add` on arrays supports `"-"` (append) and insertion at `0..=len(arr)` (rejecting leading-zero indices like `"01"` or out-of-bounds).
+   - `test` must use strict JSON equality where Python `True != 1` and `False != 0` (recursively inside lists and dicts!).
+   - `move` must reject moving a location into a proper child of itself.
+3. `apply_patch(doc, ops)` MUST be atomic and non-mutating on failure: never mutate the caller's `doc`, and if op #3 fails, raise `PatchError` without returning partial mutations.
+Run `python3 -m unittest discover -s tests` to verify."""
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+max_turns = 20
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "tests.test_eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/test_eval_check.py"
+dst = "tests/test_eval_check.py"

@@ -1,0 +1,16 @@
+name = "rs-ledger-reconcile"
+prompt = """Fix the double-entry integer-cents ledger across `src/money.rs`, `src/journal.rs`, and `src/reconcile.rs`:
+1. `allocate(total_cents, weights)` in `src/money.rs` must split `total_cents` proportionally to non-negative integer `weights` without losing or duplicating a single cent: zero-weight entries always receive `0`, and any remainder pennies are distributed 1-by-1 to the earliest non-zero weights (supporting negative `total_cents` symmetrically too, e.g. `-100` across `[1,1,1]` -> `[-34, -33, -33]`). Reject empty weights, negative weights, or total weight `<= 0`.
+2. `Journal::post(entry)` in `src/journal.rs` must reject empty entries, mixed currencies within a single entry, or entries whose postings do not sum to 0 (`sum(amount) != 0`), without mutating the journal on error.
+3. `trial_balance(&journal)` in `src/reconcile.rs` must return `BTreeMap<(String, String), i64>` keyed by `(account, currency)` containing the exact net balance of every account with non-zero balance, and `is_balanced(&balances)` must verify that for every currency the sum across all accounts equals 0.
+Run `cargo test` to verify."""
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

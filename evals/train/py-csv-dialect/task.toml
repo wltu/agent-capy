@@ -1,0 +1,16 @@
+name = "py-csv-dialect"
+prompt = '''Fix the pure-Python RFC 4180 CSV parser, writer, and table loader in `scanner.py`, `writer.py`, and `table.py` (do NOT import Python's `csv` module):
+1. `parse_csv(text)` in `scanner.py` must handle CRLF (`\r\n`) and LF (`\n`) line endings, quoted fields containing delimiters, embedded newlines, and escaped double quotes (`""` -> `"`), trailing empty fields (`a,b,` -> `["a", "b", ""]`), and raise `ValueError` on unterminated quoted fields or unexpected characters after a closing quote.
+2. `write_csv(rows)` in `writer.py` must quote fields containing `,`, `"`, `\n`, or `\r`, escaping `"` as `""`, and terminate rows with `\n`.
+3. `load_records(text)` in `table.py` must parse headers + rows into dicts, raising `ValueError` on duplicate headers or row length mismatch.
+Run `python3 -m unittest discover -s tests` to verify.'''
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "tests.test_eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/test_eval_check.py"
+dst = "tests/test_eval_check.py"

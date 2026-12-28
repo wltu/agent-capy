@@ -1,0 +1,17 @@
+name = "py-migration-runner"
+prompt = """Fix the SQLite schema migration runner across `registry.py`, `checksum.py`, and `runner.py`:
+1. Sort migrations by numeric integer version (e.g. `2` before `10`), rejecting duplicate version IDs.
+2. Before applying pending migrations, verify every already-applied migration's SHA-256 checksum matches the registered migration's `up_sql`; raise `ChecksumError` on tampering or missing applied version.
+3. Run each migration (`up_sql` + recording into `schema_migrations`) atomically inside a transaction so a failing SQL statement rolls back cleanly without leaving partial tables or a bogus history row.
+4. Implement `rollback(steps=1)` to undo the most recently applied `steps` migrations in reverse version order using their `down_sql`, deleting their `schema_migrations` records atomically and returning the rolled-back version numbers.
+Run `python3 -m unittest discover -s tests` to verify."""
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "tests.test_eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/test_eval_check.py"
+dst = "tests/test_eval_check.py"

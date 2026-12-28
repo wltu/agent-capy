@@ -1,0 +1,18 @@
+name = "py-template-engine"
+prompt = """Fix the mini template engine across `lexer.py`, `ast_nodes.py`, and `renderer.py`:
+1. Support nested `{% if expr %}...{% elif expr %}...{% else %}...{% endif %}` and `{% for var in expr %}...{% endfor %}` blocks accurately (matching inner/outer tags rather than stopping at the first `{% endif %}`/`{% endfor %}`).
+2. Loop variables in `{% for x in items %}` must be lexically scoped so an outer variable named `x` is restored after `{% endfor %}`.
+3. Dot-path lookup (`user.profile.name` or `count`) must preserve falsy values (`0`, `False`, `""`) when rendering `{{ expr }}` instead of treating them as missing.
+4. HTML-escape `{{ expr }}` output by default using Python's `html.escape(..., quote=True)` (`&`, `<`, `>`, `"`, and `'` as `&#x27;`), unless the `|safe` filter is applied (`{{ expr|safe }}`).
+5. Raise `ValueError` on unclosed `{% if %}` or `{% for %}` block tags.
+Run `python3 -m unittest discover -s tests` to verify."""
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+max_turns = 20
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "tests.test_eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/test_eval_check.py"
+dst = "tests/test_eval_check.py"

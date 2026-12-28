@@ -1,0 +1,17 @@
+name = "rs-url-router"
+prompt = """Fix the HTTP path router across `src/pattern.rs` and `src/router.rs`:
+1. Route matching precedence MUST be: exact static segment > `:param` segment > `*wildcard` catch-all, regardless of registration order.
+2. Normalize trailing slashes (except root `/`) and percent-decode captured `:param` values (`%20` -> space, `%2F` -> `/`, etc.; reject malformed percent-escapes cleanly by leaving literal or returning no match).
+3. `*wildcard` matches one or more remaining path segments (capturing the joined tail without leading slash) and only at the end of a pattern.
+4. Distinguish `RouteOutcome::Matched { handler, params }`, `RouteOutcome::MethodNotAllowed { allowed }` (sorted, deduplicated HTTP methods that DO match the path), and `RouteOutcome::NotFound`.
+Run `cargo test` to verify."""
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

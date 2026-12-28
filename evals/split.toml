@@ -1,0 +1,103 @@
+schema_version = 1
+train_dir = "evals/train"
+held_out_dir = "evals/held-out"
+
+[[train]]
+name = "py-csv-dialect"
+sha256 = "f4fc93178a72766df913e3417667007c4c7a6af710574a941c9ce0321b8a8d95"
+repo_sha256 = "31af2de08e96272fdf477f16bf07cdea4a7827d366085d5068444b9da3ab1045"
+
+[[train]]
+name = "py-migration-runner"
+sha256 = "a28ff53398d0e4d93504ac795b74c7f55cf8933b59b64b51559ac9743fcfc174"
+repo_sha256 = "9daa8ef610d988278a5f310490d46647c94097a578a296d0a2d21cebb1f90b9d"
+
+[[train]]
+name = "py-rate-limiter"
+sha256 = "28abb52284de4120868ba7c8b0b5d4079250156a0bad9652ddf6339127aa5aad"
+repo_sha256 = "6bd7ee20fc01466f0f48ac631fe0d961b90d544617a369b92ec4ff2bdb4f5159"
+
+[[train]]
+name = "py-semver-range"
+sha256 = "0009d2d8f7a1074fff40dee835e0c5a8baf75e8150070f49ef5b67f0476b4efb"
+repo_sha256 = "b814c59af3c1013a253b36ba000d14fd3dea89635c1d5e38e9481974d327b769"
+
+[[train]]
+name = "py-template-engine"
+sha256 = "0bca0c460be714e81a62e647d755ccfa4872f7530aa7e3d3537a4553bd3e0288"
+repo_sha256 = "3f98ee8dd7d0fb6f6c08a452036f04a09f84a5c0d6f5afce2a74689321e41164"
+
+[[train]]
+name = "rs-cron-next"
+sha256 = "e353e61f9d9e29f21ae287c273a8f1c96d8a20cbac3eb323aabda87dc0be7ebd"
+repo_sha256 = "2a678d2ef327868ca00d3420b62fc608db3bc1636d6f8181f2eb414df63c882d"
+
+[[train]]
+name = "rs-ini-parser"
+sha256 = "1817644964eeb8f6bf0b0564c25a3e6380ab9748955ee0326a53754fa5387820"
+repo_sha256 = "0457f23e4fa403a0e92b21fc2515340b4f00d5cf15f32d783eca5f4e4df736b2"
+
+[[train]]
+name = "rs-interval-merge"
+sha256 = "0610739571a684192f22761724c9b742ecc742604e7c5f22e7a1db1dd398d6db"
+repo_sha256 = "ce1d8c38a6843ba15161ef17c2d81475ec86051ed4e074afd5b7fc5a0960261c"
+
+[[train]]
+name = "rs-lru-ttl"
+sha256 = "4bed8e124b5cd13f97efb50e925d71b59337656deaa6e64e962ef40c973ed451"
+repo_sha256 = "2ffe0f9be3747ff9351bf5d3fac85c7f85b98cb2658c8ec33afdeead5f70f08e"
+
+[[train]]
+name = "rs-topo-cycle"
+sha256 = "61ef3baa20a3b60d37fe960793abda5d810706d151ab90b2ca347a7dd7a0c708"
+repo_sha256 = "679a65711fc329f6b8b78a32c129c4e2d2cfb514092f0c09a4e481ca0130fdda"
+
+[[held_out]]
+name = "py-dag-scheduler"
+sha256 = "13afb8fcf131ef5ee13b8e3ab0f318bf37d4c21818f2338615c5644a2468d496"
+repo_sha256 = "a914278213453620043931a7387506802b7f967926ceae3317fcb5cb4efc9bb8"
+
+[[held_out]]
+name = "py-glob-matcher"
+sha256 = "cfa674c5e27453a71698a4e0f29c56e56f852fa855dabfe6c09baeffb4a73565"
+repo_sha256 = "fa10d02aa407e3040e79c41dd362caf5a2e7c06da7cb7fba9d1d9ea9143cb3c9"
+
+[[held_out]]
+name = "py-json-patch"
+sha256 = "c78df1c2faccb0824ac7b013cb30ef022e7f7ff2bf8eae5775793c18d9c16c33"
+repo_sha256 = "cc8671fb8ac6bd20fc625a7dbad5bae243ab9082be78b43e77227e5efe66563d"
+
+[[held_out]]
+name = "py-log-rollup"
+sha256 = "d12639a12ebabdf79d91bab234451fc714c37bef05d8ee819d59091c3a897d84"
+repo_sha256 = "7b8ccc3fa86cc0ece7345f2ac4fd06ab68f31233fd990dbd0029517272230cc9"
+
+[[held_out]]
+name = "py-trie-autocomplete"
+sha256 = "1d95d92276e59e71af3c79a7eb19cb926a405bf48e244ca8cd8bbf800bdb38e8"
+repo_sha256 = "2e6fa4a2b9599a0ed661cb718716bef21b5bc06960f14c5b0b8868d7585364aa"
+
+[[held_out]]
+name = "rs-expr-eval"
+sha256 = "a4b07edbcd8307b4eb5ccfa1ccffdf637107b226efd09c769699e80d65e5951d"
+repo_sha256 = "3f507fef33c661ca9211e7ebe4ea50b80c90381728e867b123066d50211d2149"
+
+[[held_out]]
+name = "rs-ledger-reconcile"
+sha256 = "c5a987fd9ae5f4a37841bfbd9e2db37605df62b9be6454018c733fa42c723ae1"
+repo_sha256 = "8a9577574767be551a3e78ab25f8ea2b7605428fca8ac71d0749b1c456de3b81"
+
+[[held_out]]
+name = "rs-patch-apply"
+sha256 = "fe7d40335dd87326daba4cbdd811416787ec36ca5f84d1940d1f5f43da55d10e"
+repo_sha256 = "ded1353987de33c1cbe238e18e9f172983656c99c488bcb20a534c3da7584af0"
+
+[[held_out]]
+name = "rs-ring-log"
+sha256 = "7d5617da4bf7a679a33fe2af6d0bf6a1d580c796728f347097669e028acca535"
+repo_sha256 = "d5e7074518161ebb6ebdaaa503e463a136e044735b6b2afa59482cdc871274c3"
+
+[[held_out]]
+name = "rs-url-router"
+sha256 = "811c95a0cf8c981ff980a2d9c21228002c6497537538e200e8d3c1ea1a63fa48"
+repo_sha256 = "71b2c0d0b5e609cc83a7b22c4341b80a3974d35b482339fbd663121e8be89ae5"
