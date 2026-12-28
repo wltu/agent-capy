@@ -314,6 +314,7 @@ pub async fn run_repl_tui(
         let cwd = cwd_buf.as_path();
         let mut bg_tasks: JoinSet<()> = JoinSet::new();
         time_travel::spawn_startup_checkpoint_gc(cwd.to_path_buf(), app_config.checkpoints);
+        let mut last_parallel: Option<crate::parallel::LastParallelRun> = None;
 
         // Start local same-user Unix socket IPC bridge for VS Code / Cursor / Zed selections.
         let mut ide_live_enabled = true;
@@ -1637,6 +1638,31 @@ pub async fn run_repl_tui(
                         break;
                     }
                 }
+                UiCommand::RunParallel { args_raw } => {
+                    handle_tui_parallel(
+                        TuiParallelCtx {
+                            cwd,
+                            app_config: &app_config,
+                            loaded_prompts: &loaded_prompts,
+                            has_provider: provider.is_some(),
+                            price,
+                            allow_writes,
+                            cli_no_sandbox,
+                            cli_temperature,
+                            specs: &specs,
+                            driver_tx: &driver_tx,
+                            cmd_rx: &mut cmd_rx,
+                            state: &mut state,
+                            last_parallel: &mut last_parallel,
+                            quit_requested: &mut quit_requested,
+                        },
+                        &args_raw,
+                    )
+                    .await;
+                    if quit_requested {
+                        break;
+                    }
+                }
                 UiCommand::SaveSetup {
                     config: updated_cfg,
                     credentials: updated_creds,
@@ -2003,6 +2029,438 @@ pub async fn run_repl_tui(
         );
     }
     Ok(())
+}
+
+struct TuiParallelCtx<'a> {
+    cwd: &'a Path,
+    app_config: &'a AppConfig,
+    loaded_prompts: &'a Prompts,
+    has_provider: bool,
+    price: Option<ModelPrice>,
+    allow_writes: bool,
+    cli_no_sandbox: bool,
+    cli_temperature: Option<f32>,
+    specs: &'a [ToolSpec],
+    driver_tx: &'a mpsc::Sender<DriverEvent>,
+    cmd_rx: &'a mut mpsc::Receiver<UiCommand>,
+    state: &'a mut repl::ReplState,
+    last_parallel: &'a mut Option<crate::parallel::LastParallelRun>,
+    quit_requested: &'a mut bool,
+}
+
+async fn handle_tui_parallel(ctx: TuiParallelCtx<'_>, args_raw: &str) {
+    let parsed = match crate::parallel::parse_parallel_slash_args(args_raw) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = ctx.driver_tx.send(DriverEvent::Error(msg)).await;
+            let _ = ctx
+                .driver_tx
+                .send(DriverEvent::TurnFinished {
+                    cancelled: true,
+                    summary: None,
+                })
+                .await;
+            return;
+        }
+    };
+
+    if let Some(id) = parsed.diff_attempt {
+        match ctx
+            .last_parallel
+            .as_ref()
+            .and_then(|p| p.outcome.attempts.iter().find(|a| a.attempt_id == id))
+        {
+            Some(a) => {
+                let preview = if a.diff.display_diff.is_empty() {
+                    format!("attempt #{id}: (empty diff)")
+                } else {
+                    format!(
+                        "attempt #{id} (+{}/-{}):\n{}",
+                        a.diff_added_lines,
+                        a.diff_removed_lines,
+                        capy_core::text::sanitize_terminal_text(&a.diff.display_diff)
+                    )
+                };
+                let _ = ctx.driver_tx.send(DriverEvent::Notice(preview)).await;
+            }
+            None => {
+                let _ = ctx
+                    .driver_tx
+                    .send(DriverEvent::Error(format!(
+                        "attempt #{id} not found in last /parallel run"
+                    )))
+                    .await;
+            }
+        }
+        let _ = ctx
+            .driver_tx
+            .send(DriverEvent::TurnFinished {
+                cancelled: false,
+                summary: None,
+            })
+            .await;
+        return;
+    }
+
+    if let Some(id) = parsed.apply_attempt {
+        let candidate = ctx.last_parallel.as_ref().and_then(|p| {
+            p.outcome
+                .attempts
+                .iter()
+                .find(|a| a.attempt_id == id)
+                .cloned()
+        });
+        match (ctx.last_parallel.as_ref(), candidate) {
+            (Some(prev), Some(cand)) => {
+                if cand.diff.patch.is_empty() {
+                    let _ = ctx
+                        .driver_tx
+                        .send(DriverEvent::Notice(format!(
+                            "attempt #{id} has an empty diff; nothing to apply"
+                        )))
+                        .await;
+                } else {
+                    let row = prev.outcome.telemetry.format_go_nogo_row(
+                        &crate::parallel::today_yyyy_mm_dd(),
+                        ctx.app_config.resolved_model().unwrap_or("unknown"),
+                        crate::provider_kind_name(ctx.app_config.provider),
+                        prev.outcome.attempts.len(),
+                        "tui /parallel",
+                    );
+                    let body =
+                        crate::parallel::format_diff_preview_body(&prev.outcome, &cand, &row);
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let _ = ctx
+                        .driver_tx
+                        .send(DriverEvent::ConfirmNeeded {
+                            title: format!("Apply parallel attempt #{}?", cand.attempt_id),
+                            body,
+                            respond: tx,
+                        })
+                        .await;
+                    if rx.await.unwrap_or(false) {
+                        let cp_sid = ctx.state.session.as_ref().map(|s| s.id());
+                        match crate::parallel::apply_patch_with_safety_checkpoint(
+                            ctx.cwd,
+                            ctx.app_config,
+                            cp_sid,
+                            &cand.diff.patch,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                crate::parallel::append_parallel_summary_to_session(
+                                    &mut ctx.state.history,
+                                    ctx.state.session.as_mut(),
+                                    &prev.task,
+                                    &prev.outcome,
+                                    &cand,
+                                );
+                                let _ = ctx
+                                    .driver_tx
+                                    .send(DriverEvent::ContextUpdated(context_meter(
+                                        ctx.state, ctx.specs,
+                                    )))
+                                    .await;
+                                let _ = ctx
+                                    .driver_tx
+                                    .send(DriverEvent::Notice(format!(
+                                        "applied attempt #{} (+{}/-{}) to workspace",
+                                        cand.attempt_id,
+                                        cand.diff_added_lines,
+                                        cand.diff_removed_lines
+                                    )))
+                                    .await;
+                            }
+                            Err(err) => {
+                                let _ = ctx
+                                    .driver_tx
+                                    .send(DriverEvent::Error(format!(
+                                        "failed applying attempt #{}: {err}",
+                                        cand.attempt_id
+                                    )))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let _ = ctx
+                    .driver_tx
+                    .send(DriverEvent::Error(format!(
+                        "attempt #{id} not found in last /parallel run"
+                    )))
+                    .await;
+            }
+        }
+        let _ = ctx
+            .driver_tx
+            .send(DriverEvent::TurnFinished {
+                cancelled: false,
+                summary: None,
+            })
+            .await;
+        return;
+    }
+
+    if !ctx.has_provider {
+        let _ = ctx
+            .driver_tx
+            .send(DriverEvent::Error(
+                "no provider configured — run /setup first".into(),
+            ))
+            .await;
+        let _ = ctx
+            .driver_tx
+            .send(DriverEvent::TurnFinished {
+                cancelled: true,
+                summary: None,
+            })
+            .await;
+        return;
+    }
+
+    let built_prov = match crate::build_provider(ctx.app_config, false) {
+        Ok(p) => Arc::<dyn Provider>::from(p),
+        Err(err) => {
+            let _ = ctx
+                .driver_tx
+                .send(DriverEvent::Error(format!("{err:#}")))
+                .await;
+            let _ = ctx
+                .driver_tx
+                .send(DriverEvent::TurnFinished {
+                    cancelled: true,
+                    summary: None,
+                })
+                .await;
+            return;
+        }
+    };
+
+    if ctx.state.session.is_none()
+        && let Ok(new_session) = SessionWriter::create(ctx.cwd, built_prov.model())
+    {
+        let short = new_session.short_id().to_string();
+        ctx.state.session = Some(
+            new_session
+                .with_quiet(true)
+                .with_record_full_requests(ctx.app_config.checkpoints.record_full_requests),
+        );
+        let _ = ctx.driver_tx.send(DriverEvent::SessionId(short)).await;
+    }
+
+    let parent_session_id = ctx.state.session.as_ref().map(|s| s.id().to_string());
+    let prepared =
+        match crate::parallel::prepare_parallel_run(crate::parallel::PrepareParallelParams {
+            cwd: ctx.cwd,
+            app_config: ctx.app_config,
+            loaded_prompts: ctx.loaded_prompts,
+            provider: Arc::clone(&built_prov),
+            price: ctx.price,
+            task: parsed.task.clone(),
+            attempts: parsed.attempts,
+            concurrency: parsed.concurrency,
+            model_concurrency: parsed.model_concurrency,
+            explicit_check: parsed.check.as_deref(),
+            trust_override: false,
+            diversity: parsed.diversity,
+            wait_all: parsed.wait_all,
+            model_judge: parsed.model_judge,
+            judge_model: parsed.judge_model.as_deref(),
+            shared_target: parsed.shared_target,
+            allow_writes: ctx.allow_writes,
+            no_sandbox: ctx.cli_no_sandbox,
+            fail_closed_sandbox: false,
+            quiet_warnings: true,
+            interactive_manual_fallback: true,
+            temperature: ctx.cli_temperature,
+            parent_session_id,
+            seed_history: ctx.state.history.clone(),
+        }) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = ctx
+                    .driver_tx
+                    .send(DriverEvent::Error(format!("{err:#}")))
+                    .await;
+                let _ = ctx
+                    .driver_tx
+                    .send(DriverEvent::TurnFinished {
+                        cancelled: true,
+                        summary: None,
+                    })
+                    .await;
+                return;
+            }
+        };
+
+    let cancel_tok = tokio_util::sync::CancellationToken::new();
+    let (prog_tx, mut prog_rx) =
+        tokio::sync::mpsc::channel::<capy_harness::parallel::ParallelProgressEvent>(128);
+    let prog_driver_tx = ctx.driver_tx.clone();
+    let prog_task = tokio::spawn(async move {
+        let mut states = std::collections::BTreeMap::new();
+        while let Some(ev) = prog_rx.recv().await {
+            states.insert(ev.attempt_id, ev.stage);
+            let line = crate::parallel::format_progress_line(&states);
+            let _ = prog_driver_tx
+                .send(DriverEvent::Notice(format!("[{line}]")))
+                .await;
+        }
+    });
+
+    let parallel_res = {
+        let mut fut = std::pin::pin!(capy_harness::parallel::run_parallel_attempts(
+            prepared.cfg,
+            prepared.factory,
+            prepared.judge_provider,
+            Some(prepared.chain_id),
+            cancel_tok.clone(),
+            Some(prog_tx),
+        ));
+        let mut cmd_open = true;
+        loop {
+            tokio::select! {
+                res = &mut fut => break res,
+                maybe_cmd = ctx.cmd_rx.recv(), if cmd_open => match maybe_cmd {
+                    Some(UiCommand::CancelTurn | UiCommand::ForceStop) => {
+                        cancel_tok.cancel();
+                    }
+                    Some(UiCommand::Quit) => {
+                        cancel_tok.cancel();
+                        *ctx.quit_requested = true;
+                    }
+                    None => {
+                        cmd_open = false;
+                        cancel_tok.cancel();
+                        *ctx.quit_requested = true;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    };
+    let _ = prog_task.await;
+
+    match parallel_res {
+        Ok(outcome) => {
+            let go_nogo_row = outcome.telemetry.format_go_nogo_row(
+                &crate::parallel::today_yyyy_mm_dd(),
+                built_prov.model(),
+                crate::provider_kind_name(ctx.app_config.provider),
+                parsed.attempts,
+                &format!("tui /parallel, diversity={}", parsed.diversity.as_str()),
+            );
+            let summary_block = format!(
+                "{}\n\n3a telemetry row:\n{go_nogo_row}",
+                outcome.comparison_table()
+            );
+            let _ = ctx.driver_tx.send(DriverEvent::Notice(summary_block)).await;
+
+            // Store before interactive confirmation/apply so failed applies stay inspectable.
+            let cancelled = outcome.cancelled_by_user;
+            *ctx.last_parallel = Some(crate::parallel::LastParallelRun {
+                task: parsed.task.clone(),
+                outcome,
+            });
+            let stored = ctx.last_parallel.as_ref().expect("just stored");
+            let candidate = crate::parallel::select_default_candidate(&stored.outcome).cloned();
+
+            if !cancelled
+                && let Some(cand) = candidate
+                && !cand.diff.patch.is_empty()
+            {
+                let body =
+                    crate::parallel::format_diff_preview_body(&stored.outcome, &cand, &go_nogo_row);
+                let title = if stored.outcome.winner().is_some() {
+                    format!("Apply winning attempt #{}?", cand.attempt_id)
+                } else {
+                    format!(
+                        "Apply attempt #{} (use /parallel --apply-attempt <id> for others)?",
+                        cand.attempt_id
+                    )
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = ctx
+                    .driver_tx
+                    .send(DriverEvent::ConfirmNeeded {
+                        title,
+                        body,
+                        respond: tx,
+                    })
+                    .await;
+                if rx.await.unwrap_or(false) {
+                    let cp_sid = ctx.state.session.as_ref().map(|s| s.id());
+                    match crate::parallel::apply_patch_with_safety_checkpoint(
+                        ctx.cwd,
+                        ctx.app_config,
+                        cp_sid,
+                        &cand.diff.patch,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            crate::parallel::append_parallel_summary_to_session(
+                                &mut ctx.state.history,
+                                ctx.state.session.as_mut(),
+                                &stored.task,
+                                &stored.outcome,
+                                &cand,
+                            );
+                            let _ = ctx
+                                .driver_tx
+                                .send(DriverEvent::ContextUpdated(context_meter(
+                                    ctx.state, ctx.specs,
+                                )))
+                                .await;
+                            let _ = ctx
+                                .driver_tx
+                                .send(DriverEvent::Notice(format!(
+                                    "applied attempt #{} (+{}/-{}) to workspace",
+                                    cand.attempt_id, cand.diff_added_lines, cand.diff_removed_lines
+                                )))
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = ctx
+                                .driver_tx
+                                .send(DriverEvent::Error(format!("failed applying patch: {err}")))
+                                .await;
+                        }
+                    }
+                } else {
+                    let _ = ctx
+                        .driver_tx
+                        .send(DriverEvent::Notice(
+                            "declined patch; workspace untouched (use `/parallel --diff <id>` or `/parallel --apply-attempt <id>` to inspect/apply any attempt)".into(),
+                        ))
+                        .await;
+                }
+            }
+            let _ = ctx
+                .driver_tx
+                .send(DriverEvent::TurnFinished {
+                    cancelled,
+                    summary: cancelled.then(|| "[cancelled]".into()),
+                })
+                .await;
+        }
+        Err(err) => {
+            let _ = ctx
+                .driver_tx
+                .send(DriverEvent::Error(format!("{err:#}")))
+                .await;
+            let _ = ctx
+                .driver_tx
+                .send(DriverEvent::TurnFinished {
+                    cancelled: true,
+                    summary: None,
+                })
+                .await;
+        }
+    }
 }
 
 #[cfg(test)]

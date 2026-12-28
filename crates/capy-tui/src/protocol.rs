@@ -239,6 +239,9 @@ pub enum UiCommand {
     StartAutonomousRun {
         args_raw: String,
     },
+    RunParallel {
+        args_raw: String,
+    },
     Quit,
 }
 
@@ -334,6 +337,10 @@ impl fmt::Debug for UiCommand {
                 .finish(),
             Self::StartAutonomousRun { args_raw } => f
                 .debug_struct("StartAutonomousRun")
+                .field("args_raw", args_raw)
+                .finish(),
+            Self::RunParallel { args_raw } => f
+                .debug_struct("RunParallel")
                 .field("args_raw", args_raw)
                 .finish(),
             Self::Quit => f.write_str("Quit"),

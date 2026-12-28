@@ -708,6 +708,20 @@ where
                 args_raw: rest.to_string(),
             }))
         }
+        "/parallel" => {
+            if rest.is_empty() {
+                state.push_error(
+                    "usage: /parallel [--attempts N] [--check \"cmd\"] [--wait-all] [--model-judge] <task>",
+                );
+                return Some(None);
+            }
+            state.turn_active = true;
+            state.last_turn_done = false;
+            state.push_notice(format!("running parallel attempts: {rest}"));
+            Some(Some(UiCommand::RunParallel {
+                args_raw: rest.to_string(),
+            }))
+        }
         "/continue" => Some(Some(UiCommand::ContinueLatestSession)),
         "/undo" => Some(Some(UiCommand::UndoTurn(rest.to_string()))),
         "/redo" => Some(Some(UiCommand::RedoTurn(rest.to_string()))),
