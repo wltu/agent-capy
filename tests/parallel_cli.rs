@@ -194,7 +194,11 @@ async fn parallel_cli_judges_writes_patch_leaves_repo_untouched_and_leaks_zero_w
     assert_eq!(parallel.verdict.winner_attempt_id, Some(2));
     assert!(!parallel.applied);
     assert!(parallel.telemetry.model_calls >= 6);
-    assert!(parallel.telemetry.shared_prefix_tokens > 0);
+    assert!(
+        parallel.telemetry.shared_prefix_tokens >= 200,
+        "expected full shared system+task prefix across attempts, got {}",
+        parallel.telemetry.shared_prefix_tokens
+    );
     assert!(parallel.go_nogo_row.contains("fake-local"));
     assert_eq!(parsed.answer.as_deref(), Some("attempt 2 concise fix"));
 

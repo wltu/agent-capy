@@ -266,9 +266,16 @@ pub struct ParallelConfig {
     pub seed_history: Vec<Message>,
 }
 
-/// Default concurrency recommendations for a provider.
-pub fn default_concurrency(attempts: usize) -> usize {
-    attempts.clamp(1, 4)
+/// Default active-worktree concurrency for a provider:
+/// - `1` for local Ollama (single GPU) so each attempt keeps Ollama's KV cache warm across
+///   turns and early-stopping on attempt 0 avoids 3-4x lockstep slowdown.
+/// - `min(attempts, 4)` for cloud providers (or pass `--concurrency K` to override).
+pub fn default_concurrency(provider_name: &str, attempts: usize) -> usize {
+    if provider_name.eq_ignore_ascii_case("ollama") {
+        1
+    } else {
+        attempts.clamp(1, 4)
+    }
 }
 
 /// Default model-request semaphore limit (`1` for local Ollama GPU, `min(attempts, 4)` for cloud).
@@ -1361,6 +1368,38 @@ mod tests {
                 total_ms: 100,
             }),
         }
+    }
+
+    #[test]
+    fn default_concurrency_serializes_ollama_and_parallelizes_cloud() {
+        assert_eq!(default_concurrency("ollama", 4), 1);
+        assert_eq!(default_concurrency("Ollama", 4), 1);
+        assert_eq!(default_concurrency("anthropic", 4), 4);
+        assert_eq!(default_concurrency("openai", 2), 2);
+        assert_eq!(default_concurrency("gemini", 8), 4);
+    }
+
+    #[test]
+    fn shared_prefix_covers_full_system_prompt_and_task_before_diversity_hint() {
+        let sys =
+            "You are capy.\nWorking directory: .\n\n".to_string() + &"instruction ".repeat(80);
+        let task = "Fix the parser bug with full edge-case handling across all modules.";
+        let calls = vec![
+            vec![Message::System(sys.clone()), Message::User(task.into())],
+            vec![
+                Message::System(sys.clone()),
+                Message::User(format!("{task}\n\nApproach hint: minimal local fix.")),
+            ],
+            vec![
+                Message::System(sys),
+                Message::User(format!("{task}\n\nApproach hint: root-cause refactor.")),
+            ],
+        ];
+        let shared = compute_shared_prefix_tokens(&calls);
+        assert!(
+            shared >= 200,
+            "expected full shared system+task prefix (>= 200 tokens), got {shared}"
+        );
     }
 
     #[test]

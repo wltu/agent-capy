@@ -488,7 +488,7 @@ pub fn prepare_parallel_run(
         params.interactive_manual_fallback && check_cmd.is_none() && !params.model_judge;
     let concurrency = params
         .concurrency
-        .unwrap_or_else(|| default_concurrency(params.attempts));
+        .unwrap_or_else(|| default_concurrency(params.provider.name(), params.attempts));
     let model_concurrency = params
         .model_concurrency
         .unwrap_or_else(|| default_model_concurrency(params.provider.name(), params.attempts));
@@ -628,10 +628,10 @@ impl AttemptEnvFactory for CliAttemptFactory {
             );
 
             let (loaded_agents, _) = load_agents_with_notice(&app_config, &guard, quiet_warnings);
-            let system_prompt = loaded_prompts.system_with_agents(
-                &worktree_path.display().to_string(),
-                loaded_agents.as_ref().map(|a| a.text.as_str()),
-            );
+            // Use uniform relative "." instead of the random per-attempt temp worktree path so
+            // all attempts share an identical system prompt + AGENTS.md + task prefix for KV caching.
+            let system_prompt = loaded_prompts
+                .system_with_agents(".", loaded_agents.as_ref().map(|a| a.text.as_str()));
 
             let policy = Policy::from_config(&app_config.permissions)
                 .with_headless(true)
@@ -710,11 +710,13 @@ pub async fn run_headless_parallel(
 
     if opts.output_format == headless::OutputFormat::Text
         && provider.name().eq_ignore_ascii_case("ollama")
+        && opts.concurrency.is_none()
         && opts.model_concurrency.is_none()
     {
         eprintln!(
             "{DIM}→ parallel attempts: {n} attempts (worktrees={concurrency}, \
-             model-concurrency={model_concurrency} for local Ollama GPU; pass --model-concurrency K to override){RESET}",
+             model-concurrency={model_concurrency} for local Ollama single-GPU KV cache; \
+             pass --concurrency K --model-concurrency M to override){RESET}",
             n = opts.attempts
         );
     }

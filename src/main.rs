@@ -57,7 +57,7 @@ struct Args {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     attempts: u32,
 
-    /// Maximum concurrent active worktrees for `--attempts > 1` [default: min(attempts, 4)]
+    /// Maximum concurrent active worktrees for `--attempts > 1` [default: 1 for Ollama, min(attempts, 4) for cloud]
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     concurrency: Option<u32>,
 
