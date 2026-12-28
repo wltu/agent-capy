@@ -149,12 +149,12 @@ pub struct TuneArgs {
     pub resume: Option<PathBuf>,
 }
 
+pub type ProposalFuture<'a> = Pin<Box<dyn Future<Output = Result<(String, u64)>> + Send + 'a>>;
+pub type EvalRunsFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<EvalTrial>>> + Send + 'a>>;
+
 /// Abstract proposer interface so `run_tune_loop` is 100% testable offline with a mock proposer.
 pub trait ProposalModel: Send + Sync {
-    fn propose<'a>(
-        &'a self,
-        messages: &'a [Message],
-    ) -> Pin<Box<dyn Future<Output = Result<(String, u64)>> + Send + 'a>>;
+    fn propose<'a>(&'a self, messages: &'a [Message]) -> ProposalFuture<'a>;
 }
 
 /// Abstract candidate evaluator interface so `run_tune_loop` is 100% testable with a mock runner.
@@ -166,7 +166,7 @@ pub trait CandidateEvaluator: Send + Sync {
         run_start: u32,
         run_end: u32,
         out_jsonl: &'a Path,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<EvalTrial>>> + Send + 'a>>;
+    ) -> EvalRunsFuture<'a>;
 }
 
 struct ProviderProposer {
@@ -174,10 +174,7 @@ struct ProviderProposer {
 }
 
 impl ProposalModel for ProviderProposer {
-    fn propose<'a>(
-        &'a self,
-        messages: &'a [Message],
-    ) -> Pin<Box<dyn Future<Output = Result<(String, u64)>> + Send + 'a>> {
+    fn propose<'a>(&'a self, messages: &'a [Message]) -> ProposalFuture<'a> {
         Box::pin(async move {
             let reply = self
                 .provider
@@ -222,7 +219,7 @@ impl CandidateEvaluator for SubprocessEvaluator {
         run_start: u32,
         run_end: u32,
         out_jsonl: &'a Path,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<EvalTrial>>> + Send + 'a>> {
+    ) -> EvalRunsFuture<'a> {
         Box::pin(async move {
             fs::create_dir_all(&self.overlay_dir)?;
             let overlay_file = if overlay.is_empty() {
@@ -1210,10 +1207,7 @@ mod tests {
     }
 
     impl ProposalModel for ScriptedProposer {
-        fn propose<'a>(
-            &'a self,
-            _messages: &'a [Message],
-        ) -> Pin<Box<dyn Future<Output = Result<(String, u64)>> + Send + 'a>> {
+        fn propose<'a>(&'a self, _messages: &'a [Message]) -> ProposalFuture<'a> {
             Box::pin(async move {
                 let mut guard = self.responses.lock().unwrap();
                 if guard.is_empty() {
@@ -1242,7 +1236,7 @@ mod tests {
             run_start: u32,
             run_end: u32,
             _out_jsonl: &'a Path,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<EvalTrial>>> + Send + 'a>> {
+        ) -> EvalRunsFuture<'a> {
             Box::pin(async move {
                 let addendum = overlay.system_prompt_addendum.clone();
                 self.evaluated_overlays
