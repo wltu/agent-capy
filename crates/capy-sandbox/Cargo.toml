@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+microvm = []
+
 [dependencies]
 bytes.workspace = true
 capy-core.workspace = true
@@ -25,6 +29,9 @@ libc.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
 nix = { version = "0.32", default-features = false, features = ["sched", "resource"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.15"
 
 [dev-dependencies]
 capy-tools.workspace = true

@@ -43,6 +43,8 @@ jobs:
       - run: cargo test --no-default-features --features mcp
       - run: cargo clippy --no-default-features --features sandbox --all-targets -- -D warnings
       - run: cargo test --no-default-features --features sandbox
+      - run: cargo clippy --no-default-features --features microvm --all-targets -- -D warnings
+      - run: cargo test --no-default-features --features microvm
       - run: cargo clippy --no-default-features --features tui --all-targets -- -D warnings
       - run: cargo test --no-default-features --features tui
       - run: cargo clippy --no-default-features --features codeintel --all-targets -- -D warnings

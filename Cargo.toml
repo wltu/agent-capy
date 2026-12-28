@@ -85,6 +85,7 @@ gemini = ["capy-providers/gemini"]
 capy-infer = ["capy-providers/capy-infer"]
 mcp = ["dep:capy-mcp"]
 sandbox = ["dep:capy-sandbox"]
+microvm = ["sandbox", "capy-sandbox/microvm"]
 tui = ["dep:capy-tui"]
 codeintel = ["dep:capy-codeintel"]
 

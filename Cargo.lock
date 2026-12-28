@@ -367,6 +367,7 @@ dependencies = [
  "bytes",
  "capy-core",
  "capy-tools",
+ "cc",
  "http",
  "http-body-util",
  "hyper",

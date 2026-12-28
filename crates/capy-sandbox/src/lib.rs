@@ -10,6 +10,13 @@ pub mod seatbelt;
 pub mod vm_protocol;
 pub mod workspace;
 
+#[cfg(feature = "microvm")]
+pub mod firecracker;
+#[cfg(feature = "microvm")]
+pub mod microvm;
+#[cfg(all(target_os = "macos", feature = "microvm"))]
+pub mod vz;
+
 #[cfg(target_os = "linux")]
 pub mod landlock;
 
