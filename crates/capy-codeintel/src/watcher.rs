@@ -1,12 +1,10 @@
 use crate::CodeIntelError;
-use crate::index::CodeIndex;
+use crate::index::{CodeIndex, IndexOptions, is_ignored_dir_name};
 use crate::model::Language;
-use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{
-    DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer,
-};
+use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -19,7 +17,7 @@ pub struct IndexWatcher {
 }
 
 impl IndexWatcher {
-    /// Starts a debounced recursive filesystem watcher for `root`.
+    /// Starts a debounced filesystem watcher for `root`.
     pub fn start(
         root: impl AsRef<Path>,
         index: Arc<RwLock<CodeIndex>>,
@@ -27,7 +25,7 @@ impl IndexWatcher {
         Self::start_with_debounce(root, index, Duration::from_millis(DEFAULT_DEBOUNCE_MS))
     }
 
-    /// Starts a recursive filesystem watcher with a custom debounce interval.
+    /// Starts a filesystem watcher with a custom debounce interval.
     pub fn start_with_debounce(
         root: impl AsRef<Path>,
         index: Arc<RwLock<CodeIndex>>,
@@ -37,51 +35,59 @@ impl IndexWatcher {
             .as_ref()
             .canonicalize()
             .unwrap_or_else(|_| root.as_ref().to_path_buf());
+        let rescan_options = index
+            .read()
+            .ok()
+            .map(|idx| idx.options().clone())
+            .unwrap_or_default();
 
         let index_cb = Arc::clone(&index);
-        let root_for_rescan = root_path.clone();
+        let root_for_cb = root_path.clone();
         let mut debouncer = new_debouncer(debounce, move |result: DebounceEventResult| {
-            let Ok(batch) = result else {
-                return;
+            let batch = match result {
+                Ok(b) => b,
+                Err(errs) => {
+                    tracing::debug!(?errs, "filesystem watcher reported error");
+                    return;
+                }
             };
 
             match batch {
                 DebouncedEventBatch::Events(events) => {
-                    let mut changed = BTreeSet::new();
+                    let mut changed_files = BTreeSet::new();
+                    let mut changed_dirs = BTreeSet::new();
                     for ev in events {
                         let p = ev.path;
-                        if should_ignore_watch_path(&p) {
+                        if should_ignore_watch_path(&root_for_cb, &p) {
                             continue;
                         }
-                        if Language::from_path(&p).is_none() {
-                            continue;
+                        if Language::from_path(&p).is_some() {
+                            changed_files.insert(p);
+                        } else if p.extension().is_none() {
+                            // Directory deletion/rename events have no source extension.
+                            changed_dirs.insert(p);
                         }
-                        changed.insert(p);
                     }
 
-                    if changed.is_empty() {
-                        return;
+                    for path in changed_files {
+                        if let Ok(mut idx) = index_cb.write()
+                            && let Err(err) = idx.refresh_file(&path)
+                        {
+                            tracing::debug!(
+                                path = %path.display(),
+                                %err,
+                                "incremental reparse skipped"
+                            );
+                        }
                     }
 
-                    if let Ok(mut idx) = index_cb.write() {
-                        for path in changed {
-                            if let Err(err) = idx.refresh_file(&path) {
-                                tracing::debug!(
-                                    path = %path.display(),
-                                    %err,
-                                    "incremental reparse skipped"
-                                );
-                            }
-                        }
+                    for dir in changed_dirs {
+                        reconcile_dir_event(&index_cb, &dir);
                     }
                 }
                 DebouncedEventBatch::Rescan => {
                     tracing::debug!("filesystem watcher requested rescan; rebuilding code index");
-                    if let Ok(rebuilt) = CodeIndex::build(&root_for_rescan)
-                        && let Ok(mut idx) = index_cb.write()
-                    {
-                        *idx = rebuilt;
-                    }
+                    rebuild_index_preserving_options(&root_for_cb, &rescan_options, &index_cb);
                 }
                 _ => {}
             }
@@ -91,13 +97,7 @@ impl IndexWatcher {
             source: std::io::Error::other(err.to_string()),
         })?;
 
-        debouncer
-            .watcher()
-            .watch(&root_path, RecursiveMode::Recursive)
-            .map_err(|err| CodeIntelError::Io {
-                path: root_path,
-                source: std::io::Error::other(err.to_string()),
-            })?;
+        register_watches(debouncer.watcher(), &root_path)?;
 
         Ok(Self {
             _debouncer: debouncer,
@@ -105,14 +105,83 @@ impl IndexWatcher {
     }
 }
 
-fn should_ignore_watch_path(path: &Path) -> bool {
-    path.components().any(|c| {
-        let name = c.as_os_str();
-        name.eq_ignore_ascii_case(".git")
-            || name == "target"
-            || name == "node_modules"
-            || name == ".worktrees"
-    })
+fn register_watches(watcher: &mut dyn Watcher, root_path: &Path) -> Result<(), CodeIntelError> {
+    #[cfg(target_os = "linux")]
+    {
+        // Avoid exhausting inotify watches on target/, node_modules/, .git/, .worktrees/.
+        let walker = ignore::WalkBuilder::new(root_path)
+            .hidden(false)
+            .follow_links(false)
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !entry.file_type().is_some_and(|ft| ft.is_dir())
+                    || !is_ignored_dir_name(entry.file_name())
+            })
+            .build();
+        for entry in walker.filter_map(Result::ok) {
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                let _ = watcher.watch(entry.path(), RecursiveMode::NonRecursive);
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        watcher
+            .watch(root_path, RecursiveMode::Recursive)
+            .map_err(|err| CodeIntelError::Io {
+                path: root_path.to_path_buf(),
+                source: std::io::Error::other(err.to_string()),
+            })
+    }
+}
+
+fn reconcile_dir_event(index: &Arc<RwLock<CodeIndex>>, dir: &Path) {
+    let lmeta = std::fs::symlink_metadata(dir);
+    match lmeta {
+        Err(_) => {
+            if let Ok(mut idx) = index.write() {
+                idx.remove_dir_prefix(dir);
+            }
+        }
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+            let walker = ignore::WalkBuilder::new(dir)
+                .hidden(false)
+                .follow_links(false)
+                .filter_entry(|entry| {
+                    entry.depth() == 0
+                        || !entry.file_type().is_some_and(|ft| ft.is_dir())
+                        || !is_ignored_dir_name(entry.file_name())
+                })
+                .build();
+            for entry in walker.filter_map(Result::ok) {
+                if entry.file_type().is_some_and(|ft| ft.is_file())
+                    && Language::from_path(entry.path()).is_some()
+                    && let Ok(mut idx) = index.write()
+                {
+                    let _ = idx.refresh_file(entry.path());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rebuild_index_preserving_options(
+    root: &Path,
+    options: &IndexOptions,
+    index: &Arc<RwLock<CodeIndex>>,
+) {
+    if let Ok(rebuilt) = CodeIndex::build_with_options(root, options.clone())
+        && let Ok(mut idx) = index.write()
+    {
+        *idx = rebuilt;
+    }
+}
+
+fn should_ignore_watch_path(root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components().any(|c| is_ignored_dir_name(c.as_os_str()))
 }
 
 /// Refreshes a single file synchronously inside a shared [`CodeIndex`].
@@ -126,39 +195,12 @@ pub fn refresh_index_sync(index: &Arc<RwLock<CodeIndex>>, abs_path: &Path) -> bo
     }
 }
 
-/// Standalone `PostEditHook` that only refreshes the tree-sitter [`CodeIndex`]
-/// (used in `treesitter`-only mode when LSP is disabled or unavailable).
-pub struct IndexOnlyPostEditHook {
-    index: Arc<RwLock<CodeIndex>>,
-}
-
-impl IndexOnlyPostEditHook {
-    pub fn new(index: Arc<RwLock<CodeIndex>>) -> Self {
-        Self { index }
-    }
-}
-
-impl capy_core::tool::PostEditHook for IndexOnlyPostEditHook {
-    fn on_file_written<'a>(
-        &'a self,
-        abs_path: PathBuf,
-        _rel_display: String,
-        _content: String,
-    ) -> capy_core::tool::PostEditFuture<'a> {
-        let index = Arc::clone(&self.index);
-        Box::pin(async move {
-            let _ = tokio::task::spawn_blocking(move || refresh_index_sync(&index, &abs_path))
-                .await;
-            None
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CodeIntel;
     use crate::tools::OutlineTool;
-    use capy_core::tool::PostEditHook;
+    use capy_core::config::CodeIntelConfig;
     use capy_tools::{EditFileTool, PathGuard};
     use serde_json::json;
     use std::fs;
@@ -186,9 +228,12 @@ mod tests {
         let index = Arc::new(RwLock::new(CodeIndex::build(dir.path()).unwrap()));
         assert_eq!(index.read().unwrap().stats().parse_count, 200);
 
-        let _watcher =
-            IndexWatcher::start_with_debounce(dir.path(), Arc::clone(&index), Duration::from_millis(50))
-                .unwrap();
+        let _watcher = IndexWatcher::start_with_debounce(
+            dir.path(),
+            Arc::clone(&index),
+            Duration::from_millis(50),
+        )
+        .unwrap();
 
         // Give OS watcher a moment to arm, then modify exactly 1 file.
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -198,7 +243,6 @@ mod tests {
             "pub fn func_042() -> usize { 42 }\npub fn newly_added_symbol() -> bool { true }\n",
         );
 
-        // Wait up to 2.5s for the debounced event to trigger a single incremental reparse.
         let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
         loop {
             let count = index.read().unwrap().stats().parse_count;
@@ -206,12 +250,13 @@ mod tests {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                panic!("watcher did not reparse modified file within timeout (parse_count={count})");
+                panic!(
+                    "watcher did not reparse modified file within timeout (parse_count={count})"
+                );
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        // Wait briefly to confirm no spurious extra reparses fire.
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(
             index.read().unwrap().stats().parse_count,
@@ -228,22 +273,81 @@ mod tests {
         assert!(rendered.contains("newly_added_symbol"), "{rendered}");
     }
 
+    #[test]
+    fn watch_ignore_strips_workspace_root_so_worktrees_are_watched() {
+        let root = Path::new("/repo/.worktrees/feat-1");
+        assert!(!should_ignore_watch_path(
+            root,
+            Path::new("/repo/.worktrees/feat-1/src/lib.rs")
+        ));
+        assert!(should_ignore_watch_path(
+            root,
+            Path::new("/repo/.worktrees/feat-1/target/debug/out.rs")
+        ));
+        assert!(should_ignore_watch_path(
+            root,
+            Path::new("/repo/.worktrees/feat-1/.worktrees/nested/lib.rs")
+        ));
+    }
+
+    #[test]
+    fn rescan_rebuild_preserves_path_guard_and_reconciles_deleted_dirs() {
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "src/ok.rs", "pub fn ok() {}\n");
+        write_file(dir.path(), "src/old/mod.rs", "pub fn gone() {}\n");
+        write_file(
+            dir.path(),
+            "secrets/keys.rs",
+            "pub const KEY: &str = \"x\";\n",
+        );
+
+        let guard = PathGuard::with_extra_denies(dir.path(), &["secrets/**".into()]).unwrap();
+        let opts = IndexOptions {
+            path_guard: Some(guard),
+            ..IndexOptions::default()
+        };
+        let index = Arc::new(RwLock::new(
+            CodeIndex::build_with_options(dir.path(), opts.clone()).unwrap(),
+        ));
+        assert!(index.read().unwrap().get("secrets/keys.rs").is_none());
+
+        // Simulated Rescan must keep deny_paths excluded.
+        rebuild_index_preserving_options(dir.path(), &opts, &index);
+        assert!(index.read().unwrap().get("secrets/keys.rs").is_none());
+        assert!(index.read().unwrap().get("src/ok.rs").is_some());
+
+        // Deleting a directory reconciles all entries under that prefix.
+        let old_dir = dir.path().join("src/old");
+        fs::remove_dir_all(&old_dir).unwrap();
+        reconcile_dir_event(&index, &old_dir);
+        assert!(index.read().unwrap().get("src/old/mod.rs").is_none());
+    }
+
     #[tokio::test]
     async fn post_edit_hook_refreshes_index_synchronously_for_immediate_outline() {
         let dir = TempDir::new().unwrap();
         write_file(dir.path(), "src/lib.rs", "pub fn before() {}\n");
 
-        let index = Arc::new(RwLock::new(CodeIndex::build(dir.path()).unwrap()));
-        assert_eq!(index.read().unwrap().stats().parse_count, 1);
-
         let guard = PathGuard::default_for(dir.path()).unwrap();
-        let hook: Arc<dyn PostEditHook> = Arc::new(IndexOnlyPostEditHook::new(Arc::clone(&index)));
+        let ci = CodeIntel::with_lsp_manager(
+            dir.path(),
+            guard.clone(),
+            CodeIntelConfig {
+                lsp: false,
+                ..CodeIntelConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(ci.stats().0.parse_count, 1);
+
         let edit = EditFileTool::boxed_with_description_and_hook(
             guard.clone(),
             "edit_file",
-            Some(hook),
+            Some(ci.post_edit_hook()),
         );
-        let outline = OutlineTool::boxed(Arc::clone(&index), guard, "outline");
+        let mut reg = capy_core::tool::Registry::new();
+        ci.register_tools(&mut reg, &capy_core::prompts::Prompts::builtin(), 30);
 
         let edit_out = edit
             .run(json!({
@@ -254,10 +358,14 @@ mod tests {
             .await
             .unwrap();
         assert!(edit_out.contains("edited src/lib.rs"), "{edit_out}");
-        assert_eq!(index.read().unwrap().stats().parse_count, 2);
+        assert_eq!(ci.stats().0.parse_count, 2);
 
-        // Immediately querying outline sees the newly added symbol with exact line numbers!
-        let outline_out = outline.run(json!({ "path": "src/lib.rs" })).await.unwrap();
+        let outline_out = reg
+            .get("outline")
+            .unwrap()
+            .run(json!({ "path": "src/lib.rs" }))
+            .await
+            .unwrap();
         assert!(
             outline_out.contains("pub fn added_immediately() -> i32 [L2]"),
             "{outline_out}"

@@ -144,6 +144,16 @@ pub fn format_config_report(
             app_config.compact_threshold_pct,
             app_config.max_resets
         ),
+        format!(
+            "CodeIntel: enabled={} · repo_map={} ({} tok) · lsp={} (timeout={}ms, {} <= {})",
+            app_config.codeintel.enabled,
+            app_config.codeintel.repo_map,
+            app_config.codeintel.repo_map_tokens,
+            app_config.codeintel.lsp,
+            app_config.codeintel.lsp_timeout_ms,
+            app_config.codeintel.diagnostic_severity.as_str(),
+            app_config.codeintel.max_diagnostics
+        ),
         "Config layers:".into(),
     ];
 
@@ -257,7 +267,45 @@ pub async fn run_doctor_report(
     } else {
         lines.push(format!("  mcp       : {}", mcp_summary.join("; ")));
     }
+    lines.push(format!(
+        "  codeintel : {}",
+        format_doctor_codeintel(app_config)
+    ));
     lines.join("\n")
+}
+
+fn format_doctor_codeintel(app_config: &AppConfig) -> String {
+    #[cfg(not(feature = "codeintel"))]
+    {
+        let _ = app_config;
+        "disabled in this build (rebuild with `--features codeintel`)".into()
+    }
+    #[cfg(feature = "codeintel")]
+    {
+        if !app_config.codeintel.enabled {
+            return "disabled (`[codeintel] enabled = false`)".into();
+        }
+        let detected: Vec<String> = [
+            capy_codeintel::Language::Rust,
+            capy_codeintel::Language::Python,
+            capy_codeintel::Language::Go,
+            capy_codeintel::Language::TypeScript,
+        ]
+        .into_iter()
+        .filter_map(|lang| {
+            capy_codeintel::detect_server_for(lang)
+                .map(|spec| format!("{}: {}", lang.as_str(), spec.program))
+        })
+        .collect();
+        if !app_config.codeintel.lsp {
+            return "enabled (tree-sitter only; lsp off)".into();
+        }
+        if detected.is_empty() {
+            "enabled (tree-sitter; no LSP servers found on PATH)".into()
+        } else {
+            format!("enabled (LSP on PATH: {})", detected.join(", "))
+        }
+    }
 }
 
 /// Formats `/mcp` report showing configured & connected MCP servers and log directory.

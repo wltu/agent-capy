@@ -101,11 +101,6 @@ impl CodeIndex {
                 continue;
             }
             let abs_path = entry.into_path();
-            if let Some(guard) = &options.path_guard
-                && guard.is_denied(&abs_path)
-            {
-                continue;
-            }
             let Some(language) = Language::from_path(&abs_path) else {
                 continue;
             };
@@ -157,17 +152,47 @@ impl CodeIndex {
     }
 
     /// Re-parses a single file (using incremental `old_tree.edit(...)` when previously indexed),
-    /// or removes it from the index if deleted, unsupported, binary, or over limits.
+    /// or removes it from the index if deleted, symlinked, outside root, denied, ignored,
+    /// unsupported, binary, or over limits.
     pub fn refresh_file(&mut self, path: &Path) -> Result<bool, CodeIntelError> {
-        let abs = if path.is_absolute() {
+        let raw_abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
             self.root.join(path)
         };
-        let abs = abs.canonicalize().unwrap_or(abs);
+
+        let lmeta = match std::fs::symlink_metadata(&raw_abs) {
+            Ok(m) => m,
+            Err(_) => {
+                let Some(rel) = resolve_rel_for_missing(&self.root, &raw_abs) else {
+                    return Ok(false);
+                };
+                let removed = self.files.remove(&rel).is_some();
+                self.stats.files_indexed = self.files.len();
+                return Ok(removed);
+            }
+        };
+
+        // Match `WalkBuilder::follow_links(false)`: never follow symlinks into or out of root.
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            let Some(rel) = resolve_rel_for_missing(&self.root, &raw_abs) else {
+                return Ok(false);
+            };
+            let removed = self.files.remove(&rel).is_some();
+            self.stats.files_indexed = self.files.len();
+            return Ok(removed);
+        }
+
+        let Ok(abs) = raw_abs.canonicalize() else {
+            return Ok(false);
+        };
+        // Reject files outside `self.root` (including via symlinked parent directories).
+        if !abs.starts_with(&self.root) {
+            return Ok(false);
+        }
         let rel = normalize_rel_path(&self.root, &abs);
 
-        if !abs.is_file() {
+        if has_ignored_dir_component(&rel) {
             let removed = self.files.remove(&rel).is_some();
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
@@ -179,20 +204,21 @@ impl CodeIndex {
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
         }
+        if is_root_gitignored(&self.root, &abs, false) {
+            let removed = self.files.remove(&rel).is_some();
+            self.stats.files_indexed = self.files.len();
+            return Ok(removed);
+        }
         let Some(language) = Language::from_path(&abs) else {
             let removed = self.files.remove(&rel).is_some();
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
         };
 
-        let meta = std::fs::metadata(&abs).map_err(|source| CodeIntelError::Io {
-            path: abs.clone(),
-            source,
-        })?;
-        if meta.len() > self.options.max_file_bytes {
-            self.files.remove(&rel);
+        if lmeta.len() > self.options.max_file_bytes {
+            let removed = self.files.remove(&rel).is_some();
             self.stats.files_indexed = self.files.len();
-            return Ok(false);
+            return Ok(removed);
         }
 
         let bytes = std::fs::read(&abs).map_err(|source| CodeIntelError::Io {
@@ -200,14 +226,14 @@ impl CodeIndex {
             source,
         })?;
         if bytes.contains(&0) {
-            self.files.remove(&rel);
+            let removed = self.files.remove(&rel).is_some();
             self.stats.files_indexed = self.files.len();
-            return Ok(false);
+            return Ok(removed);
         }
         let Ok(source) = String::from_utf8(bytes) else {
-            self.files.remove(&rel);
+            let removed = self.files.remove(&rel).is_some();
             self.stats.files_indexed = self.files.len();
-            return Ok(false);
+            return Ok(removed);
         };
 
         // Fast no-op if content is identical to what is already indexed.
@@ -218,10 +244,16 @@ impl CodeIndex {
             return Ok(false);
         }
 
+        // Enforce `max_files` on new inserts while still allowing updates to already-indexed files.
+        if !self.files.contains_key(&rel) && self.files.len() >= self.options.max_files {
+            self.stats.files_skipped_cap += 1;
+            return Ok(false);
+        }
+
         let mut parser = Parser::new();
         let adapter = adapter_for(language);
         parser
-            .set_language(&adapter.ts_language())
+            .set_language(&adapter.ts_language_for_path(&abs))
             .map_err(|err| CodeIntelError::Grammar {
                 language,
                 message: err.to_string(),
@@ -237,15 +269,44 @@ impl CodeIndex {
             Some(cloned)
         });
 
-        let parsed = parse_source(&mut parser, language, &rel, source, edited_old_tree.as_ref())?;
+        let parsed = parse_source(
+            &mut parser,
+            language,
+            &rel,
+            source,
+            edited_old_tree.as_ref(),
+        )?;
         self.stats.parse_count += 1;
         self.files.insert(rel, parsed);
         self.stats.files_indexed = self.files.len();
         Ok(true)
     }
 
+    /// Removes all indexed entries under `dir_path` (used when a directory is deleted or moved).
+    pub fn remove_dir_prefix(&mut self, dir_path: &Path) -> bool {
+        let raw_abs = if dir_path.is_absolute() {
+            dir_path.to_path_buf()
+        } else {
+            self.root.join(dir_path)
+        };
+        let Some(rel_dir) = resolve_rel_for_missing(&self.root, &raw_abs) else {
+            return false;
+        };
+        if rel_dir.as_os_str().is_empty() {
+            return false;
+        }
+        let before = self.files.len();
+        self.files.retain(|k, _| !k.starts_with(&rel_dir));
+        self.stats.files_indexed = self.files.len();
+        self.files.len() != before
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn options(&self) -> &IndexOptions {
+        &self.options
     }
 
     pub fn files(&self) -> &BTreeMap<PathBuf, ParsedFile> {
@@ -272,7 +333,7 @@ fn parse_candidates_parallel(
         let mut parsers = HashMap::new();
         let mut files = BTreeMap::new();
         for c in candidates {
-            let parser = parser_for(&mut parsers, c.language)?;
+            let parser = parser_for(&mut parsers, c.language, &c.rel)?;
             let parsed = parse_source(parser, c.language, &c.rel, c.source, None)?;
             files.insert(c.rel, parsed);
         }
@@ -286,7 +347,7 @@ fn parse_candidates_parallel(
 
     // Move each candidate into an Option slot so scoped workers can take ownership cleanly
     // without cloning source buffers.
-    let mut slots: Vec<std::sync::Mutex<Option<CandidateFile>>> = candidates
+    let slots: Vec<std::sync::Mutex<Option<CandidateFile>>> = candidates
         .into_iter()
         .map(|c| std::sync::Mutex::new(Some(c)))
         .collect();
@@ -309,9 +370,8 @@ fn parse_candidates_parallel(
                             let Some(c) = slots_ref[idx].lock().unwrap().take() else {
                                 continue;
                             };
-                            let parser = parser_for(&mut parsers, c.language)?;
-                            let parsed =
-                                parse_source(parser, c.language, &c.rel, c.source, None)?;
+                            let parser = parser_for(&mut parsers, c.language, &c.rel)?;
+                            let parsed = parse_source(parser, c.language, &c.rel, c.source, None)?;
                             local.push((c.rel, parsed));
                         }
                         Ok(local)
@@ -324,7 +384,6 @@ fn parse_candidates_parallel(
                 .map(|h| h.join().expect("parser worker panicked"))
                 .collect()
         });
-    drop(slots.drain(..));
 
     let mut files = BTreeMap::new();
     for worker_res in per_worker_results {
@@ -335,17 +394,30 @@ fn parse_candidates_parallel(
     Ok(files)
 }
 
-fn parser_for(
-    parsers: &mut HashMap<Language, Parser>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ParserKey {
     language: Language,
-) -> Result<&mut Parser, CodeIntelError> {
-    match parsers.entry(language) {
+    is_tsx: bool,
+}
+
+fn parser_for<'a>(
+    parsers: &'a mut HashMap<ParserKey, Parser>,
+    language: Language,
+    path: &Path,
+) -> Result<&'a mut Parser, CodeIntelError> {
+    let is_tsx = language == Language::TypeScript
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tsx"));
+    let key = ParserKey { language, is_tsx };
+    match parsers.entry(key) {
         std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
         std::collections::hash_map::Entry::Vacant(entry) => {
             let mut parser = Parser::new();
             let adapter = adapter_for(language);
             parser
-                .set_language(&adapter.ts_language())
+                .set_language(&adapter.ts_language_for_path(path))
                 .map_err(|err| CodeIntelError::Grammar {
                     language,
                     message: err.to_string(),
@@ -369,7 +441,6 @@ fn parse_source(
         })?;
     let adapter = adapter_for(language);
     let extracted = adapter.extract(&source, &tree);
-    let source_bytes = source.len();
     let line_count = if source.is_empty() {
         0
     } else {
@@ -379,7 +450,6 @@ fn parse_source(
     Ok(ParsedFile {
         language,
         source,
-        source_bytes,
         line_count,
         symbols: extracted.symbols,
         references: extracted.references,
@@ -439,15 +509,73 @@ fn byte_offset_to_point(source: &str, byte_offset: usize) -> Point {
     Point::new(row, col)
 }
 
-fn is_ignored_dir(entry: &ignore::DirEntry) -> bool {
-    if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
-        return false;
-    }
-    let name = entry.file_name();
+pub(crate) fn is_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case(".git")
         || name == "target"
         || name == "node_modules"
         || name == ".worktrees"
+}
+
+fn is_ignored_dir(entry: &ignore::DirEntry) -> bool {
+    entry.file_type().is_some_and(|ft| ft.is_dir()) && is_ignored_dir_name(entry.file_name())
+}
+
+fn has_ignored_dir_component(rel: &Path) -> bool {
+    rel.parent()
+        .is_some_and(|p| p.components().any(|c| is_ignored_dir_name(c.as_os_str())))
+}
+
+fn is_root_gitignored(root: &Path, abs: &Path, is_dir: bool) -> bool {
+    let gitignore_path = root.join(".gitignore");
+    if !gitignore_path.is_file() {
+        return false;
+    }
+    let (gi, _err) = ignore::gitignore::Gitignore::new(gitignore_path);
+    gi.matched_path_or_any_parents(abs, is_dir).is_ignore()
+}
+
+/// Resolves a missing, deleted, or symlinked path relative to canonical `root` by canonicalizing
+/// the longest existing ancestor directory and normalizing trailing components. Returns `None` if
+/// the resolved path lies outside `root`.
+fn resolve_rel_for_missing(root: &Path, raw_abs: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    // Lexically collapse `.` and `..` first so ancestor probing handles `src/../src/b.rs`.
+    let mut normalized = PathBuf::new();
+    for comp in raw_abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    // Never canonicalize a symlink leaf itself; start from its parent when the leaf is a symlink.
+    if std::fs::symlink_metadata(existing).is_ok_and(|m| m.file_type().is_symlink())
+        && let (Some(parent), Some(name)) = (existing.parent(), existing.file_name())
+    {
+        tail.push(name);
+        existing = parent;
+    }
+    while std::fs::symlink_metadata(existing).is_err() {
+        let name = existing.file_name()?;
+        tail.push(name);
+        existing = existing.parent()?;
+    }
+    let mut canon = existing.canonicalize().ok()?;
+    for seg in tail.into_iter().rev() {
+        canon.push(seg);
+    }
+    let rel = canon.strip_prefix(root).ok()?;
+    if cfg!(windows) {
+        Some(PathBuf::from(rel.to_string_lossy().replace('\\', "/")))
+    } else {
+        Some(rel.to_path_buf())
+    }
 }
 
 fn normalize_rel_path(root: &Path, abs: &Path) -> PathBuf {
@@ -578,7 +706,11 @@ macro_rules! make_err {
     fn utf16_columns_handle_multibyte_unicode_prefixes() {
         let dir = TempDir::new().unwrap();
         // Leading comment with 2-byte (`é`) and 4-byte (`🦀` = 2 UTF-16 code units) chars on same line
-        write_fixture(dir.path(), "src/uni.rs", "/* café 🦀 */ pub fn hello() {}\n");
+        write_fixture(
+            dir.path(),
+            "src/uni.rs",
+            "/* café 🦀 */ pub fn hello() {}\n",
+        );
 
         let index = CodeIndex::build(dir.path()).unwrap();
         let parsed = index.get("src/uni.rs").unwrap();
@@ -589,10 +721,7 @@ macro_rules! make_err {
             .expect("hello symbol");
         assert_eq!(sym.kind, SymbolKind::Function);
         assert_eq!(sym.name_line, 1);
-        let expected_col: usize = "/* café 🦀 */ pub fn "
-            .chars()
-            .map(char::len_utf16)
-            .sum();
+        let expected_col: usize = "/* café 🦀 */ pub fn ".chars().map(char::len_utf16).sum();
         assert_eq!(sym.name_col_utf16, expected_col);
     }
 
@@ -605,7 +734,11 @@ macro_rules! make_err {
         write_fixture(dir.path(), "src/ok.rs", "pub fn ok() {}\n");
         write_fixture(dir.path(), "ignored_dir/skip.rs", "pub fn nope() {}\n");
         write_fixture(dir.path(), "src/auto.gen.rs", "pub fn nope2() {}\n");
-        write_fixture(dir.path(), "target/debug/out.rs", "pub fn target_skip() {}\n");
+        write_fixture(
+            dir.path(),
+            "target/debug/out.rs",
+            "pub fn target_skip() {}\n",
+        );
         fs::write(dir.path().join("src/bin.rs"), b"pub fn x() {}\0binary").unwrap();
         write_fixture(dir.path(), "src/big.rs", &"a".repeat(2048));
 
@@ -696,10 +829,77 @@ macro_rules! make_err {
             .collect();
         assert_eq!(summary, vec![("alpha", 1), ("middle", 3), ("gamma", 4)]);
 
-        // Deletion removes entry.
+        // Deletion removes entry (including via non-canonical relative paths).
         fs::remove_file(dir.path().join("src/b.rs")).unwrap();
-        assert!(index.refresh_file(Path::new("src/b.rs")).unwrap());
+        assert!(index.refresh_file(Path::new("./src/../src/b.rs")).unwrap());
         assert!(index.get("src/b.rs").is_none());
+
+        // Growing past max_file_bytes or becoming binary removes entry and returns Ok(true).
+        let mut small = CodeIndex::build_with_options(
+            dir.path(),
+            IndexOptions {
+                max_file_bytes: 128,
+                max_files: 10,
+                path_guard: None,
+            },
+        )
+        .unwrap();
+        assert!(small.get("src/a.rs").is_some());
+        write_fixture(dir.path(), "src/a.rs", &"a".repeat(256));
+        assert!(small.refresh_file(Path::new("src/a.rs")).unwrap());
+        assert!(small.get("src/a.rs").is_none());
+    }
+
+    #[test]
+    fn refresh_file_enforces_root_symlinks_deny_paths_ignored_dirs_and_max_files() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        write_fixture(dir.path(), "src/ok.rs", "pub fn ok() {}\n");
+        write_fixture(
+            dir.path(),
+            "secrets/keys.rs",
+            "pub const SECRET: &str = \"x\";\n",
+        );
+        write_fixture(outside.path(), "leak.rs", "pub fn leaked() {}\n");
+
+        let guard = PathGuard::with_extra_denies(dir.path(), &["secrets/**".into()]).unwrap();
+        let mut index = CodeIndex::build_with_options(
+            dir.path(),
+            IndexOptions {
+                max_file_bytes: MAX_INDEX_FILE_BYTES,
+                max_files: 1,
+                path_guard: Some(guard),
+            },
+        )
+        .unwrap();
+        assert_eq!(index.files().len(), 1);
+        assert!(index.get("secrets/keys.rs").is_none());
+
+        // Refreshing a denied path, outside path, or ignored dir must not index it.
+        assert!(!index.refresh_file(Path::new("secrets/keys.rs")).unwrap());
+        assert!(!index.refresh_file(&outside.path().join("leak.rs")).unwrap());
+        write_fixture(dir.path(), "target/gen.rs", "pub fn gen() {}\n");
+        assert!(!index.refresh_file(Path::new("target/gen.rs")).unwrap());
+
+        // Symlink pointing outside root must never be indexed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.path().join("leak.rs"),
+                dir.path().join("src/link.rs"),
+            )
+            .unwrap();
+            assert!(!index.refresh_file(Path::new("src/link.rs")).unwrap());
+            assert!(index.get("src/link.rs").is_none());
+        }
+
+        // max_files = 1 prevents unbounded growth on new files while allowing updates to src/ok.rs.
+        write_fixture(dir.path(), "src/extra.rs", "pub fn extra() {}\n");
+        assert!(!index.refresh_file(Path::new("src/extra.rs")).unwrap());
+        assert!(index.get("src/extra.rs").is_none());
+        write_fixture(dir.path(), "src/ok.rs", "pub fn ok_v2() {}\n");
+        assert!(index.refresh_file(Path::new("src/ok.rs")).unwrap());
+        assert_eq!(index.get("src/ok.rs").unwrap().symbols[0].name, "ok_v2");
     }
 
     #[test]

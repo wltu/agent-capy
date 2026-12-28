@@ -1,0 +1,548 @@
+use capy_codeintel::{
+    CodeIndex, CodeIntel, Language, LspClient, LspManager, RepoMapOptions, ServerSpec, SymbolKind,
+    build_repo_map,
+};
+use capy_core::config::CodeIntelConfig;
+use capy_core::prompts::Prompts;
+use capy_core::tool::Registry;
+use capy_tools::{EditFileTool, PathGuard};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+use tempfile::TempDir;
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let p = root.join(rel);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(p, content).unwrap();
+}
+
+#[tokio::test]
+async fn python_repo_map_outline_find_definition_and_find_references() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "app/models.py",
+        r#"DEFAULT_LIMIT = 100
+
+class TaskRunner:
+    def run_task(self, name: str) -> bool:
+        return bool(name)
+
+@dataclass
+class TaskConfig:
+    limit: int = DEFAULT_LIMIT
+"#,
+    );
+    write_file(
+        dir.path(),
+        "app/worker_a.py",
+        r#"from app.models import TaskRunner, TaskConfig, DEFAULT_LIMIT
+
+def execute_a(cfg: TaskConfig) -> bool:
+    runner = TaskRunner()
+    return runner.run_task(str(DEFAULT_LIMIT))
+"#,
+    );
+    write_file(
+        dir.path(),
+        "app/worker_b.py",
+        r#"from app.models import TaskRunner
+
+def execute_b() -> bool:
+    return TaskRunner().run_task("b")
+"#,
+    );
+
+    let index = CodeIndex::build(dir.path()).unwrap();
+    assert_eq!(index.stats().files_indexed, 3);
+    let models = index.get("app/models.py").unwrap();
+    assert_eq!(models.language, Language::Python);
+    assert!(
+        models
+            .symbols
+            .iter()
+            .any(|s| s.name == "DEFAULT_LIMIT" && s.kind == SymbolKind::Const)
+    );
+    assert!(
+        models
+            .symbols
+            .iter()
+            .any(|s| s.name == "TaskRunner" && s.kind == SymbolKind::Class)
+    );
+    assert!(models.symbols.iter().any(|s| {
+        s.name == "run_task"
+            && s.kind == SymbolKind::Method
+            && s.parent.as_deref() == Some("TaskRunner")
+    }));
+    assert!(
+        models
+            .symbols
+            .iter()
+            .any(|s| s.name == "TaskConfig" && s.kind == SymbolKind::Class)
+    );
+
+    // Repo map ranks central `app/models.py` first.
+    let map = build_repo_map(&index, &RepoMapOptions::default());
+    assert_eq!(map.ranked_files[0].path, Path::new("app/models.py"));
+    assert!(map.content.contains("class TaskRunner"));
+
+    // Structural tools work identically for Python.
+    let guard = PathGuard::default_for(dir.path()).unwrap();
+    let ci =
+        CodeIntel::with_lsp_manager(dir.path(), guard, CodeIntelConfig::default(), None).unwrap();
+    let mut reg = Registry::new();
+    ci.register_tools(&mut reg, &Prompts::builtin(), 30);
+
+    let outline = reg
+        .get("outline")
+        .unwrap()
+        .run(json!({ "path": "app/models.py" }))
+        .await
+        .unwrap();
+    assert!(outline.contains("class TaskRunner"), "{outline}");
+    assert!(outline.contains("def run_task"), "{outline}");
+
+    let defs = reg
+        .get("find_definition")
+        .unwrap()
+        .run(json!({ "symbol": "TaskRunner", "kind": "class" }))
+        .await
+        .unwrap();
+    assert!(defs.contains("app/models.py:L3-5 [class]"), "{defs}");
+
+    let refs = reg
+        .get("find_references")
+        .unwrap()
+        .run(json!({ "symbol": "TaskRunner" }))
+        .await
+        .unwrap();
+    assert!(refs.contains("app/worker_a.py:"), "{refs}");
+    assert!(refs.contains("app/worker_b.py:"), "{refs}");
+}
+
+#[tokio::test]
+async fn go_and_typescript_extractors_repo_map_and_tools_share_exact_abstractions() {
+    let dir = TempDir::new().unwrap();
+
+    // Go multi-file fixture
+    write_file(
+        dir.path(),
+        "pkg/engine.go",
+        r#"package pkg
+
+const DefaultWorkers = 4
+
+type Runner interface {
+	Execute(job string) error
+}
+
+type Scheduler struct {
+	Workers int
+}
+
+func (s *Scheduler) Execute(job string) error {
+	return nil
+}
+
+func NewScheduler() *Scheduler {
+	return &Scheduler{Workers: DefaultWorkers}
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "pkg/main.go",
+        r#"package pkg
+
+func Boot() error {
+	s := NewScheduler()
+	return s.Execute("build")
+}
+"#,
+    );
+
+    // TypeScript + TSX fixture
+    write_file(
+        dir.path(),
+        "web/api.ts",
+        r#"export interface ApiClient {
+  fetchUser(id: string): Promise<User>;
+}
+
+export type User = { id: string; name: string };
+
+export const API_VERSION = "v1";
+
+export class HttpClient implements ApiClient {
+  async fetchUser(id: string): Promise<User> {
+    return { id, name: API_VERSION };
+  }
+}
+
+export const formatUser = (user: User): string => {
+  return user.name;
+};
+"#,
+    );
+    write_file(
+        dir.path(),
+        "web/App.tsx",
+        r#"import { HttpClient, formatUser } from "./api";
+
+export function UserBadge(): JSX.Element {
+  const client = new HttpClient();
+  const label = formatUser({ id: "1", name: "capy" });
+  return <div>{label}</div>;
+}
+"#,
+    );
+
+    let guard = PathGuard::default_for(dir.path()).unwrap();
+    let ci =
+        CodeIntel::with_lsp_manager(dir.path(), guard, CodeIntelConfig::default(), None).unwrap();
+    let (stats, _total_syms, langs) = ci.stats();
+    assert_eq!(stats.files_indexed, 4);
+    assert_eq!(langs, vec![Language::Go, Language::TypeScript]);
+
+    let mut reg = Registry::new();
+    ci.register_tools(&mut reg, &Prompts::builtin(), 30);
+
+    // Go outline & definition
+    let go_outline = reg
+        .get("outline")
+        .unwrap()
+        .run(json!({ "path": "pkg/engine.go" }))
+        .await
+        .unwrap();
+    assert!(go_outline.contains("type Runner interface"), "{go_outline}");
+    assert!(go_outline.contains("type Scheduler struct"), "{go_outline}");
+    assert!(
+        go_outline.contains("func (s *Scheduler) Execute"),
+        "{go_outline}"
+    );
+
+    let go_refs = reg
+        .get("find_references")
+        .unwrap()
+        .run(json!({ "symbol": "NewScheduler" }))
+        .await
+        .unwrap();
+    assert!(go_refs.contains("pkg/main.go:4:"), "{go_refs}");
+
+    // TypeScript & TSX outline & references
+    let ts_outline = reg
+        .get("outline")
+        .unwrap()
+        .run(json!({ "path": "web/api.ts" }))
+        .await
+        .unwrap();
+    assert!(
+        ts_outline.contains("export interface ApiClient"),
+        "{ts_outline}"
+    );
+    assert!(
+        ts_outline.contains("export class HttpClient"),
+        "{ts_outline}"
+    );
+    assert!(
+        ts_outline.contains("export const formatUser"),
+        "{ts_outline}"
+    );
+
+    let tsx_outline = reg
+        .get("outline")
+        .unwrap()
+        .run(json!({ "path": "web/App.tsx" }))
+        .await
+        .unwrap();
+    assert!(
+        tsx_outline.contains("export function UserBadge"),
+        "{tsx_outline}"
+    );
+
+    let ts_refs = reg
+        .get("find_references")
+        .unwrap()
+        .run(json!({ "symbol": "HttpClient" }))
+        .await
+        .unwrap();
+    assert!(ts_refs.contains("web/App.tsx:4:"), "{ts_refs}");
+}
+
+#[tokio::test]
+async fn python_post_edit_lsp_diagnostics_work_through_shared_pipeline() {
+    const PY_MOCK_LSP: &str = r#"
+import json, sys
+
+def send(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("ascii", errors="ignore").strip()
+        if not s:
+            if length is not None:
+                break
+            continue
+        if s.lower().startswith("content-length:"):
+            length = int(s.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {"textDocumentSync": 1}}})
+    elif method == "textDocument/didSave":
+        uri = params["textDocument"]["uri"]
+        text = params.get("text") or ""
+        diags = []
+        for idx, line in enumerate(text.splitlines()):
+            if "\"bad_int\"" in line:
+                diags.append({
+                    "range": {"start": {"line": idx, "character": 4}, "end": {"line": idx, "character": 13}},
+                    "severity": 1,
+                    "code": "reportReturnType",
+                    "message": "Expression of type \"Literal['bad_int']\" cannot be assigned to return type \"int\""
+                })
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": diags}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": req_id, "result": None})
+    elif method == "exit":
+        break
+"#;
+
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("mock_pyright.py");
+    fs::write(&script, PY_MOCK_LSP).unwrap();
+    write_file(
+        dir.path(),
+        "pkg/calc.py",
+        "def double(n: int) -> int:\n    return n * 2\n",
+    );
+
+    let client = LspClient::start(
+        dir.path(),
+        ServerSpec {
+            language: Language::Python,
+            program: "python3".into(),
+            args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+            language_id: "python",
+        },
+    )
+    .await
+    .unwrap();
+    let cfg = CodeIntelConfig::default();
+    let lsp = LspManager::from_client(
+        dir.path(),
+        client,
+        cfg.lsp_timeout_ms,
+        cfg.diagnostic_severity,
+        cfg.max_diagnostics,
+    );
+    let guard = PathGuard::default_for(dir.path()).unwrap();
+    let ci = CodeIntel::with_lsp_manager(dir.path(), guard.clone(), cfg, Some(lsp)).unwrap();
+
+    let edit = EditFileTool::boxed_with_description_and_hook(
+        guard,
+        "edit_file",
+        Some(ci.post_edit_hook()),
+    );
+    let out = edit
+        .run(json!({
+            "path": "pkg/calc.py",
+            "old_string": "    return n * 2",
+            "new_string": "    return \"bad_int\""
+        }))
+        .await
+        .unwrap();
+    assert!(out.contains("edited pkg/calc.py"), "{out}");
+    assert!(
+        out.contains("LSP diagnostics:") && out.contains("error[reportReturnType]"),
+        "expected pyright-style diagnostic in edit_file output: {out}"
+    );
+
+    ci.shutdown().await;
+}
+
+#[test]
+fn indexes_existing_eval_python_fixture() {
+    let py_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("evals/suite/py-off-by-one/repo");
+    if !py_fixture.is_dir() {
+        return;
+    }
+    let index = CodeIndex::build(&py_fixture).unwrap();
+    assert!(index.stats().files_indexed >= 1);
+    assert!(index.total_symbols() >= 1);
+}
+
+#[test]
+fn go_typescript_and_rust_extended_syntax_and_repo_map() {
+    let dir = TempDir::new().unwrap();
+
+    // Go: var block, type alias, multi-name const, and cross-file references for PageRank
+    write_file(
+        dir.path(),
+        "pkg/types.go",
+        r#"package pkg
+
+const Alpha, Beta = 1, 2
+
+type UserID = string
+
+var (
+	DefaultUser UserID = "anon"
+	MaxRetries         = 3
+)
+"#,
+    );
+    write_file(
+        dir.path(),
+        "pkg/use_a.go",
+        "package pkg\n\nfunc First() UserID { _ = Alpha; _ = Beta; return DefaultUser }\n",
+    );
+    write_file(
+        dir.path(),
+        "pkg/use_b.go",
+        "package pkg\n\nfunc Second() int { _ = DefaultUser; return MaxRetries + Alpha }\n",
+    );
+
+    // TypeScript: abstract class + abstract method, generator, multi-declarator const, .d.ts
+    write_file(
+        dir.path(),
+        "web/base.ts",
+        r#"export abstract class BaseService {
+  abstract start(): Promise<void>;
+}
+
+export function* idStream(): Generator<number> {
+  yield 1;
+}
+
+export const FirstFlag = true, SecondFlag = false;
+"#,
+    );
+    write_file(
+        dir.path(),
+        "web/ambient.d.ts",
+        r#"export declare function nativeInit(name: string): void;
+export declare class NativeHandle {
+  close(): void;
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "web/app.ts",
+        r#"import { BaseService, idStream, FirstFlag, SecondFlag } from "./base";
+export class RealService extends BaseService {
+  async start(): Promise<void> {
+    if (FirstFlag && !SecondFlag) {
+      idStream().next();
+    }
+  }
+}
+"#,
+    );
+
+    // Rust: associated_type and turbofish method call
+    write_file(
+        dir.path(),
+        "src/stream.rs",
+        r#"pub trait StreamExt {
+    type Item;
+    fn collect_items(&self) -> Vec<Self::Item>;
+}
+
+pub fn run(items: &[i32]) -> Vec<i32> {
+    items.iter().copied().collect::<Vec<i32>>()
+}
+"#,
+    );
+
+    let index = CodeIndex::build(dir.path()).unwrap();
+
+    let go = index.get("pkg/types.go").unwrap();
+    for expected in ["Alpha", "Beta", "UserID", "DefaultUser", "MaxRetries"] {
+        assert!(
+            go.symbols.iter().any(|s| s.name == expected),
+            "missing Go symbol `{expected}`: {:?}",
+            go.symbols
+        );
+    }
+
+    let ts = index.get("web/base.ts").unwrap();
+    for (name, kind) in [
+        ("BaseService", SymbolKind::Class),
+        ("start", SymbolKind::Method),
+        ("idStream", SymbolKind::Function),
+        ("FirstFlag", SymbolKind::Const),
+        ("SecondFlag", SymbolKind::Const),
+    ] {
+        assert!(
+            ts.symbols.iter().any(|s| s.name == name && s.kind == kind),
+            "missing TS symbol `{name}` ({kind}): {:?}",
+            ts.symbols
+        );
+    }
+    let second_flag = ts.symbols.iter().find(|s| s.name == "SecondFlag").unwrap();
+    assert!(
+        second_flag.signature.contains("SecondFlag"),
+        "expected SecondFlag in its own signature: {}",
+        second_flag.signature
+    );
+
+    let dts = index.get("web/ambient.d.ts").unwrap();
+    assert!(
+        dts.symbols
+            .iter()
+            .any(|s| s.name == "nativeInit" && s.kind == SymbolKind::Function),
+        "missing .d.ts declare function: {:?}",
+        dts.symbols
+    );
+    assert!(
+        dts.symbols
+            .iter()
+            .any(|s| s.name == "NativeHandle" && s.kind == SymbolKind::Class),
+        "missing .d.ts declare class: {:?}",
+        dts.symbols
+    );
+
+    let rs = index.get("src/stream.rs").unwrap();
+    assert!(
+        rs.symbols
+            .iter()
+            .any(|s| s.name == "Item" && s.kind == SymbolKind::TypeAlias),
+        "missing Rust associated_type `Item`: {:?}",
+        rs.symbols
+    );
+    assert!(
+        rs.references.iter().any(|r| r.name == "collect"),
+        "missing turbofish method call ref `collect`: {:?}",
+        rs.references
+    );
+
+    // Repo map builds cleanly across Go + TS + Rust and includes the central files.
+    let map = build_repo_map(&index, &RepoMapOptions::default());
+    assert!(map.content.contains("pkg/types.go"), "{}", map.content);
+    assert!(map.content.contains("web/base.ts"), "{}", map.content);
+}

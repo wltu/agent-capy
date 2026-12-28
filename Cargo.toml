@@ -23,6 +23,9 @@ capy-tui = { path = "crates/capy-tui" }
 capy-codeintel = { path = "crates/capy-codeintel" }
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-typescript = "0.23"
 notify-debouncer-mini = "0.8"
 lsp-types = "0.97"
 rmcp = { version = "3.17.0", default-features = false }

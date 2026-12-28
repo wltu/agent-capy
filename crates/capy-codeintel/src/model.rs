@@ -7,6 +7,9 @@ use std::path::Path;
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
+    Python,
+    Go,
+    TypeScript,
 }
 
 impl Language {
@@ -15,6 +18,9 @@ impl Language {
         let ext = path.extension()?.to_str()?;
         match ext.to_ascii_lowercase().as_str() {
             "rs" => Some(Self::Rust),
+            "py" | "pyi" => Some(Self::Python),
+            "go" => Some(Self::Go),
+            "ts" | "tsx" | "mts" | "cts" => Some(Self::TypeScript),
             _ => None,
         }
     }
@@ -22,6 +28,9 @@ impl Language {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rust => "rust",
+            Self::Python => "python",
+            Self::Go => "go",
+            Self::TypeScript => "typescript",
         }
     }
 }
@@ -131,7 +140,6 @@ pub struct IdentifierRef {
 pub struct ParsedFile {
     pub language: Language,
     pub source: String,
-    pub source_bytes: usize,
     pub line_count: usize,
     pub symbols: Vec<Symbol>,
     pub references: Vec<IdentifierRef>,
@@ -143,7 +151,7 @@ impl fmt::Debug for ParsedFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ParsedFile")
             .field("language", &self.language)
-            .field("source_bytes", &self.source_bytes)
+            .field("source_bytes", &self.source.len())
             .field("line_count", &self.line_count)
             .field("symbols", &self.symbols)
             .field("references_len", &self.references.len())
@@ -153,7 +161,7 @@ impl fmt::Debug for ParsedFile {
 
 /// Computes the 0-indexed UTF-16 code unit offset of `byte_offset` within its line in `source`.
 pub fn utf16_col_at_byte(source: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(source.len());
+    let clamped = source.floor_char_boundary(byte_offset.min(source.len()));
     let line_start = source[..clamped].rfind('\n').map_or(0, |idx| idx + 1);
     let prefix = &source[line_start..clamped];
     if prefix.is_ascii() {
@@ -187,8 +195,28 @@ pub fn normalize_signature(raw: &str, max_bytes: usize) -> String {
     let trimmed = out.trim_end();
     if trimmed.len() <= max_bytes {
         trimmed.to_string()
+    } else if max_bytes < 3 {
+        let cut = trimmed.floor_char_boundary(max_bytes);
+        trimmed[..cut].to_string()
     } else {
-        let cut = trimmed.floor_char_boundary(max_bytes.saturating_sub(3));
+        let cut = trimmed.floor_char_boundary(max_bytes - 3);
         format!("{}...", trimmed[..cut].trim_end())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_col_and_normalize_signature_handle_multibyte_and_tiny_caps() {
+        let s = "/* 🦀 */ fn f()";
+        // Mid-codepoint offset inside `🦀` (bytes 3..7) must not panic.
+        assert_eq!(utf16_col_at_byte(s, 5), 3);
+        assert_eq!(utf16_col_at_byte(s, 7), 5);
+
+        assert!(normalize_signature("pub fn alpha()", 2).len() <= 2);
+        assert!(normalize_signature("pub fn café_🦀_long()", 12).len() <= 12);
+        assert_eq!(normalize_signature("pub fn alpha()", 0), "");
     }
 }

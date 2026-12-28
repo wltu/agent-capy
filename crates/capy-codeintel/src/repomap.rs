@@ -1,7 +1,7 @@
 use crate::index::CodeIndex;
-use crate::model::{ParsedFile, Symbol, SymbolKind};
+use crate::model::{Language, ParsedFile, Symbol, SymbolKind};
 use capy_core::context::estimate_str_tokens;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const PAGERANK_DAMPING: f64 = 0.85;
@@ -9,6 +9,9 @@ const PAGERANK_ITERATIONS: usize = 20;
 const FOCUS_PERSONALIZATION_BOOST: f64 = 4.0;
 const MAX_SYMBOLS_PER_FILE: usize = 24;
 const MIN_CONDENSED_REMAINING_TOKENS: u32 = 40;
+const MIN_BLOCK_REMAINING_TOKENS: u32 = 8;
+/// Skip symbols defined in more than this many files so ubiquitous names cannot trigger O(N^2) edges.
+const MAX_GRAPH_DEF_FILES: usize = 64;
 
 /// Options controlling repo-map ranking and token budgeting.
 #[derive(Debug, Clone)]
@@ -33,8 +36,6 @@ impl Default for RepoMapOptions {
 pub struct RankedFile {
     pub path: PathBuf,
     pub score: f64,
-    pub in_degree: usize,
-    pub symbol_count: usize,
 }
 
 /// Rendered token-budgeted repository symbol map.
@@ -69,6 +70,10 @@ pub fn build_repo_map(index: &CodeIndex, options: &RepoMapOptions) -> RepoMap {
     let mut files_included = 0usize;
 
     for entry in &ranked_files {
+        let used = estimate_str_tokens(&content);
+        if options.max_tokens.saturating_sub(used) < MIN_BLOCK_REMAINING_TOKENS {
+            break;
+        }
         let Some(parsed) = index.get(&entry.path) else {
             continue;
         };
@@ -84,7 +89,6 @@ pub fn build_repo_map(index: &CodeIndex, options: &RepoMapOptions) -> RepoMap {
 
         // If the full block doesn't fit, try a condensed top-level-only summary when meaningful
         // budget remains.
-        let used = estimate_str_tokens(&content);
         if options.max_tokens.saturating_sub(used) >= MIN_CONDENSED_REMAINING_TOKENS {
             let condensed = render_file_block(&entry.path, parsed, true);
             if try_append_block(&mut content, &condensed, options.max_tokens) {
@@ -125,8 +129,25 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
     let mut definitions: BTreeMap<&str, BTreeMap<usize, f64>> = BTreeMap::new();
     for (idx, path) in paths.iter().enumerate() {
         let parsed = &index.files()[*path];
+        let trait_names: HashSet<&str> = if parsed.language == Language::Rust {
+            parsed
+                .symbols
+                .iter()
+                .filter(|s| s.kind == SymbolKind::Trait)
+                .map(|s| s.name.as_str())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         for sym in &parsed.symbols {
-            let Some(kind_weight) = graph_definition_weight(sym) else {
+            let is_trait_method = parsed.language == Language::Rust
+                && sym.kind == SymbolKind::Method
+                && sym
+                    .parent
+                    .as_deref()
+                    .is_some_and(|p| p.contains(" for ") || trait_names.contains(p));
+            let Some(kind_weight) = graph_definition_weight(sym, parsed.language, is_trait_method)
+            else {
                 continue;
             };
             let entry = definitions
@@ -143,11 +164,11 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
     // Build weighted directed adjacency lists: out_edges[src] = Vec<(dst, weight)>.
     let mut out_edges: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     let mut out_weight_sum: Vec<f64> = vec![0.0; n];
-    let mut in_degree: Vec<usize> = vec![0; n];
 
     for (src_idx, path) in paths.iter().enumerate() {
         let parsed = &index.files()[*path];
-        let mut ref_counts: HashMap<&str, usize> = HashMap::new();
+        // Use BTreeMap so floating-point accumulation order is 100% deterministic across runs.
+        let mut ref_counts: BTreeMap<&str, usize> = BTreeMap::new();
         for r in &parsed.references {
             *ref_counts.entry(r.name.as_str()).or_insert(0) += 1;
         }
@@ -157,6 +178,9 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
             let Some(def_files) = definitions.get(ident) else {
                 continue;
             };
+            if def_files.len() > MAX_GRAPH_DEF_FILES {
+                continue;
+            }
             let idf = 1.0 / (def_files.len() as f64);
             let tf = (1.0 + count as f64).ln();
             for (&dst_idx, &kind_weight) in def_files {
@@ -173,7 +197,6 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
             }
             if w > 0.0 {
                 out_edges[src_idx].push((dst_idx, w));
-                in_degree[dst_idx] += 1;
                 total += w;
             }
         }
@@ -232,8 +255,6 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
         .map(|(idx, path)| RankedFile {
             path: path.clone(),
             score: ranks[idx],
-            in_degree: in_degree[idx],
-            symbol_count: index.files()[path].symbols.len(),
         })
         .collect();
 
@@ -252,10 +273,20 @@ fn try_append_block(content: &mut String, block: &str, max_tokens: u32) -> bool 
         return false;
     }
     let sep = if content.is_empty() { "" } else { "\n" };
-    let candidate_len = content.len() + sep.len() + block.len();
-    let candidate_tokens = candidate_len.div_ceil(4).min(u32::MAX as usize) as u32;
+    let candidate_tokens = estimate_str_tokens(content)
+        .saturating_add(estimate_str_tokens(block))
+        .saturating_add(u32::from(!sep.is_empty()));
+    // Exact check only when near the boundary to stay aligned with `estimate_str_tokens`.
     if candidate_tokens > max_tokens {
-        return false;
+        let mut combined = String::with_capacity(content.len() + sep.len() + block.len());
+        combined.push_str(content);
+        combined.push_str(sep);
+        combined.push_str(block);
+        if estimate_str_tokens(&combined) > max_tokens {
+            return false;
+        }
+        *content = combined;
+        return true;
     }
     content.push_str(sep);
     content.push_str(block);
@@ -291,7 +322,10 @@ fn select_symbols(symbols: &[Symbol], condensed: bool) -> Vec<&Symbol> {
             .into_iter()
             .filter(|s| {
                 s.parent.is_none()
-                    && !matches!(s.kind, SymbolKind::Impl | SymbolKind::Const | SymbolKind::Static)
+                    && !matches!(
+                        s.kind,
+                        SymbolKind::Impl | SymbolKind::Const | SymbolKind::Static
+                    )
             })
             .take(12)
             .collect();
@@ -320,7 +354,9 @@ fn select_symbols(symbols: &[Symbol], condensed: bool) -> Vec<&Symbol> {
 }
 
 fn symbol_priority(sym: &Symbol) -> u8 {
-    let is_pub = sym.signature.starts_with("pub ");
+    let is_pub = sym.signature.starts_with("pub ")
+        || sym.signature.starts_with("pub(")
+        || sym.signature.starts_with("export ");
     let base = match sym.kind {
         SymbolKind::Trait | SymbolKind::Interface => 6,
         SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Class => 5,
@@ -333,7 +369,11 @@ fn symbol_priority(sym: &Symbol) -> u8 {
     base + u8::from(is_pub) * 3 + u8::from(sym.parent.is_none())
 }
 
-fn graph_definition_weight(sym: &Symbol) -> Option<f64> {
+fn graph_definition_weight(
+    sym: &Symbol,
+    language: Language,
+    is_rust_trait_method: bool,
+) -> Option<f64> {
     if is_test_symbol(sym) || sym.name.len() < 3 {
         return None;
     }
@@ -361,10 +401,14 @@ fn graph_definition_weight(sym: &Symbol) -> Option<f64> {
             | "tests"
             | "len"
             | "is_empty"
+            | "constructor"
+            | "__init__"
     ) {
         return None;
     }
-    let is_private_rust = !sym.signature.starts_with("pub")
+    let is_private_rust = language == Language::Rust
+        && !is_rust_trait_method
+        && !sym.signature.starts_with("pub")
         && (sym.signature.starts_with("fn ")
             || sym.signature.starts_with("async fn ")
             || sym.signature.starts_with("const ")
@@ -389,24 +433,29 @@ fn graph_definition_weight(sym: &Symbol) -> Option<f64> {
 }
 
 fn is_test_symbol(sym: &Symbol) -> bool {
-    sym.name == "tests" && sym.kind == SymbolKind::Module
-        || sym.parent.as_deref() == Some("tests")
+    sym.name == "tests" && sym.kind == SymbolKind::Module || sym.parent.as_deref() == Some("tests")
 }
 
 fn is_test_path(path: &Path) -> bool {
     path.components().any(|c| {
         let s = c.as_os_str();
-        s == "tests" || s == "fixtures" || s == "evals" || s == "benches"
-    }) || path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with("_test.rs") || n.starts_with("test_"))
+        s == "tests" || s == "__tests__" || s == "fixtures" || s == "evals" || s == "benches"
+    }) || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.ends_with("_test.rs")
+            || n.ends_with("_test.go")
+            || n.ends_with("_test.py")
+            || n.ends_with(".test.ts")
+            || n.ends_with(".test.tsx")
+            || n.ends_with(".spec.ts")
+            || n.ends_with(".spec.tsx")
+            || n.starts_with("test_")
+    })
 }
 
 fn is_focused(path: &Path, focus_files: &[PathBuf]) -> bool {
     focus_files
         .iter()
-        .any(|f| path == f.as_path() || path.ends_with(f))
+        .any(|f| !f.as_os_str().is_empty() && (path == f.as_path() || path.ends_with(f)))
 }
 
 #[cfg(test)]
@@ -542,5 +591,54 @@ mod tests {
             },
         );
         assert!(tiny.estimated_tokens <= 120);
+    }
+
+    #[test]
+    fn pagerank_edge_cases_rust_trait_methods_go_consts_and_empty_focus() {
+        // Empty repo and zero budget produce clean empty maps.
+        let empty = TempDir::new().unwrap();
+        let empty_idx = CodeIndex::build(empty.path()).unwrap();
+        let empty_map = build_repo_map(&empty_idx, &RepoMapOptions::default());
+        assert!(empty_map.content.is_empty());
+        assert_eq!(empty_map.files_total, 0);
+
+        // Rust trait method and Go const must contribute graph weight (not dropped as private Rust).
+        let dir = TempDir::new().unwrap();
+        write_fixture(
+            dir.path(),
+            "src/traits.rs",
+            "pub trait T { fn dispatch_custom(&self); }\n",
+        );
+        write_fixture(
+            dir.path(),
+            "src/caller.rs",
+            "pub fn call(x: &dyn crate::traits::T) { x.dispatch_custom(); }\n",
+        );
+        write_fixture(dir.path(), "src/leaf.rs", "pub fn unrelated() {}\n");
+        write_fixture(
+            dir.path(),
+            "pkg/consts.go",
+            "package pkg\nconst MagicLimit = 42\n",
+        );
+        write_fixture(
+            dir.path(),
+            "pkg/use.go",
+            "package pkg\nfunc Use() int { return MagicLimit }\n",
+        );
+
+        let idx = CodeIndex::build(dir.path()).unwrap();
+        let ranks = rank_files(&idx, &[PathBuf::from("")]);
+        let pos = |p: &str| ranks.iter().position(|r| r.path == Path::new(p)).unwrap();
+        assert!(pos("src/traits.rs") < pos("src/leaf.rs"), "{ranks:?}");
+        assert!(pos("pkg/consts.go") < pos("src/leaf.rs"), "{ranks:?}");
+
+        let zero = build_repo_map(
+            &idx,
+            &RepoMapOptions {
+                max_tokens: 0,
+                focus_files: Vec::new(),
+            },
+        );
+        assert!(zero.content.is_empty());
     }
 }

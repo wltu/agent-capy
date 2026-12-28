@@ -19,7 +19,7 @@ pub use repomap::{RankedFile, RepoMap, RepoMapOptions, build_repo_map, rank_file
 pub use tools::{
     FindDefinitionTool, FindReferencesTool, LspLocation, LspNavFuture, LspNavProvider, OutlineTool,
 };
-pub use watcher::{IndexOnlyPostEditHook, IndexWatcher, refresh_index_sync};
+pub use watcher::{IndexWatcher, refresh_index_sync};
 
 use std::path::PathBuf;
 

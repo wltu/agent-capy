@@ -1,21 +1,21 @@
 use crate::model::Language;
 use crate::tools::{LspLocation, LspNavFuture, LspNavProvider};
 use capy_core::config::DiagnosticSeverityFilter;
+use capy_core::tool::truncate_line;
 use lsp_types::{
     ClientCapabilities, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams,
     DidOpenTextDocumentParams, DidSaveTextDocumentParams, GotoDefinitionParams,
     GotoDefinitionResponse, InitializeParams, InitializedParams, Location, Position,
-    PublishDiagnosticsParams, ReferenceContext, ReferenceParams,
-    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentPositionParams, Uri, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
-    WorkspaceFolder,
+    PublishDiagnosticsParams, ReferenceContext, ReferenceParams, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Uri,
+    VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceFolder,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -29,6 +29,11 @@ const STRIPPED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEM
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const EXIT_FLUSH_GRACE: Duration = Duration::from_millis(150);
+const MAX_RPC_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RPC_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_RPC_HEADERS: usize = 64;
+const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LspError {
@@ -63,6 +68,12 @@ pub struct ServerSpec {
 pub fn detect_server_for(language: Language) -> Option<ServerSpec> {
     let candidates: &[(&str, &[&str], &str)] = match language {
         Language::Rust => &[("rust-analyzer", &[], "rust")],
+        Language::Python => &[
+            ("basedpyright-langserver", &["--stdio"], "python"),
+            ("pyright-langserver", &["--stdio"], "python"),
+        ],
+        Language::Go => &[("gopls", &[], "go")],
+        Language::TypeScript => &[("typescript-language-server", &["--stdio"], "typescript")],
     };
     for &(program, args, language_id) in candidates {
         if find_in_path(program).is_some() {
@@ -149,21 +160,39 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+/// Returns the LSP `languageId` for `path`, mapping `.tsx` to `"typescriptreact"`.
+pub fn language_id_for(spec: &ServerSpec, path: &Path) -> &'static str {
+    if spec.language == Language::TypeScript
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tsx"))
+    {
+        "typescriptreact"
+    } else {
+        spec.language_id
+    }
+}
+
 /// Lifecycle state of an LSP server connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerState {
     Starting,
     Ready,
-    Unavailable(String),
     Stopped,
 }
 
 #[derive(Debug, Clone)]
 struct StoredDiagnostics {
     seq: u64,
-    #[allow(dead_code)]
     version: Option<i32>,
     diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone)]
+struct OpenDoc {
+    version: i32,
+    last_text: String,
 }
 
 /// Result of waiting for post-edit diagnostics from an LSP server.
@@ -184,12 +213,11 @@ pub struct LspClient {
     writer_tx: mpsc::UnboundedSender<Value>,
     pending: PendingMap,
     next_id: AtomicI64,
-    open_docs: Mutex<HashMap<PathBuf, i32>>,
+    open_docs: Mutex<HashMap<PathBuf, OpenDoc>>,
     diagnostics: Arc<Mutex<HashMap<String, StoredDiagnostics>>>,
     diag_notify: Arc<Notify>,
     ready: Arc<Mutex<ServerState>>,
-    ready_notify: Arc<Notify>,
-    _child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     pgid_guard: Mutex<ProcessGroupGuard>,
     _tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -232,7 +260,7 @@ impl LspClient {
         let diag_seq = Arc::new(AtomicU64::new(0));
         let diag_notify = Arc::new(Notify::new());
         let ready = Arc::new(Mutex::new(ServerState::Starting));
-        let ready_notify = Arc::new(Notify::new());
+        let child_slot = Arc::new(Mutex::new(Some(child)));
 
         let mut tasks = Vec::new();
 
@@ -257,13 +285,30 @@ impl LspClient {
         });
         tasks.push(writer_handle);
 
-        // Stderr drain task: route server diagnostics to tracing so stdout/TUI stay clean.
+        // Stderr drain task: read raw bytes so non-UTF-8 output never closes the pipe (SIGPIPE).
         if let Some(stderr) = stderr {
             let prog = spec.program.clone();
             tasks.push(tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    tracing::debug!(target: "capy_codeintel::lsp", server = %prog, "{line}");
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::with_capacity(256);
+                loop {
+                    buf.clear();
+                    match read_line_bytes_bounded(&mut reader, &mut buf, MAX_STDERR_LINE_BYTES)
+                        .await
+                    {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf);
+                            let trimmed = line.trim_end_matches(['\r', '\n']);
+                            if !trimmed.is_empty() {
+                                tracing::debug!(
+                                    target: "capy_codeintel::lsp",
+                                    server = %prog,
+                                    "{trimmed}"
+                                );
+                            }
+                        }
+                    }
                 }
             }));
         }
@@ -275,7 +320,7 @@ impl LspClient {
         let diag_notify_reader = Arc::clone(&diag_notify);
         let writer_reply_tx = writer_tx.clone();
         let ready_reader = Arc::clone(&ready);
-        let ready_notify_reader = Arc::clone(&ready_notify);
+        let child_reader = Arc::clone(&child_slot);
 
         let reader_handle = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -289,7 +334,7 @@ impl LspClient {
                         if let Some(id) = msg.get("id").and_then(Value::as_i64)
                             && let Some(tx) = pending_reader.lock().unwrap().remove(&id)
                         {
-                            if let Some(err) = msg.get("error") {
+                            if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
                                 let code =
                                     err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
                                 let message = err
@@ -327,8 +372,9 @@ impl LspClient {
                     // Server notification.
                     (false, Some("textDocument/publishDiagnostics")) => {
                         if let Some(params_val) = msg.get("params")
-                            && let Ok(params) =
-                                serde_json::from_value::<PublishDiagnosticsParams>(params_val.clone())
+                            && let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(
+                                params_val.clone(),
+                            )
                         {
                             let uri_key = normalize_uri_key(&params.uri);
                             let seq = diag_seq_reader.fetch_add(1, Ordering::SeqCst) + 1;
@@ -347,7 +393,7 @@ impl LspClient {
                 }
             }
 
-            // Transport closed: fail all pending requests and mark stopped.
+            // Transport closed: fail all pending requests, mark stopped, and reap exited child.
             let drained: Vec<_> = pending_reader
                 .lock()
                 .unwrap()
@@ -358,8 +404,15 @@ impl LspClient {
                 let _ = tx.send(Err(LspError::Closed));
             }
             *ready_reader.lock().unwrap() = ServerState::Stopped;
-            ready_notify_reader.notify_waiters();
             diag_notify_reader.notify_waiters();
+            if let Ok(mut slot) = child_reader.lock()
+                && let Some(mut c) = slot.take()
+            {
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), c.wait()).await;
+                    let _ = c.start_kill();
+                });
+            }
         });
         tasks.push(reader_handle);
 
@@ -373,8 +426,7 @@ impl LspClient {
             diagnostics,
             diag_notify,
             ready,
-            ready_notify,
-            _child: Mutex::new(Some(child)),
+            child: child_slot,
             pgid_guard: Mutex::new(pgid_guard),
             _tasks: Mutex::new(tasks),
         });
@@ -410,7 +462,6 @@ impl LspClient {
         self.notify("initialized", serde_json::to_value(InitializedParams {})?)?;
 
         *self.ready.lock().unwrap() = ServerState::Ready;
-        self.ready_notify.notify_waiters();
         Ok(())
     }
 
@@ -471,26 +522,65 @@ impl LspClient {
         self.writer_tx.send(payload).map_err(|_| LspError::Closed)
     }
 
-    /// Ensures a document is opened on the server (using disk contents if not yet open).
-    pub fn ensure_open(&self, abs_path: &Path) -> Result<Uri, LspError> {
-        let canon = abs_path
-            .canonicalize()
+    /// Ensures a document is opened and synchronized with current on-disk contents.
+    ///
+    /// Holds `open_docs` across the non-blocking channel enqueue so concurrent calls never
+    /// emit duplicate `didOpen` or out-of-order `didChange` versions, and resyncs files modified
+    /// externally (e.g. by `bash` or `git checkout`).
+    pub async fn ensure_open(&self, abs_path: &Path) -> Result<Uri, LspError> {
+        let canon = tokio::fs::canonicalize(abs_path)
+            .await
             .unwrap_or_else(|_| abs_path.to_path_buf());
         let uri = path_to_uri(&canon)?;
 
-        let already_open = self.open_docs.lock().unwrap().contains_key(&canon);
-        if !already_open {
-            let text = std::fs::read_to_string(&canon).unwrap_or_default();
-            self.open_docs.lock().unwrap().insert(canon, 1);
-            let params = DidOpenTextDocumentParams {
-                text_document: TextDocumentItem {
-                    uri: uri.clone(),
-                    language_id: self.spec.language_id.to_string(),
+        let text = match tokio::fs::metadata(&canon).await {
+            Ok(meta) if meta.len() <= crate::MAX_INDEX_FILE_BYTES => {
+                tokio::fs::read_to_string(&canon).await.unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+
+        let lang_id = language_id_for(&self.spec, &canon);
+        let mut docs = self.open_docs.lock().unwrap();
+        match docs.entry(canon) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let params = DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri: uri.clone(),
+                        language_id: lang_id.to_string(),
+                        version: 1,
+                        text: text.clone(),
+                    },
+                };
+                self.notify("textDocument/didOpen", serde_json::to_value(params)?)?;
+                slot.insert(OpenDoc {
                     version: 1,
-                    text,
-                },
-            };
-            self.notify("textDocument/didOpen", serde_json::to_value(params)?)?;
+                    last_text: text,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let doc = slot.get_mut();
+                if !text.is_empty() && doc.last_text != text {
+                    let next_ver = doc.version + 1;
+                    let change_params = DidChangeTextDocumentParams {
+                        text_document: VersionedTextDocumentIdentifier {
+                            uri: uri.clone(),
+                            version: next_ver,
+                        },
+                        content_changes: vec![TextDocumentContentChangeEvent {
+                            range: None,
+                            range_length: None,
+                            text: text.clone(),
+                        }],
+                    };
+                    self.notify(
+                        "textDocument/didChange",
+                        serde_json::to_value(change_params)?,
+                    )?;
+                    doc.version = next_ver;
+                    doc.last_text = text;
+                }
+            }
         }
         Ok(uri)
     }
@@ -503,11 +593,13 @@ impl LspClient {
         content: &str,
         timeout: Duration,
     ) -> Result<DiagnosticsWait, LspError> {
-        if !self.is_ready() {
-            return Ok(DiagnosticsWait::TimedOut);
+        match self.state() {
+            ServerState::Stopped => return Err(LspError::Closed),
+            ServerState::Starting => return Ok(DiagnosticsWait::TimedOut),
+            ServerState::Ready => {}
         }
-        let canon = abs_path
-            .canonicalize()
+        let canon = tokio::fs::canonicalize(abs_path)
+            .await
             .unwrap_or_else(|_| abs_path.to_path_buf());
         let uri = path_to_uri(&canon)?;
         let uri_key = normalize_uri_key(&uri);
@@ -519,90 +611,111 @@ impl LspClient {
             .get(&uri_key)
             .map_or(0, |d| d.seq);
 
-        // Register waiter BEFORE sending notifications so we can't miss a fast reply.
+        // Register waiter BEFORE sending notifications AND call `.enable()` so a fast reply
+        // arriving before the first `.await` can never be missed.
         let notified = self.diag_notify.notified();
         tokio::pin!(notified);
+        notified.as_mut().enable();
 
-        let was_open = {
+        let lang_id = language_id_for(&self.spec, &canon);
+        let expected_version = {
             let mut docs = self.open_docs.lock().unwrap();
-            if let Some(ver) = docs.get_mut(&canon) {
-                *ver += 1;
-                Some(*ver)
-            } else {
-                docs.insert(canon.clone(), 1);
-                None
-            }
-        };
-
-        match was_open {
-            None => {
-                let open_params = DidOpenTextDocumentParams {
-                    text_document: TextDocumentItem {
-                        uri: uri.clone(),
-                        language_id: self.spec.language_id.to_string(),
+            let ver = match docs.entry(canon) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let open_params = DidOpenTextDocumentParams {
+                        text_document: TextDocumentItem {
+                            uri: uri.clone(),
+                            language_id: lang_id.to_string(),
+                            version: 1,
+                            text: content.to_string(),
+                        },
+                    };
+                    self.notify("textDocument/didOpen", serde_json::to_value(open_params)?)?;
+                    slot.insert(OpenDoc {
                         version: 1,
-                        text: content.to_string(),
-                    },
-                };
-                self.notify("textDocument/didOpen", serde_json::to_value(open_params)?)?;
-            }
-            Some(version) => {
-                let change_params = DidChangeTextDocumentParams {
-                    text_document: VersionedTextDocumentIdentifier {
-                        uri: uri.clone(),
-                        version,
-                    },
-                    content_changes: vec![TextDocumentContentChangeEvent {
-                        range: None,
-                        range_length: None,
-                        text: content.to_string(),
-                    }],
-                };
-                self.notify(
-                    "textDocument/didChange",
-                    serde_json::to_value(change_params)?,
-                )?;
-            }
-        }
-
-        // The file has already been atomically written to disk by `edit_file`/`write_file`;
-        // sending `didSave` lets servers like rust-analyzer trigger `checkOnSave`.
-        let save_params = DidSaveTextDocumentParams {
-            text_document: TextDocumentIdentifier { uri: uri.clone() },
-            text: Some(content.to_string()),
+                        last_text: content.to_string(),
+                    });
+                    1
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let doc = slot.get_mut();
+                    let next_ver = doc.version + 1;
+                    let change_params = DidChangeTextDocumentParams {
+                        text_document: VersionedTextDocumentIdentifier {
+                            uri: uri.clone(),
+                            version: next_ver,
+                        },
+                        content_changes: vec![TextDocumentContentChangeEvent {
+                            range: None,
+                            range_length: None,
+                            text: content.to_string(),
+                        }],
+                    };
+                    self.notify(
+                        "textDocument/didChange",
+                        serde_json::to_value(change_params)?,
+                    )?;
+                    doc.version = next_ver;
+                    doc.last_text = content.to_string();
+                    next_ver
+                }
+            };
+            // Enqueue `didSave` under the same lock so wire order stays strictly serialized.
+            let save_params = DidSaveTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                text: Some(content.to_string()),
+            };
+            self.notify("textDocument/didSave", serde_json::to_value(save_params)?)?;
+            ver
         };
-        self.notify("textDocument/didSave", serde_json::to_value(save_params)?)?;
 
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(300));
 
         loop {
-            if !self.is_ready() {
-                return Ok(DiagnosticsWait::TimedOut);
+            if matches!(self.state(), ServerState::Stopped) {
+                return Err(LspError::Closed);
             }
             let current = self.diagnostics.lock().unwrap().get(&uri_key).cloned();
             if let Some(stored) = current
                 && stored.seq > before_seq
+                && stored.version.is_none_or(|v| v >= expected_version)
             {
                 if !stored.diagnostics.is_empty() {
                     return Ok(DiagnosticsWait::Received(stored.diagnostics));
                 }
                 // If an empty diagnostic notification arrives (e.g. rust-analyzer flushing prior
-                // state right before flycheck finishes), give it a short grace window up to
-                // 300ms (bounded by overall deadline) before concluding the file is clean.
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let grace = remaining.min(Duration::from_millis(300));
-                if grace.is_zero() {
-                    return Ok(DiagnosticsWait::Received(Vec::new()));
+                // state right before flycheck finishes), wait up to 300ms (bounded by deadline)
+                // for any follow-up notification for THIS document.
+                let grace_deadline = deadline.min(Instant::now() + Duration::from_millis(300));
+                let empty_seq = stored.seq;
+                loop {
+                    if matches!(self.state(), ServerState::Stopped) {
+                        return Err(LspError::Closed);
+                    }
+                    let grace_wait = self.diag_notify.notified();
+                    tokio::pin!(grace_wait);
+                    grace_wait.as_mut().enable();
+                    if let Some(latest) = self.diagnostics.lock().unwrap().get(&uri_key).cloned()
+                        && latest.seq > empty_seq
+                        && latest.version.is_none_or(|v| v >= expected_version)
+                    {
+                        return Ok(DiagnosticsWait::Received(latest.diagnostics));
+                    }
+                    let rem = grace_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() || tokio::time::timeout(rem, &mut grace_wait).await.is_err() {
+                        let latest = self
+                            .diagnostics
+                            .lock()
+                            .unwrap()
+                            .get(&uri_key)
+                            .filter(|d| d.version.is_none_or(|v| v >= expected_version))
+                            .map(|d| d.diagnostics.clone())
+                            .unwrap_or_default();
+                        return Ok(DiagnosticsWait::Received(latest));
+                    }
                 }
-                let _ = tokio::time::timeout(grace, self.diag_notify.notified()).await;
-                let latest = self
-                    .diagnostics
-                    .lock()
-                    .unwrap()
-                    .get(&uri_key)
-                    .map(|d| d.diagnostics.clone())
-                    .unwrap_or_default();
-                return Ok(DiagnosticsWait::Received(latest));
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -610,10 +723,14 @@ impl LspClient {
                 return Ok(DiagnosticsWait::TimedOut);
             }
 
-            if tokio::time::timeout(remaining, &mut notified).await.is_err() {
+            if tokio::time::timeout(remaining, &mut notified)
+                .await
+                .is_err()
+            {
                 return Ok(DiagnosticsWait::TimedOut);
             }
             notified.set(self.diag_notify.notified());
+            notified.as_mut().enable();
         }
     }
 
@@ -627,7 +744,7 @@ impl LspClient {
         if !self.is_ready() {
             return Ok(Vec::new());
         }
-        let uri = self.ensure_open(abs_path)?;
+        let uri = self.ensure_open(abs_path).await?;
         let params = GotoDefinitionParams {
             text_document_position_params: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier { uri },
@@ -667,11 +784,9 @@ impl LspClient {
             }
             GotoDefinitionResponse::Link(links) => {
                 for link in links {
-                    if let Some(path) = uri_to_path(&link.target_uri)
-                        && let Ok(rel) = path.strip_prefix(&self.root)
-                    {
+                    if let Some(rel_path) = uri_to_rel_path(&self.root, &link.target_uri) {
                         out.push(LspLocation {
-                            rel_path: rel.to_path_buf(),
+                            rel_path,
                             line: link.target_selection_range.start.line as usize + 1,
                             col_utf16: link.target_selection_range.start.character as usize,
                         });
@@ -692,7 +807,7 @@ impl LspClient {
         if !self.is_ready() {
             return Ok(Vec::new());
         }
-        let uri = self.ensure_open(abs_path)?;
+        let uri = self.ensure_open(abs_path).await?;
         let params = ReferenceParams {
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier { uri },
@@ -725,11 +840,19 @@ impl LspClient {
             .collect())
     }
 
-    /// Gracefully sends `shutdown` + `exit` and terminates the process group.
+    /// Gracefully sends `shutdown` + `exit`, gives the server a brief grace window to exit
+    /// cleanly, and then terminates the process group.
     pub async fn shutdown(&self) {
-        let _ = self.request("shutdown", Value::Null, SHUTDOWN_TIMEOUT).await;
+        let _ = self
+            .request("shutdown", Value::Null, SHUTDOWN_TIMEOUT)
+            .await;
         let _ = self.notify("exit", Value::Null);
         *self.ready.lock().unwrap() = ServerState::Stopped;
+        let maybe_child = self.child.lock().ok().and_then(|mut s| s.take());
+        if let Some(mut child) = maybe_child {
+            let _ = tokio::time::timeout(EXIT_FLUSH_GRACE, child.wait()).await;
+            let _ = child.start_kill();
+        }
         self.terminate_now();
     }
 
@@ -737,7 +860,7 @@ impl LspClient {
         if let Ok(mut guard) = self.pgid_guard.lock() {
             guard.kill_now();
         }
-        if let Ok(mut child_slot) = self._child.lock()
+        if let Ok(mut child_slot) = self.child.lock()
             && let Some(mut child) = child_slot.take()
         {
             let _ = child.start_kill();
@@ -758,8 +881,9 @@ impl Drop for LspClient {
 
 /// Manages eagerly-spawned background LSP clients per detected project language.
 pub struct LspManager {
-    root: PathBuf,
     clients: Arc<Mutex<BTreeMap<Language, LspSlot>>>,
+    start_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    shutting_down: Arc<AtomicBool>,
     timeout: Duration,
     severity_filter: DiagnosticSeverityFilter,
     max_diagnostics: usize,
@@ -770,6 +894,7 @@ enum LspSlot {
     Starting { program: String },
     Ready(Arc<LspClient>),
     Unavailable { reason: String },
+    Stopped { program: String },
 }
 
 /// Snapshot of one language server's status for `/codeintel` and startup notices.
@@ -796,10 +921,13 @@ impl LspManager {
             .canonicalize()
             .unwrap_or_else(|_| root.as_ref().to_path_buf());
         let clients = Arc::new(Mutex::new(BTreeMap::new()));
+        let start_tasks = Arc::new(Mutex::new(Vec::new()));
+        let shutting_down = Arc::new(AtomicBool::new(false));
 
         let manager = Arc::new(Self {
-            root: root.clone(),
             clients: Arc::clone(&clients),
+            start_tasks: Arc::clone(&start_tasks),
+            shutting_down: Arc::clone(&shutting_down),
             timeout: Duration::from_millis(timeout_ms),
             severity_filter,
             max_diagnostics,
@@ -808,15 +936,22 @@ impl LspManager {
         for lang in languages {
             if let Some(spec) = detect_server_for(lang) {
                 let prog = spec.program.clone();
-                clients
-                    .lock()
-                    .unwrap()
-                    .insert(lang, LspSlot::Starting { program: prog.clone() });
+                clients.lock().unwrap().insert(
+                    lang,
+                    LspSlot::Starting {
+                        program: prog.clone(),
+                    },
+                );
                 let clients_bg = Arc::clone(&clients);
+                let shutting_bg = Arc::clone(&shutting_down);
                 let root_bg = root.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     match LspClient::start(&root_bg, spec).await {
                         Ok(client) => {
+                            if shutting_bg.load(Ordering::SeqCst) {
+                                client.shutdown().await;
+                                return;
+                            }
                             tracing::debug!(
                                 target: "capy_codeintel::lsp",
                                 %lang,
@@ -829,6 +964,9 @@ impl LspManager {
                                 .insert(lang, LspSlot::Ready(client));
                         }
                         Err(err) => {
+                            if shutting_bg.load(Ordering::SeqCst) {
+                                return;
+                            }
                             tracing::debug!(
                                 target: "capy_codeintel::lsp",
                                 %lang,
@@ -845,6 +983,7 @@ impl LspManager {
                         }
                     }
                 });
+                start_tasks.lock().unwrap().push(handle);
             } else {
                 clients.lock().unwrap().insert(
                     lang,
@@ -860,21 +999,18 @@ impl LspManager {
 
     /// Creates a manager pre-populated with a single ready client (useful for tests/mock LSPs).
     pub fn from_client(
-        root: impl AsRef<Path>,
+        _root: impl AsRef<Path>,
         client: Arc<LspClient>,
         timeout_ms: u64,
         severity_filter: DiagnosticSeverityFilter,
         max_diagnostics: usize,
     ) -> Arc<Self> {
-        let root = root
-            .as_ref()
-            .canonicalize()
-            .unwrap_or_else(|_| root.as_ref().to_path_buf());
         let mut map = BTreeMap::new();
         map.insert(client.spec().language, LspSlot::Ready(client));
         Arc::new(Self {
-            root,
             clients: Arc::new(Mutex::new(map)),
+            start_tasks: Arc::new(Mutex::new(Vec::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             timeout: Duration::from_millis(timeout_ms),
             severity_filter,
             max_diagnostics,
@@ -888,8 +1024,13 @@ impl LspManager {
             .map(|(&language, slot)| {
                 let state = match slot {
                     LspSlot::Starting { program } => format!("starting ({program})"),
-                    LspSlot::Ready(c) => format!("ready ({})", c.spec().program),
+                    LspSlot::Ready(c) => match c.state() {
+                        ServerState::Ready => format!("ready ({})", c.spec().program),
+                        ServerState::Starting => format!("starting ({})", c.spec().program),
+                        ServerState::Stopped => format!("stopped ({})", c.spec().program),
+                    },
                     LspSlot::Unavailable { reason } => format!("unavailable ({reason})"),
+                    LspSlot::Stopped { program } => format!("stopped ({program})"),
                 };
                 LspStatusEntry { language, state }
             })
@@ -924,9 +1065,12 @@ impl LspManager {
             .sync_and_wait_diagnostics(abs_path, content, self.timeout)
             .await
         {
-            Ok(DiagnosticsWait::Received(diags)) => {
-                format_diagnostics(rel_display, &diags, self.severity_filter, self.max_diagnostics)
-            }
+            Ok(DiagnosticsWait::Received(diags)) => format_diagnostics(
+                rel_display,
+                &diags,
+                self.severity_filter,
+                self.max_diagnostics,
+            ),
             Ok(DiagnosticsWait::TimedOut) => {
                 Some("[lsp: still indexing, diagnostics unavailable]".into())
             }
@@ -937,14 +1081,29 @@ impl LspManager {
         }
     }
 
-    /// Gracefully shuts down all running language server processes.
+    /// Gracefully shuts down all running and in-flight language server processes.
     pub async fn shutdown_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        if let Ok(mut tasks) = self.start_tasks.lock() {
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
         let ready_clients: Vec<Arc<LspClient>> = {
             let mut guard = self.clients.lock().unwrap();
             let mut out = Vec::new();
             for slot in guard.values_mut() {
-                if let LspSlot::Ready(c) = slot {
-                    out.push(Arc::clone(c));
+                match slot {
+                    LspSlot::Ready(c) => {
+                        let prog = c.spec().program.clone();
+                        out.push(Arc::clone(c));
+                        *slot = LspSlot::Stopped { program: prog };
+                    }
+                    LspSlot::Starting { program } => {
+                        let prog = program.clone();
+                        *slot = LspSlot::Stopped { program: prog };
+                    }
+                    _ => {}
                 }
             }
             out
@@ -953,9 +1112,23 @@ impl LspManager {
             c.shutdown().await;
         }
     }
+}
 
-    pub fn root(&self) -> &Path {
-        &self.root
+impl Drop for LspManager {
+    fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        if let Ok(mut tasks) = self.start_tasks.lock() {
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        if let Ok(guard) = self.clients.lock() {
+            for slot in guard.values() {
+                if let LspSlot::Ready(c) = slot {
+                    c.terminate_now();
+                }
+            }
+        }
     }
 }
 
@@ -1050,8 +1223,10 @@ pub fn format_diagnostics(
             Some(lsp_types::NumberOrString::Number(n)) => format!("[{n}]"),
             None => String::new(),
         };
-        let first_line = d.message.lines().next().unwrap_or("").trim();
-        out.push_str(&format!("{rel_display}:{line}:{col} {sev}{code}: {first_line}\n"));
+        let first_line = truncate_line(d.message.lines().next().unwrap_or("").trim());
+        out.push_str(&format!(
+            "{rel_display}:{line}:{col} {sev}{code}: {first_line}\n"
+        ));
     }
     if total > max_diagnostics {
         out.push_str(&format!(
@@ -1065,16 +1240,53 @@ pub fn format_diagnostics(
 // JSON-RPC Content-Length framing & URI helpers
 // ---------------------------------------------------------------------------
 
+async fn read_line_bytes_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            let keep = take.min(max_bytes.saturating_sub(out.len()));
+            out.extend_from_slice(&avail[..keep]);
+            reader.consume(take);
+            total += take;
+            return Ok(total);
+        }
+        let len = avail.len();
+        let keep = len.min(max_bytes.saturating_sub(out.len()));
+        out.extend_from_slice(&avail[..keep]);
+        reader.consume(len);
+        total += len;
+        if total > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "header/line exceeded maximum allowed bytes",
+            ));
+        }
+    }
+}
+
 async fn read_rpc_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Option<Value> {
     let mut content_length: Option<usize> = None;
-    let mut line = String::new();
+    let mut header_count = 0usize;
+    let mut raw_line = Vec::with_capacity(128);
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await.ok()?;
+        raw_line.clear();
+        let n = read_line_bytes_bounded(reader, &mut raw_line, MAX_RPC_HEADER_LINE_BYTES)
+            .await
+            .ok()?;
         if n == 0 {
             return None;
         }
+        let line = std::str::from_utf8(&raw_line).ok()?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             if content_length.is_some() {
@@ -1082,15 +1294,25 @@ async fn read_rpc_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) ->
             }
             continue;
         }
+        header_count += 1;
+        if header_count > MAX_RPC_HEADERS {
+            return None;
+        }
         if let Some((key, val)) = trimmed.split_once(':')
             && key.trim().eq_ignore_ascii_case("content-length")
             && let Ok(len) = val.trim().parse::<usize>()
         {
+            if len > MAX_RPC_MESSAGE_BYTES {
+                return None;
+            }
             content_length = Some(len);
         }
     }
 
     let len = content_length?;
+    if len > MAX_RPC_MESSAGE_BYTES {
+        return None;
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await.ok()?;
     serde_json::from_slice(&buf).ok()
@@ -1100,11 +1322,11 @@ pub fn path_to_uri(path: &Path) -> Result<Uri, LspError> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir()
-            .unwrap_or_default()
-            .join(path)
+        std::env::current_dir().unwrap_or_default().join(path)
     };
     let raw = abs.to_string_lossy();
+    #[cfg(windows)]
+    let raw = raw.replace('\\', "/");
     let encoded = percent_encode_path(&raw);
     let uri_str = if encoded.starts_with('/') {
         format!("file://{encoded}")
@@ -1120,6 +1342,10 @@ pub fn path_to_uri(path: &Path) -> Result<Uri, LspError> {
 pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
     let s = uri.as_str();
     let rest = s.strip_prefix("file://")?;
+    let rest = rest
+        .strip_prefix("localhost")
+        .filter(|r| r.starts_with('/'))
+        .unwrap_or(rest);
     let decoded = percent_decode(rest);
     #[cfg(windows)]
     let decoded = decoded
@@ -1138,12 +1364,19 @@ fn normalize_uri_key(uri: &Uri) -> String {
     uri.as_str().to_string()
 }
 
-fn location_to_rel(root: &Path, loc: &Location) -> Option<LspLocation> {
-    let path = uri_to_path(&loc.uri)?;
-    let canon = path.canonicalize().unwrap_or(path);
+/// Resolves an LSP `file://` URI to a normalized relative path strictly inside canonical `root`.
+/// Returns `None` if the target does not exist, is a symlink escaping `root`, or lies outside `root`.
+fn uri_to_rel_path(root: &Path, uri: &Uri) -> Option<PathBuf> {
+    let path = uri_to_path(uri)?;
+    let canon = path.canonicalize().ok()?;
     let rel = canon.strip_prefix(root).ok()?;
+    Some(rel.to_path_buf())
+}
+
+fn location_to_rel(root: &Path, loc: &Location) -> Option<LspLocation> {
+    let rel_path = uri_to_rel_path(root, &loc.uri)?;
     Some(LspLocation {
-        rel_path: rel.to_path_buf(),
+        rel_path,
         line: loc.range.start.line as usize + 1,
         col_utf16: loc.range.start.character as usize,
     })
@@ -1152,8 +1385,8 @@ fn location_to_rel(root: &Path, loc: &Location) -> Option<LspLocation> {
 fn percent_encode_path(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
-        let safe = b.is_ascii_alphanumeric()
-            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        let safe =
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
         if safe {
             out.push(b as char);
         } else {
@@ -1286,11 +1519,85 @@ while True:
 "#;
 
     #[test]
-    fn uri_roundtrip_handles_spaces_and_unicode() {
+    fn uri_roundtrip_handles_spaces_unicode_localhost_and_tsx_language_id() {
         let p = Path::new("/tmp/capy test/café 🦀/lib.rs");
         let uri = path_to_uri(p).unwrap();
         let back = uri_to_path(&uri).unwrap();
         assert_eq!(back, p);
+
+        let localhost_uri = Uri::from_str("file://localhost/tmp/foo.rs").unwrap();
+        assert_eq!(
+            uri_to_path(&localhost_uri),
+            Some(PathBuf::from("/tmp/foo.rs"))
+        );
+
+        let ts_spec = ServerSpec {
+            language: Language::TypeScript,
+            program: "typescript-language-server".into(),
+            args: vec!["--stdio".into()],
+            language_id: "typescript",
+        };
+        assert_eq!(
+            language_id_for(&ts_spec, Path::new("App.tsx")),
+            "typescriptreact"
+        );
+        assert_eq!(language_id_for(&ts_spec, Path::new("api.ts")), "typescript");
+    }
+
+    #[tokio::test]
+    async fn read_rpc_message_rejects_oversized_content_length_and_handles_lf_headers() {
+        let huge = b"Content-Length: 999999999999\r\n\r\n{}";
+        let mut cursor = tokio::io::BufReader::new(&huge[..]);
+        assert!(read_rpc_message(&mut cursor).await.is_none());
+
+        let valid_lf = b"content-length: 11\n\n{\"ok\":true}";
+        let mut cursor2 = tokio::io::BufReader::new(&valid_lf[..]);
+        let msg = read_rpc_message(&mut cursor2).await.unwrap();
+        assert_eq!(msg["ok"], true);
+    }
+
+    #[test]
+    fn uri_to_rel_path_rejects_outside_and_symlink_escapes_and_format_truncates() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let inside = root.join("src/a.rs");
+        fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        fs::write(&inside, "fn a() {}\n").unwrap();
+        let out_file = outside.path().join("secret.rs");
+        fs::write(&out_file, "fn s() {}\n").unwrap();
+
+        assert_eq!(
+            uri_to_rel_path(&root, &path_to_uri(&inside).unwrap()),
+            Some(PathBuf::from("src/a.rs"))
+        );
+        assert!(uri_to_rel_path(&root, &path_to_uri(&out_file).unwrap()).is_none());
+
+        #[cfg(unix)]
+        {
+            let link = root.join("src/escape.rs");
+            std::os::unix::fs::symlink(&out_file, &link).unwrap();
+            assert!(uri_to_rel_path(&root, &path_to_uri(&link).unwrap()).is_none());
+        }
+
+        let long_diag = Diagnostic {
+            range: lsp_types::Range::default(),
+            severity: Some(DiagnosticSeverity::ERROR),
+            message: "x".repeat(2000),
+            ..Diagnostic::default()
+        };
+        let rendered = format_diagnostics(
+            "src/a.rs",
+            &[long_diag],
+            DiagnosticSeverityFilter::ErrorsOnly,
+            5,
+        )
+        .unwrap();
+        assert!(
+            rendered.len() < 600,
+            "diagnostic line should be truncated: {}",
+            rendered.len()
+        );
     }
 
     #[tokio::test]
@@ -1301,8 +1608,11 @@ while True:
         let src_file = dir.path().join("src/lib.rs");
         fs::create_dir_all(src_file.parent().unwrap()).unwrap();
         fs::write(&script, MOCK_LSP_PY).unwrap();
-        fs::write(&src_file, "pub fn target() -> u32 { 1 }\npub fn caller() {\n    target();\n}\n")
-            .unwrap();
+        fs::write(
+            &src_file,
+            "pub fn target() -> u32 { 1 }\npub fn caller() {\n    target();\n}\n",
+        )
+        .unwrap();
 
         let spec = ServerSpec {
             language: Language::Rust,
@@ -1361,14 +1671,21 @@ while True:
         assert!(!errors_only.contains("warning:"));
 
         // Drop without explicit shutdown still kills the child process cleanly.
-        let pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         drop(client);
         tokio::time::sleep(Duration::from_millis(100)).await;
         #[cfg(unix)]
         {
             // kill(pid, 0) fails with ESRCH once process is gone.
             let alive = unsafe { libc::kill(pid, 0) == 0 };
-            assert!(!alive, "expected LSP child pid {pid} to be terminated on drop");
+            assert!(
+                !alive,
+                "expected LSP child pid {pid} to be terminated on drop"
+            );
         }
     }
 }
