@@ -162,6 +162,16 @@ impl FullKvCache {
         true
     }
 
+    /// Construct a `FullKvCache` directly from existing `(K, V)` tensors of shape `[1, H, L, D]`.
+    pub fn from_kv(keys: Array, values: Array) -> Self {
+        let offset = keys.shape()[2];
+        Self {
+            keys: Some(keys),
+            values: Some(values),
+            offset,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.keys.is_none() || self.offset == 0
     }
@@ -359,6 +369,40 @@ impl SlidingKvCache {
         self.offset = target_len;
         self.idx = target_len;
         true
+    }
+
+    /// Return `(K, V)` rearranged in strict temporal order `[1, H, min(offset, max_size), D]`.
+    pub fn keys_and_values_temporal(&self) -> Result<Option<(Array, Array)>> {
+        let (Some(k), Some(v)) = (&self.keys, &self.values) else {
+            return Ok(None);
+        };
+        if self.offset == 0 {
+            return Ok(None);
+        }
+        let k_t = self.temporal_order(k)?;
+        let v_t = self.temporal_order(v)?;
+        let keep = self.offset.min(self.max_size);
+        if k_t.shape()[2] > keep {
+            let start = k_t.shape()[2] - keep;
+            Ok(Some((
+                k_t.index((.., .., start.., ..)),
+                v_t.index((.., .., start.., ..)),
+            )))
+        } else {
+            Ok(Some((k_t, v_t)))
+        }
+    }
+
+    /// Construct a `SlidingKvCache` from temporally-ordered trailing `(K, V)` tensors and total logical `offset`.
+    pub fn from_temporal_kv(keys: Array, values: Array, offset: i32, max_size: usize) -> Self {
+        let len = keys.shape()[2];
+        Self {
+            keys: Some(keys),
+            values: Some(values),
+            offset,
+            max_size: max_size as i32,
+            idx: len,
+        }
     }
 
     pub fn nbytes(&self) -> usize {

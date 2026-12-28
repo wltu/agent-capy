@@ -1,7 +1,8 @@
 use crate::chat::{ChatMessage, MuseStreamParser, ParsedEvent, TemplateOptions};
 use crate::engine::{Engine, GenerateParams, GenerateResult};
 use crate::grammar::{apply_mask_to_logits, sample_masked_logits, TwoStageGrammar};
-use crate::prefix_cache::PrefixCache;
+use crate::kv_store::KvDiskStore;
+use crate::radix::RadixCache;
 use anyhow::{Context, Result};
 use axum::{
     extract::State,
@@ -38,6 +39,8 @@ pub struct ServeConfig {
     pub http_addr: Option<String>,
     pub socket_path: Option<PathBuf>,
     pub kv_budget_gb: f64,
+    pub kv_disk_dir: Option<PathBuf>,
+    pub kv_disk_budget_gb: f64,
     pub mem_cap_gb: f64,
     pub prefill_step_size: usize,
     pub ff_tokens: bool,
@@ -89,11 +92,13 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
 
     let model_dir = cfg.model_dir.clone();
     let kv_budget_bytes = (cfg.kv_budget_gb.max(0.0) * (1u64 << 30) as f64) as usize;
+    let kv_disk_dir = cfg.kv_disk_dir.clone();
+    let kv_disk_budget_bytes = (cfg.kv_disk_budget_gb.max(0.0) * (1u64 << 30) as f64) as usize;
     let default_prefill_step = cfg.prefill_step_size.max(1);
     let use_ff_tokens = cfg.ff_tokens;
     let (job_tx, mut job_rx) = mpsc::channel::<InferenceJob>(128);
 
-    // Dedicated Metal GPU worker thread running single-session PrefixCache.
+    // Dedicated Metal GPU worker thread running RadixCache + KvDiskStore.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<f64>>();
     std::thread::Builder::new()
         .name("capy-infer-gpu".into())
@@ -106,14 +111,25 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                 }
             };
             let load_s = engine.load_s;
-            let mut prefix_cache = PrefixCache::new(kv_budget_bytes);
+            let mut radix = RadixCache::new(&engine.model.config, kv_budget_bytes);
+            let disk_store = kv_disk_dir.and_then(|dir| {
+                let hash = KvDiskStore::compute_model_hash(&model_dir).ok()?;
+                KvDiskStore::new(dir, kv_disk_budget_bytes, hash, &engine.model.config).ok()
+            });
             let _ = ready_tx.send(Ok(load_s));
 
             while let Some(job) = job_rx.blocking_recv() {
                 if job.cancel.load(Ordering::Relaxed) {
                     continue;
                 }
-                run_single_job(&engine, &mut prefix_cache, default_prefill_step, use_ff_tokens, job);
+                run_single_job(
+                    &engine,
+                    &mut radix,
+                    disk_store.as_ref(),
+                    default_prefill_step,
+                    use_ff_tokens,
+                    job,
+                );
             }
         })
         .context("spawning GPU worker thread")?;
@@ -200,7 +216,8 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
 
 fn run_single_job(
     engine: &Engine,
-    prefix_cache: &mut PrefixCache,
+    radix: &mut RadixCache,
+    disk_store: Option<&KvDiskStore>,
     default_prefill_step: usize,
     use_ff_tokens: bool,
     job: InferenceJob,
@@ -280,7 +297,8 @@ fn run_single_job(
 
     if let Err(e) = run_single_job_inner(
         engine,
-        prefix_cache,
+        radix,
+        disk_store,
         &prompt_ids,
         &gen_params,
         session_id.as_deref(),
@@ -298,7 +316,8 @@ fn run_single_job(
 #[allow(clippy::too_many_arguments)]
 fn run_single_job_inner(
     engine: &Engine,
-    prefix_cache: &mut PrefixCache,
+    radix: &mut RadixCache,
+    disk_store: Option<&KvDiskStore>,
     prompt_ids: &[u32],
     params: &GenerateParams,
     session_key: Option<&str>,
@@ -315,9 +334,23 @@ fn run_single_job_inner(
         &params.stop_token_ids
     };
 
-    let (mut cache, cache_hit_tokens) = prefix_cache
-        .checkout(session_key, prompt_ids)
-        .unwrap_or_else(|| (engine.model.make_cache(), 0));
+    // Check in-memory RadixAttention prefix tree first; fall back to disk KV store on `--resume`.
+    let (mut cache, cache_hit_tokens) = match radix.match_prefix(prompt_ids)? {
+        Some((c, hit)) => (c, hit),
+        None => {
+            if let (Some(ds), Some(sid)) = (disk_store, session_key) {
+                match ds.load(sid, prompt_ids)? {
+                    Some((c, hit)) => {
+                        tracing::info!(session_id = sid, hit_tokens = hit, "restored KV cache from disk");
+                        (c, hit)
+                    }
+                    None => (engine.model.make_cache(), 0),
+                }
+            } else {
+                (engine.model.make_cache(), 0)
+            }
+        }
+    };
 
     let uncached = &prompt_ids[cache_hit_tokens..];
     let step_size = params.prefill_step_size.max(1);
@@ -350,6 +383,7 @@ fn run_single_job_inner(
     }
 
     let first_logits = last_logits.expect("uncached slice was non-empty");
+    let _ = radix.insert(prompt_ids, &cache);
     let first_id = sample_row(&first_logits, params.temperature, grammar.as_mut())?;
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
@@ -519,10 +553,12 @@ fn run_single_job_inner(
         cached_tokens.extend_from_slice(&generated_ids[..generated_ids.len() - 1]);
     }
     if cached_tokens.len() == cache.offset() as usize {
-        let key = session_key
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("anon-{}", uuid::Uuid::now_v7()));
-        prefix_cache.store(key, cached_tokens, cache);
+        let _ = radix.insert(&cached_tokens, &cache);
+        if let (Some(ds), Some(sid)) = (disk_store, session_key) {
+            if let Err(e) = ds.save(sid, &cached_tokens, &cache) {
+                tracing::warn!(session_id = sid, error = %e, "failed to persist KV cache to disk");
+            }
+        }
     }
 
     let uncached_len = uncached.len().max(1);

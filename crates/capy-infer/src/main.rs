@@ -47,6 +47,10 @@ enum Commands {
         socket: Option<PathBuf>,
         #[arg(long, default_value_t = 14.0)]
         kv_budget_gb: f64,
+        #[arg(long)]
+        kv_disk_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 8.0)]
+        kv_disk_budget_gb: f64,
         #[arg(long, default_value_t = 42.0)]
         mem_cap_gb: f64,
         #[arg(long, default_value_t = 2048)]
@@ -197,6 +201,8 @@ async fn main() -> Result<()> {
             http,
             socket,
             kv_budget_gb,
+            kv_disk_dir,
+            kv_disk_budget_gb,
             mem_cap_gb,
             prefill_step_size,
             ff_tokens,
@@ -207,6 +213,8 @@ async fn main() -> Result<()> {
                 http_addr: http,
                 socket_path: socket,
                 kv_budget_gb,
+                kv_disk_dir,
+                kv_disk_budget_gb,
                 mem_cap_gb,
                 prefill_step_size,
                 ff_tokens,
