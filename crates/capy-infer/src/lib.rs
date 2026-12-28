@@ -5,9 +5,9 @@ pub mod grammar;
 pub mod kv_cache;
 pub mod kv_store;
 pub mod model;
-pub mod prefix_cache;
 pub mod radix;
 pub mod server;
+pub mod speculative;
 
 #[cfg(test)]
 mod smoke_tests {

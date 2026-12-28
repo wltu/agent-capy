@@ -67,6 +67,8 @@ enum Commands {
         batched_sdpa: bool,
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         compile_fusion: bool,
+        #[arg(long, default_value_t = 0)]
+        spec_ngram: usize,
     },
 }
 
@@ -221,6 +223,7 @@ async fn main() -> Result<()> {
             ff_tokens,
             batched_sdpa,
             compile_fusion,
+            spec_ngram,
         } => {
             run_server(ServeConfig {
                 model_dir: model,
@@ -238,6 +241,7 @@ async fn main() -> Result<()> {
                 ff_tokens,
                 batched_sdpa,
                 compile_fusion,
+                spec_ngram,
             })
             .await?;
         }

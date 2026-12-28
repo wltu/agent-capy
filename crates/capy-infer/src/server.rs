@@ -4,6 +4,7 @@ use crate::grammar::{apply_mask_to_logits, sample_masked_logits, TwoStageGrammar
 use crate::kv_cache::ModelCache;
 use crate::kv_store::KvDiskStore;
 use crate::radix::RadixCache;
+use crate::speculative::{propose_ngram, verify_proposal_logits, DraftProposal};
 use anyhow::{Context, Result};
 use axum::{
     extract::State,
@@ -50,6 +51,7 @@ pub struct ServeConfig {
     pub ff_tokens: bool,
     pub batched_sdpa: bool,
     pub compile_fusion: bool,
+    pub spec_ngram: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +85,8 @@ struct ActiveSeq {
     use_muse_parser: bool,
     need_raw_decode: bool,
     grammar: Option<TwoStageGrammar>,
+    spec_drafted: usize,
+    spec_accepted: usize,
     max_tokens: usize,
     temperature: f32,
     stop_ids: Vec<u32>,
@@ -126,6 +130,7 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
     let eager_load = cfg.eager_load;
     let use_async_eval = cfg.async_eval;
     let use_ff_tokens = cfg.ff_tokens;
+    let spec_ngram = cfg.spec_ngram;
     crate::model::set_batched_sdpa(cfg.batched_sdpa);
     crate::model::set_compiled_fusion(cfg.compile_fusion);
     let (job_tx, mut job_rx) = mpsc::channel::<InferenceJob>(128);
@@ -223,6 +228,7 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                     &mut lookahead,
                     use_async_eval,
                     use_ff_tokens,
+                    spec_ngram,
                 );
             }
         })
@@ -470,6 +476,8 @@ fn admit_prefill_job(
         use_muse_parser,
         need_raw_decode,
         grammar,
+        spec_drafted: 0,
+        spec_accepted: 0,
         max_tokens: gen_params.max_tokens.max(1),
         temperature: gen_params.temperature,
         stop_ids,
@@ -561,6 +569,7 @@ fn step_active_batch(
     lookahead: &mut Option<PendingLookahead>,
     use_async_eval: bool,
     use_ff_tokens: bool,
+    spec_ngram: usize,
 ) {
     // Check if any active sequence was cancelled before stepping.
     let any_cancelled = active.iter().any(|s| s.cancel.load(Ordering::Relaxed));
@@ -583,6 +592,87 @@ fn step_active_batch(
     }
 
     let all_unconstrained = active.iter().all(|s| s.grammar.is_none());
+
+    // Lever 4 (`--spec-ngram <k>`): lossless prompt-lookup speculative decoding for a single
+    // unconstrained stream with exact sliding-window KV rollback.
+    if spec_ngram > 0 && active.len() == 1 && all_unconstrained && lookahead.is_none() {
+        let remaining = active[0].max_tokens.saturating_sub(active[0].generated_ids.len());
+        if remaining >= 2 {
+            let max_k = spec_ngram.min(remaining - 1);
+            let ngram_draft = propose_ngram(&active[0].prompt_ids, &active[0].generated_ids, max_k);
+            if !ngram_draft.is_empty() {
+                let proposal = DraftProposal {
+                    tokens: ngram_draft,
+                    stochastic: None,
+                };
+                let seq = &mut active[0];
+                let k = proposal.tokens.len();
+                let prev_cache = seq.cache.clone();
+                let mut x_in = Vec::with_capacity(k + 1);
+                x_in.push(*seq.generated_ids.last().unwrap() as i32);
+                for &tok in &proposal.tokens {
+                    x_in.push(tok as i32);
+                }
+                let x = Array::from_slice(&x_in, &[1, x_in.len() as i32]);
+                let verify_res = engine.model.forward(&x, &mut seq.cache).and_then(|logits| {
+                    verify_proposal_logits(&logits, &proposal, seq.temperature)
+                });
+                match verify_res {
+                    Ok(outcome) => {
+                        seq.spec_drafted += k;
+                        seq.spec_accepted += outcome.accepted;
+                        let keep_new = (outcome.accepted + 1) as i32;
+                        if let Err(e) =
+                            seq.cache
+                                .rollback_speculative(prev_cache, (k + 1) as i32, keep_new)
+                        {
+                            let msg = format!("speculative rollback error: {e:#}");
+                            let s = active.remove(0);
+                            let _ = s.tx.send(WorkerEvent::Error(msg));
+                            return;
+                        }
+                        let mut finish_reason: Option<&str> = None;
+                        for tok in outcome.emitted {
+                            seq.generated_ids.push(tok);
+                            let keep = match emit_step(engine, seq, tok) {
+                                Ok(k) => k,
+                                Err(e) => {
+                                    let _ = seq
+                                        .tx
+                                        .send(WorkerEvent::Error(format!("decode error: {e:#}")));
+                                    false
+                                }
+                            };
+                            if seq.stop_ids.contains(&tok) {
+                                finish_reason = Some("stop");
+                                break;
+                            }
+                            if !keep || seq.cancel.load(Ordering::Relaxed) {
+                                finish_reason = Some("cancelled");
+                                break;
+                            }
+                            if seq.generated_ids.len() >= seq.max_tokens {
+                                finish_reason = Some("length");
+                                break;
+                            }
+                        }
+                        if let Some(reason) = finish_reason {
+                            let finished = active.remove(0);
+                            finalize_seq(engine, radix, disk_store, finished, reason);
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        seq.cache = prev_cache;
+                        let msg = format!("speculative verify error: {e:#}");
+                        let s = active.remove(0);
+                        let _ = s.tx.send(WorkerEvent::Error(msg));
+                        return;
+                    }
+                }
+            }
+        }
+    }
 
     // Fast path: ALL active sequences are unconstrained -> single batched GPU sample + optional 1-step async_eval!
     let sampled_ids: Vec<u32> = if all_unconstrained {
@@ -616,6 +706,7 @@ fn step_active_batch(
         // 2. If async_eval pipelining is enabled AND every sequence has >= 2 tokens left before max_tokens,
         //    immediately enqueue NEXT step's GPU graph BEFORE syncing `cur_tokens_gpu` to CPU!
         let can_pipeline = use_async_eval
+            && !(spec_ngram > 0 && active.len() == 1)
             && active
                 .iter()
                 .all(|s| s.generated_ids.len() + 1 < s.max_tokens);
@@ -955,6 +1046,8 @@ fn finalize_seq(
         grammar_masked_steps,
         grammar_avg_mask_us,
         ff_tokens_skipped,
+        spec_drafted: seq.spec_drafted,
+        spec_accepted: seq.spec_accepted,
     }));
 }
 
@@ -1192,7 +1285,9 @@ async fn http_chat_completions(
                 "decode_tok_s": done.decode_tok_s,
                 "grammar_masked_steps": done.grammar_masked_steps,
                 "grammar_avg_mask_us": done.grammar_avg_mask_us,
-                "ff_tokens_skipped": done.ff_tokens_skipped
+                "ff_tokens_skipped": done.ff_tokens_skipped,
+                "spec_drafted": done.spec_drafted,
+                "spec_accepted": done.spec_accepted
             }
         }))
         .into_response()

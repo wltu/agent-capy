@@ -496,6 +496,48 @@ impl ModelCache {
         self.layers.iter_mut().all(|l| l.trim_to(target_len))
     }
 
+    /// Roll back a speculative verification cache after feeding `verify_len = draft.len() + 1`
+    /// tokens onto `prev_cache` when only `keep_new = accepted + 1` tokens should be retained.
+    /// Exact across BOTH `FullKvCache` and rotated `SlidingKvCache` (even past `sliding_window`).
+    pub fn rollback_speculative(
+        &mut self,
+        prev_cache: ModelCache,
+        verify_len: i32,
+        keep_new: i32,
+    ) -> Result<()> {
+        debug_assert!(keep_new >= 1 && keep_new <= verify_len);
+        if keep_new == verify_len {
+            return Ok(());
+        }
+        let target_offset = prev_cache.offset() + keep_new;
+        for (layer, mut prev_layer) in self.layers.iter_mut().zip(prev_cache.layers.into_iter()) {
+            match layer {
+                LayerCache::Full(f) => {
+                    f.trim_to(target_offset);
+                }
+                LayerCache::Sliding(s) => {
+                    if s.can_trim_to(target_offset) {
+                        s.trim_to(target_offset);
+                    } else {
+                        // `verify_len >= 2` used `update_concat`, so `s.keys_and_values()` is
+                        // already in temporal order with the `verify_len` newly computed KV
+                        // entries at its tail. Slice the `keep_new` accepted entries and apply
+                        // them directly onto `prev_layer` with zero recomputation.
+                        let (vk, vv) = s.keys_and_values()?;
+                        let total_len = vk.shape()[2];
+                        let start = total_len - verify_len;
+                        let end = start + keep_new;
+                        let k_acc = vk.index((.., .., start..end, ..));
+                        let v_acc = vv.index((.., .., start..end, ..));
+                        prev_layer.update_and_fetch(k_acc, v_acc)?;
+                        *layer = prev_layer;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn nbytes(&self) -> usize {
         self.layers.iter().map(|c| c.nbytes()).sum()
     }
