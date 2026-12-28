@@ -335,11 +335,13 @@ async fn gate_ng1_end_to_end_20_step_replay_fork_undo_redo_and_git_hygiene() {
             text: None,
             tool_calls: vec![tc],
             usage: Some((100 + i * 10, 20)),
+            timing: None,
         });
         replies.push(Reply {
             text: Some(format!("Completed prompt {i}.")),
             tool_calls: Vec::new(),
             usage: Some((130 + i * 10, 15)),
+            timing: None,
         });
     }
 
@@ -488,11 +490,13 @@ async fn gate_ng1_end_to_end_20_step_replay_fork_undo_redo_and_git_hygiene() {
                     opaque_metadata: None,
                 }],
                 usage: Some((200, 30)),
+                timing: None,
             },
             Reply {
                 text: Some("Wrote fork_branch.txt on alternate branch.".into()),
                 tool_calls: Vec::new(),
                 usage: Some((240, 20)),
+                timing: None,
             },
         ],
     );

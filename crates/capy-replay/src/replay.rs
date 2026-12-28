@@ -317,6 +317,7 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                         text: text.clone(),
                         tool_calls: tool_calls.clone(),
                         usage,
+                        timing: None,
                     },
                 });
                 history_sim.push(Message::Assistant {
@@ -410,6 +411,7 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                             text: Some(summary.clone()),
                             tool_calls: Vec::new(),
                             usage,
+                            timing: None,
                         },
                     });
                 }
@@ -595,6 +597,7 @@ impl Provider for ReplayProvider {
                         text: Some("[replay stopped: extra turn]".into()),
                         tool_calls: Vec::new(),
                         usage: None,
+                        timing: None,
                     });
                 };
 
@@ -1117,11 +1120,13 @@ mod tests {
                         opaque_metadata: None,
                     }],
                     usage: Some((100, 20)),
+                    timing: None,
                 },
                 Reply {
                     text: Some("Done echoing hello!".into()),
                     tool_calls: Vec::new(),
                     usage: Some((150, 15)),
+                    timing: None,
                 },
             ])),
         };
@@ -1285,11 +1290,13 @@ mod tests {
                         },
                     ],
                     usage: Some((30, 10)),
+                    timing: None,
                 },
                 Reply {
                     text: Some("Handled both.".into()),
                     tool_calls: Vec::new(),
                     usage: Some((40, 12)),
+                    timing: None,
                 },
             ])),
         };

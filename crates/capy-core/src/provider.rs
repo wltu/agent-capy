@@ -84,11 +84,19 @@ pub enum ProviderError {
     MissingApiKey { env_var: &'static str },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RequestTiming {
+    pub prompt_tokens: u32,
+    pub ttft_ms: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reply {
     pub text: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<(u32, u32)>, // (prompt, completion)
+    pub timing: Option<RequestTiming>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +110,7 @@ pub enum StreamEvent {
 pub struct ChatOptions<'a> {
     pub reasoning_effort: Option<&'a str>,
     pub temperature: Option<f32>,
+    pub seed: Option<u32>,
 }
 
 pub type ChatFuture<'a> = Pin<Box<dyn Future<Output = Result<Reply, ProviderError>> + Send + 'a>>;

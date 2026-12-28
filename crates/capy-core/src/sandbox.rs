@@ -330,6 +330,22 @@ impl SandboxRuntime {
         })
     }
 
+    /// Returns a copy of this runtime with additional paths denied for reading
+    /// (for example `[permissions].deny_paths` under sandboxed parallel worktrees).
+    pub fn with_denied_read_paths(&self, extra_denied: &[PathBuf]) -> Self {
+        let mut base_policy = self.base_policy.clone();
+        for path in extra_denied {
+            let resolved = canonicalize_or_normalize(path).unwrap_or_else(|_| path.clone());
+            push_unique_path(&mut base_policy.denied_read_paths, resolved);
+        }
+        Self {
+            sandbox: Arc::clone(&self.sandbox),
+            base_policy,
+            allow_network_for: self.allow_network_for.clone(),
+            status: self.status.clone(),
+        }
+    }
+
     /// Computes the effective policy for a specific command invocation.
     ///
     /// `allow_network_rules` must be `true` only for structured argv commands (`run` and verify

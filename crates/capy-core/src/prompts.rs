@@ -66,7 +66,7 @@ fn substitute_tool(template: &str, timeout_secs: u64) -> String {
         )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Prompts {
     system: String,
     compact: String,

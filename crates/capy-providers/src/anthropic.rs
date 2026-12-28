@@ -1,7 +1,8 @@
 use crate::sse::SseParser;
 use capy_core::message::{Message, ToolCall};
 use capy_core::provider::{
-    ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
+    ChatFuture, ChatOptions, Provider, ProviderError, Reply, RequestTiming, StreamEvent,
+    StreamProgress,
 };
 use capy_core::tool::ToolSpec;
 use serde::Serialize;
@@ -271,6 +272,8 @@ impl AnthropicProvider {
             true,
             temperature,
         );
+        let started = std::time::Instant::now();
+        let mut first_token_ms: Option<u64> = None;
         let mut response = send_request(&self.client, &self.url, &self.api_key, &payload).await?;
 
         let mut parser = SseParser::new();
@@ -289,6 +292,13 @@ impl AnthropicProvider {
             parser.push_bytes(&bytes, acc.progress())?;
             while let Some(ev) = parser.next_event(acc.progress())? {
                 process_anthropic_sse_data(&ev.data, &mut acc, &sink).await?;
+                if first_token_ms.is_none()
+                    && (!acc.text.is_empty()
+                        || acc.reasoning_bytes > 0
+                        || !acc.tool_calls.is_empty())
+                {
+                    first_token_ms = Some(started.elapsed().as_millis() as u64);
+                }
                 if acc.saw_done || acc.stopped_early {
                     break 'outer;
                 }
@@ -301,6 +311,11 @@ impl AnthropicProvider {
             && let Some(ev) = parser.finish(acc.progress())?
         {
             process_anthropic_sse_data(&ev.data, &mut acc, &sink).await?;
+            if first_token_ms.is_none()
+                && (!acc.text.is_empty() || acc.reasoning_bytes > 0 || !acc.tool_calls.is_empty())
+            {
+                first_token_ms = Some(started.elapsed().as_millis() as u64);
+            }
         }
 
         if !acc.stopped_early && !acc.saw_done {
@@ -328,11 +343,18 @@ impl AnthropicProvider {
             (Some(inp), Some(out)) => Some((inp, out)),
             _ => None,
         };
+        let total_ms = started.elapsed().as_millis() as u64;
+        let ttft_ms = first_token_ms.unwrap_or(total_ms);
 
         Ok(Reply {
             text: (!acc.text.is_empty()).then_some(acc.text),
             tool_calls,
             usage,
+            timing: Some(RequestTiming {
+                prompt_tokens: usage.map(|(p, _)| p).unwrap_or(0),
+                ttft_ms,
+                total_ms,
+            }),
         })
     }
 }
