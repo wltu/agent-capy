@@ -1107,7 +1107,12 @@ fn copy_dir_naive_inner(src_dir: &Path, dst_dir: &Path) -> Result<(), ReplayErro
             fs::create_dir_all(&dst).map_err(|e| ReplayError::io(&dst, e))?;
             copy_dir_naive_inner(&src, &dst)?;
         } else if meta.is_file() {
-            fs::copy(&src, &dst).map_err(|e| ReplayError::io(&dst, e))?;
+            // Stream bytes explicitly via `io::copy` so macOS's `std::fs::copy`
+            // (which delegates to `fclonefileat` on APFS) does not turn the naive
+            // baseline into a CoW clone.
+            let mut reader = fs::File::open(&src).map_err(|e| ReplayError::io(&src, e))?;
+            let mut writer = fs::File::create(&dst).map_err(|e| ReplayError::io(&dst, e))?;
+            std::io::copy(&mut reader, &mut writer).map_err(|e| ReplayError::io(&dst, e))?;
         }
     }
     Ok(())
@@ -1752,6 +1757,10 @@ mod tests {
             StdCommand::new("git")
                 .current_dir(repo)
                 .args(["commit", "-q", "-m", "init"])
+                .env("GIT_AUTHOR_NAME", "tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@local")
+                .env("GIT_COMMITTER_NAME", "tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@local")
                 .status()
                 .unwrap()
                 .success()

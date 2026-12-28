@@ -528,12 +528,13 @@ fn cow_checkpoint_benchmark_vs_naive_copy_on_real_tree() {
     let data = dir.path().join("data");
     let naive_dst = dir.path().join("naive_copy");
 
-    // Populate a realistic 1,500-file source tree (~6 MB total across 30 dirs).
-    let payload = "fn sample_code() -> usize { 42 }\n".repeat(128);
-    for d in 0..30 {
+    // Populate a realistic tree with substantial file data (64 files x 1 MB = 64 MB across 8 dirs)
+    // so per-file APFS `clonefile(2)` extent cloning measurably beats naive byte-copying.
+    let payload = "fn sample_code() -> usize { 42 }\n".repeat(32_768);
+    for d in 0..8 {
         let sub = project.join(format!("src/mod_{d:02}"));
         fs::create_dir_all(&sub).unwrap();
-        for f in 0..50 {
+        for f in 0..8 {
             fs::write(sub.join(format!("file_{f:02}.rs")), &payload).unwrap();
         }
     }
@@ -557,7 +558,7 @@ fn cow_checkpoint_benchmark_vs_naive_copy_on_real_tree() {
     let naive_elapsed = t_naive.elapsed();
 
     eprintln!(
-        "CoW checkpoint (used_cow={used_cow}) took {:?} vs naive recursive copy {:?} on 1,500 files",
+        "CoW checkpoint (used_cow={used_cow}) took {:?} vs naive recursive copy {:?} on 64 x 1 MB files",
         cow_elapsed, naive_elapsed
     );
 

@@ -611,7 +611,23 @@ mod tests {
             "claude-sonnet-4-6",
             "https://api.anthropic.com/v1",
         );
-        assert!(report.contains("context_window=200000"), "{report}");
+        let catalog = ModelCatalog::load_best();
+        let expected_ctx = cfg
+            .resolve_profile_with_catalog(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                None,
+                &catalog,
+            )
+            .context_window;
+        assert!(
+            expected_ctx > config::DEFAULT_CONTEXT_WINDOW,
+            "expected catalog context window ({expected_ctx}) > default"
+        );
+        assert!(
+            report.contains(&format!("context_window={expected_ctx}")),
+            "{report}"
+        );
 
         let msg = persist_model_switch(
             dir.path(),

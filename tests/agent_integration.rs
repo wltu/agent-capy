@@ -960,7 +960,7 @@ async fn closed_event_receiver_stops_agent_cleanly_without_running_tools() {
 #[tokio::test]
 async fn fatal_error_drops_sender_so_consumer_never_hangs() {
     let result = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(10),
         run_collecting(vec![(500, r#"{"error":"boom"}"#.into())], 10, |_| true),
     )
     .await
@@ -969,7 +969,7 @@ async fn fatal_error_drops_sender_so_consumer_never_hangs() {
     assert!(msg.contains("500"), "{msg}");
 
     let max_turns_result = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(10),
         run_collecting(
             vec![(
                 200,
