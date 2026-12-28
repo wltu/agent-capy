@@ -3,6 +3,7 @@
 //! - Linux Landlock (`landlock` crate + async-signal-safe `pre_exec`)
 //! - Explicit detection and fallback diagnostics (never silent degradation)
 
+pub mod proxy;
 pub mod seatbelt;
 
 #[cfg(target_os = "linux")]

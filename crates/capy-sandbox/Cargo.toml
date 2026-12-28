@@ -5,12 +5,22 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bytes.workspace = true
 capy-core.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
-libc.workspace = true
 
 [dev-dependencies]
 capy-tools.workspace = true
