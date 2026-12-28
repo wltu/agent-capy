@@ -437,6 +437,7 @@ impl Sandbox for LandlockSandbox {
         let ruleset_fd = self.build_ruleset_fd(program, policy)?;
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(args);
+        crate::cgroup::attach_posix_rlimits(&mut cmd, &policy.resource_limits);
 
         // SAFETY: The closure runs in the child after fork() and before exec() in a
         // multi-threaded Tokio process. It performs ONLY async-signal-safe raw syscalls

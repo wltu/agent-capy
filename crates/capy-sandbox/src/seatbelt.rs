@@ -266,6 +266,7 @@ impl Sandbox for SeatbeltSandbox {
         let profile = SeatbeltProfile::generate(policy)?;
         let mut cmd = tokio::process::Command::new(&self.sandbox_exec);
         cmd.args(profile.to_sandbox_exec_args(program, args));
+        crate::cgroup::attach_posix_rlimits(&mut cmd, &policy.resource_limits);
         Ok(cmd)
     }
 }
