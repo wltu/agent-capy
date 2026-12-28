@@ -36,10 +36,10 @@ pub async fn run_git_untruncated(
 }
 
 /// Runs a git command with extra environment variables (such as `GIT_INDEX_FILE`),
-/// without output truncation, enforcing `timeout`.
-pub async fn run_git_with_env(
+/// accepting raw `OsStr` arguments (safe for non-UTF-8 paths) without output truncation.
+pub async fn run_git_with_env_os<S: AsRef<OsStr>>(
     root: &Path,
-    args: &[&str],
+    args: &[S],
     envs: &[(&str, &OsStr)],
     timeout: Duration,
 ) -> Result<GitOutput, ToolError> {
@@ -56,7 +56,7 @@ pub async fn run_git_with_env(
     let output = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| ToolError::Timeout(timeout))?
-        .map_err(|e| ToolError::io(format!("failed to run git {}", args.join(" ")), e))?;
+        .map_err(|e| ToolError::io("failed to run git", e))?;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Ok(GitOutput {
         status: output.status,
@@ -65,7 +65,19 @@ pub async fn run_git_with_env(
     })
 }
 
-/// Runs a git command piping `stdin_bytes` into stdin, without output truncation.
+/// Runs a git command with extra environment variables (such as `GIT_INDEX_FILE`),
+/// without output truncation, enforcing `timeout`.
+pub async fn run_git_with_env(
+    root: &Path,
+    args: &[&str],
+    envs: &[(&str, &OsStr)],
+    timeout: Duration,
+) -> Result<GitOutput, ToolError> {
+    run_git_with_env_os(root, args, envs, timeout).await
+}
+
+/// Runs a git command piping `stdin_bytes` concurrently with draining stdout/stderr
+/// inside `timeout`, ignoring `BrokenPipe` if git exits early (e.g. `git apply --check`).
 pub async fn run_git_with_stdin(
     root: &Path,
     args: &[&str],
@@ -82,13 +94,31 @@ pub async fn run_git_with_stdin(
     let mut child = cmd
         .spawn()
         .map_err(|e| ToolError::io(format!("failed to spawn git {}", args.join(" ")), e))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_bytes).await;
-    }
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
+    let mut stdin = child.stdin.take();
+    let io_fut = async move {
+        let write_fut = async {
+            if let Some(mut s) = stdin.take() {
+                if let Err(e) = s.write_all(stdin_bytes).await
+                    && e.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(e);
+                }
+                let _ = s.shutdown().await;
+            }
+            Ok(())
+        };
+        let (write_res, out_res) = tokio::join!(write_fut, child.wait_with_output());
+        let output = out_res?;
+        // Only propagate non-BrokenPipe write error if git itself claimed success.
+        if output.status.success() {
+            write_res?;
+        }
+        Ok::<_, std::io::Error>(output)
+    };
+    let output = tokio::time::timeout(timeout, io_fut)
         .await
         .map_err(|_| ToolError::Timeout(timeout))?
-        .map_err(|e| ToolError::io(format!("failed to wait on git {}", args.join(" ")), e))?;
+        .map_err(|e| ToolError::io(format!("failed to run git {}", args.join(" ")), e))?;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Ok(GitOutput {
         status: output.status,

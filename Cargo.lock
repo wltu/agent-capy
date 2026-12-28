@@ -27,7 +27,9 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-util",
  "toml",
+ "uuid",
  "wiremock",
 ]
 
@@ -277,6 +279,7 @@ dependencies = [
  "capy-core",
  "capy-tools",
  "insta",
+ "libc",
  "regex",
  "schemars",
  "serde",
@@ -285,6 +288,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-util",
  "toml",
  "uuid",
 ]

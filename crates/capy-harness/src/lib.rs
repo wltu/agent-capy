@@ -15,6 +15,7 @@ pub mod startup;
 pub mod stub_scan;
 pub mod trust;
 pub mod verify;
+pub mod worktree;
 pub mod wrap_up;
 
 use std::io;
