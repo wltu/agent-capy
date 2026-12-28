@@ -71,10 +71,23 @@ fn configure_command(command: &mut tokio::process::Command) {
     command.process_group(0);
 }
 
-fn build_command(program: &str, args: &[String]) -> tokio::process::Command {
+fn apply_extra_env(command: &mut tokio::process::Command, extra_env: &[(String, String)]) {
+    for (k, v) in extra_env {
+        if !STRIPPED_ENV_VARS.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+            command.env(k, v);
+        }
+    }
+}
+
+fn build_command(
+    program: &str,
+    args: &[String],
+    extra_env: &[(String, String)],
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
     command.args(args);
     configure_command(&mut command);
+    apply_extra_env(&mut command, extra_env);
     command
 }
 
@@ -124,7 +137,18 @@ pub async fn exec_in_dir(
     args: &[String],
     timeout: Duration,
 ) -> Result<ExecOutput, ToolError> {
-    exec_with_cwd(Some(cwd), program, args, timeout).await
+    exec_with_cwd(Some(cwd), program, args, &[], timeout).await
+}
+
+/// Like [`exec_in_dir`], injecting `extra_env` pairs (excluding stripped API keys).
+pub async fn exec_in_dir_with_env(
+    cwd: &Path,
+    program: &str,
+    args: &[String],
+    extra_env: &[(String, String)],
+    timeout: Duration,
+) -> Result<ExecOutput, ToolError> {
+    exec_with_cwd(Some(cwd), program, args, extra_env, timeout).await
 }
 
 /// Runs `program` with `args` (no shell) inside `cwd` under `sandbox` and `policy`.
@@ -140,7 +164,29 @@ pub async fn exec_in_dir_sandboxed(
     sandbox: &dyn Sandbox,
     policy: &SandboxPolicy,
 ) -> Result<ExecOutput, ToolError> {
-    exec_with_sandbox(Some(cwd), program, args, timeout, sandbox, policy).await
+    exec_with_sandbox(Some(cwd), program, args, &[], timeout, sandbox, policy).await
+}
+
+/// Like [`exec_in_dir_sandboxed`], injecting `extra_env` pairs (excluding stripped API keys).
+pub async fn exec_in_dir_sandboxed_with_env(
+    cwd: &Path,
+    program: &str,
+    args: &[String],
+    extra_env: &[(String, String)],
+    timeout: Duration,
+    sandbox: &dyn Sandbox,
+    policy: &SandboxPolicy,
+) -> Result<ExecOutput, ToolError> {
+    exec_with_sandbox(
+        Some(cwd),
+        program,
+        args,
+        extra_env,
+        timeout,
+        sandbox,
+        policy,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -159,7 +205,7 @@ pub(super) async fn exec_command_in(
     args: &[String],
     timeout: Duration,
 ) -> Result<String, ToolError> {
-    exec_with_cwd(cwd, program, args, timeout)
+    exec_with_cwd(cwd, program, args, &[], timeout)
         .await
         .map(|out| out.format_for_tool())
 }
@@ -168,6 +214,7 @@ pub(super) async fn exec_command_sandboxed(
     cwd: Option<&Path>,
     program: &str,
     args: &[String],
+    extra_env: &[(String, String)],
     timeout: Duration,
     runtime: Option<&SandboxRuntime>,
     allow_network_rules: bool,
@@ -175,9 +222,18 @@ pub(super) async fn exec_command_sandboxed(
     let out = match runtime {
         Some(rt) => {
             let policy = rt.policy_for_command(program, args, allow_network_rules);
-            exec_with_sandbox(cwd, program, args, timeout, rt.sandbox(), &policy).await?
+            exec_with_sandbox(
+                cwd,
+                program,
+                args,
+                extra_env,
+                timeout,
+                rt.sandbox(),
+                &policy,
+            )
+            .await?
         }
-        None => exec_with_cwd(cwd, program, args, timeout).await?,
+        None => exec_with_cwd(cwd, program, args, extra_env, timeout).await?,
     };
     Ok(out.format_for_tool())
 }
@@ -186,9 +242,10 @@ async fn exec_with_cwd(
     cwd: Option<&Path>,
     program: &str,
     args: &[String],
+    extra_env: &[(String, String)],
     timeout: Duration,
 ) -> Result<ExecOutput, ToolError> {
-    let command = build_command(program, args);
+    let command = build_command(program, args, extra_env);
     spawn_and_collect(command, cwd, program, timeout, None).await
 }
 
@@ -196,6 +253,7 @@ async fn exec_with_sandbox(
     cwd: Option<&Path>,
     program: &str,
     args: &[String],
+    extra_env: &[(String, String)],
     timeout: Duration,
     sandbox: &dyn Sandbox,
     policy: &SandboxPolicy,
@@ -205,6 +263,7 @@ async fn exec_with_sandbox(
             .wrap_command(program, args, policy)
             .map_err(|e| ToolError::Execution(e.to_string()))?;
         configure_command(&mut command);
+        apply_extra_env(&mut command, extra_env);
         return spawn_and_collect(command, cwd, program, timeout, None).await;
     }
 
@@ -223,6 +282,7 @@ async fn exec_with_sandbox(
         .wrap_command(program, args, &effective_policy)
         .map_err(|e| ToolError::Execution(e.to_string()))?;
     configure_command(&mut command);
+    apply_extra_env(&mut command, extra_env);
     command
         .env("TMPDIR", resolved_tmp)
         .env("TMP", resolved_tmp)
@@ -625,7 +685,7 @@ mod tests {
 
     #[test]
     fn build_command_strips_cloud_api_keys() {
-        let cmd = build_command("echo", &["hi".into()]);
+        let cmd = build_command("echo", &["hi".into()], &[]);
         let envs: std::collections::BTreeMap<&std::ffi::OsStr, Option<&std::ffi::OsStr>> =
             cmd.as_std().get_envs().collect();
         for var in STRIPPED_ENV_VARS {
