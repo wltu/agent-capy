@@ -11,6 +11,7 @@ dependencies = [
  "capy-harness",
  "capy-mcp",
  "capy-providers",
+ "capy-replay",
  "capy-sandbox",
  "capy-tools",
  "capy-tui",
@@ -259,6 +260,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.24",
  "time",
@@ -309,6 +311,22 @@ dependencies = [
  "serde_json",
  "tokio",
  "wiremock",
+]
+
+[[package]]
+name = "capy-replay"
+version = "1.0.0"
+dependencies = [
+ "capy-core",
+ "capy-tools",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar 3.3.0",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]

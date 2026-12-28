@@ -152,8 +152,9 @@ impl McpManager {
                     name,
                     log_path,
                     session,
-                    listed,
+                    mut listed,
                 } => {
+                    listed.sort_by(|a, b| a.name.cmp(&b.name));
                     let mut registered = 0usize;
                     for info in listed {
                         let candidate = sanitize_tool_name(&name, &info.name);

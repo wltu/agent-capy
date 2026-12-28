@@ -18,6 +18,8 @@ pub const MAX_ATTENDED_RUN_DURATION_SECS: u64 = 14_400;
 pub const DEFAULT_FEATURE_MAX_DURATION_SECS: u64 = 900;
 pub const DEFAULT_MAX_FEATURE_ATTEMPTS: u32 = 3;
 pub const DEFAULT_MAX_CONSECUTIVE_SKIPS: u32 = 3;
+pub const DEFAULT_CHECKPOINT_MAX_UNTRACKED_MB: u64 = 500;
+pub const DEFAULT_CHECKPOINT_TTL_DAYS: u32 = 30;
 const DEFAULT_SHOW_REASONING: bool = true;
 const DEFAULT_LOAD_AGENTS_MD: bool = true;
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
@@ -54,6 +56,14 @@ fn default_max_feature_attempts() -> u32 {
 
 fn default_max_consecutive_skips() -> u32 {
     DEFAULT_MAX_CONSECUTIVE_SKIPS
+}
+
+fn default_checkpoint_max_untracked_mb() -> u64 {
+    DEFAULT_CHECKPOINT_MAX_UNTRACKED_MB
+}
+
+fn default_checkpoint_ttl_days() -> u32 {
+    DEFAULT_CHECKPOINT_TTL_DAYS
 }
 
 /// Parses human-readable durations such as `"90s"`, `"15m"`, `"1h"`, `"2h30m"`, or `"1h5m10s"`.
@@ -828,6 +838,80 @@ pub fn is_valid_color_spec(raw: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckpointBackend {
+    /// Hidden git refs in git repos, CoW snapshot fallback in non-git directories.
+    #[default]
+    Auto,
+    /// Hidden git refs (`refs/capy/<session>/<step>`) only.
+    Git,
+    /// Copy-on-write filesystem snapshots (`clonefile` / `FICLONE`) only.
+    Cow,
+    /// Disable automatic filesystem checkpoints.
+    Off,
+}
+
+impl CheckpointBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Git => "git",
+            Self::Cow => "cow",
+            Self::Off => "off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CheckpointsConfig {
+    pub backend: CheckpointBackend,
+    #[serde(default = "default_checkpoint_max_untracked_mb")]
+    pub max_untracked_mb: u64,
+    #[serde(default = "default_checkpoint_ttl_days")]
+    pub ttl_days: u32,
+    pub record_full_requests: bool,
+}
+
+impl Default for CheckpointsConfig {
+    fn default() -> Self {
+        Self {
+            backend: CheckpointBackend::Auto,
+            max_untracked_mb: DEFAULT_CHECKPOINT_MAX_UNTRACKED_MB,
+            ttl_days: DEFAULT_CHECKPOINT_TTL_DAYS,
+            record_full_requests: false,
+        }
+    }
+}
+
+/// Sparse `[checkpoints]` layer for config merging without clobbering unset fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartialCheckpointsConfig {
+    pub backend: Option<CheckpointBackend>,
+    pub max_untracked_mb: Option<u64>,
+    pub ttl_days: Option<u32>,
+    pub record_full_requests: Option<bool>,
+}
+
+impl CheckpointsConfig {
+    pub fn merge(&mut self, other: PartialCheckpointsConfig) {
+        if let Some(v) = other.backend {
+            self.backend = v;
+        }
+        if let Some(v) = other.max_untracked_mb {
+            self.max_untracked_mb = v;
+        }
+        if let Some(v) = other.ttl_days {
+            self.ttl_days = v;
+        }
+        if let Some(v) = other.record_full_requests {
+            self.record_full_requests = v;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub provider: ProviderKind,
@@ -840,6 +924,7 @@ pub struct AppConfig {
     pub roles: RolesConfig,
     pub v2: V2Config,
     pub run: RunConfig,
+    pub checkpoints: CheckpointsConfig,
     pub endpoint: String,
     pub model: Option<String>,
     pub max_turns: u32,
@@ -869,6 +954,7 @@ impl Default for AppConfig {
             roles: RolesConfig::default(),
             v2: V2Config::default(),
             run: RunConfig::default(),
+            checkpoints: CheckpointsConfig::default(),
             endpoint: DEFAULT_ENDPOINT.to_string(),
             model: None,
             max_turns: DEFAULT_MAX_TURNS,
@@ -901,6 +987,7 @@ pub struct PartialConfig {
     pub roles: Option<RolesConfig>,
     pub v2: Option<PartialV2Config>,
     pub run: Option<PartialRunConfig>,
+    pub checkpoints: Option<PartialCheckpointsConfig>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub max_turns: Option<u32>,
@@ -947,6 +1034,9 @@ impl AppConfig {
         }
         if let Some(run) = layer.run {
             self.run.merge(run);
+        }
+        if let Some(checkpoints) = layer.checkpoints {
+            self.checkpoints.merge(checkpoints);
         }
         if let Some(endpoint) = layer.endpoint {
             self.endpoint = endpoint;
@@ -1683,6 +1773,12 @@ fn load_with_requirement(
         if layer.sandbox.is_some() {
             return Err(ConfigError::Invalid(format!(
                 "{}: `sandbox` can only be set in user config (never in project .capy/config.toml)",
+                path.display()
+            )));
+        }
+        if layer.checkpoints.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `checkpoints` can only be set in user config (never in project .capy/config.toml)",
                 path.display()
             )));
         }
@@ -2775,5 +2871,23 @@ extra_readable_paths = ["~/.aws"]
             "got {}",
             resolved.reserve_output_tokens
         );
+    }
+
+    #[test]
+    fn checkpoints_config_parses_in_user_config_and_is_rejected_in_project_config() {
+        let dir = TempDir::new("checkpoints_cfg");
+        let user = dir.write(
+            "user.toml",
+            "[checkpoints]\nbackend = \"cow\"\nmax_untracked_mb = 250\nttl_days = 14\nrecord_full_requests = true\n",
+        );
+        let loaded = load_from(Some(&user), None).unwrap();
+        assert_eq!(loaded.config.checkpoints.backend, CheckpointBackend::Cow);
+        assert_eq!(loaded.config.checkpoints.max_untracked_mb, 250);
+        assert_eq!(loaded.config.checkpoints.ttl_days, 14);
+        assert!(loaded.config.checkpoints.record_full_requests);
+
+        let proj = dir.write("proj.toml", "[checkpoints]\nbackend = \"off\"\n");
+        let err = load_from(Some(&user), Some(&proj)).err().unwrap();
+        assert!(err.to_string().contains("checkpoints"), "{err}");
     }
 }

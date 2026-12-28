@@ -15,6 +15,7 @@ homepage = "https://github.com/wltu/agent-capy"
 capy-core = { path = "crates/capy-core" }
 capy-tools = { path = "crates/capy-tools" }
 capy-harness = { path = "crates/capy-harness" }
+capy-replay = { path = "crates/capy-replay" }
 capy-providers = { path = "crates/capy-providers" }
 capy-mcp = { path = "crates/capy-mcp" }
 capy-sandbox = { path = "crates/capy-sandbox" }
@@ -75,6 +76,7 @@ tui = ["dep:capy-tui"]
 capy-core.workspace = true
 capy-tools.workspace = true
 capy-harness.workspace = true
+capy-replay.workspace = true
 capy-providers = { workspace = true, default-features = false }
 capy-mcp = { workspace = true, optional = true }
 capy-sandbox = { workspace = true, optional = true }

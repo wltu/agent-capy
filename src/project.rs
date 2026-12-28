@@ -1406,7 +1406,8 @@ async fn negotiate_sprint_contract(
                     role: Some(Role::Generator.as_str().into()),
                 }),
         )?
-        .with_quiet(env.quiet_warnings);
+        .with_quiet(env.quiet_warnings)
+        .with_record_full_requests(env.app_config.checkpoints.record_full_requests);
         let gen_sid = gen_session.id().to_string();
         let gen_meta = headless::RunMeta {
             session_id: Some(gen_sid.clone()),
@@ -1521,7 +1522,8 @@ async fn negotiate_sprint_contract(
                     role: Some(Role::Evaluator.as_str().into()),
                 }),
         )?
-        .with_quiet(env.quiet_warnings);
+        .with_quiet(env.quiet_warnings)
+        .with_record_full_requests(env.app_config.checkpoints.record_full_requests);
         let eval_sid = eval_session.id().to_string();
         let eval_meta = headless::RunMeta {
             session_id: Some(eval_sid.clone()),
@@ -1768,7 +1770,8 @@ async fn run_evaluator_grade(
                 role: Some(Role::Evaluator.as_str().into()),
             }),
     )?
-    .with_quiet(env.quiet_warnings);
+    .with_quiet(env.quiet_warnings)
+    .with_record_full_requests(env.app_config.checkpoints.record_full_requests);
     let eval_sid = eval_session.id().to_string();
     let eval_meta = headless::RunMeta {
         session_id: Some(eval_sid.clone()),
@@ -1911,7 +1914,8 @@ async fn run_chain_attempt(
                 role: Some(Role::Generator.as_str().into()),
             }),
     )?
-    .with_quiet(env.quiet_warnings);
+    .with_quiet(env.quiet_warnings)
+    .with_record_full_requests(env.app_config.checkpoints.record_full_requests);
     let session_id = session_writer.id().to_string();
     session_writer.append_or_warn(&session::SessionEvent::UserMessage {
         text: effective_prompt.clone(),
@@ -2065,11 +2069,15 @@ async fn run_chain_attempt(
         session: Some(&mut session_writer),
         context: &mut context_mgr,
     };
+    let mut cp_hook = capy_replay::AgentCheckpointHook::new(
+        crate::time_travel::checkpoint_manager_for(&ctx.project_root, env.app_config),
+    );
     let hooks = agent::TurnHooks {
         stop_flag: Some(Arc::clone(&stop_flag)),
         reset_requested: Some(Arc::clone(&reset_requested)),
         reset_grace_turns: agent::DEFAULT_RESET_GRACE_TURNS,
         wrap_up_checker: Some(&mut wrap_up_checker),
+        checkpoint_hook: Some(&mut cp_hook),
     };
     let meta = headless::RunMeta {
         session_id: Some(session_id.clone()),
@@ -2135,6 +2143,21 @@ async fn run_chain_attempt(
             .await?
         }
     };
+
+    let cp_warnings = cp_hook.take_warnings();
+    if !cp_warnings.is_empty() {
+        #[cfg(feature = "tui")]
+        if let Some(ref b) = env.tui_bridge {
+            for w in &cp_warnings {
+                b.notice(w.clone()).await;
+            }
+        }
+        if !env.quiet_warnings {
+            for w in &cp_warnings {
+                eprintln!("{DIM}{}{RESET}", capy_core::text::sanitize_terminal_text(w));
+            }
+        }
+    }
 
     let recorded = feature_outcome
         .lock()

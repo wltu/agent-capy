@@ -25,6 +25,7 @@ rustc-ice-*.txt
 
 # Project Specific
 /.agents/
+/.worktrees/
 /plan
 /evals/results/
 __pycache__/

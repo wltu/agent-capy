@@ -541,15 +541,26 @@ pub fn list_session_items(cwd: &Path) -> anyhow::Result<Vec<SessionListItem>> {
     Ok(sessions
         .iter()
         .map(|s| {
-            let chain_badge = s.chain_id.as_deref().and_then(|cid| {
-                let members = chain_members.get(cid)?;
-                let pos = members.iter().position(|id| *id == s.id.as_str())? + 1;
-                Some(format!(
-                    "[chain {} {pos}/{}]",
+            let mut badges = Vec::new();
+            if let Some(cid) = s.chain_id.as_deref()
+                && let Some(members) = chain_members.get(cid)
+                && let Some(pos) = members.iter().position(|id| *id == s.id.as_str())
+            {
+                badges.push(format!(
+                    "[chain {} {}/{}]",
                     session::short_id_str(cid),
+                    pos + 1,
                     members.len()
-                ))
-            });
+                ));
+            }
+            if let Some(origin) = &s.forked_from {
+                badges.push(format!(
+                    "[forked from {}@s{}]",
+                    session::short_id_str(&origin.session_id),
+                    origin.step
+                ));
+            }
+            let chain_badge = (!badges.is_empty()).then(|| badges.join(" "));
             SessionListItem {
                 id: s.id.clone(),
                 short_id: session::short_id_str(&s.id).to_string(),
@@ -600,7 +611,23 @@ mod tests {
             "claude-sonnet-4-6",
             "https://api.anthropic.com/v1",
         );
-        assert!(report.contains("context_window=200000"), "{report}");
+        let catalog = ModelCatalog::load_best();
+        let expected_ctx = cfg
+            .resolve_profile_with_catalog(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                None,
+                &catalog,
+            )
+            .context_window;
+        assert!(
+            expected_ctx > config::DEFAULT_CONTEXT_WINDOW,
+            "expected catalog context window ({expected_ctx}) > default"
+        );
+        assert!(
+            report.contains(&format!("context_window={expected_ctx}")),
+            "{report}"
+        );
 
         let msg = persist_model_switch(
             dir.path(),

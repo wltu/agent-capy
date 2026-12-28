@@ -2,6 +2,7 @@ use crate::cli::{self, DIM, RED, RESET};
 use crate::diagnostics;
 use crate::project;
 use crate::run;
+use crate::time_travel;
 use capy_core::agent::{self, ApprovalDecision, TurnOutcome};
 use capy_core::catalog::ModelCatalog;
 use capy_core::config::{AppConfig, ModelPrice};
@@ -80,6 +81,11 @@ enum ReplInput<'a> {
     Sessions(&'a str),
     Resume(&'a str),
     Continue,
+    Undo(&'a str),
+    Redo(&'a str),
+    Fork(&'a str),
+    Replay(&'a str),
+    Checkpoints(&'a str),
     Rename(&'a str),
     Compact,
     Config,
@@ -114,6 +120,11 @@ fn classify_input(line: &str) -> ReplInput<'_> {
         "/sessions" => ReplInput::Sessions(rest),
         "/resume" => ReplInput::Resume(rest),
         "/continue" => ReplInput::Continue,
+        "/undo" => ReplInput::Undo(rest),
+        "/redo" => ReplInput::Redo(rest),
+        "/fork" => ReplInput::Fork(rest),
+        "/replay" => ReplInput::Replay(rest),
+        "/checkpoints" => ReplInput::Checkpoints(rest),
         "/rename" | "/name" => ReplInput::Rename(rest),
         "/compact" => ReplInput::Compact,
         "/config" => ReplInput::Config,
@@ -232,6 +243,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
     let prompt = CapyPrompt::from_cwd(cwd);
     let specs = env.registry.specs();
     let mut show_reasoning = env.app_config.show_reasoning;
+    time_travel::spawn_startup_checkpoint_gc(cwd.to_path_buf(), env.app_config.checkpoints);
 
     match &state.session {
         Some(session) => eprintln!(
@@ -281,7 +293,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                 }
                 ReplInput::Help(_) => {
                     eprintln!(
-                        "{DIM}Commands: /setup  /plan <goal> [--force]  /features  /feature [id]  /run [goal|resume]  /model [provider:model] [--global]  /sessions [chain <id>]  /rename <name>  /resume <name-or-id>  /continue  /new  /compact  /usage  /config  /doctor  /mcp  /sandbox  /permissions  /reasoning  /exit{RESET}"
+                        "{DIM}Commands: /setup  /plan <goal> [--force]  /features  /feature [id]  /run [goal|resume]  /model [provider:model] [--global]  /sessions [chain <id>]  /rename <name>  /resume <name-or-id>  /continue  /undo [n] [--steps]  /redo  /fork [session] --at <step>  /replay [session] [--strict]  /checkpoints [list|gc]  /new  /compact  /usage  /config  /doctor  /mcp  /sandbox  /permissions  /reasoning  /exit{RESET}"
                     );
                 }
                 ReplInput::Reasoning => {
@@ -467,8 +479,21 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                                         .unwrap_or_else(|| "(empty)".into());
                                     let model =
                                         sanitize_terminal_text(s.model.as_deref().unwrap_or("-"));
+                                    let fork_badge = s
+                                        .forked_from
+                                        .as_ref()
+                                        .map(|f| {
+                                            format!(
+                                                "  [forked from {}@s{}]",
+                                                sanitize_terminal_text(session::short_id_str(
+                                                    &f.session_id
+                                                )),
+                                                f.step
+                                            )
+                                        })
+                                        .unwrap_or_default();
                                     eprintln!(
-                                        "{DIM}  {}  {:>2}t  {model}  {label}{RESET}",
+                                        "{DIM}  {}  {:>2}t  {model}{fork_badge}  {label}{RESET}",
                                         session::short_id_str(&s.id),
                                         s.turns,
                                     );
@@ -485,7 +510,14 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                     }
                     let res =
                         session::resolve_id(cwd, query).and_then(|p| session::load_session(&p));
-                    apply_repl_resume(res, Vec::new(), &mut state, env.provider.model(), "session");
+                    apply_repl_resume(
+                        res,
+                        Vec::new(),
+                        &mut state,
+                        env.provider.model(),
+                        "session",
+                        env.app_config.checkpoints.record_full_requests,
+                    );
                 }
                 ReplInput::Continue => match session::find_latest(cwd) {
                     Ok((p, find_warns)) => {
@@ -496,10 +528,286 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                             &mut state,
                             env.provider.model(),
                             "latest session",
+                            env.app_config.checkpoints.record_full_requests,
                         );
                     }
                     Err(err) => eprintln!("{RED}{err:#}{RESET}"),
                 },
+                ReplInput::Undo(raw) => {
+                    let args = match time_travel::parse_undo_args(raw) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            eprintln!("{RED}{msg}{RESET}");
+                            continue;
+                        }
+                    };
+                    let Some(writer) = state.session.as_mut() else {
+                        eprintln!("{RED}no active session to undo{RESET}");
+                        continue;
+                    };
+                    let mgr = time_travel::checkpoint_manager_for(cwd, &env.app_config);
+                    let path = writer.path().to_path_buf();
+                    match capy_replay::plan_undo(&path, args.count, args.granularity, Some(&mgr))
+                        .await
+                    {
+                        Ok(plan) => {
+                            if let Some(warn) = plan.warning_message() {
+                                eprintln!("{RED}{}{RESET}", sanitize_terminal_text(&warn));
+                            }
+                            if plan.needs_confirmation()
+                                && !args.force
+                                && !confirm_repl_action("Proceed with /undo?")
+                            {
+                                eprintln!("{DIM}undo cancelled{RESET}");
+                                continue;
+                            }
+                            match capy_replay::apply_undo(writer, &plan, Some(&mgr)).await {
+                                Ok(applied) => {
+                                    state.history = time_travel::rebuild_history_from_loaded(
+                                        &state.system_prompt,
+                                        &applied.loaded,
+                                    );
+                                    state.context.invalidate_anchor();
+                                    let file_note = if applied.restored_files {
+                                        " + restored workspace files"
+                                    } else {
+                                        ""
+                                    };
+                                    eprintln!(
+                                        "{DIM}→ undone step {} → {}{file_note} (use /redo to re-apply){RESET}",
+                                        applied.from_step, applied.to_step
+                                    );
+                                }
+                                Err(err) => eprintln!("{RED}/undo failed: {err:#}{RESET}"),
+                            }
+                        }
+                        Err(err) => eprintln!("{RED}/undo: {err:#}{RESET}"),
+                    }
+                }
+                ReplInput::Redo(raw) => {
+                    let args = match time_travel::parse_redo_args(raw) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            eprintln!("{RED}{msg}{RESET}");
+                            continue;
+                        }
+                    };
+                    let Some(writer) = state.session.as_mut() else {
+                        eprintln!("{RED}no active session to redo{RESET}");
+                        continue;
+                    };
+                    let mgr = time_travel::checkpoint_manager_for(cwd, &env.app_config);
+                    let path = writer.path().to_path_buf();
+                    match capy_replay::plan_redo(&path, Some(&mgr)).await {
+                        Ok(plan) => {
+                            if let Some(warn) = plan.warning_message() {
+                                eprintln!("{RED}{}{RESET}", sanitize_terminal_text(&warn));
+                            }
+                            if plan.needs_confirmation()
+                                && !args.force
+                                && !confirm_repl_action("Proceed with /redo?")
+                            {
+                                eprintln!("{DIM}redo cancelled{RESET}");
+                                continue;
+                            }
+                            match capy_replay::apply_redo(writer, &plan, Some(&mgr)).await {
+                                Ok(applied) => {
+                                    state.history = time_travel::rebuild_history_from_loaded(
+                                        &state.system_prompt,
+                                        &applied.loaded,
+                                    );
+                                    state.context.invalidate_anchor();
+                                    let file_note = if applied.restored_files {
+                                        " + restored workspace files"
+                                    } else {
+                                        ""
+                                    };
+                                    eprintln!(
+                                        "{DIM}→ redone step {} → {}{file_note}{RESET}",
+                                        applied.from_step, applied.to_step
+                                    );
+                                }
+                                Err(err) => eprintln!("{RED}/redo failed: {err:#}{RESET}"),
+                            }
+                        }
+                        Err(err) => eprintln!("{RED}/redo: {err:#}{RESET}"),
+                    }
+                }
+                ReplInput::Fork(raw) => {
+                    let args = match time_travel::parse_fork_args(raw) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            eprintln!("{RED}{msg}{RESET}");
+                            continue;
+                        }
+                    };
+                    let source_path = match time_travel::resolve_target_session_path(
+                        cwd,
+                        args.session.as_deref(),
+                        state.session.as_ref().map(SessionWriter::path),
+                        false,
+                        "/fork",
+                    ) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            eprintln!("{RED}{msg}{RESET}");
+                            continue;
+                        }
+                    };
+                    let prepared_model = match args.model.as_deref() {
+                        Some(spec) => {
+                            match time_travel::prepare_fork_model(&env.app_config, spec) {
+                                Ok(pm) => Some(pm),
+                                Err(msg) => {
+                                    eprintln!("{RED}{msg}{RESET}");
+                                    continue;
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    let mgr = time_travel::checkpoint_manager_for(cwd, &env.app_config);
+                    let data_dir = time_travel::data_dir_or_fallback();
+                    match capy_replay::plan_fork(
+                        &source_path,
+                        args.at_step,
+                        args.restore_files,
+                        prepared_model.as_ref().map(|pm| pm.model_name.as_str()),
+                        Some(&mgr),
+                    )
+                    .await
+                    {
+                        Ok(plan) => {
+                            if let Some(warn) = plan.warning_message() {
+                                eprintln!("{RED}{}{RESET}", sanitize_terminal_text(&warn));
+                            }
+                            if plan.needs_confirmation()
+                                && !args.force
+                                && !confirm_repl_action("Proceed with /fork and restore files?")
+                            {
+                                eprintln!("{DIM}fork cancelled{RESET}");
+                                continue;
+                            }
+                            match capy_replay::apply_fork(&data_dir, cwd, &plan, Some(&mgr)).await {
+                                Ok(applied) => {
+                                    let new_short = applied.writer.short_id().to_string();
+                                    let src_short =
+                                        session::short_id_str(&plan.source_session_id).to_string();
+                                    state.history = time_travel::rebuild_history_from_loaded(
+                                        &state.system_prompt,
+                                        &applied.loaded,
+                                    );
+                                    state.context.invalidate_anchor();
+                                    state.session = Some(applied.writer.with_record_full_requests(
+                                        env.app_config.checkpoints.record_full_requests,
+                                    ));
+                                    if let Some(pm) = prepared_model {
+                                        env.price = pm.price;
+                                        state.context = crate::build_context_manager(
+                                            &pm.config,
+                                            &env.loaded_prompts,
+                                        );
+                                        env.provider = pm.provider;
+                                        env.app_config = pm.config;
+                                    }
+                                    let file_note = if applied.restored_files {
+                                        " + restored workspace files"
+                                    } else {
+                                        " (transcript only)"
+                                    };
+                                    eprintln!(
+                                        "{DIM}→ forked {src_short}@s{} → session {new_short}{file_note}{RESET}",
+                                        plan.at_step
+                                    );
+                                }
+                                Err(err) => eprintln!("{RED}/fork failed: {err:#}{RESET}"),
+                            }
+                        }
+                        Err(err) => eprintln!("{RED}/fork: {err:#}{RESET}"),
+                    }
+                }
+                ReplInput::Replay(raw) => {
+                    let args = match time_travel::parse_replay_args(raw) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            eprintln!("{RED}{msg}{RESET}");
+                            continue;
+                        }
+                    };
+                    let target_path = match time_travel::resolve_target_session_path(
+                        cwd,
+                        args.session.as_deref(),
+                        state.session.as_ref().map(SessionWriter::path),
+                        true,
+                        "/replay",
+                    ) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            eprintln!("{RED}{msg}{RESET}");
+                            continue;
+                        }
+                    };
+                    match capy_replay::replay_transcript(
+                        &target_path,
+                        capy_replay::ReplayOptions {
+                            strict: args.strict,
+                            overrides: capy_replay::ReplayOverrides::default(),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(report) => {
+                            let summary = sanitize_terminal_text(&report.format_summary());
+                            if report.matched {
+                                eprintln!("{DIM}→ {summary}{RESET}");
+                            } else {
+                                eprintln!("{RED}{summary}{RESET}");
+                            }
+                        }
+                        Err(err) => eprintln!("{RED}/replay failed: {err:#}{RESET}"),
+                    }
+                }
+                ReplInput::Checkpoints(raw) => {
+                    let args = match time_travel::parse_checkpoints_args(
+                        raw,
+                        env.app_config.checkpoints.ttl_days,
+                    ) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            eprintln!("{RED}{msg}{RESET}");
+                            continue;
+                        }
+                    };
+                    let mgr = time_travel::checkpoint_manager_for(cwd, &env.app_config);
+                    match args {
+                        time_travel::CheckpointsCmdArgs::List { session: filter } => {
+                            match time_travel::format_checkpoints_report(
+                                cwd,
+                                &mgr,
+                                state.session.as_ref().map(SessionWriter::path),
+                                filter.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(report) => {
+                                    eprintln!("{DIM}{}{RESET}", sanitize_terminal_text(&report))
+                                }
+                                Err(err) => eprintln!("{RED}/checkpoints: {err:#}{RESET}"),
+                            }
+                        }
+                        time_travel::CheckpointsCmdArgs::Gc { older_than } => {
+                            match mgr.prune_older_than(older_than).await {
+                                Ok(pruned) => eprintln!(
+                                    "{DIM}→ {}{RESET}",
+                                    time_travel::format_prune_summary(&pruned)
+                                ),
+                                Err(err) => {
+                                    eprintln!("{RED}/checkpoints gc failed: {err:#}{RESET}")
+                                }
+                            }
+                        }
+                    }
+                }
                 ReplInput::Rename(name) => {
                     if name.is_empty() {
                         eprintln!("{RED}usage: /rename <name>{RESET}");
@@ -507,7 +815,11 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                     }
                     if state.session.is_none() {
                         match SessionWriter::create(cwd, env.provider.model()) {
-                            Ok(new_s) => state.session = Some(new_s),
+                            Ok(new_s) => {
+                                state.session = Some(new_s.with_record_full_requests(
+                                    env.app_config.checkpoints.record_full_requests,
+                                ))
+                            }
                             Err(err) => {
                                 eprintln!("{RED}failed to create session file: {err:#}{RESET}");
                                 continue;
@@ -699,7 +1011,9 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                         match SessionWriter::create(cwd, env.provider.model()) {
                             Ok(new_session) => {
                                 eprintln!("{DIM}→ session {}{RESET}", new_session.short_id());
-                                state.session = Some(new_session);
+                                state.session = Some(new_session.with_record_full_requests(
+                                    env.app_config.checkpoints.record_full_requests,
+                                ));
                             }
                             Err(err) => {
                                 eprintln!(
@@ -727,10 +1041,26 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                         session: state.session.as_mut(),
                         context: &mut state.context,
                     };
+                    let mut cp_hook = capy_replay::AgentCheckpointHook::new(
+                        time_travel::checkpoint_manager_for(cwd, &env.app_config),
+                    );
+                    let hooks = agent::TurnHooks {
+                        checkpoint_hook: Some(&mut cp_hook),
+                        ..agent::TurnHooks::default()
+                    };
                     let (outcome, render_res) = tokio::join!(
-                        agent::run_cancellable(rt, turn_state, tx, tokio::signal::ctrl_c()),
+                        agent::run_cancellable_with_hooks(
+                            rt,
+                            turn_state,
+                            tx,
+                            tokio::signal::ctrl_c(),
+                            hooks,
+                        ),
                         cli::render_events(rx, show_reasoning, env.price, prompt_approval),
                     );
+                    for w in cp_hook.take_warnings() {
+                        eprintln!("{DIM}{}{RESET}", sanitize_terminal_text(&w));
+                    }
                     if let Err(e) = render_res {
                         eprintln!("\n{RED}output error: {e:#}{RESET}");
                     }
@@ -764,21 +1094,32 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
     Ok(())
 }
 
+fn confirm_repl_action(prompt: &str) -> bool {
+    eprint!("{prompt} [y/N] ");
+    let _ = io::stderr().flush();
+    let mut buf = String::new();
+    if io::stdin().read_line(&mut buf).is_err() {
+        return false;
+    }
+    matches!(buf.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 fn apply_repl_resume(
     loaded: Result<session::LoadedSession, session::SessionError>,
     extra_warnings: Vec<String>,
     state: &mut ReplState,
     active_model: &str,
     label: &str,
+    record_full_requests: bool,
 ) {
     match loaded {
         Ok(loaded) => match SessionWriter::open_append(&loaded, active_model) {
             Ok(writer) => {
                 let short = writer.short_id().to_string();
-                state.history = vec![Message::System(state.system_prompt.clone())];
-                state.history.extend(loaded.messages.iter().cloned());
+                state.history =
+                    time_travel::rebuild_history_from_loaded(&state.system_prompt, &loaded);
                 state.context.invalidate_anchor();
-                state.session = Some(writer);
+                state.session = Some(writer.with_record_full_requests(record_full_requests));
                 eprintln!(
                     "{DIM}→ resumed {label} {short} ({} messages){RESET}",
                     loaded.messages.len()

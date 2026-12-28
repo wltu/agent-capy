@@ -42,6 +42,10 @@ impl TypedTool for WriteFileTool {
     fn preview(&self, input: &Self::Input) -> Result<String, ToolError> {
         preview_write_in(&self.guard, &input.path, &input.content)
     }
+
+    fn side_effect(&self) -> capy_core::tool::SideEffect {
+        capy_core::tool::SideEffect::WorkspaceFiles
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]

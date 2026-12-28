@@ -1209,7 +1209,8 @@ impl ProjectRunExecutor {
                 }),
         )
         .map_err(|e| capy_harness::HarnessError::Validation(e.to_string()))?
-        .with_quiet(self.quiet_stdio);
+        .with_quiet(self.quiet_stdio)
+        .with_record_full_requests(self.app_config.checkpoints.record_full_requests);
         let sid = writer.id().to_string();
 
         let _ = events
@@ -1821,6 +1822,12 @@ impl RunExecutor for ProjectRunExecutor {
                     .generator_registry
                     .as_ref()
                     .expect("generator registry initialized");
+                let mut cp_hook = capy_replay::AgentCheckpointHook::new(
+                    crate::time_travel::checkpoint_manager_for(
+                        &self.project_root,
+                        &self.app_config,
+                    ),
+                );
                 let (outcome, seen, sid) = self
                     .run_one_sub_agent(SubAgentRunParams {
                         role: Role::Generator,
@@ -1836,10 +1843,23 @@ impl RunExecutor for ProjectRunExecutor {
                             reset_requested: Some(Arc::clone(&reset_requested)),
                             reset_grace_turns: agent::DEFAULT_RESET_GRACE_TURNS,
                             wrap_up_checker: Some(&mut wrap_up_checker),
+                            checkpoint_hook: Some(&mut cp_hook),
                         },
                         events,
                     })
                     .await?;
+                for w in cp_hook.take_warnings() {
+                    if !self.quiet_stdio {
+                        eprintln!(
+                            "{DIM}{}{RESET}",
+                            capy_core::text::sanitize_terminal_text(&w)
+                        );
+                    }
+                    #[cfg(feature = "tui")]
+                    if let Some(tx) = &self.tui_driver_tx {
+                        let _ = tx.send(capy_tui::DriverEvent::Notice(w)).await;
+                    }
+                }
                 self.active_parent_session_id = Some(sid.clone());
                 for f in seen {
                     if !self.active_files_seen.contains(&f) {

@@ -3,6 +3,7 @@ mod bash;
 mod edit_file;
 mod exec;
 mod file_ops;
+pub mod git;
 mod glob;
 mod grep;
 mod path_guard;

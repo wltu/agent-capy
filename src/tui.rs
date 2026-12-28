@@ -5,6 +5,7 @@ use crate::project;
 use crate::repl;
 use crate::run;
 use crate::setup;
+use crate::time_travel;
 use capy_core::agent::{self, TurnOutcome};
 use capy_core::catalog::ModelCatalog;
 use capy_core::config::{self, AppConfig, ModelPrice};
@@ -121,10 +122,15 @@ where
     }
 }
 
+struct ResumeSessionOpts<'a> {
+    label: &'a str,
+    extra_warnings: Vec<String>,
+    record_full_requests: bool,
+}
+
 async fn load_and_open_session(
     loaded: Result<session::LoadedSession, session::SessionError>,
-    extra_warnings: Vec<String>,
-    label: &str,
+    opts: ResumeSessionOpts<'_>,
     provider: Option<&dyn Provider>,
     state: &mut repl::ReplState,
     specs: &[ToolSpec],
@@ -140,22 +146,33 @@ async fn load_and_open_session(
                     let short = writer.short_id().to_string();
                     let name = writer.name().map(ToString::to_string);
                     let usage = writer.usage();
-                    let mut msgs = vec![Message::System(state.system_prompt.clone())];
-                    msgs.extend(loaded_session.messages.iter().cloned());
+                    let msgs = time_travel::rebuild_history_from_loaded(
+                        &state.system_prompt,
+                        &loaded_session,
+                    );
                     let seeds = history_seeds(&msgs);
                     state.history = msgs;
                     state.context.invalidate_anchor();
-                    state.session = Some(writer.with_quiet(true));
+                    state.session = Some(
+                        writer
+                            .with_quiet(true)
+                            .with_record_full_requests(opts.record_full_requests),
+                    );
                     let meter = context_meter(state, specs);
                     let mut notices = vec![format!(
-                        "resumed {label} {}{} ({} message(s))",
+                        "resumed {} {}{} ({} message(s))",
+                        opts.label,
                         short,
                         name.as_deref()
                             .map(|n| format!(" \"{n}\""))
                             .unwrap_or_default(),
                         loaded_session.messages.len()
                     )];
-                    for w in extra_warnings.into_iter().chain(loaded_session.warnings) {
+                    for w in opts
+                        .extra_warnings
+                        .into_iter()
+                        .chain(loaded_session.warnings)
+                    {
                         notices.push(format!("warning: {w}"));
                     }
                     let _ = driver_tx
@@ -174,7 +191,8 @@ async fn load_and_open_session(
                 Err(err) => {
                     let _ = driver_tx
                         .send(DriverEvent::Error(format!(
-                            "failed to open {label}: {err:#}"
+                            "failed to open {}: {err:#}",
+                            opts.label
                         )))
                         .await;
                 }
@@ -295,6 +313,7 @@ pub async fn run_repl_tui(
     let driver_handle = tokio::spawn(async move {
         let cwd = cwd_buf.as_path();
         let mut bg_tasks: JoinSet<()> = JoinSet::new();
+        time_travel::spawn_startup_checkpoint_gc(cwd.to_path_buf(), app_config.checkpoints);
 
         // Start local same-user Unix socket IPC bridge for VS Code / Cursor / Zed selections.
         let mut ide_live_enabled = true;
@@ -603,8 +622,11 @@ pub async fn run_repl_tui(
                         session::resolve_id(cwd, &query).and_then(|p| session::load_session(&p));
                     load_and_open_session(
                         load_res,
-                        Vec::new(),
-                        "session",
+                        ResumeSessionOpts {
+                            label: "session",
+                            extra_warnings: Vec::new(),
+                            record_full_requests: app_config.checkpoints.record_full_requests,
+                        },
                         provider.as_deref(),
                         &mut state,
                         &specs,
@@ -616,8 +638,11 @@ pub async fn run_repl_tui(
                     Ok((path, find_warns)) => {
                         load_and_open_session(
                             session::load_session(&path),
-                            find_warns,
-                            "latest session",
+                            ResumeSessionOpts {
+                                label: "latest session",
+                                extra_warnings: find_warns,
+                                record_full_requests: app_config.checkpoints.record_full_requests,
+                            },
                             provider.as_deref(),
                             &mut state,
                             &specs,
@@ -629,6 +654,431 @@ pub async fn run_repl_tui(
                         let _ = driver_tx.send(DriverEvent::Error(format!("{err:#}"))).await;
                     }
                 },
+                UiCommand::UndoTurn(raw) => {
+                    let args = match time_travel::parse_undo_args(&raw) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            let _ = driver_tx.send(DriverEvent::Error(msg)).await;
+                            continue;
+                        }
+                    };
+                    let Some(writer) = state.session.as_mut() else {
+                        let _ = driver_tx
+                            .send(DriverEvent::Error("no active session to undo".into()))
+                            .await;
+                        continue;
+                    };
+                    let mgr = time_travel::checkpoint_manager_for(cwd, &app_config);
+                    let path = writer.path().to_path_buf();
+                    match capy_replay::plan_undo(&path, args.count, args.granularity, Some(&mgr))
+                        .await
+                    {
+                        Ok(plan) => {
+                            if plan.needs_confirmation() && !args.force {
+                                let body = plan.warning_message().unwrap_or_else(|| {
+                                    format!("Roll back step {} → {}?", plan.from_step, plan.to_step)
+                                });
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                let _ = driver_tx
+                                    .send(DriverEvent::ConfirmNeeded {
+                                        title: format!(
+                                            "Confirm /undo (step {} → {})",
+                                            plan.from_step, plan.to_step
+                                        ),
+                                        body,
+                                        respond: tx,
+                                    })
+                                    .await;
+                                if !rx.await.unwrap_or(false) {
+                                    let _ = driver_tx
+                                        .send(DriverEvent::Notice("undo cancelled".into()))
+                                        .await;
+                                    continue;
+                                }
+                            }
+                            match capy_replay::apply_undo(writer, &plan, Some(&mgr)).await {
+                                Ok(applied) => {
+                                    let short = writer.short_id().to_string();
+                                    let name = writer.name().map(ToString::to_string);
+                                    let usage = writer.usage();
+                                    let msgs = time_travel::rebuild_history_from_loaded(
+                                        &state.system_prompt,
+                                        &applied.loaded,
+                                    );
+                                    let seeds = history_seeds(&msgs);
+                                    state.history = msgs;
+                                    state.context.invalidate_anchor();
+                                    let meter = context_meter(&state, &specs);
+                                    let file_note = if applied.restored_files {
+                                        " + restored workspace files"
+                                    } else {
+                                        ""
+                                    };
+                                    let mut notices = vec![format!(
+                                        "undone step {} → {}{file_note} (use /redo to re-apply)",
+                                        applied.from_step, applied.to_step
+                                    )];
+                                    if !applied.external_tools.is_empty() {
+                                        notices.push(format!(
+                                            "⚠ could not undo external effects of: {}",
+                                            applied.external_tools.join("; ")
+                                        ));
+                                    }
+                                    let _ = driver_tx
+                                        .send(DriverEvent::SessionLoaded {
+                                            short_id: short,
+                                            name,
+                                            history: seeds,
+                                            context: meter,
+                                            prompt_tokens: usage.prompt_tokens,
+                                            completion_tokens: usage.completion_tokens,
+                                            model_calls: usage.model_calls,
+                                            notices,
+                                        })
+                                        .await;
+                                }
+                                Err(err) => {
+                                    let _ = driver_tx
+                                        .send(DriverEvent::Error(format!("/undo failed: {err:#}")))
+                                        .await;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = driver_tx
+                                .send(DriverEvent::Error(format!("/undo: {err:#}")))
+                                .await;
+                        }
+                    }
+                }
+                UiCommand::RedoTurn(raw) => {
+                    let args = match time_travel::parse_redo_args(&raw) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            let _ = driver_tx.send(DriverEvent::Error(msg)).await;
+                            continue;
+                        }
+                    };
+                    let Some(writer) = state.session.as_mut() else {
+                        let _ = driver_tx
+                            .send(DriverEvent::Error("no active session to redo".into()))
+                            .await;
+                        continue;
+                    };
+                    let mgr = time_travel::checkpoint_manager_for(cwd, &app_config);
+                    let path = writer.path().to_path_buf();
+                    match capy_replay::plan_redo(&path, Some(&mgr)).await {
+                        Ok(plan) => {
+                            if plan.needs_confirmation() && !args.force {
+                                let body = plan.warning_message().unwrap_or_else(|| {
+                                    format!("Restore step {} → {}?", plan.from_step, plan.to_step)
+                                });
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                let _ = driver_tx
+                                    .send(DriverEvent::ConfirmNeeded {
+                                        title: format!(
+                                            "Confirm /redo (step {} → {})",
+                                            plan.from_step, plan.to_step
+                                        ),
+                                        body,
+                                        respond: tx,
+                                    })
+                                    .await;
+                                if !rx.await.unwrap_or(false) {
+                                    let _ = driver_tx
+                                        .send(DriverEvent::Notice("redo cancelled".into()))
+                                        .await;
+                                    continue;
+                                }
+                            }
+                            match capy_replay::apply_redo(writer, &plan, Some(&mgr)).await {
+                                Ok(applied) => {
+                                    let short = writer.short_id().to_string();
+                                    let name = writer.name().map(ToString::to_string);
+                                    let usage = writer.usage();
+                                    let msgs = time_travel::rebuild_history_from_loaded(
+                                        &state.system_prompt,
+                                        &applied.loaded,
+                                    );
+                                    let seeds = history_seeds(&msgs);
+                                    state.history = msgs;
+                                    state.context.invalidate_anchor();
+                                    let meter = context_meter(&state, &specs);
+                                    let file_note = if applied.restored_files {
+                                        " + restored workspace files"
+                                    } else {
+                                        ""
+                                    };
+                                    let _ = driver_tx
+                                        .send(DriverEvent::SessionLoaded {
+                                            short_id: short,
+                                            name,
+                                            history: seeds,
+                                            context: meter,
+                                            prompt_tokens: usage.prompt_tokens,
+                                            completion_tokens: usage.completion_tokens,
+                                            model_calls: usage.model_calls,
+                                            notices: vec![format!(
+                                                "redone step {} → {}{file_note}",
+                                                applied.from_step, applied.to_step
+                                            )],
+                                        })
+                                        .await;
+                                }
+                                Err(err) => {
+                                    let _ = driver_tx
+                                        .send(DriverEvent::Error(format!("/redo failed: {err:#}")))
+                                        .await;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = driver_tx
+                                .send(DriverEvent::Error(format!("/redo: {err:#}")))
+                                .await;
+                        }
+                    }
+                }
+                UiCommand::ForkSession(raw) => {
+                    let args = match time_travel::parse_fork_args(&raw) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            let _ = driver_tx.send(DriverEvent::Error(msg)).await;
+                            continue;
+                        }
+                    };
+                    let source_path = match time_travel::resolve_target_session_path(
+                        cwd,
+                        args.session.as_deref(),
+                        state.session.as_ref().map(SessionWriter::path),
+                        false,
+                        "/fork",
+                    ) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            let _ = driver_tx.send(DriverEvent::Error(msg)).await;
+                            continue;
+                        }
+                    };
+                    // Validate and construct any `--model` override *before* mutating files or creating a fork.
+                    let prepared_model = match args.model.as_deref() {
+                        Some(spec) => match time_travel::prepare_fork_model(&app_config, spec) {
+                            Ok(pm) => Some(pm),
+                            Err(msg) => {
+                                let _ = driver_tx.send(DriverEvent::Error(msg)).await;
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
+                    let mgr = time_travel::checkpoint_manager_for(cwd, &app_config);
+                    let data_dir = time_travel::data_dir_or_fallback();
+                    match capy_replay::plan_fork(
+                        &source_path,
+                        args.at_step,
+                        args.restore_files,
+                        prepared_model.as_ref().map(|pm| pm.model_name.as_str()),
+                        Some(&mgr),
+                    )
+                    .await
+                    {
+                        Ok(plan) => {
+                            if plan.needs_confirmation() && !args.force {
+                                let body = plan.warning_message().unwrap_or_else(|| {
+                                    format!("Restore files to step {} on /fork?", plan.at_step)
+                                });
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                let _ = driver_tx
+                                    .send(DriverEvent::ConfirmNeeded {
+                                        title: format!("Confirm /fork @ step {}", plan.at_step),
+                                        body,
+                                        respond: tx,
+                                    })
+                                    .await;
+                                if !rx.await.unwrap_or(false) {
+                                    let _ = driver_tx
+                                        .send(DriverEvent::Notice("fork cancelled".into()))
+                                        .await;
+                                    continue;
+                                }
+                            }
+                            match capy_replay::apply_fork(&data_dir, cwd, &plan, Some(&mgr)).await {
+                                Ok(applied) => {
+                                    let new_short = applied.writer.short_id().to_string();
+                                    let src_short =
+                                        session::short_id_str(&plan.source_session_id).to_string();
+                                    let usage = applied.writer.usage();
+                                    let msgs = time_travel::rebuild_history_from_loaded(
+                                        &state.system_prompt,
+                                        &applied.loaded,
+                                    );
+                                    let seeds = history_seeds(&msgs);
+                                    state.history = msgs;
+                                    state.context.invalidate_anchor();
+                                    state.session = Some(
+                                        applied.writer.with_quiet(true).with_record_full_requests(
+                                            app_config.checkpoints.record_full_requests,
+                                        ),
+                                    );
+                                    let mut model_switch_event = None;
+                                    if let Some(pm) = prepared_model {
+                                        price = pm.price;
+                                        state.context = crate::build_context_manager(
+                                            &pm.config,
+                                            &loaded_prompts,
+                                        );
+                                        let endpoint_display =
+                                            pm.provider.endpoint_display().to_string();
+                                        provider = Some(pm.provider);
+                                        app_config = pm.config;
+                                        model_switch_event = Some(DriverEvent::ModelSwitched {
+                                            model: pm.model_name.clone(),
+                                            endpoint: endpoint_display,
+                                            price,
+                                            context: context_meter(&state, &specs),
+                                            notice: format!("forked with model {}", pm.model_name),
+                                        });
+                                    }
+                                    let meter = context_meter(&state, &specs);
+                                    let file_note = if applied.restored_files {
+                                        " + restored workspace files"
+                                    } else {
+                                        " (transcript only)"
+                                    };
+                                    let _ = driver_tx
+                                        .send(DriverEvent::SessionLoaded {
+                                            short_id: new_short.clone(),
+                                            name: None,
+                                            history: seeds,
+                                            context: meter,
+                                            prompt_tokens: usage.prompt_tokens,
+                                            completion_tokens: usage.completion_tokens,
+                                            model_calls: usage.model_calls,
+                                            notices: vec![format!(
+                                                "forked {src_short}@s{} → session {new_short}{file_note}",
+                                                plan.at_step
+                                            )],
+                                        })
+                                        .await;
+                                    // Emit ModelSwitched *after* SessionLoaded so SessionLoaded doesn't clear its notice.
+                                    if let Some(ev) = model_switch_event {
+                                        let _ = driver_tx.send(ev).await;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = driver_tx
+                                        .send(DriverEvent::Error(format!("/fork failed: {err:#}")))
+                                        .await;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = driver_tx
+                                .send(DriverEvent::Error(format!("/fork: {err:#}")))
+                                .await;
+                        }
+                    }
+                }
+                UiCommand::ReplaySession(raw) => {
+                    let args = match time_travel::parse_replay_args(&raw) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            let _ = driver_tx.send(DriverEvent::Error(msg)).await;
+                            continue;
+                        }
+                    };
+                    let target_path = match time_travel::resolve_target_session_path(
+                        cwd,
+                        args.session.as_deref(),
+                        state.session.as_ref().map(SessionWriter::path),
+                        true,
+                        "/replay",
+                    ) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            let _ = driver_tx.send(DriverEvent::Error(msg)).await;
+                            continue;
+                        }
+                    };
+                    let tx = driver_tx.clone();
+                    bg_tasks.spawn(async move {
+                        match capy_replay::replay_transcript(
+                            &target_path,
+                            capy_replay::ReplayOptions {
+                                strict: args.strict,
+                                overrides: capy_replay::ReplayOverrides::default(),
+                            },
+                        )
+                        .await
+                        {
+                            Ok(report) => {
+                                let msg = report.format_summary();
+                                if report.matched {
+                                    let _ = tx.send(DriverEvent::Notice(msg)).await;
+                                } else {
+                                    let _ = tx.send(DriverEvent::Error(msg)).await;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(DriverEvent::Error(format!("/replay failed: {err:#}")))
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                UiCommand::Checkpoints(raw) => {
+                    let args = match time_travel::parse_checkpoints_args(
+                        &raw,
+                        app_config.checkpoints.ttl_days,
+                    ) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            let _ = driver_tx.send(DriverEvent::Error(msg)).await;
+                            continue;
+                        }
+                    };
+                    let mgr = time_travel::checkpoint_manager_for(cwd, &app_config);
+                    match args {
+                        time_travel::CheckpointsCmdArgs::List { session: filter } => {
+                            match time_travel::format_checkpoints_report(
+                                cwd,
+                                &mgr,
+                                state.session.as_ref().map(SessionWriter::path),
+                                filter.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(report) => {
+                                    let _ = driver_tx.send(DriverEvent::Notice(report)).await;
+                                }
+                                Err(err) => {
+                                    let _ = driver_tx
+                                        .send(DriverEvent::Error(format!("/checkpoints: {err:#}")))
+                                        .await;
+                                }
+                            }
+                        }
+                        time_travel::CheckpointsCmdArgs::Gc { older_than } => {
+                            match mgr.prune_older_than(older_than).await {
+                                Ok(pruned) => {
+                                    let _ = driver_tx
+                                        .send(DriverEvent::Notice(
+                                            time_travel::format_prune_summary(&pruned),
+                                        ))
+                                        .await;
+                                }
+                                Err(err) => {
+                                    let _ = driver_tx
+                                        .send(DriverEvent::Error(format!(
+                                            "/checkpoints gc failed: {err:#}"
+                                        )))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
                 UiCommand::RenameSession { session_id, name } => {
                     if let Some(target_id) = session_id {
                         let rename_res = if let Some(active) = state.session.as_mut()
@@ -668,7 +1118,10 @@ pub async fn run_repl_tui(
                                 SessionWriter::create(cwd, active_provider.model())
                         {
                             let short = new_session.short_id().to_string();
-                            state.session = Some(new_session.with_quiet(true));
+                            state.session =
+                                Some(new_session.with_quiet(true).with_record_full_requests(
+                                    app_config.checkpoints.record_full_requests,
+                                ));
                             let _ = driver_tx.send(DriverEvent::SessionId(short)).await;
                         }
                         if let Some(active) = state.session.as_mut() {
@@ -1404,7 +1857,10 @@ pub async fn run_repl_tui(
                         match SessionWriter::create(cwd, active_provider.model()) {
                             Ok(new_session) => {
                                 let short = new_session.short_id().to_string();
-                                state.session = Some(new_session.with_quiet(true));
+                                state.session =
+                                    Some(new_session.with_quiet(true).with_record_full_requests(
+                                        app_config.checkpoints.record_full_requests,
+                                    ));
                                 let _ = driver_tx.send(DriverEvent::SessionId(short.clone())).await;
                                 let _ = driver_tx
                                     .send(DriverEvent::Notice(format!("session {short}")))
@@ -1428,6 +1884,9 @@ pub async fn run_repl_tui(
                         });
                     }
 
+                    let mut cp_hook = capy_replay::AgentCheckpointHook::new(
+                        time_travel::checkpoint_manager_for(cwd, &app_config),
+                    );
                     let outcome = {
                         let cancel_notify = Arc::new(Notify::new());
                         let rt = agent::Runtime {
@@ -1441,12 +1900,17 @@ pub async fn run_repl_tui(
                             session: state.session.as_mut(),
                             context: &mut state.context,
                         };
+                        let hooks = agent::TurnHooks {
+                            checkpoint_hook: Some(&mut cp_hook),
+                            ..agent::TurnHooks::default()
+                        };
                         run_cancellable_with_cmds(
-                            agent::run_cancellable(
+                            agent::run_cancellable_with_hooks(
                                 rt,
                                 turn_state,
                                 agent_tx.clone(),
                                 cancel_notify.notified(),
+                                hooks,
                             ),
                             &mut cmd_rx,
                             &cancel_notify,
@@ -1454,6 +1918,9 @@ pub async fn run_repl_tui(
                         )
                         .await
                     };
+                    for w in cp_hook.take_warnings() {
+                        let _ = driver_tx.send(DriverEvent::Notice(w)).await;
+                    }
 
                     let _ = driver_tx
                         .send(DriverEvent::ContextUpdated(context_meter(&state, &specs)))

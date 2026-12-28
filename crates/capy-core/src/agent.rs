@@ -46,7 +46,8 @@ fn provider_error_header(turn: u32, tools_run: usize) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     Approve,
     ApproveSession,
@@ -134,6 +135,9 @@ enum TurnEndReason {
 #[derive(Debug, Default)]
 struct TurnProgress {
     active: Vec<(usize, ToolPhase)>, // (tool_call index, phase)
+    /// Pending post-mutation checkpoint `(step, external_tools)` if the step
+    /// ran at least one non-read-only tool and hasn't been checkpointed yet.
+    pending_checkpoint: Option<(u32, Vec<String>)>,
 }
 
 impl TurnProgress {
@@ -254,12 +258,27 @@ pub trait WrapUpChecker: Send {
     fn on_plain_reply<'a>(&'a mut self, reply_text: &'a str) -> WrapUpFuture<'a>;
 }
 
+pub type CheckpointFuture<'a> = Pin<Box<dyn Future<Output = Option<SessionEvent>> + Send + 'a>>;
+
+/// Optional filesystem checkpoint hook invoked lazily before the first mutating
+/// tool and after every model step that ran at least one mutating tool.
+pub trait CheckpointHook: Send {
+    fn before_mutating_tool<'a>(&'a mut self, session_id: &'a str) -> CheckpointFuture<'a>;
+    fn after_mutating_step<'a>(
+        &'a mut self,
+        session_id: &'a str,
+        step: u32,
+        external_tools: &'a [String],
+    ) -> CheckpointFuture<'a>;
+}
+
 /// Optional per-run lifecycle hooks passed to `run_cancellable_with_hooks`.
 pub struct TurnHooks<'a> {
     pub stop_flag: Option<Arc<AtomicBool>>,
     pub reset_requested: Option<Arc<AtomicBool>>,
     pub reset_grace_turns: u8,
     pub wrap_up_checker: Option<&'a mut dyn WrapUpChecker>,
+    pub checkpoint_hook: Option<&'a mut dyn CheckpointHook>,
 }
 
 impl Default for TurnHooks<'_> {
@@ -269,6 +288,7 @@ impl Default for TurnHooks<'_> {
             reset_requested: None,
             reset_grace_turns: DEFAULT_RESET_GRACE_TURNS,
             wrap_up_checker: None,
+            checkpoint_hook: None,
         }
     }
 }
@@ -342,7 +362,7 @@ pub async fn run_cancellable_with_hooks<F>(
     mut state: TurnState<'_>,
     events: mpsc::Sender<AgentEvent>,
     cancel: F,
-    hooks: TurnHooks<'_>,
+    mut hooks: TurnHooks<'_>,
 ) -> TurnOutcome
 where
     F: std::future::Future,
@@ -351,8 +371,14 @@ where
     let outcome = tokio::select! {
         biased;
         _ = cancel => TurnOutcome::Cancelled,
-        res = run_inner(rt, &mut state, &mut progress, events, hooks) => res,
+        res = run_inner(rt, &mut state, &mut progress, events, &mut hooks) => res,
     };
+    flush_pending_checkpoint(
+        &mut progress,
+        hooks.checkpoint_hook.as_deref_mut(),
+        state.session.as_deref_mut(),
+    )
+    .await;
     let reason = match &outcome {
         TurnOutcome::Cancelled => TurnEndReason::Cancelled,
         // Also run on Completed(Ok(())) so an early stop (closed event receiver)
@@ -368,6 +394,22 @@ where
         state.session.as_deref_mut(),
     );
     outcome
+}
+
+async fn flush_pending_checkpoint<'h>(
+    progress: &mut TurnProgress,
+    hook: Option<&mut (dyn CheckpointHook + 'h)>,
+    session: Option<&mut session::SessionWriter>,
+) {
+    if let Some((step, external_tools)) = progress.pending_checkpoint.take()
+        && let Some(hook) = hook
+        && let Some(writer) = session
+    {
+        let sid = writer.id().to_string();
+        if let Some(cp) = hook.after_mutating_step(&sid, step, &external_tools).await {
+            writer.append_or_warn(&cp);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -642,7 +684,7 @@ async fn run_inner(
     state: &mut TurnState<'_>,
     progress: &mut TurnProgress,
     events: mpsc::Sender<AgentEvent>,
-    mut hooks: TurnHooks<'_>,
+    hooks: &mut TurnHooks<'_>,
 ) -> TurnOutcome {
     let Runtime {
         provider,
@@ -659,6 +701,13 @@ async fn run_inner(
         context,
     } = state;
     let specs = registry.specs();
+    if let Some(writer) = session.as_deref_mut() {
+        let system_prompt = match history.first() {
+            Some(Message::System(s)) => s.as_str(),
+            _ => "",
+        };
+        writer.ensure_snapshot(system_prompt, &specs);
+    }
     let mut tools_run = 0;
     let mut stage2_disabled = false;
     let mut stage2_use_reasoning_effort = true;
@@ -769,6 +818,7 @@ async fn run_inner(
             let mut status = context.status(history, &specs);
             if status.over_threshold {
                 let mut report = context.compact_stage1(history);
+                let mut stage1_kept_recent = context::DEFAULT_STAGE1_KEEP_GROUPS;
                 if report.elided_count > 0 {
                     status = context.status(history, &specs);
                 }
@@ -779,10 +829,18 @@ async fn run_inner(
                     report.elided_count += extra.elided_count;
                     report.bytes_freed += extra.bytes_freed;
                     if extra.elided_count > 0 {
+                        stage1_kept_recent = 1;
                         status = context.status(history, &specs);
                     }
                 }
                 if report.elided_count > 0 {
+                    if let Some(writer) = session.as_deref_mut() {
+                        writer.append_or_warn(&SessionEvent::CompactionStage1 {
+                            elided_count: report.elided_count,
+                            kept_recent: stage1_kept_recent,
+                            ts: session::utc_now_rfc3339(),
+                        });
+                    }
                     let freed_tokens = report.bytes_freed.div_ceil(4);
                     let summary = format!(
                         "elided {} tool output(s) (~{freed_tokens} tokens freed)",
@@ -817,6 +875,29 @@ async fn run_inner(
                         .await
                         {
                             Ok(summary_reply) => {
+                                if let Some(writer) = session.as_deref_mut() {
+                                    let reasoning_effort = stage2_use_reasoning_effort
+                                        .then(|| STAGE2_REASONING_EFFORT.to_string());
+                                    let req_json = writer.record_full_requests().then(|| {
+                                        serde_json::json!({
+                                            "messages": &summary_messages,
+                                            "tools": Vec::<tools::ToolSpec>::new(),
+                                            "temperature": serde_json::Value::Null,
+                                            "reasoning_effort": &reasoning_effort,
+                                        })
+                                    });
+                                    let step = writer.current_step();
+                                    writer.append_or_warn(&SessionEvent::RequestSent {
+                                        step,
+                                        kind: session::RequestKind::Stage2Summary,
+                                        messages_hash: session::hash_messages(&summary_messages),
+                                        tools_hash: session::hash_tool_specs(&[]),
+                                        temperature: None,
+                                        reasoning_effort,
+                                        request_json: req_json,
+                                        ts: session::utc_now_rfc3339(),
+                                    });
+                                }
                                 if let Some((prompt_tokens, completion_tokens)) =
                                     summary_reply.usage
                                 {
@@ -937,6 +1018,30 @@ async fn run_inner(
         let options = ChatOptions {
             reasoning_effort: None,
             temperature: *temperature,
+        };
+        let step = if let Some(writer) = session.as_deref_mut() {
+            let step = writer.current_step().saturating_add(1);
+            let req_json = writer.record_full_requests().then(|| {
+                serde_json::json!({
+                    "messages": &*history,
+                    "tools": &specs,
+                    "temperature": *temperature,
+                    "reasoning_effort": serde_json::Value::Null,
+                })
+            });
+            writer.append_or_warn(&SessionEvent::RequestSent {
+                step,
+                kind: session::RequestKind::Main,
+                messages_hash: session::hash_messages(history),
+                tools_hash: session::hash_tool_specs(&specs),
+                temperature: *temperature,
+                reasoning_effort: None,
+                request_json: req_json,
+                ts: session::utc_now_rfc3339(),
+            });
+            step
+        } else {
+            turn
         };
         let (reply_res, receiver_closed) = tokio::join!(
             provider.chat_stream(history, &specs, options, Some(stx)),
@@ -1154,6 +1259,12 @@ async fn run_inner(
                     .as_ref()
                     .is_some_and(|flag| flag.load(Ordering::SeqCst))
                 {
+                    flush_pending_checkpoint(
+                        progress,
+                        hooks.checkpoint_hook.as_deref_mut(),
+                        session.as_deref_mut(),
+                    )
+                    .await;
                     return finish_on_stop_flag(
                         &reply.tool_calls[batch_end + 1..],
                         last_content,
@@ -1195,6 +1306,7 @@ async fn run_inner(
                 return TurnOutcome::Completed(Ok(()));
             }
             // Every failure here is a result the model sees, never an end to the run.
+            let mut recorded_approval: Option<ApprovalDecision> = None;
             let (result, malformed_kind): (Result<String, String>, Option<MalformedKind>) =
                 match registry.get(&tool_call.name) {
                     None => (
@@ -1213,16 +1325,16 @@ async fn run_inner(
                                 ReceiverClosed,
                                 Cancelled,
                             }
-                            // `?` in here leaves this block, not `run_inner`
-                            let outcome: Result<ToolStep, tools::ToolError> = async {
+                            let effect = tool.side_effect();
+                            let mut will_run = false;
+                            let pre_decision: Result<Option<ToolStep>, tools::ToolError> = async {
                                 match policy.decide(tool.name(), &input) {
                                     policy::Decision::Deny(reason) => {
                                         Err(tools::ToolError::Denied(reason))
                                     }
                                     policy::Decision::Allow => {
-                                        progress.set_single(call_idx, ToolPhase::Running);
-                                        tools_run += 1;
-                                        tool.run(input).await.map(ToolStep::Output)
+                                        will_run = true;
+                                        Ok(None)
                                     }
                                     policy::Decision::Ask => {
                                         let text = tool.preview(&input)?;
@@ -1237,29 +1349,81 @@ async fn run_inner(
                                         )
                                         .await
                                         {
-                                            None => Ok(ToolStep::ReceiverClosed),
+                                            None => Ok(Some(ToolStep::ReceiverClosed)),
                                             Some(ApprovalDecision::Approve) => {
-                                                progress.set_single(call_idx, ToolPhase::Running);
-                                                tools_run += 1;
-                                                tool.run(input).await.map(ToolStep::Output)
+                                                recorded_approval = Some(ApprovalDecision::Approve);
+                                                will_run = true;
+                                                Ok(None)
                                             }
                                             Some(ApprovalDecision::ApproveSession) => {
+                                                recorded_approval =
+                                                    Some(ApprovalDecision::ApproveSession);
                                                 policy.allow_for_session(tool.name(), &input);
-                                                progress.set_single(call_idx, ToolPhase::Running);
-                                                tools_run += 1;
-                                                tool.run(input).await.map(ToolStep::Output)
+                                                will_run = true;
+                                                Ok(None)
                                             }
                                             Some(ApprovalDecision::Decline) => {
-                                                Ok(ToolStep::Output(declined(tool.name(), &text)))
+                                                recorded_approval = Some(ApprovalDecision::Decline);
+                                                Ok(Some(ToolStep::Output(declined(
+                                                    tool.name(),
+                                                    &text,
+                                                ))))
                                             }
                                             Some(ApprovalDecision::Cancel) => {
-                                                Ok(ToolStep::Cancelled)
+                                                recorded_approval = Some(ApprovalDecision::Cancel);
+                                                Ok(Some(ToolStep::Cancelled))
                                             }
                                         }
                                     }
                                 }
                             }
                             .await;
+
+                            if let Some(decision) = recorded_approval
+                                && let Some(writer) = session.as_deref_mut()
+                            {
+                                writer.append_or_warn(&SessionEvent::ApprovalRecorded {
+                                    call_id: tool_call.id.clone(),
+                                    tool: tool.name().to_string(),
+                                    decision,
+                                    ts: session::utc_now_rfc3339(),
+                                });
+                            }
+
+                            let outcome: Result<ToolStep, tools::ToolError> = match pre_decision {
+                                Err(e) => Err(e),
+                                Ok(Some(early)) => Ok(early),
+                                Ok(None) => {
+                                    debug_assert!(will_run);
+                                    if effect != tools::SideEffect::ReadOnly {
+                                        if let Some(hook) = hooks.checkpoint_hook.as_deref_mut()
+                                            && let Some(writer) = session.as_deref_mut()
+                                            && !writer.has_step0_checkpoint()
+                                        {
+                                            let sid = writer.id().to_string();
+                                            if let Some(cp0) = hook.before_mutating_tool(&sid).await
+                                            {
+                                                writer.append_or_warn(&cp0);
+                                            }
+                                        }
+                                        let (_, pending_ext) = progress
+                                            .pending_checkpoint
+                                            .get_or_insert_with(|| (step, Vec::new()));
+                                        if effect == tools::SideEffect::External {
+                                            let preview = tool
+                                                .preview(&input)
+                                                .unwrap_or_else(|_| tool_call.arguments.clone());
+                                            let first_line = preview.lines().next().unwrap_or("");
+                                            let label = format!("{}: {first_line}", tool.name());
+                                            let cut = label.floor_char_boundary(200);
+                                            pending_ext.push(label[..cut].to_string());
+                                        }
+                                    }
+                                    progress.set_single(call_idx, ToolPhase::Running);
+                                    tools_run += 1;
+                                    tool.run(input).await.map(ToolStep::Output)
+                                }
+                            };
                             match outcome {
                                 Ok(ToolStep::ReceiverClosed) => {
                                     return TurnOutcome::Completed(Ok(()));
@@ -1314,6 +1478,12 @@ async fn run_inner(
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::SeqCst))
             {
+                flush_pending_checkpoint(
+                    progress,
+                    hooks.checkpoint_hook.as_deref_mut(),
+                    session.as_deref_mut(),
+                )
+                .await;
                 return finish_on_stop_flag(
                     &reply.tool_calls[call_idx + 1..],
                     content,
@@ -1326,6 +1496,12 @@ async fn run_inner(
 
             call_idx += 1;
         }
+        flush_pending_checkpoint(
+            progress,
+            hooks.checkpoint_hook.as_deref_mut(),
+            session.as_deref_mut(),
+        )
+        .await;
     }
     TurnOutcome::Completed(Err(AgentError::MaxTurns(*max_turns)))
 }
@@ -1669,6 +1845,7 @@ mod tests {
         ];
         let mut p = TurnProgress {
             active: vec![(0, ToolPhase::Running)],
+            ..TurnProgress::default()
         };
         repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
         assert!(p.active.is_empty());
@@ -1715,6 +1892,7 @@ mod tests {
         ];
         let mut p = TurnProgress {
             active: vec![(1, ToolPhase::AwaitingApproval)],
+            ..TurnProgress::default()
         };
         repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
         assert_eq!(
@@ -1752,6 +1930,7 @@ mod tests {
         ];
         let mut p = TurnProgress {
             active: vec![(0, ToolPhase::Running)],
+            ..TurnProgress::default()
         };
         repair_history(&mut h, &mut p, TurnEndReason::Failed);
         assert_eq!(
@@ -1788,6 +1967,7 @@ mod tests {
         ];
         let mut p = TurnProgress {
             active: vec![(0, ToolPhase::AwaitingApproval)],
+            ..TurnProgress::default()
         };
         repair_history(&mut h, &mut p, TurnEndReason::Failed);
         assert_eq!(
@@ -1820,6 +2000,7 @@ mod tests {
         ];
         let mut p = TurnProgress {
             active: vec![(1, ToolPhase::Running)],
+            ..TurnProgress::default()
         };
         repair_history(&mut h, &mut p, TurnEndReason::Cancelled);
         assert_eq!(
