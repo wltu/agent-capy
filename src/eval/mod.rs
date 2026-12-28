@@ -116,6 +116,30 @@ pub struct EvalArgs {
     /// Override the Evaluator role model during project-mode eval trials
     #[arg(long, value_name = "MODEL")]
     pub evaluator_model: Option<String>,
+
+    /// Number of parallel attempts per trial passed to `capy -p --attempts N`
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub attempts: u32,
+
+    /// Maximum concurrent active worktrees when `--attempts > 1`
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub concurrency: Option<u32>,
+
+    /// Maximum concurrent in-flight model requests when `--attempts > 1`
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub model_concurrency: Option<u32>,
+
+    /// Diversity strategy for `--attempts > 1`: both, temp, prompt, or none
+    #[arg(long, default_value = "both", value_parser = capy_harness::parallel::DiversityMode::parse)]
+    pub diversity: capy_harness::parallel::DiversityMode,
+
+    /// Wait for all attempts instead of early-cancelling on first passing check
+    #[arg(long)]
+    pub wait_all: bool,
+
+    /// Share Cargo `CARGO_TARGET_DIR` across worktrees when `--attempts > 1`
+    #[arg(long)]
+    pub shared_target: bool,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -188,6 +212,9 @@ pub struct TaskManifest {
     pub max_feature_duration: Option<String>,
     #[serde(default)]
     pub max_tokens: Option<u64>,
+    /// Public verification command passed as `--check` when running `capy-eval --attempts > 1`.
+    #[serde(default)]
+    pub parallel_check: Option<String>,
 }
 
 fn default_task_max_turns() -> u32 {
@@ -273,6 +300,8 @@ pub struct EvalHeader {
     pub use_sprint_contracts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluator_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -312,6 +341,8 @@ pub struct EvalTrial {
     pub flaky_checks: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_telemetry: Option<capy_harness::parallel::PrefillTelemetry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -465,6 +496,8 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         use_evaluator: Some(app_config.v2.use_evaluator),
         use_sprint_contracts: Some(app_config.v2.use_sprint_contracts),
         evaluator_model: eval_role_model,
+        attempts: (args.attempts > 1 && tasks.iter().any(|t| t.mode == TaskMode::Single))
+            .then_some(args.attempts),
     };
 
     let out_file = File::create(&out_path)
@@ -483,6 +516,12 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         app_config: &app_config,
         context_strategy: args.context_strategy,
         context_window_override: args.context_window,
+        attempts: args.attempts,
+        concurrency: args.concurrency,
+        model_concurrency: args.model_concurrency,
+        diversity: args.diversity,
+        wait_all: args.wait_all,
+        shared_target: args.shared_target,
     };
     let total_trials = tasks.len() * (args.runs as usize);
     let mut trial_idx = 0usize;
@@ -527,6 +566,26 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
     drop(writer);
 
     print!("{}", format_run_report(&header, &summary, &out_path));
+    if let Some(attempts) = header.attempts
+        && let Some(agg) = aggregate_prefill_telemetry(&trials)
+    {
+        let date = header.timestamp.get(..10).unwrap_or("2026-12-27");
+        let row = agg.format_go_nogo_row(
+            date,
+            &header.model,
+            &header.provider,
+            attempts as usize,
+            &format!(
+                "capy-eval suite={}, pass={:.1}% ({}/{})",
+                header.suite,
+                summary.overall_pass_rate,
+                summary.overall_passed,
+                summary.overall_total
+            ),
+        );
+        println!("\nParallel attempts prefill telemetry (3a. Go no-go data.md):");
+        println!("{row}");
+    }
 
     let baseline_path = args.baseline.clone().or_else(|| {
         out_path
@@ -780,6 +839,12 @@ struct TrialRunner<'a> {
     app_config: &'a AppConfig,
     context_strategy: Option<CliContextStrategy>,
     context_window_override: Option<u32>,
+    attempts: u32,
+    concurrency: Option<u32>,
+    model_concurrency: Option<u32>,
+    diversity: capy_harness::parallel::DiversityMode,
+    wait_all: bool,
+    shared_target: bool,
 }
 
 impl<'a> TrialRunner<'a> {
@@ -864,9 +929,14 @@ impl<'a> TrialRunner<'a> {
             .arg("--endpoint")
             .arg(self.endpoint)
             .arg("--model")
-            .arg(self.model)
-            .arg("--temperature")
-            .arg(self.temperature.to_string());
+            .arg(self.model);
+        let use_parallel = self.attempts > 1 && task.mode == TaskMode::Single;
+        if !use_parallel
+            || self.temperature > 0.0
+            || self.diversity == capy_harness::parallel::DiversityMode::None
+        {
+            cmd.arg("--temperature").arg(self.temperature.to_string());
+        }
         if task.mode != TaskMode::LongRun {
             cmd.arg("--output-format").arg("stream-json");
         }
@@ -878,6 +948,30 @@ impl<'a> TrialRunner<'a> {
         }
         if task.manifest.allow_writes {
             cmd.arg("--allow-writes");
+        }
+        if use_parallel {
+            cmd.arg("--attempts").arg(self.attempts.to_string());
+            cmd.arg("--diversity").arg(self.diversity.as_str());
+            if task.manifest.allow_writes && !task.manifest.forbid_edits {
+                cmd.arg("--apply");
+            }
+            if let Some(c) = self.concurrency {
+                cmd.arg("--concurrency").arg(c.to_string());
+            }
+            if let Some(mc) = self.model_concurrency {
+                cmd.arg("--model-concurrency").arg(mc.to_string());
+            }
+            if self.wait_all {
+                cmd.arg("--wait-all");
+            }
+            if self.shared_target {
+                cmd.arg("--shared-target");
+            }
+            if let Some(check) = derive_public_parallel_check(&task.manifest) {
+                cmd.arg("--check").arg(check);
+            } else {
+                cmd.arg("--model-judge");
+            }
         }
         match task.mode {
             TaskMode::Single => {
@@ -940,7 +1034,7 @@ impl<'a> TrialRunner<'a> {
         fs::create_dir_all(&data_home)?;
 
         copy_dir_clean(&task.dir.join("repo"), work_dir.path())?;
-        if task.is_project_mode {
+        if task.is_project_mode || self.attempts > 1 {
             init_trial_git_repo(work_dir.path()).await?;
         }
         let before_snapshot = if task.manifest.forbid_edits {
@@ -1003,7 +1097,7 @@ impl<'a> TrialRunner<'a> {
         let _stderr_bytes = finish_pipe_task(&mut stderr_task).await;
         let stdout_str = String::from_utf8_lossy(&stdout_bytes);
 
-        let metrics = parse_stream_json_metrics(&stdout_str);
+        let mut metrics = parse_stream_json_metrics(&stdout_str);
         let long_run_report = (task.mode == TaskMode::LongRun)
             .then(|| load_latest_run_report(work_dir.path()))
             .flatten();
@@ -1126,6 +1220,27 @@ impl<'a> TrialRunner<'a> {
             stop_reason = Some(report.stop_reason.display_summary());
         }
 
+        let parallel_summary = metrics
+            .final_result
+            .as_ref()
+            .and_then(|r| r.parallel.as_ref());
+        if let Some(par) = parallel_summary {
+            let parallel_tool_calls: u64 =
+                par.attempts.iter().map(|a| u64::from(a.tool_calls)).sum();
+            let parallel_malformed: u64 = par
+                .attempts
+                .iter()
+                .map(|a| u64::from(a.malformed_tool_calls))
+                .sum();
+            if metrics.total_tool_calls == 0 && parallel_tool_calls > 0 {
+                metrics.total_tool_calls = parallel_tool_calls;
+            }
+            if metrics.malformed.total() == 0 && parallel_malformed > 0 {
+                metrics.malformed.schema_mismatch = parallel_malformed;
+            }
+        }
+        let prefill_telemetry = parallel_summary.map(|p| p.telemetry.clone());
+
         Ok(EvalTrial {
             task: task.manifest.name.clone(),
             run: run_num,
@@ -1151,8 +1266,79 @@ impl<'a> TrialRunner<'a> {
             skipped_features,
             flaky_checks,
             stop_reason,
+            prefill_telemetry,
         })
     }
+}
+
+fn derive_public_parallel_check(manifest: &TaskManifest) -> Option<String> {
+    const BARE_INTERPRETERS: &[&str] = &[
+        "python", "python3", "sh", "bash", "zsh", "node", "ruby", "perl",
+    ];
+    if let Some(ref explicit) = manifest.parallel_check {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    for rule in &manifest.allow_run {
+        let clean: Vec<&str> = rule
+            .iter()
+            .map(String::as_str)
+            .take_while(|tok| *tok != "*")
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.len() == 1
+            && BARE_INTERPRETERS
+                .iter()
+                .any(|interp| clean[0].eq_ignore_ascii_case(interp))
+        {
+            continue;
+        }
+        return Some(clean.join(" "));
+    }
+    None
+}
+
+fn aggregate_prefill_telemetry(
+    trials: &[EvalTrial],
+) -> Option<capy_harness::parallel::PrefillTelemetry> {
+    let mut count = 0u64;
+    let mut model_calls = 0u32;
+    let mut total_prompt_tokens = 0u64;
+    let mut shared_prefix_sum = 0u64;
+    let mut total_prefill_ms = 0u64;
+    let mut total_model_ms = 0u64;
+
+    for t in trials {
+        if let Some(ref tel) = t.prefill_telemetry {
+            count += 1;
+            model_calls = model_calls.saturating_add(tel.model_calls);
+            total_prompt_tokens = total_prompt_tokens.saturating_add(tel.total_prompt_tokens);
+            shared_prefix_sum = shared_prefix_sum.saturating_add(tel.shared_prefix_tokens);
+            total_prefill_ms = total_prefill_ms.saturating_add(tel.total_prefill_ms);
+            total_model_ms = total_model_ms.saturating_add(tel.total_model_ms);
+        }
+    }
+
+    if count == 0 {
+        return None;
+    }
+    let prefill_share_pct = if total_model_ms > 0 {
+        (total_prefill_ms as f64 / total_model_ms as f64) * 100.0
+    } else {
+        0.0
+    };
+    Some(capy_harness::parallel::PrefillTelemetry {
+        model_calls,
+        total_prompt_tokens,
+        shared_prefix_tokens: shared_prefix_sum / count,
+        total_prefill_ms,
+        total_model_ms,
+        prefill_share_pct,
+    })
 }
 
 fn load_latest_run_report(work_dir: &Path) -> Option<capy_harness::report::RunReport> {
@@ -1431,6 +1617,9 @@ pub fn snapshot_dir(root: &Path) -> Result<BTreeMap<PathBuf, SnapshotEntry>> {
             let ty = entry.file_type()?;
             let rel = path.strip_prefix(base)?.to_path_buf();
             if ty.is_dir() {
+                if entry.file_name() == ".git" {
+                    continue;
+                }
                 out.insert(rel, SnapshotEntry::Dir);
                 walk(base, &path, out)?;
             } else if ty.is_symlink() {
@@ -1516,7 +1705,7 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
                     metrics.malformed.truncated += 1;
                     metrics.total_tool_calls += 1;
                 }
-                metrics.final_result = Some(res);
+                metrics.final_result = Some(*res);
             }
             StreamJsonEvent::SessionStart { .. }
             | StreamJsonEvent::ReasoningDelta { .. }
@@ -1527,7 +1716,8 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
             | StreamJsonEvent::ResetRequested { .. }
             | StreamJsonEvent::SessionReset { .. }
             | StreamJsonEvent::EarlyWrapUp { .. }
-            | StreamJsonEvent::RolePhase { .. } => {}
+            | StreamJsonEvent::RolePhase { .. }
+            | StreamJsonEvent::ParallelProgress(_) => {}
         }
     }
 
@@ -1800,7 +1990,7 @@ mod tests {
             },
             StreamJsonEvent::TurnDone,
             // Truncated mid-tool-call stream error
-            StreamJsonEvent::Result(JsonResult {
+            StreamJsonEvent::Result(Box::new(JsonResult {
                 schema_version: OUTPUT_SCHEMA_VERSION,
                 status: RunStatus::Error,
                 session_id: None,
@@ -1820,7 +2010,8 @@ mod tests {
                 evaluator_enabled: None,
                 evaluator_model: None,
                 eval_rounds: 0,
-            }),
+                parallel: None,
+            })),
         ];
 
         let ndjson: String = events
@@ -1928,6 +2119,7 @@ mod tests {
                 max_duration: None,
                 max_feature_duration: None,
                 max_tokens: None,
+                parallel_check: None,
             },
         };
         let runner = TrialRunner {
@@ -1940,6 +2132,12 @@ mod tests {
             app_config: &app_cfg,
             context_strategy: None,
             context_window_override: None,
+            attempts: 1,
+            concurrency: None,
+            model_concurrency: None,
+            diversity: capy_harness::parallel::DiversityMode::Both,
+            wait_all: false,
+            shared_target: false,
         };
 
         let dir = TempDir::new().unwrap();
@@ -2013,6 +2211,12 @@ mod tests {
             app_config: &app_cfg,
             context_strategy: Some(CliContextStrategy::Reset),
             context_window_override: None,
+            attempts: 1,
+            concurrency: None,
+            model_concurrency: None,
+            diversity: capy_harness::parallel::DiversityMode::Both,
+            wait_all: false,
+            shared_target: false,
         };
         let dir = TempDir::new().unwrap();
         let cfg_path = dir.path().join("trial.toml");
@@ -2081,6 +2285,12 @@ mod tests {
             app_config: &app_cfg,
             context_strategy: Some(CliContextStrategy::Reset),
             context_window_override: None,
+            attempts: 1,
+            concurrency: None,
+            model_concurrency: None,
+            diversity: capy_harness::parallel::DiversityMode::Both,
+            wait_all: false,
+            shared_target: false,
         };
         let dir = TempDir::new().unwrap();
         let cfg_path = dir.path().join("trial.toml");
@@ -2203,5 +2413,33 @@ mod tests {
         // Bare command name stays bare so PATH lookup still works.
         let bare = resolve_capy_exe(Some(Path::new("capy")), dir.path()).unwrap();
         assert_eq!(bare, PathBuf::from("capy"));
+    }
+
+    #[test]
+    fn derive_public_parallel_check_skips_bare_interpreters() {
+        let mut m: TaskManifest = toml::from_str(
+            r#"
+name = "t"
+prompt = "p"
+allow_run = [["python3", "*"], ["pytest", "*"]]
+"#,
+        )
+        .unwrap();
+        assert_eq!(derive_public_parallel_check(&m).as_deref(), Some("pytest"));
+
+        m.allow_run = vec![vec!["python3".into(), "*".into()]];
+        assert_eq!(derive_public_parallel_check(&m), None);
+    }
+
+    #[test]
+    fn snapshot_dir_ignores_dot_git_directory() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("src.txt"), "hello").unwrap();
+        fs::create_dir_all(dir.path().join(".git/worktrees/a0")).unwrap();
+        fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let snap = snapshot_dir(dir.path()).unwrap();
+        assert!(snap.contains_key(Path::new("src.txt")));
+        assert!(!snap.keys().any(|k| k.starts_with(".git")));
     }
 }

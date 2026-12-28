@@ -114,6 +114,7 @@ mod tests {
                 ChatOptions {
                     reasoning_effort: Some("low"),
                     temperature: Some(0.0),
+                    seed: None,
                 },
                 Some(tx),
             ),

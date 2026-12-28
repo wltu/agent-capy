@@ -99,6 +99,7 @@ enum ReplInput<'a> {
     Features,
     Feature(&'a str),
     Run(&'a str),
+    Parallel(&'a str),
     Task(&'a str),
 }
 
@@ -138,6 +139,7 @@ fn classify_input(line: &str) -> ReplInput<'_> {
         "/features" => ReplInput::Features,
         "/feature" => ReplInput::Feature(rest),
         "/run" => ReplInput::Run(rest),
+        "/parallel" => ReplInput::Parallel(rest),
         _ => ReplInput::Task(trimmed),
     }
 }
@@ -244,6 +246,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
     let specs = env.registry.specs();
     let mut show_reasoning = env.app_config.show_reasoning;
     time_travel::spawn_startup_checkpoint_gc(cwd.to_path_buf(), env.app_config.checkpoints);
+    let mut last_parallel: Option<crate::parallel::LastParallelRun> = None;
 
     match &state.session {
         Some(session) => eprintln!(
@@ -1006,6 +1009,55 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                         Err(msg) => eprintln!("{RED}{msg}{RESET}"),
                     }
                 }
+                ReplInput::Parallel(raw) => match crate::parallel::parse_parallel_slash_args(raw) {
+                    Ok(parsed) => {
+                        if state.session.is_none()
+                            && parsed.diff_attempt.is_none()
+                            && parsed.apply_attempt.is_none()
+                            && let Ok(new_session) =
+                                SessionWriter::create(cwd, env.provider.model())
+                        {
+                            eprintln!("{DIM}→ session {}{RESET}", new_session.short_id());
+                            state.session = Some(new_session.with_record_full_requests(
+                                env.app_config.checkpoints.record_full_requests,
+                            ));
+                        }
+                        match crate::build_provider(&env.app_config, false) {
+                            Ok(fresh_prov) => {
+                                let shared_prov: std::sync::Arc<dyn Provider> =
+                                    std::sync::Arc::from(fresh_prov);
+                                if let Err(err) = crate::parallel::run_repl_parallel(
+                                    crate::parallel::ReplParallelContext {
+                                        cwd,
+                                        app_config: &env.app_config,
+                                        loaded_prompts: &env.loaded_prompts,
+                                        provider: shared_prov,
+                                        price: env.price,
+                                        allow_writes: state.policy.allow_writes(),
+                                        no_sandbox: env.cli_no_sandbox,
+                                        temperature: env.agent_config.temperature,
+                                    },
+                                    parsed,
+                                    &mut state.history,
+                                    state.session.as_mut(),
+                                    &mut last_parallel,
+                                )
+                                .await
+                                {
+                                    eprintln!(
+                                        "{RED}/parallel error: {}{RESET}",
+                                        sanitize_terminal_text(&format!("{err:#}"))
+                                    );
+                                }
+                            }
+                            Err(err) => eprintln!(
+                                "{RED}/parallel error: {}{RESET}",
+                                sanitize_terminal_text(&format!("{err:#}"))
+                            ),
+                        }
+                    }
+                    Err(msg) => eprintln!("{RED}{}{RESET}", sanitize_terminal_text(&msg)),
+                },
                 ReplInput::Task(task) => {
                     if state.session.is_none() {
                         match SessionWriter::create(cwd, env.provider.model()) {

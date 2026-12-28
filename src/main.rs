@@ -1,6 +1,7 @@
 mod cli;
 mod diagnostics;
 mod ide;
+mod parallel;
 mod project;
 mod repl;
 mod run;
@@ -51,6 +52,50 @@ struct Args {
     /// Print the provider request payload JSON without calling the model (headless -p only)
     #[arg(long, requires = "print")]
     dry_run: bool,
+
+    /// Run N isolated parallel attempts in detached git worktrees and pick the winner (-p only)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    attempts: u32,
+
+    /// Maximum concurrent active worktrees for `--attempts > 1` [default: 1 for Ollama, min(attempts, 4) for cloud]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    concurrency: Option<u32>,
+
+    /// Maximum concurrent in-flight model requests for `--attempts > 1` [default: 1 for Ollama, min(attempts, 4) for cloud]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    model_concurrency: Option<u32>,
+
+    /// Verification shell command run inside each attempt's worktree & sandbox (`--attempts > 1`)
+    #[arg(long, value_name = "CMD")]
+    check: Option<String>,
+
+    /// How attempts 1..N diversify from baseline attempt 0: both, temp, prompt, or none
+    #[arg(long, default_value = "both", value_parser = capy_harness::parallel::DiversityMode::parse)]
+    diversity: capy_harness::parallel::DiversityMode,
+
+    /// Finish all N attempts instead of cancelling siblings on first passing check (`--attempts > 1`)
+    #[arg(long)]
+    wait_all: bool,
+
+    /// Use an LLM judge to pick among eligible candidates when no check is set or on ties (`--attempts > 1`)
+    #[arg(long)]
+    model_judge: bool,
+
+    /// Override the model used by `--model-judge` (`provider:model` or `model`)
+    #[arg(long, value_name = "MODEL")]
+    judge_model: Option<String>,
+
+    /// Apply the winning attempt's diff directly to the workspace without prompting (`--attempts > 1`)
+    #[arg(long)]
+    apply: bool,
+
+    /// Write the winning attempt's unified patch to a file instead of mutating the workspace (`--attempts > 1`)
+    #[arg(long, value_name = "PATH")]
+    output_patch: Option<PathBuf>,
+
+    /// Share main repo's `CARGO_TARGET_DIR` across worktrees (saves disk; serializes Cargo locks)
+    #[arg(long)]
+    shared_target: bool,
 
     /// Resume the most recent saved session for this project
     #[arg(short = 'c', long, conflicts_with = "resume")]
@@ -494,23 +539,45 @@ pub(crate) fn register_builtin_tools(
     sandbox: std::sync::Arc<capy_core::sandbox::SandboxRuntime>,
     wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
 ) {
+    register_builtin_tools_with_env(
+        registry,
+        guard,
+        loaded_prompts,
+        timeout_secs,
+        sandbox,
+        &[],
+        wrap_cmd,
+    );
+}
+
+pub(crate) fn register_builtin_tools_with_env(
+    registry: &mut tool::Registry,
+    guard: &tools::PathGuard,
+    loaded_prompts: &prompts::Prompts,
+    timeout_secs: u64,
+    sandbox: std::sync::Arc<capy_core::sandbox::SandboxRuntime>,
+    extra_env: &[(String, String)],
+    wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
+) {
     let timeout = Duration::from_secs(timeout_secs);
     let root = guard.root().to_path_buf();
     registry.register(tools::ReadFileTool::boxed_with_description(
         guard.clone(),
         loaded_prompts.tool("read_file", timeout_secs),
     ));
-    registry.register(wrap_cmd(tools::RunTool::boxed_in_dir_sandboxed(
+    registry.register(wrap_cmd(tools::RunTool::boxed_in_dir_sandboxed_with_env(
         root.clone(),
         timeout,
         loaded_prompts.tool("run", timeout_secs),
         std::sync::Arc::clone(&sandbox),
+        extra_env.to_vec(),
     )));
-    registry.register(wrap_cmd(tools::BashTool::boxed_in_dir_sandboxed(
+    registry.register(wrap_cmd(tools::BashTool::boxed_in_dir_sandboxed_with_env(
         root,
         timeout,
         loaded_prompts.tool("bash", timeout_secs),
         sandbox,
+        extra_env.to_vec(),
     )));
     registry.register(tools::GlobTool::boxed_with_description(
         guard.clone(),
@@ -1035,7 +1102,11 @@ async fn build_runtime(
     };
 
     #[cfg(feature = "mcp")]
-    let mcp_manager = {
+    let mcp_manager = if args.print && args.attempts > 1 {
+        // Parallel attempts run isolated builtin tools inside throwaway worktrees
+        // without host MCP servers.
+        None
+    } else {
         let (manager, mcp_notices) = connect_mcp_tools(
             &app_config,
             &mut registry,
@@ -1248,6 +1319,36 @@ async fn run_cli(
 ) -> anyhow::Result<u8> {
     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
+    if args.attempts > 1 && !args.print {
+        return Err(exit::UsageError::new(
+            "--attempts > 1 requires -p / --print (or use `/parallel` inside interactive chat)",
+        )
+        .into());
+    }
+
+    let has_parallel_only_flags = args.concurrency.is_some()
+        || args.model_concurrency.is_some()
+        || args.check.is_some()
+        || args.wait_all
+        || args.model_judge
+        || args.judge_model.is_some()
+        || args.apply
+        || args.output_patch.is_some()
+        || args.shared_target;
+    if args.attempts == 1 && has_parallel_only_flags {
+        return Err(exit::UsageError::new(
+            "parallel options (--check, --concurrency, --model-concurrency, --wait-all, \
+             --model-judge, --judge-model, --apply, --output-patch, --shared-target) \
+             require `--attempts > 1`",
+        )
+        .into());
+    }
+    if args.attempts > 1 && args.dry_run {
+        return Err(
+            exit::UsageError::new("--dry-run cannot be combined with --attempts > 1").into(),
+        );
+    }
+
     if args.output_format.is_json() && !args.print {
         return Err(exit::UsageError::new(
             "--output-format json and stream-json require -p / --print",
@@ -1285,6 +1386,12 @@ async fn run_cli(
             .as_deref()
             .and_then(parse_headless_slash_command)
     {
+        if args.attempts > 1 {
+            return Err(exit::UsageError::new(
+                "--attempts > 1 cannot be combined with headless slash commands",
+            )
+            .into());
+        }
         match slash {
             HeadlessSlashCommand::Attach(raw) => {
                 let msg = ide::handle_headless_attach(raw).await?;
@@ -1523,6 +1630,18 @@ async fn run_cli(
         }
     }
 
+    if args.print && args.attempts > 1 {
+        let resolved_check =
+            parallel::resolve_check_command(&cwd_path, args.check.as_deref(), args.trust)?;
+        if resolved_check.is_none() && !(args.model_judge || args.judge_model.is_some()) {
+            return Err(exit::UsageError::new(
+                "parallel attempts in headless (-p) mode require `--check <cmd>`, \
+                 a trusted `.capy/verify.toml` (pass `--trust`), or `--model-judge`",
+            )
+            .into());
+        }
+    }
+
     let mut app = build_runtime(
         &args,
         cwd_path,
@@ -1541,8 +1660,8 @@ async fn run_cli(
     let run_result: anyhow::Result<u8> = async {
         match resolved_task {
             Some(task) => {
-                app.messages.push(message::Message::User(task.clone()));
                 if args.dry_run {
+                    app.messages.push(message::Message::User(task));
                     let active_provider = app
                         .provider
                         .as_deref()
@@ -1558,7 +1677,44 @@ async fn run_cli(
                     let payload = active_provider.dry_run_request(&app.messages, &specs);
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                     Ok(exit::EXIT_OK)
+                } else if args.attempts > 1 {
+                    let active_provider: Arc<dyn provider::Provider> = Arc::from(
+                        app.provider
+                            .take()
+                            .expect("parallel mode requires configured provider"),
+                    );
+                    let seed_history = std::mem::take(&mut app.messages);
+                    parallel::run_headless_parallel(
+                        &app.cwd_path,
+                        &app.app_config,
+                        &app.loaded_prompts,
+                        active_provider,
+                        app.price,
+                        parallel::HeadlessParallelOptions {
+                            task,
+                            attempts: args.attempts as usize,
+                            concurrency: args.concurrency.map(|v| v as usize),
+                            model_concurrency: args.model_concurrency.map(|v| v as usize),
+                            check: args.check.clone(),
+                            diversity: args.diversity,
+                            wait_all: args.wait_all,
+                            model_judge: args.model_judge || args.judge_model.is_some(),
+                            judge_model: args.judge_model.clone(),
+                            apply: args.apply,
+                            output_patch: args.output_patch.clone(),
+                            shared_target: args.shared_target,
+                            allow_writes: args.allow_writes,
+                            trust: args.trust,
+                            no_sandbox: args.no_sandbox,
+                            temperature: args.temperature,
+                            output_format: args.output_format,
+                            seed_history,
+                        },
+                        emitted_json,
+                    )
+                    .await
                 } else {
+                    app.messages.push(message::Message::User(task.clone()));
                     run_headless(
                         &mut app,
                         task,

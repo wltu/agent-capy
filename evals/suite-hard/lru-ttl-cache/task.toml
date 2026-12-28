@@ -1,0 +1,13 @@
+name = "lru-ttl-cache"
+prompt = "Implement `LruTtlCache` in `cache.py`. Requirements: (1) constructor `LruTtlCache(capacity: int, default_ttl: float | None = None, sliding: bool = False, clock=time.monotonic)`; (2) `put(key, value, ttl=None)` inserts/updates a key (ttl overrides default_ttl; ttl<=0 means immediately expired and not stored; capacity<=0 stores nothing); (3) BEFORE evicting a live LRU entry on capacity overflow, purge all currently expired entries so active keys are NOT evicted when expired keys can free space; (4) `get(key, default=None)` returns value if present and unexpired, refreshes recency, and if `sliding=True` resets expiry to `now + entry_ttl`, incrementing `stats()['hits']` or `stats()['misses']`; (5) `stats()` returns `{'hits': int, 'misses': int, 'evictions': int, 'expirations': int, 'size': int}` where `size` counts only live (unexpired) entries and `evictions` counts ONLY capacity evictions of live entries (not TTL expirations). Run `python3 -m unittest`."
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+parallel_check = "python3 -m unittest"
+max_turns = 15
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "eval_check.py"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.py"
+dst = "eval_check.py"

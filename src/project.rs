@@ -811,6 +811,7 @@ async fn emit_all_passing(
             evaluator_enabled: None,
             evaluator_model: None,
             eval_rounds: 0,
+            parallel: None,
         };
         emit_json_result(env.opts.output_format, res, emitted_json)?;
     } else {

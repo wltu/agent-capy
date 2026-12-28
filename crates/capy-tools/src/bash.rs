@@ -11,6 +11,7 @@ pub struct BashTool {
     timeout: Duration,
     cwd: Option<PathBuf>,
     sandbox: Option<Arc<SandboxRuntime>>,
+    extra_env: Vec<(String, String)>,
 }
 
 impl BashTool {
@@ -32,6 +33,7 @@ impl BashTool {
                 timeout,
                 cwd: None,
                 sandbox: None,
+                extra_env: Vec::new(),
             },
         ))
     }
@@ -48,6 +50,7 @@ impl BashTool {
                 timeout,
                 cwd: Some(cwd),
                 sandbox: None,
+                extra_env: Vec::new(),
             },
         ))
     }
@@ -58,6 +61,16 @@ impl BashTool {
         description: impl Into<String>,
         sandbox: Arc<SandboxRuntime>,
     ) -> Box<dyn Tool> {
+        Self::boxed_in_dir_sandboxed_with_env(cwd, timeout, description, sandbox, Vec::new())
+    }
+
+    pub fn boxed_in_dir_sandboxed_with_env(
+        cwd: PathBuf,
+        timeout: Duration,
+        description: impl Into<String>,
+        sandbox: Arc<SandboxRuntime>,
+        extra_env: Vec<(String, String)>,
+    ) -> Box<dyn Tool> {
         Box::new(Typed::new(
             "bash",
             description,
@@ -65,6 +78,7 @@ impl BashTool {
                 timeout,
                 cwd: Some(cwd),
                 sandbox: Some(sandbox),
+                extra_env,
             },
         ))
     }
@@ -78,6 +92,7 @@ impl TypedTool for BashTool {
             run_command_in(
                 self.cwd.as_deref(),
                 &input.command,
+                &self.extra_env,
                 self.timeout,
                 self.sandbox.as_deref(),
             )
@@ -105,18 +120,19 @@ pub struct BashArgs {
 
 #[cfg(test)]
 async fn run_command(cmd: &str, timeout: Duration) -> Result<String, ToolError> {
-    run_command_in(None, cmd, timeout, None).await
+    run_command_in(None, cmd, &[], timeout, None).await
 }
 
 async fn run_command_in(
     cwd: Option<&Path>,
     cmd: &str,
+    extra_env: &[(String, String)],
     timeout: Duration,
     sandbox: Option<&SandboxRuntime>,
 ) -> Result<String, ToolError> {
     let args = ["-c".to_string(), cmd.to_string()];
     // Freeform `bash` commands never match `allow_network_for` rules (prevents shell chaining).
-    exec_command_sandboxed(cwd, "bash", &args, timeout, sandbox, false).await
+    exec_command_sandboxed(cwd, "bash", &args, extra_env, timeout, sandbox, false).await
 }
 
 #[cfg(test)]

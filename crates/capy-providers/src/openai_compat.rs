@@ -1,7 +1,8 @@
 use crate::sse::SseParser;
 use capy_core::message::{Message, ToolCall};
 use capy_core::provider::{
-    ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
+    ChatFuture, ChatOptions, Provider, ProviderError, Reply, RequestTiming, StreamEvent,
+    StreamProgress,
 };
 use capy_core::tool::ToolSpec;
 use serde::{Deserialize, Serialize};
@@ -118,9 +119,15 @@ pub fn build_request_with_reasoning<'a>(
         ChatOptions {
             reasoning_effort,
             temperature: None,
+            seed: None,
         },
         None,
     )
+}
+
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.starts_with("gpt-5")
 }
 
 fn build_request_full<'a>(
@@ -130,6 +137,11 @@ fn build_request_full<'a>(
     options: ChatOptions<'a>,
     max_completion_tokens: Option<u32>,
 ) -> PostData<'a> {
+    let temperature = if is_openai_reasoning_model(model) {
+        None
+    } else {
+        options.temperature
+    };
     PostData {
         model,
         messages: messages.iter().map(to_wire).collect(),
@@ -139,7 +151,8 @@ fn build_request_full<'a>(
             include_usage: true,
         },
         reasoning_effort: options.reasoning_effort,
-        temperature: options.temperature,
+        temperature,
+        seed: options.seed,
         max_completion_tokens,
     }
 }
@@ -285,6 +298,7 @@ async fn chat_stream_with_reasoning(
             ChatOptions {
                 reasoning_effort,
                 temperature: None,
+                seed: None,
             },
             ClosureSink(on_event),
         )
@@ -306,14 +320,50 @@ impl OpenAiCompatClient {
             options,
             self.max_completion_tokens,
         );
-        let mut response = send_request(
+        let started = std::time::Instant::now();
+        let mut first_token_ms: Option<u64> = None;
+        let mut response = match send_request(
             self.profile,
             &self.client,
             &self.url,
             self.api_key.as_deref(),
             &payload,
         )
-        .await?;
+        .await
+        {
+            Ok(resp) => resp,
+            Err(ProviderError::HttpStatus {
+                status: 400,
+                ref snippet,
+                ..
+            }) if (payload.temperature.is_some() || payload.seed.is_some()) && {
+                let lower = snippet.to_ascii_lowercase();
+                lower.contains("temperature") || lower.contains("seed")
+            } =>
+            {
+                let fallback_opts = ChatOptions {
+                    temperature: None,
+                    seed: None,
+                    ..options
+                };
+                let retry_payload = build_request_full(
+                    &self.model,
+                    messages,
+                    tools,
+                    fallback_opts,
+                    self.max_completion_tokens,
+                );
+                send_request(
+                    self.profile,
+                    &self.client,
+                    &self.url,
+                    self.api_key.as_deref(),
+                    &retry_payload,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         let mut parser = SseParser::new();
         let mut acc = OpenAiStreamAcc::default();
@@ -331,14 +381,17 @@ impl OpenAiCompatClient {
             parser.push_bytes(&bytes, acc.progress())?;
 
             while let Some(ev) = parser.next_event(acc.progress())? {
-                match process_openai_sse_data(
+                let control = process_openai_sse_data(
                     self.profile.display_name,
                     &ev.data,
                     &mut acc,
                     &mut sink,
                 )
-                .await?
-                {
+                .await?;
+                if first_token_ms.is_none() && acc.has_first_output() {
+                    first_token_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                match control {
                     OpenAiEventControl::Continue => {}
                     OpenAiEventControl::Done => {
                         acc.saw_done = true;
@@ -358,9 +411,13 @@ impl OpenAiCompatClient {
             && !acc.stopped_early
             && let Some(ev) = parser.finish(acc.progress())?
         {
-            match process_openai_sse_data(self.profile.display_name, &ev.data, &mut acc, &mut sink)
-                .await?
-            {
+            let control =
+                process_openai_sse_data(self.profile.display_name, &ev.data, &mut acc, &mut sink)
+                    .await?;
+            if first_token_ms.is_none() && acc.has_first_output() {
+                first_token_ms = Some(started.elapsed().as_millis() as u64);
+            }
+            match control {
                 OpenAiEventControl::Continue => {}
                 OpenAiEventControl::Done => acc.saw_done = true,
                 OpenAiEventControl::StoppedEarly => acc.stopped_early = true,
@@ -388,10 +445,19 @@ impl OpenAiCompatClient {
             })
             .collect();
 
+        let total_ms = started.elapsed().as_millis() as u64;
+        let ttft_ms = first_token_ms.unwrap_or(total_ms);
+        let usage = acc.usage.map(|u| (u.prompt_tokens, u.completion_tokens));
+
         Ok(Reply {
             text: (!acc.text.is_empty()).then_some(acc.text),
             tool_calls,
-            usage: acc.usage.map(|u| (u.prompt_tokens, u.completion_tokens)),
+            usage,
+            timing: Some(RequestTiming {
+                prompt_tokens: usage.map(|(p, _)| p).unwrap_or(0),
+                ttft_ms,
+                total_ms,
+            }),
         })
     }
 }
@@ -425,6 +491,8 @@ pub struct PostData<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
 }
 
@@ -446,6 +514,10 @@ impl OpenAiStreamAcc {
             reasoning_bytes: self.reasoning_bytes,
             tool_calls: self.tool_calls.len(),
         }
+    }
+
+    fn has_first_output(&self) -> bool {
+        !self.text.is_empty() || self.reasoning_bytes > 0 || !self.tool_calls.is_empty()
     }
 }
 
@@ -1466,5 +1538,49 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn reasoning_models_omit_temperature_and_normal_models_forward_seed() {
+        assert!(is_openai_reasoning_model("o1"));
+        assert!(is_openai_reasoning_model("o3-mini"));
+        assert!(is_openai_reasoning_model("o4-mini-high"));
+        assert!(is_openai_reasoning_model("gpt-5"));
+        assert!(!is_openai_reasoning_model("gpt-4.1"));
+        assert!(!is_openai_reasoning_model("qwen2.5-coder:7b"));
+
+        let msgs = [Message::User("hi".into())];
+        let reasoning_req = serde_json::to_value(build_request_full(
+            "o3-mini",
+            &msgs,
+            &[],
+            ChatOptions {
+                reasoning_effort: None,
+                temperature: Some(0.7),
+                seed: Some(1001),
+            },
+            None,
+        ))
+        .unwrap();
+        assert!(
+            reasoning_req.get("temperature").is_none(),
+            "{reasoning_req}"
+        );
+        assert_eq!(reasoning_req["seed"], 1001);
+
+        let normal_req = serde_json::to_value(build_request_full(
+            "gpt-4.1",
+            &msgs,
+            &[],
+            ChatOptions {
+                reasoning_effort: None,
+                temperature: Some(0.5),
+                seed: Some(1002),
+            },
+            None,
+        ))
+        .unwrap();
+        assert_eq!(normal_req["temperature"], 0.5);
+        assert_eq!(normal_req["seed"], 1002);
     }
 }

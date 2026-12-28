@@ -5,7 +5,9 @@ pub mod guard;
 pub mod handoff;
 pub mod handoff_tool;
 pub mod init;
+pub mod judge;
 pub mod lifecycle;
+pub mod parallel;
 pub mod report;
 pub mod roles;
 pub mod runner;
@@ -15,6 +17,7 @@ pub mod startup;
 pub mod stub_scan;
 pub mod trust;
 pub mod verify;
+pub mod worktree;
 pub mod wrap_up;
 
 use std::io;

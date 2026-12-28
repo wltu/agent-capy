@@ -19,6 +19,7 @@ pub struct Policy {
     overrides: HashMap<String, Decision>,
     headless: bool,
     allow_writes: bool,
+    sandboxed_worktree: bool,
 }
 
 impl Policy {
@@ -41,6 +42,14 @@ impl Policy {
 
     pub fn with_allow_writes(mut self, allow: bool) -> Self {
         self.allow_writes = allow;
+        self
+    }
+
+    /// Auto-allows `write_file`, `edit_file`, `run`, and `bash` inside an OS-sandboxed
+    /// throwaway worktree while keeping all explicit `deny_tools`, `deny_run`, and `deny_bash`
+    /// rules strictly enforced.
+    pub fn with_sandboxed_worktree(mut self, enabled: bool) -> Self {
+        self.sandboxed_worktree = enabled;
         self
     }
 
@@ -128,6 +137,7 @@ impl Policy {
                             .allow_run
                             .iter()
                             .any(|pat| match_argv_pattern(pat, &argv, false))
+                        || self.sandboxed_worktree
                     {
                         return Decision::Allow;
                     }
@@ -144,7 +154,9 @@ impl Policy {
                     {
                         return Decision::Deny(format!("command matches deny_bash rule `{rule}`"));
                     }
-                    if has_shell_metacharacters(cmd) {
+                    if self.sandboxed_worktree {
+                        Decision::Allow
+                    } else if has_shell_metacharacters(cmd) {
                         Decision::Ask
                     } else if self.session_bash.contains(cmd)
                         || self.rules.allow_bash.iter().any(|pat| pat == cmd)
@@ -158,7 +170,9 @@ impl Policy {
                 }
             }
             "read_file" | "glob" | "grep" => Decision::Allow,
-            "write_file" | "edit_file" if self.allow_writes => Decision::Allow,
+            "write_file" | "edit_file" if self.allow_writes || self.sandboxed_worktree => {
+                Decision::Allow
+            }
             // Fail closed: mutating and unknown/future tools always ask.
             _ => Decision::Ask,
         };
@@ -522,6 +536,55 @@ mod tests {
         );
         assert!(matches!(
             policy.decide("bash", &json!({ "command": "cargo test" })),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn sandboxed_worktree_auto_allows_local_tools_but_never_overrides_denies() {
+        let rules = PermissionsConfig {
+            deny_tools: vec!["edit_file".into()],
+            deny_run: vec![vec!["git".into(), "push".into(), "*".into()]],
+            deny_bash: vec!["rm -rf".into()],
+            ..PermissionsConfig::default()
+        };
+        let policy = Policy::from_config(&rules)
+            .with_headless(true)
+            .with_sandboxed_worktree(true);
+
+        assert_eq!(
+            policy.decide("write_file", &json!({ "path": "a.txt" })),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy.decide("run", &json!({ "program": "cargo", "args": ["test"] })),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy.decide("bash", &json!({ "command": "echo ok | cat" })),
+            Decision::Allow
+        );
+        // Explicit deny rules MUST still win.
+        assert!(matches!(
+            policy.decide("edit_file", &json!({ "path": "a.txt" })),
+            Decision::Deny(msg) if msg.contains("denied by configuration")
+        ));
+        assert!(matches!(
+            policy.decide("run", &json!({ "program": "git", "args": ["push", "origin"] })),
+            Decision::Deny(msg) if msg.contains("deny_run")
+        ));
+        assert!(matches!(
+            policy.decide("bash", &json!({ "command": "rm -rf /tmp/x" })),
+            Decision::Deny(msg) if msg.contains("deny_bash")
+        ));
+        // Malformed `run` inputs without a valid program must NOT be auto-allowed.
+        assert!(matches!(
+            policy.decide("run", &json!({})),
+            Decision::Deny(_)
+        ));
+        // MCP tools remain governed by Ask/Deny even in sandboxed worktrees.
+        assert!(matches!(
+            policy.decide("mcp__docs__edit", &json!({})),
             Decision::Deny(_)
         ));
     }

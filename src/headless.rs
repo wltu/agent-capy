@@ -1,6 +1,8 @@
 use capy_core::agent::{AgentError, AgentEvent, ApprovalDecision, MalformedKind, TurnOutcome};
 use capy_core::config::ModelPrice;
 use capy_core::provider::ProviderError;
+use capy_harness::judge::{AttemptSummary, JudgeVerdict};
+use capy_harness::parallel::{ParallelProgressEvent, PrefillTelemetry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -66,6 +68,49 @@ pub struct UsageRecord {
     pub cost_usd: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParallelSummary {
+    pub attempts: Vec<AttemptSummary>,
+    pub verdict: JudgeVerdict,
+    pub telemetry: PrefillTelemetry,
+    pub materialized_dirty: bool,
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_path: Option<String>,
+    pub total_elapsed_ms: u64,
+    pub go_nogo_row: String,
+}
+
+impl PartialEq for ParallelSummary {
+    fn eq(&self, other: &Self) -> bool {
+        self.verdict == other.verdict
+            && self.telemetry == other.telemetry
+            && self.materialized_dirty == other.materialized_dirty
+            && self.applied == other.applied
+            && self.patch_path == other.patch_path
+            && self.total_elapsed_ms == other.total_elapsed_ms
+            && self.go_nogo_row == other.go_nogo_row
+            && self.attempts.len() == other.attempts.len()
+            && self.attempts.iter().zip(&other.attempts).all(|(a, b)| {
+                a.attempt_id == b.attempt_id
+                    && a.session_id == b.session_id
+                    && a.status == b.status
+                    && a.turns == b.turns
+                    && a.tool_calls == b.tool_calls
+                    && a.malformed_tool_calls == b.malformed_tool_calls
+                    && a.prompt_tokens == b.prompt_tokens
+                    && a.completion_tokens == b.completion_tokens
+                    && a.elapsed_ms == b.elapsed_ms
+                    && a.check == b.check
+                    && a.diff_added_lines == b.diff_added_lines
+                    && a.diff_removed_lines == b.diff_removed_lines
+                    && a.changed_files == b.changed_files
+                    && a.answer == b.answer
+                    && a.error == b.error
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonResult {
     pub schema_version: u32,
@@ -96,6 +141,8 @@ pub struct JsonResult {
     pub evaluator_model: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub eval_rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<Box<ParallelSummary>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,8 +211,9 @@ pub enum StreamJsonEvent {
         round: u32,
         model: String,
     },
+    ParallelProgress(ParallelProgressEvent),
     TurnDone,
-    Result(JsonResult),
+    Result(Box<JsonResult>),
 }
 
 #[derive(Debug, Default)]
@@ -371,6 +419,7 @@ impl HeadlessCollector {
             evaluator_enabled: self.evaluator_enabled,
             evaluator_model: self.evaluator_model,
             eval_rounds: self.eval_rounds,
+            parallel: None,
         }
     }
 }
@@ -444,6 +493,7 @@ pub fn startup_error_result(
         evaluator_enabled: None,
         evaluator_model: None,
         eval_rounds: 0,
+        parallel: None,
     }
 }
 
@@ -466,7 +516,9 @@ pub fn write_startup_error_to(
     let result = startup_error_result(provider, model, error);
     match format {
         OutputFormat::Json => write_json_line(&mut out, &result),
-        OutputFormat::StreamJson => write_json_line(&mut out, &StreamJsonEvent::Result(result)),
+        OutputFormat::StreamJson => {
+            write_json_line(&mut out, &StreamJsonEvent::Result(Box::new(result)))
+        }
         OutputFormat::Text => Ok(()),
     }
 }
@@ -478,7 +530,7 @@ pub fn write_json_result(result: &JsonResult) -> io::Result<()> {
 pub fn write_stream_result(result: JsonResult) -> io::Result<()> {
     ignore_broken_pipe(write_json_line(
         &mut io::stdout(),
-        &StreamJsonEvent::Result(result),
+        &StreamJsonEvent::Result(Box::new(result)),
     ))
 }
 
@@ -1113,7 +1165,7 @@ mod tests {
             .await
             .unwrap();
         let result = collector.into_result(meta, RunStatus::Ok, None, None);
-        write_json_line(&mut buf, &StreamJsonEvent::Result(result)).unwrap();
+        write_json_line(&mut buf, &StreamJsonEvent::Result(Box::new(result))).unwrap();
 
         let text = String::from_utf8(buf).unwrap();
         let lines: Vec<serde_json::Value> = text

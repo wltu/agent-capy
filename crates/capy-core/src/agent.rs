@@ -1018,6 +1018,7 @@ async fn run_inner(
         let options = ChatOptions {
             reasoning_effort: None,
             temperature: *temperature,
+            seed: None,
         };
         let step = if let Some(writer) = session.as_deref_mut() {
             let step = writer.current_step().saturating_add(1);
@@ -1595,6 +1596,7 @@ async fn run_stage2_summary(
             ChatOptions {
                 reasoning_effort: effort,
                 temperature: None,
+                seed: None,
             },
             None,
         ),
@@ -2097,6 +2099,7 @@ mod tests {
                         text: Some("late".into()),
                         tool_calls: Vec::new(),
                         usage: None,
+                        timing: None,
                     })
                 })
             }
@@ -2158,6 +2161,7 @@ mod tests {
                             text: Some("compact summary".into()),
                             tool_calls: Vec::new(),
                             usage: None,
+                            timing: None,
                         })
                     }
                 })
@@ -2273,6 +2277,7 @@ mod tests {
                         opaque_metadata: None,
                     }],
                     usage: Some((10, 5)),
+                    timing: None,
                 },
             ),
             (
@@ -2284,6 +2289,7 @@ mod tests {
                     text: Some("echoed: hello from fake".into()),
                     tool_calls: Vec::new(),
                     usage: Some((20, 8)),
+                    timing: None,
                 },
             ),
         ]);
@@ -2379,6 +2385,7 @@ mod tests {
                     },
                 ],
                 usage: Some((10, 5)),
+                timing: None,
             },
         )]);
 
@@ -2502,6 +2509,7 @@ mod tests {
                         }],
                         // Push past 60% of usable window (2000 usable -> 1200 threshold).
                         usage: Some((1500, 50)),
+                        timing: None,
                     })
                 })
             }
@@ -2636,6 +2644,7 @@ mod tests {
                         text: Some("All done!".into()),
                         tool_calls: Vec::new(),
                         usage: Some((10, 5)),
+                        timing: None,
                     })
                 })
             }
@@ -2798,12 +2807,14 @@ mod tests {
                         text: None,
                         tool_calls: self.calls.clone(),
                         usage: Some((10, 5)),
+                        timing: None,
                     }
                 } else {
                     provider::Reply {
                         text: Some("done".into()),
                         tool_calls: Vec::new(),
                         usage: Some((10, 5)),
+                        timing: None,
                     }
                 };
                 Box::pin(async move { Ok(reply) })

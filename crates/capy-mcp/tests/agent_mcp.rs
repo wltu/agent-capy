@@ -148,11 +148,13 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                     opaque_metadata: None,
                 }],
                 usage: None,
+                timing: None,
             },
             Reply {
                 text: Some("understood, skipped".into()),
                 tool_calls: Vec::new(),
                 usage: None,
+                timing: None,
             },
         ]);
         let mut policy = Policy::default();
@@ -218,11 +220,13 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                     opaque_metadata: None,
                 }],
                 usage: None,
+                timing: None,
             },
             Reply {
                 text: Some("got hello mcp".into()),
                 tool_calls: Vec::new(),
                 usage: None,
+                timing: None,
             },
         ]);
         let mut policy = Policy::default();
@@ -276,11 +280,13 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                     opaque_metadata: None,
                 }],
                 usage: None,
+                timing: None,
             },
             Reply {
                 text: Some("ok, denied".into()),
                 tool_calls: Vec::new(),
                 usage: None,
+                timing: None,
             },
         ]);
         let mut policy = Policy::from_config(&PermissionsConfig {
@@ -344,11 +350,13 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                     opaque_metadata: None,
                 }],
                 usage: None,
+                timing: None,
             },
             Reply {
                 text: Some("server crashed, continuing safely".into()),
                 tool_calls: Vec::new(),
                 usage: None,
+                timing: None,
             },
         ]);
         let mut policy = Policy::default();

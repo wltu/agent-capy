@@ -458,6 +458,7 @@ mod tests {
             use_evaluator: None,
             use_sprint_contracts: None,
             evaluator_model: None,
+            attempts: None,
         }
     }
 

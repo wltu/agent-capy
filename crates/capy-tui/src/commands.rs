@@ -45,6 +45,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         needs_args: false,
     },
     SlashCommandSpec {
+        name: "/parallel",
+        aliases: &[],
+        usage: "/parallel [--attempts N] [--check \"cmd\"] <task>",
+        description: "Run N isolated parallel attempts in git worktrees, judge, and merge winner",
+        needs_args: true,
+    },
+    SlashCommandSpec {
         name: "/model",
         aliases: &[],
         usage: "/model [provider:model] [--global]",

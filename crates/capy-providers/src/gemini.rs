@@ -1,7 +1,8 @@
 use crate::sse::SseParser;
 use capy_core::message::{Message, ToolCall};
 use capy_core::provider::{
-    ChatFuture, ChatOptions, Provider, ProviderError, Reply, StreamEvent, StreamProgress,
+    ChatFuture, ChatOptions, Provider, ProviderError, Reply, RequestTiming, StreamEvent,
+    StreamProgress,
 };
 use capy_core::tool::ToolSpec;
 use serde::Serialize;
@@ -90,11 +91,12 @@ impl Provider for GeminiProvider {
         options: ChatOptions<'a>,
         sink: Option<mpsc::Sender<StreamEvent>>,
     ) -> ChatFuture<'a> {
-        Box::pin(self.chat_stream_inner(messages, tools, options.temperature, sink))
+        let seed = options.seed.map(|s| s.min(i32::MAX as u32) as i32);
+        Box::pin(self.chat_stream_inner(messages, tools, options.temperature, seed, sink))
     }
 
     fn dry_run_request(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
-        let payload = build_request(self.max_output_tokens, None, messages, tools);
+        let payload = build_request(self.max_output_tokens, None, None, messages, tools);
         serde_json::to_value(payload).expect("GeminiRequest serialization should not fail")
     }
 }
@@ -141,6 +143,8 @@ struct GenerationConfig {
     max_output_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<i32>,
 }
 
 fn parse_args_object(raw: &str) -> Value {
@@ -166,6 +170,7 @@ fn push_parts(contents: &mut Vec<Content>, role: &'static str, parts: Vec<Value>
 fn build_request<'a>(
     max_output_tokens: u32,
     temperature: Option<f32>,
+    seed: Option<i32>,
     messages: &'a [Message],
     tools: &'a [ToolSpec],
 ) -> GeminiRequest<'a> {
@@ -269,6 +274,7 @@ fn build_request<'a>(
         generation_config: GenerationConfig {
             max_output_tokens,
             temperature,
+            seed,
         },
     }
 }
@@ -470,9 +476,12 @@ impl GeminiProvider {
         messages: &[Message],
         tools: &[ToolSpec],
         temperature: Option<f32>,
+        seed: Option<i32>,
         sink: Option<mpsc::Sender<StreamEvent>>,
     ) -> Result<Reply, ProviderError> {
-        let payload = build_request(self.max_output_tokens, temperature, messages, tools);
+        let payload = build_request(self.max_output_tokens, temperature, seed, messages, tools);
+        let started = std::time::Instant::now();
+        let mut first_token_ms: Option<u64> = None;
         let mut response = send_request(&self.client, &self.url, &self.api_key, &payload).await?;
 
         let mut parser = SseParser::new();
@@ -508,7 +517,7 @@ impl GeminiProvider {
                 reasoning_bytes,
                 tool_calls: tool_calls.len(),
             })? {
-                if process_sse_data(
+                let stop = process_sse_data(
                     &ev.data,
                     &mut text,
                     &mut reasoning_bytes,
@@ -517,8 +526,13 @@ impl GeminiProvider {
                     &mut saw_done,
                     &sink,
                 )
-                .await?
+                .await?;
+                if first_token_ms.is_none()
+                    && (!text.is_empty() || reasoning_bytes > 0 || !tool_calls.is_empty())
                 {
+                    first_token_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                if stop {
                     stopped_early = true;
                     break 'outer;
                 }
@@ -542,6 +556,11 @@ impl GeminiProvider {
                 &sink,
             )
             .await?;
+            if first_token_ms.is_none()
+                && (!text.is_empty() || reasoning_bytes > 0 || !tool_calls.is_empty())
+            {
+                first_token_ms = Some(started.elapsed().as_millis() as u64);
+            }
         }
 
         if !stopped_early && !saw_done {
@@ -554,10 +573,18 @@ impl GeminiProvider {
             });
         }
 
+        let total_ms = started.elapsed().as_millis() as u64;
+        let ttft_ms = first_token_ms.unwrap_or(total_ms);
+
         Ok(Reply {
             text: (!text.is_empty()).then_some(text),
             tool_calls,
             usage,
+            timing: Some(RequestTiming {
+                prompt_tokens: usage.map(|(p, _)| p).unwrap_or(0),
+                ttft_ms,
+                total_ms,
+            }),
         })
     }
 }
@@ -658,12 +685,14 @@ mod tests {
             parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
         }];
 
-        let req = serde_json::to_value(build_request(4096, None, &msgs, &tools)).unwrap();
+        let req = serde_json::to_value(build_request(4096, None, None, &msgs, &tools)).unwrap();
         assert_eq!(req["systemInstruction"]["parts"][0]["text"], "be concise");
         assert_eq!(req["generationConfig"]["maxOutputTokens"], 4096);
         assert!(req["generationConfig"].get("temperature").is_none());
 
-        let req_temp = serde_json::to_value(build_request(4096, Some(0.0), &msgs, &tools)).unwrap();
+        let req_temp =
+            serde_json::to_value(build_request(4096, Some(0.0), Some(1001), &msgs, &tools))
+                .unwrap();
         assert_eq!(req_temp["generationConfig"]["temperature"], 0.0);
         assert_eq!(
             req["tools"][0]["functionDeclarations"][0]["name"],
@@ -951,6 +980,20 @@ mod tests {
             !p.url.contains("#"),
             "encoded URL must not contain raw `#` fragment: {}",
             p.url
+        );
+    }
+
+    #[test]
+    fn build_request_forwards_and_clamps_seed_in_generation_config() {
+        let msgs = [Message::User("hi".into())];
+        let req =
+            serde_json::to_value(build_request(1024, Some(0.3), Some(1001), &msgs, &[])).unwrap();
+        assert_eq!(req["generationConfig"]["seed"], 1001);
+
+        let no_seed = serde_json::to_value(build_request(1024, None, None, &msgs, &[])).unwrap();
+        assert!(
+            no_seed["generationConfig"].get("seed").is_none(),
+            "{no_seed}"
         );
     }
 }

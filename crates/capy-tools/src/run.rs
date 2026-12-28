@@ -11,6 +11,7 @@ pub struct RunTool {
     timeout: Duration,
     cwd: Option<PathBuf>,
     sandbox: Option<Arc<SandboxRuntime>>,
+    extra_env: Vec<(String, String)>,
 }
 
 impl RunTool {
@@ -32,6 +33,7 @@ impl RunTool {
                 timeout,
                 cwd: None,
                 sandbox: None,
+                extra_env: Vec::new(),
             },
         ))
     }
@@ -48,6 +50,7 @@ impl RunTool {
                 timeout,
                 cwd: Some(cwd),
                 sandbox: None,
+                extra_env: Vec::new(),
             },
         ))
     }
@@ -58,6 +61,16 @@ impl RunTool {
         description: impl Into<String>,
         sandbox: Arc<SandboxRuntime>,
     ) -> Box<dyn Tool> {
+        Self::boxed_in_dir_sandboxed_with_env(cwd, timeout, description, sandbox, Vec::new())
+    }
+
+    pub fn boxed_in_dir_sandboxed_with_env(
+        cwd: PathBuf,
+        timeout: Duration,
+        description: impl Into<String>,
+        sandbox: Arc<SandboxRuntime>,
+        extra_env: Vec<(String, String)>,
+    ) -> Box<dyn Tool> {
         Box::new(Typed::new(
             "run",
             description,
@@ -65,6 +78,7 @@ impl RunTool {
                 timeout,
                 cwd: Some(cwd),
                 sandbox: Some(sandbox),
+                extra_env,
             },
         ))
     }
@@ -79,6 +93,7 @@ impl TypedTool for RunTool {
                 self.cwd.as_deref(),
                 &input.program,
                 &input.args,
+                &self.extra_env,
                 self.timeout,
                 self.sandbox.as_deref(),
                 true,
