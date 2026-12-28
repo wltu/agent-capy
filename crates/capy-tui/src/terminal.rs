@@ -1,8 +1,11 @@
 use crossterm::cursor::{MoveTo, Show};
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::event::{
+    DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
+};
 use crossterm::execute;
 use crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode,
+    enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -16,6 +19,8 @@ const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FOCUS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TITLE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_ONCE: Once = Once::new();
 static LOG_INIT_ONCE: Once = Once::new();
 
@@ -41,7 +46,15 @@ pub fn restore_terminal() {
         return;
     }
     let mouse = MOUSE_ACTIVE.swap(false, Ordering::SeqCst);
+    let focus = FOCUS_ACTIVE.swap(false, Ordering::SeqCst);
+    let title = TITLE_ACTIVE.swap(false, Ordering::SeqCst);
     let mut stdout = io::stdout();
+    if title {
+        let _ = execute!(stdout, SetTitle(""));
+    }
+    if focus {
+        let _ = execute!(stdout, DisableFocusChange);
+    }
     if mouse {
         let _ = execute!(stdout, DisableMouseCapture);
     }
@@ -75,8 +88,10 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(err);
         }
+        let focus_ok = execute!(stdout, EnableFocusChange).is_ok();
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         MOUSE_ACTIVE.store(mouse_capture, Ordering::SeqCst);
+        FOCUS_ACTIVE.store(focus_ok, Ordering::SeqCst);
 
         let backend = CrosstermBackend::new(io::stdout());
         match Terminal::new(backend) {
@@ -85,6 +100,14 @@ impl TerminalGuard {
                 restore_terminal();
                 Err(err)
             }
+        }
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        let safe: String = title.chars().filter(|c| !c.is_control()).take(80).collect();
+        let mut stdout = io::stdout();
+        if execute!(stdout, SetTitle(&safe)).is_ok() {
+            TITLE_ACTIVE.store(true, Ordering::SeqCst);
         }
     }
 

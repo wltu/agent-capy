@@ -30,7 +30,9 @@ fn status_hint(status: reqwest::StatusCode) -> &'static str {
 }
 
 pub fn api_key_from_env() -> Result<String, ProviderError> {
-    crate::api_key_from_value(API_KEY_ENV, std::env::var(API_KEY_ENV).ok())
+    let resolved = capy_core::credentials::resolve_api_key(capy_core::config::ProviderKind::OpenAi)
+        .map(|(k, _)| k);
+    crate::api_key_from_value(API_KEY_ENV, resolved)
 }
 
 #[derive(Debug)]

@@ -164,40 +164,33 @@ async fn capy_run_safety_caps_refuse_unattended_long_and_unpriced_cost() {
 
     for (args, expected_substr) in [
         (
-            vec!["run", "--model", "qwen3:8b", "--unattended", "build cli"],
+            vec!["-p", "--model", "qwen3:8b", "/run --unattended build cli"],
             "Real isolation (#5)",
         ),
         (
             vec![
-                "run",
+                "-p",
                 "--model",
                 "qwen3:8b",
-                "--max-duration",
-                "2h",
-                "build cli",
+                "/run --max-duration 2h build cli",
             ],
             "--allow-long-run",
         ),
         (
             vec![
-                "run",
+                "-p",
                 "--model",
                 "qwen3:8b",
-                "--max-duration",
-                "5h",
-                "--allow-long-run",
-                "build cli",
+                "/run --max-duration 5h --allow-long-run build cli",
             ],
             "Real isolation (#5)",
         ),
         (
             vec![
-                "run",
+                "-p",
                 "--model",
                 "qwen3:8b",
-                "--max-cost-usd",
-                "1.0",
-                "build cli",
+                "/run --max-cost-usd 1.0 build cli",
             ],
             "[pricing]",
         ),
@@ -262,14 +255,14 @@ async fn capy_run_multi_feature_priority_commits_and_reports() {
     let out = env
         .capy()
         .args([
-            "run",
+            "-p",
             "--endpoint",
             &server.uri(),
             "--model",
             "fake-local",
             "--trust",
             "--allow-writes",
-            "--no-evaluator",
+            "/run --no-evaluator",
         ])
         .output()
         .await
@@ -335,14 +328,14 @@ async fn capy_run_kill9_mid_build_resumes_cleanly() {
     let mut child = env
         .capy()
         .args([
-            "run",
+            "-p",
             "--endpoint",
             &slow_server.uri(),
             "--model",
             "fake-local",
             "--trust",
             "--allow-writes",
-            "--no-evaluator",
+            "/run --no-evaluator",
         ])
         .spawn()
         .unwrap();
@@ -393,15 +386,14 @@ async fn capy_run_kill9_mid_build_resumes_cleanly() {
     let resumed = env
         .capy()
         .args([
-            "run",
-            "--resume",
+            "-p",
             "--endpoint",
             &fast_server.uri(),
             "--model",
             "fake-local",
             "--trust",
             "--allow-writes",
-            "--no-evaluator",
+            "/run --resume --no-evaluator",
         ])
         .output()
         .await
@@ -453,14 +445,14 @@ async fn capy_run_sigterm_saves_wip_handoff_and_resumes() {
     let child = env
         .capy()
         .args([
-            "run",
+            "-p",
             "--endpoint",
             &server.uri(),
             "--model",
             "fake-local",
             "--trust",
             "--allow-writes",
-            "--no-evaluator",
+            "/run --no-evaluator",
         ])
         .spawn()
         .unwrap();
@@ -527,15 +519,14 @@ async fn capy_run_sigterm_saves_wip_handoff_and_resumes() {
     let resumed = env
         .capy()
         .args([
-            "run",
-            "--resume",
+            "-p",
             "--endpoint",
             &server2.uri(),
             "--model",
             "fake-local",
             "--trust",
             "--allow-writes",
-            "--no-evaluator",
+            "/run --resume --no-evaluator",
         ])
         .output()
         .await
@@ -604,14 +595,14 @@ async fn capy_run_stall_skips_broken_feature_rolls_back_and_passes_next() {
     let out = env
         .capy()
         .args([
-            "run",
+            "-p",
             "--endpoint",
             &server.uri(),
             "--model",
             "fake-local",
             "--trust",
             "--allow-writes",
-            "--no-evaluator",
+            "/run --no-evaluator",
         ])
         .output()
         .await

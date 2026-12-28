@@ -1,10 +1,10 @@
 use crate::cli::{self, DIM, RESET};
 use crate::{
-    CliProvider, build_context_manager, build_context_manager_for_profile, build_provider,
-    build_provider_for_role, emit_json_result, exit, headless, load_agents_with_warning,
-    parse_temperature, register_builtin_tools, repl,
+    CliProvider, SandboxVerbosity, build_context_manager, build_context_manager_for_profile,
+    build_provider, build_provider_for_role, emit_json_result, exit, headless,
+    load_agents_with_notice, register_builtin_tools, repl,
 };
-use capy_core::{agent, config, context, message, policy, prompts, session, tool};
+use capy_core::{agent, catalog, config, context, message, policy, prompts, session, tool};
 use capy_harness::features::{FEATURES_REL_PATH, FeatureId};
 use capy_harness::features_tool::{FeaturesTool, SessionFeatureOutcome};
 use capy_harness::git;
@@ -34,7 +34,6 @@ use capy_harness::startup::{StartupContext, StartupOptions, StartupOutcome, prep
 use capy_harness::stub_scan::{compile_stub_patterns, stub_scan};
 use capy_harness::trust::TrustStore;
 use capy_harness::wrap_up::FeatureWrapUpChecker;
-use clap::Args as ClapArgs;
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -43,58 +42,62 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-#[derive(ClapArgs, Debug)]
+#[derive(Debug, Default)]
 pub struct InitArgs {
     /// One-paragraph description of the project to initialize
     pub description: String,
-
     /// Overwrite an existing .capy/features.json
-    #[arg(long)]
     pub force: bool,
-
     /// Model provider to use [default: ollama]
-    #[arg(long, value_enum)]
     pub provider: Option<CliProvider>,
-
     /// Provider API base URL (defaults per provider)
-    #[arg(short, long)]
     pub endpoint: Option<String>,
-
     /// Model name (required here or in config)
-    #[arg(short, long)]
     pub model: Option<String>,
-
     /// Model calls before capy gives up [default: 20]
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_turns: Option<u32>,
-
     /// Command timeout in seconds [default: 30]
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: Option<u64>,
-
     /// Show dimmed model reasoning on stderr
-    #[arg(long, action = clap::ArgAction::Set)]
     pub show_reasoning: Option<bool>,
-
     /// Path to a user config TOML file
-    #[arg(long)]
     pub config: Option<PathBuf>,
-
     /// Allow write_file and edit_file without prompting during scaffolding
-    #[arg(long)]
     pub allow_writes: bool,
-
     /// Sampling temperature forwarded to the provider (0.0..=2.0)
-    #[arg(long, value_parser = parse_temperature)]
     pub temperature: Option<f32>,
-
     /// Disable the read-only Planner role (falls back to Phase 7 scaffolding init)
-    #[arg(long)]
     pub no_planner: bool,
-
     /// Disable the OS sandbox (Seatbelt / Landlock)
-    #[arg(long)]
     pub no_sandbox: bool,
+    /// Automatically approve the generated plan and deny Ask tools (used by headless `-p --trust "/plan"`)
+    pub auto_approve: bool,
+}
+
+pub type FeatureRoles = (
+    (
+        Box<dyn capy_core::provider::Provider>,
+        config::ResolvedRoleConfig,
+    ),
+    Option<(
+        Box<dyn capy_core::provider::Provider>,
+        config::ResolvedRoleConfig,
+    )>,
+);
+
+/// Builds the Generator provider/role and optional Evaluator provider/role from effective config.
+pub fn build_feature_roles(app_config: &config::AppConfig) -> anyhow::Result<FeatureRoles> {
+    let generator = build_provider_for_role(app_config, config::RoleKind::Generator, false)?;
+    let evaluator = if app_config.v2.use_evaluator {
+        Some(build_provider_for_role(
+            app_config,
+            config::RoleKind::Evaluator,
+            false,
+        )?)
+    } else {
+        None
+    };
+    Ok((generator, evaluator))
 }
 
 pub struct ProjectSessionOptions {
@@ -106,6 +109,102 @@ pub struct ProjectSessionOptions {
     pub output_format: headless::OutputFormat,
     pub temperature: Option<f32>,
     pub no_sandbox: bool,
+}
+
+/// Optional channel bridge allowing `/plan` and `/feature` to render streaming
+/// events, approvals, plan reviews, and confirmations inside the live TUI.
+#[cfg(feature = "tui")]
+#[derive(Clone)]
+pub struct TuiProjectBridge {
+    pub agent_tx: mpsc::Sender<agent::AgentEvent>,
+    pub driver_tx: mpsc::Sender<capy_tui::DriverEvent>,
+    pub cancel: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(feature = "tui")]
+impl TuiProjectBridge {
+    pub async fn notice(&self, msg: impl Into<String>) {
+        let _ = self
+            .driver_tx
+            .send(capy_tui::DriverEvent::Notice(msg.into()))
+            .await;
+    }
+
+    pub async fn confirm(&self, title: impl Into<String>, body: impl Into<String>) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .driver_tx
+            .send(capy_tui::DriverEvent::ConfirmNeeded {
+                title: title.into(),
+                body: body.into(),
+                respond: tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    pub fn confirm_sync_on_blocking_thread(
+        &self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .driver_tx
+            .blocking_send(capy_tui::DriverEvent::ConfirmNeeded {
+                title: title.into(),
+                body: body.into(),
+                respond: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.blocking_recv().unwrap_or(false)
+    }
+
+    pub fn confirm_blocking(&self, title: impl Into<String>, body: impl Into<String>) -> bool {
+        let title = title.into();
+        let body = body.into();
+        tokio::task::block_in_place(|| self.confirm_sync_on_blocking_thread(title, body))
+    }
+}
+
+/// Checks project trust for `.capy/features.json` + `.capy/verify.toml` inside the
+/// TUI using a `ConfirmNeeded` modal instead of blocking on plain stdin.
+#[cfg(feature = "tui")]
+pub async fn ensure_project_trust_via_tui(
+    cwd: &Path,
+    trust_override: bool,
+    bridge: &TuiProjectBridge,
+) -> anyhow::Result<bool> {
+    let cwd = cwd.to_path_buf();
+    let bridge = bridge.clone();
+    tokio::task::spawn_blocking(move || {
+        let trust_store = TrustStore::default_store()?;
+        match capy_harness::startup::ensure_project_trust(
+            &cwd,
+            &trust_store,
+            trust_override,
+            true,
+            |summary| {
+                bridge.confirm_sync_on_blocking_thread(
+                    "Trust Project Verification Commands?",
+                    capy_core::text::sanitize_terminal_text(summary),
+                )
+            },
+        ) {
+            Ok(()) => Ok(true),
+            Err(capy_harness::HarnessError::UntrustedProject(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("trust check task failed: {e}"))?
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -184,8 +283,78 @@ pub async fn run_init(args: InitArgs, cwd: &Path) -> anyhow::Result<u8> {
 
 /// Runs `capy init "<description>"` and returns a typed `InitOutcome`.
 pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result<InitOutcome> {
+    run_init_impl(
+        args,
+        cwd,
+        #[cfg(feature = "tui")]
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "tui")]
+pub async fn run_init_with_bridge(
+    args: InitArgs,
+    cwd: &Path,
+    tui_bridge: Option<TuiProjectBridge>,
+) -> anyhow::Result<InitOutcome> {
+    run_init_impl(args, cwd, tui_bridge).await
+}
+
+struct TurnTapChannels {
+    raw_tx: mpsc::Sender<agent::AgentEvent>,
+    fwd_rx: mpsc::Receiver<agent::AgentEvent>,
+    tap_task: tokio::task::JoinHandle<()>,
+}
+
+async fn run_plain_init_turn(
+    rt: agent::Runtime<'_>,
+    state: agent::TurnState<'_>,
+    tap: TurnTapChannels,
+    stop_flag: Arc<AtomicBool>,
+    show_reasoning: bool,
+    price: Option<config::ModelPrice>,
+    headless: bool,
+) -> anyhow::Result<agent::TurnOutcome> {
+    let interactive_stdin = !headless && io::stdin().is_terminal();
+    let (outcome, render_res) = tokio::join!(
+        agent::run_cancellable_with_stop(
+            rt,
+            state,
+            tap.raw_tx,
+            tokio::signal::ctrl_c(),
+            Some(stop_flag),
+        ),
+        cli::render_events(
+            tap.fwd_rx,
+            show_reasoning,
+            price,
+            move |preview, allow_session| {
+                if interactive_stdin {
+                    repl::prompt_approval(preview, allow_session)
+                } else {
+                    cli::prompt_approval(preview, allow_session)
+                }
+            },
+        ),
+    );
+    let _ = tap.tap_task.await;
+    render_res?;
+    Ok(outcome)
+}
+
+async fn run_init_impl(
+    args: InitArgs,
+    cwd: &Path,
+    #[cfg(feature = "tui")] tui_bridge: Option<TuiProjectBridge>,
+) -> anyhow::Result<InitOutcome> {
+    #[cfg(feature = "tui")]
+    let quiet_stdio = tui_bridge.is_some();
+    #[cfg(not(feature = "tui"))]
+    let quiet_stdio = false;
+
     if args.description.trim().is_empty() {
-        return Err(exit::UsageError::new("capy init requires a non-empty description").into());
+        return Err(exit::UsageError::new("/plan requires a non-empty description").into());
     }
     let features_path = cwd.join(FEATURES_REL_PATH);
     if features_path.exists() && !args.force {
@@ -216,9 +385,29 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
     });
     app_config.validate()?;
 
-    let sandbox =
-        crate::init_sandbox_runtime(cwd, &app_config, None, args.no_sandbox, false, false)?;
+    let sandbox_verbosity = if quiet_stdio {
+        SandboxVerbosity::Silent
+    } else if args.auto_approve {
+        SandboxVerbosity::QuietBanners
+    } else {
+        SandboxVerbosity::Normal
+    };
+    let sandbox = crate::init_sandbox_runtime(
+        cwd,
+        &app_config,
+        None,
+        args.no_sandbox,
+        false,
+        sandbox_verbosity,
+    )?;
+    #[cfg(feature = "tui")]
+    if let Some(ref b) = tui_bridge {
+        for w in sandbox.status().warnings() {
+            b.notice(format!("warning: {w}")).await;
+        }
+    }
 
+    let model_catalog = catalog::ModelCatalog::load_best();
     let user_cfg_dir = config::user_config_dir();
     let loaded_prompts = prompts::Prompts::load(user_cfg_dir.as_deref())?;
     let path_guard =
@@ -230,15 +419,35 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
     let stop_flag = Arc::new(AtomicBool::new(false));
     let use_planner = app_config.v2.use_planner;
 
+    let (loaded_agents, agents_warning) =
+        load_agents_with_notice(&app_config, &path_guard, quiet_stdio);
+    #[cfg(feature = "tui")]
+    if let (Some(warn), Some(b)) = (agents_warning, tui_bridge.as_ref()) {
+        b.notice(warn).await;
+    }
+    #[cfg(not(feature = "tui"))]
+    let _ = agents_warning;
+
     let (provider, registry, mut policy, mut messages, mut context, agent_config, price, tool_name) =
         if use_planner {
             let (planner_provider, planner_role) =
                 build_provider_for_role(&app_config, config::RoleKind::Planner, false)?;
-            eprintln!(
-                "{DIM}[planner] {} ({}){RESET}",
-                planner_provider.model(),
-                planner_provider.name()
-            );
+            if !quiet_stdio {
+                eprintln!(
+                    "{DIM}[planner] {} ({}){RESET}",
+                    planner_provider.model(),
+                    planner_provider.name()
+                );
+            }
+            #[cfg(feature = "tui")]
+            if let Some(ref b) = tui_bridge {
+                b.notice(format!(
+                    "[planner] {} ({})",
+                    planner_provider.model(),
+                    planner_provider.name()
+                ))
+                .await;
+            }
             let registry = registry_for_role(RoleRegistrySpec {
                 role: Role::Planner,
                 path_guard: &path_guard,
@@ -252,7 +461,6 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
                 )],
                 sandbox: Some(Arc::clone(&sandbox)),
             });
-            let loaded_agents = load_agents_with_warning(&app_config, &path_guard, false);
             let base_system = loaded_prompts.system_with_agents(
                 &cwd.display().to_string(),
                 loaded_agents.as_ref().map(|a| a.text.as_str()),
@@ -276,8 +484,13 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
                 max_turns: planner_role.max_turns,
                 temperature: args.temperature.or(planner_role.temperature),
             };
-            let price = app_config.price_for(planner_provider.model());
+            let price = app_config.price_for_with_catalog(
+                planner_role.provider,
+                planner_provider.model(),
+                &model_catalog,
+            );
             let policy = policy::Policy::from_config(&app_config.permissions)
+                .with_headless(args.auto_approve)
                 .with_override("write_plan", policy::Decision::Allow);
             (
                 planner_provider,
@@ -305,14 +518,22 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
             ));
 
             let provider = build_provider(&app_config, false)?;
-            let profile = app_config.resolve_profile(provider.model());
-            let price = app_config.price_for(provider.model());
+            let profile = app_config.resolve_profile_with_catalog(
+                app_config.provider,
+                provider.model(),
+                None,
+                &model_catalog,
+            );
+            let price = app_config.price_for_with_catalog(
+                app_config.provider,
+                provider.model(),
+                &model_catalog,
+            );
             let agent_config = agent::Config {
                 max_turns: app_config.max_turns,
                 temperature: args.temperature,
             };
 
-            let loaded_agents = load_agents_with_warning(&app_config, &path_guard, false);
             let system_prompt = loaded_prompts.system_with_agents(
                 &cwd.display().to_string(),
                 loaded_agents.as_ref().map(|a| a.text.as_str()),
@@ -327,6 +548,7 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
             ];
             let context = build_context_manager(&app_config, &loaded_prompts);
             let policy = policy::Policy::from_config(&app_config.permissions)
+                .with_headless(args.auto_approve)
                 .with_allow_writes(args.allow_writes)
                 .with_override("propose_init", policy::Decision::Allow);
             (
@@ -381,37 +603,70 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
                 }
             }
         });
-        let interactive_stdin = io::stdin().is_terminal();
-        let (outcome, render_res) = tokio::join!(
-            agent::run_cancellable_with_stop(
-                rt,
-                state,
-                raw_tx,
-                tokio::signal::ctrl_c(),
-                Some(Arc::clone(&stop_flag)),
-            ),
-            cli::render_events(
-                fwd_rx,
-                app_config.show_reasoning,
-                price,
-                move |preview, allow_session| {
-                    if interactive_stdin {
-                        repl::prompt_approval(preview, allow_session)
-                    } else {
-                        cli::prompt_approval(preview, allow_session)
+        let tap = TurnTapChannels {
+            raw_tx,
+            fwd_rx,
+            tap_task,
+        };
+        let outcome = {
+            #[cfg(feature = "tui")]
+            if let Some(ref bridge) = tui_bridge {
+                let agent_tx = bridge.agent_tx.clone();
+                let fwd_rx = tap.fwd_rx;
+                let fwd_task = tokio::spawn(async move {
+                    let mut rx = fwd_rx;
+                    while let Some(ev) = rx.recv().await {
+                        if agent_tx.send(ev).await.is_err() {
+                            break;
+                        }
                     }
-                },
-            ),
-        );
-        let _ = tap_task.await;
-        render_res?;
+                });
+                let outcome = agent::run_cancellable_with_stop(
+                    rt,
+                    state,
+                    tap.raw_tx,
+                    bridge.cancel.notified(),
+                    Some(Arc::clone(&stop_flag)),
+                )
+                .await;
+                let _ = tap.tap_task.await;
+                let _ = fwd_task.await;
+                outcome
+            } else {
+                run_plain_init_turn(
+                    rt,
+                    state,
+                    tap,
+                    Arc::clone(&stop_flag),
+                    app_config.show_reasoning,
+                    price,
+                    args.auto_approve,
+                )
+                .await?
+            }
+            #[cfg(not(feature = "tui"))]
+            {
+                run_plain_init_turn(
+                    rt,
+                    state,
+                    tap,
+                    Arc::clone(&stop_flag),
+                    app_config.show_reasoning,
+                    price,
+                    args.auto_approve,
+                )
+                .await?
+            }
+        };
         let (turn_in, turn_out) = *usage_acc.lock().expect("init usage mutex poisoned");
         prompt_tokens = prompt_tokens.saturating_add(turn_in);
         completion_tokens = completion_tokens.saturating_add(turn_out);
 
         match outcome {
             agent::TurnOutcome::Cancelled => {
-                eprintln!("\n{DIM}[cancelled]{RESET}");
+                if !quiet_stdio {
+                    eprintln!("\n{DIM}[cancelled]{RESET}");
+                }
                 return Ok(InitOutcome::Cancelled);
             }
             agent::TurnOutcome::Completed(Err(err)) => return Err(err.into()),
@@ -427,11 +682,57 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
             ));
         };
 
-        eprintln!(
-            "\n{}",
-            capy_core::text::sanitize_terminal_text(&render_approval_summary(&draft))
-        );
-        match prompt_init_approval() {
+        let summary_text =
+            capy_core::text::sanitize_terminal_text(&render_approval_summary(&draft));
+        let choice = if args.auto_approve {
+            if !quiet_stdio {
+                eprintln!("\n{summary_text}");
+            }
+            InitApprovalChoice::Approve
+        } else {
+            #[cfg(feature = "tui")]
+            let tui_choice = if let Some(ref bridge) = tui_bridge {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                Some(
+                    if bridge
+                        .driver_tx
+                        .send(capy_tui::DriverEvent::PlanReviewNeeded {
+                            summary: summary_text.clone(),
+                            respond: tx,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        InitApprovalChoice::Abort
+                    } else {
+                        match rx.await {
+                            Ok(capy_tui::PlanReviewDecision::Approve) => {
+                                InitApprovalChoice::Approve
+                            }
+                            Ok(capy_tui::PlanReviewDecision::Revise(fb)) => {
+                                InitApprovalChoice::Revise(fb)
+                            }
+                            Ok(capy_tui::PlanReviewDecision::Abort) | Err(_) => {
+                                InitApprovalChoice::Abort
+                            }
+                        }
+                    },
+                )
+            } else {
+                None
+            };
+            #[cfg(not(feature = "tui"))]
+            let tui_choice: Option<InitApprovalChoice> = None;
+
+            if let Some(choice) = tui_choice {
+                choice
+            } else {
+                eprintln!("\n{summary_text}");
+                prompt_init_approval()
+            }
+        };
+
+        match choice {
             InitApprovalChoice::Approve => {
                 write_init_files(cwd, &draft, &trust_store)?;
                 let wrote_list = if draft.spec_md.is_some() {
@@ -439,15 +740,21 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
                 } else {
                     ".capy/{features.json,verify.toml,progress.md}"
                 };
-                eprintln!(
-                    "Wrote {wrote_list} and recorded project trust.\n\
-                     Review and commit when ready, then run `capy` to start `{}`.",
-                    draft
-                        .features
-                        .pick_next()
-                        .map(|f| f.id.as_str())
-                        .unwrap_or("the first feature")
+                let next_feat = draft
+                    .features
+                    .pick_next()
+                    .map(|f| f.id.as_str())
+                    .unwrap_or("the first feature");
+                let msg = format!(
+                    "Wrote {wrote_list} and recorded project trust. Use /features, /feature {next_feat}, or /run to begin."
                 );
+                if !quiet_stdio {
+                    eprintln!("{msg}");
+                }
+                #[cfg(feature = "tui")]
+                if let Some(ref b) = tui_bridge {
+                    b.notice(msg).await;
+                }
                 let cost_usd = price.map(|p| p.cost_usd(prompt_tokens, completion_tokens));
                 return Ok(InitOutcome::Approved {
                     model: provider.model().to_string(),
@@ -462,28 +769,34 @@ pub async fn run_init_with_outcome(args: InitArgs, cwd: &Path) -> anyhow::Result
                 )));
             }
             InitApprovalChoice::Abort => {
-                eprintln!("Aborted; no .capy/ files were written.");
+                if !quiet_stdio {
+                    eprintln!("Aborted; no .capy/ files were written.");
+                }
                 return Ok(InitOutcome::Aborted);
             }
         }
     }
 }
 
-fn emit_all_passing(
+async fn emit_all_passing(
     project: &str,
     total: usize,
-    provider: &dyn capy_core::provider::Provider,
-    opts: &ProjectSessionOptions,
+    env: &ChainEnv<'_>,
     emitted_json: &mut bool,
 ) -> anyhow::Result<u8> {
     let msg = format!("All {total} feature(s) in `{project}` are already passing.");
-    if opts.print && opts.output_format.is_json() {
+    #[cfg(feature = "tui")]
+    if let Some(ref bridge) = env.tui_bridge {
+        bridge.notice(msg).await;
+        return Ok(exit::EXIT_OK);
+    }
+    if env.opts.print && env.opts.output_format.is_json() {
         let res = headless::JsonResult {
             schema_version: headless::OUTPUT_SCHEMA_VERSION,
             status: headless::RunStatus::Ok,
             session_id: None,
-            provider: provider.name().to_string(),
-            model: provider.model().to_string(),
+            provider: env.provider.name().to_string(),
+            model: env.provider.model().to_string(),
             answer: Some(msg),
             turns: 0,
             tool_calls: Vec::new(),
@@ -499,11 +812,57 @@ fn emit_all_passing(
             evaluator_model: None,
             eval_rounds: 0,
         };
-        emit_json_result(opts.output_format, res, emitted_json)?;
+        emit_json_result(env.opts.output_format, res, emitted_json)?;
     } else {
         println!("{msg}");
     }
     Ok(exit::EXIT_OK)
+}
+
+async fn report_shutdown_for_env(env: &ChainEnv<'_>, shutdown: ShutdownOutcome) {
+    #[cfg(feature = "tui")]
+    if let Some(ref bridge) = env.tui_bridge {
+        match shutdown {
+            ShutdownOutcome::NoChanges => {}
+            ShutdownOutcome::LoggedOnly {
+                suggested_message,
+                restored_tampered,
+            } => {
+                if !restored_tampered.is_empty() {
+                    bridge
+                        .notice(format!(
+                            "warning: restored tampered file(s) at shutdown: {}",
+                            restored_tampered.join(", ")
+                        ))
+                        .await;
+                }
+                bridge
+                    .notice(format!(
+                        "updated .capy/progress.md (not committed; suggested: `{suggested_message}`)"
+                    ))
+                    .await;
+            }
+            ShutdownOutcome::Committed {
+                commit_hash,
+                message,
+                restored_tampered,
+            } => {
+                if !restored_tampered.is_empty() {
+                    bridge
+                        .notice(format!(
+                            "warning: restored tampered file(s) at shutdown: {}",
+                            restored_tampered.join(", ")
+                        ))
+                        .await;
+                }
+                bridge
+                    .notice(format!("committed {commit_hash}: {message}"))
+                    .await;
+            }
+        }
+        return;
+    }
+    report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
 }
 
 fn report_shutdown(shutdown: ShutdownOutcome, quiet_banners: bool, quiet_warnings: bool) {
@@ -547,6 +906,7 @@ fn report_shutdown(shutdown: ShutdownOutcome, quiet_banners: bool, quiet_warning
 }
 
 async fn finish_project_session(
+    env: &ChainEnv<'_>,
     ctx: &StartupContext,
     baseline_fingerprint: &capy_harness::git::TreeFingerprint,
     recorded: &SessionFeatureOutcome,
@@ -554,6 +914,8 @@ async fn finish_project_session(
     protected_guard: &Arc<Mutex<ProtectedFiles>>,
     commit_policy: CommitPolicy,
 ) -> anyhow::Result<ShutdownOutcome> {
+    #[cfg(not(feature = "tui"))]
+    let _ = env;
     Ok(finish_session_since(
         ctx,
         baseline_fingerprint,
@@ -562,6 +924,16 @@ async fn finish_project_session(
         protected_guard,
         commit_policy,
         |status, suggested_msg| {
+            #[cfg(feature = "tui")]
+            if let Some(ref bridge) = env.tui_bridge {
+                let mut body = String::new();
+                if !status.trim().is_empty() {
+                    body.push_str(status);
+                    body.push_str("\n\n");
+                }
+                body.push_str(&format!("Proposed commit message:\n{suggested_msg}"));
+                return bridge.confirm_blocking("Commit Feature Changes?", body);
+            }
             eprintln!("\n{DIM}--- session shutdown ---{RESET}");
             if !status.trim().is_empty() {
                 eprintln!("{status}");
@@ -632,6 +1004,7 @@ struct ChainEnv<'a> {
         &'a config::ResolvedRoleConfig,
     )>,
     price: Option<config::ModelPrice>,
+    eval_price: Option<config::ModelPrice>,
     opts: ProjectSessionOptions,
     timeout: Duration,
     resets_enabled: bool,
@@ -639,6 +1012,8 @@ struct ChainEnv<'a> {
     quiet_banners: bool,
     quiet_warnings: bool,
     sandbox: Arc<capy_core::sandbox::SandboxRuntime>,
+    #[cfg(feature = "tui")]
+    tui_bridge: Option<TuiProjectBridge>,
 }
 
 struct ChainState {
@@ -724,15 +1099,7 @@ impl ChainState {
     }
 }
 
-fn log_startup_banner(env: &ChainEnv<'_>, ctx: &StartupContext) {
-    if !env.quiet_warnings {
-        for warning in &ctx.warnings {
-            eprintln!("{DIM}warning: {warning}{RESET}");
-        }
-    }
-    if env.quiet_banners {
-        return;
-    }
+async fn log_startup_banner(env: &ChainEnv<'_>, ctx: &StartupContext) {
     let smoke_badge = match &ctx.smoke {
         Some(s) if s.passed => "smoke: PASS",
         Some(_) => "smoke: FAIL (fix baseline first)",
@@ -748,13 +1115,42 @@ fn log_startup_banner(env: &ChainEnv<'_>, ctx: &StartupContext) {
         Some((ev, _)) => format!(" · evaluator: {}", ev.model()),
         None => " · evaluator: off".into(),
     };
-    eprintln!(
-        "{DIM}→ [generator] {} · project `{}` · feature {} (P{}) · {smoke_badge} · {strat_badge}{eval_badge}{RESET}",
+    let banner = format!(
+        "[generator] {} · project `{}` · feature {} (P{}) · {smoke_badge} · {strat_badge}{eval_badge}",
         env.provider.model(),
         ctx.features.project,
         ctx.picked_feature.id,
         ctx.picked_feature.priority
     );
+
+    #[cfg(feature = "tui")]
+    if let Some(ref bridge) = env.tui_bridge {
+        for warning in &ctx.warnings {
+            bridge.notice(format!("warning: {warning}")).await;
+        }
+        bridge.notice(banner).await;
+        if let Some(archived) = &ctx.archived_handoff_path
+            && ctx.handoff.is_some()
+        {
+            bridge
+                .notice(format!(
+                    "continuing from handoff note (archived to {})",
+                    archived.display()
+                ))
+                .await;
+        }
+        return;
+    }
+
+    if !env.quiet_warnings {
+        for warning in &ctx.warnings {
+            eprintln!("{DIM}warning: {warning}{RESET}");
+        }
+    }
+    if env.quiet_banners {
+        return;
+    }
+    eprintln!("{DIM}→ {banner}{RESET}");
     if let Some(archived) = &ctx.archived_handoff_path
         && ctx.handoff.is_some()
     {
@@ -765,13 +1161,23 @@ fn log_startup_banner(env: &ChainEnv<'_>, ctx: &StartupContext) {
     }
 }
 
-fn emit_role_phase(
+async fn emit_role_phase(
     env: &ChainEnv<'_>,
     role: Role,
     phase: &str,
     round: u32,
     model: &str,
 ) -> anyhow::Result<()> {
+    #[cfg(feature = "tui")]
+    if let Some(ref bridge) = env.tui_bridge {
+        bridge
+            .notice(format!(
+                "[{}] {phase} (round {round}) · {model}",
+                role.as_str()
+            ))
+            .await;
+        return Ok(());
+    }
     if !env.quiet_banners {
         eprintln!(
             "{DIM}[{}] {phase} (round {round}) · {model}{RESET}",
@@ -816,6 +1222,30 @@ async fn run_role_render_loop(
         hooks,
     } = params;
     let (tx, rx) = mpsc::channel(64);
+    #[cfg(feature = "tui")]
+    if let Some(ref bridge) = env.tui_bridge {
+        let agent_tx = bridge.agent_tx.clone();
+        let fwd_task = tokio::spawn(async move {
+            let mut rx = rx;
+            while let Some(ev) = rx.recv().await {
+                if agent_tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let res = run_sub_agent(
+            spec,
+            policy,
+            context_mgr,
+            Some(session_writer),
+            tx,
+            bridge.cancel.notified(),
+            hooks,
+        )
+        .await;
+        let _ = fwd_task.await;
+        return Ok(res);
+    }
     if env.opts.print {
         let run = run_sub_agent(
             spec,
@@ -905,7 +1335,14 @@ async fn negotiate_sprint_contract(
         .as_ref()
         .expect("path_guard initialized")
         .clone();
-    let loaded_agents = load_agents_with_warning(env.app_config, &path_guard, env.quiet_warnings);
+    let (loaded_agents, agents_warning) =
+        load_agents_with_notice(env.app_config, &path_guard, env.quiet_warnings);
+    #[cfg(feature = "tui")]
+    if let (Some(warn), Some(bridge)) = (agents_warning, env.tui_bridge.as_ref()) {
+        bridge.notice(warn).await;
+    }
+    #[cfg(not(feature = "tui"))]
+    let _ = agents_warning;
     let base_system = env.loaded_prompts.system_with_agents(
         &ctx.project_root.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
@@ -933,7 +1370,8 @@ async fn negotiate_sprint_contract(
             "sprint contract proposal",
             round,
             env.provider.model(),
-        )?;
+        )
+        .await?;
         let draft_slot: Arc<Mutex<Option<SprintContract>>> = Arc::new(Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let gen_reg = registry_for_role(RoleRegistrySpec {
@@ -1048,7 +1486,8 @@ async fn negotiate_sprint_contract(
             "sprint contract review",
             round,
             eval_provider.model(),
-        )?;
+        )
+        .await?;
         let review_slot: Arc<Mutex<Option<ContractReview>>> = Arc::new(Mutex::new(None));
         let eval_stop = Arc::new(AtomicBool::new(false));
         let eval_reg = registry_for_role(RoleRegistrySpec {
@@ -1101,7 +1540,7 @@ async fn negotiate_sprint_contract(
             max_turns: eval_role.max_turns,
             temperature: env.opts.temperature.or(eval_role.temperature),
         };
-        let eval_price = env.app_config.price_for(eval_provider.model());
+        let eval_price = env.eval_price;
         let review_prompt = build_contract_review_prompt(&ctx.picked_feature, &draft);
         let eval_res = run_role_render_loop(
             env,
@@ -1168,17 +1607,44 @@ async fn negotiate_sprint_contract(
         ));
     }
 
-    eprintln!(
-        "\n{DIM}⚠ Sprint contract not agreed after {max_rounds} round(s).{RESET}\n{}",
-        final_draft.render_markdown()
-    );
-    if let Some((fb, changes)) = &prev_feedback {
-        eprintln!("Latest Evaluator feedback: {fb}");
-        for ch in changes {
-            eprintln!("  - {ch}");
+    let proceed = {
+        #[cfg(feature = "tui")]
+        let tui_proceed = if let Some(ref bridge) = env.tui_bridge {
+            let mut body = format!(
+                "Sprint contract not agreed after {max_rounds} round(s).\n\n{}\n",
+                final_draft.render_markdown()
+            );
+            if let Some((fb, changes)) = &prev_feedback {
+                body.push_str(&format!("\nLatest Evaluator feedback: {fb}\n"));
+                for ch in changes {
+                    body.push_str(&format!("  - {ch}\n"));
+                }
+            }
+            body.push_str("\nProceed with this latest sprint contract draft anyway?");
+            Some(bridge.confirm("Sprint Contract Not Agreed", body).await)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "tui"))]
+        let tui_proceed: Option<bool> = None;
+
+        if let Some(p) = tui_proceed {
+            p
+        } else {
+            eprintln!(
+                "\n{DIM}⚠ Sprint contract not agreed after {max_rounds} round(s).{RESET}\n{}",
+                final_draft.render_markdown()
+            );
+            if let Some((fb, changes)) = &prev_feedback {
+                eprintln!("Latest Evaluator feedback: {fb}");
+                for ch in changes {
+                    eprintln!("  - {ch}");
+                }
+            }
+            prompt_yes_no("Proceed with this latest sprint contract draft anyway?")
         }
-    }
-    if prompt_yes_no("Proceed with this latest sprint contract draft anyway?") {
+    };
+    if proceed {
         final_draft.agreed = true;
         final_draft.save(sprint_paths, protected_guard)?;
         Ok(ContractOutcome::Agreed(final_draft))
@@ -1244,7 +1710,14 @@ async fn run_evaluator_grade(
         .as_ref()
         .expect("path_guard initialized")
         .clone();
-    let loaded_agents = load_agents_with_warning(env.app_config, &path_guard, env.quiet_warnings);
+    let (loaded_agents, agents_warning) =
+        load_agents_with_notice(env.app_config, &path_guard, env.quiet_warnings);
+    #[cfg(feature = "tui")]
+    if let (Some(warn), Some(bridge)) = (agents_warning, env.tui_bridge.as_ref()) {
+        bridge.notice(warn).await;
+    }
+    #[cfg(not(feature = "tui"))]
+    let _ = agents_warning;
     let base_system = env.loaded_prompts.system_with_agents(
         &ctx.project_root.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
@@ -1314,7 +1787,7 @@ async fn run_evaluator_grade(
         max_turns: eval_role.max_turns,
         temperature: env.opts.temperature.or(eval_role.temperature),
     };
-    let eval_price = env.app_config.price_for(eval_provider.model());
+    let eval_price = env.eval_price;
     let prompt = build_evaluator_grade_prompt(
         &ctx.picked_feature,
         contract,
@@ -1331,7 +1804,8 @@ async fn run_evaluator_grade(
         "grading sprint",
         eval_round,
         eval_provider.model(),
-    )?;
+    )
+    .await?;
     state.collector.record_eval_round();
 
     let eval_res = run_role_render_loop(
@@ -1524,7 +1998,14 @@ async fn run_chain_attempt(
         .as_ref()
         .expect("path_guard initialized")
         .clone();
-    let loaded_agents = load_agents_with_warning(env.app_config, &path_guard, env.quiet_warnings);
+    let (loaded_agents, agents_warning) =
+        load_agents_with_notice(env.app_config, &path_guard, env.quiet_warnings);
+    #[cfg(feature = "tui")]
+    if let (Some(warn), Some(bridge)) = (agents_warning, env.tui_bridge.as_ref()) {
+        bridge.notice(warn).await;
+    }
+    #[cfg(not(feature = "tui"))]
+    let _ = agents_warning;
     let base_system = env.loaded_prompts.system_with_agents(
         &ctx.project_root.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
@@ -1599,64 +2080,60 @@ async fn run_chain_attempt(
     let emit_start = !*stream_started;
     *stream_started = true;
 
-    let outcome = if env.opts.print {
-        let run = agent::run_cancellable_with_hooks(
-            rt,
-            turn_state,
-            raw_tx,
-            tokio::signal::ctrl_c(),
-            hooks,
-        );
-        let render = async {
-            match env.opts.output_format {
-                headless::OutputFormat::Text => {
-                    headless::render_text_into(fwd_rx, env.price, &mut state.collector).await
+    let tap = TurnTapChannels {
+        raw_tx,
+        fwd_rx,
+        tap_task,
+    };
+    let outcome = {
+        #[cfg(feature = "tui")]
+        if let Some(ref bridge) = env.tui_bridge {
+            let agent_tx = bridge.agent_tx.clone();
+            let fwd_rx = tap.fwd_rx;
+            let fwd_task = tokio::spawn(async move {
+                let mut rx = fwd_rx;
+                while let Some(ev) = rx.recv().await {
+                    if agent_tx.send(ev).await.is_err() {
+                        break;
+                    }
                 }
-                headless::OutputFormat::Json => {
-                    headless::collect_json_into(fwd_rx, env.price, &mut state.collector).await
-                }
-                headless::OutputFormat::StreamJson => {
-                    headless::render_stream_json_into(
-                        fwd_rx,
-                        &meta,
-                        env.price,
-                        emit_start,
-                        &mut state.collector,
-                    )
-                    .await
-                }
-            }
-        };
-        let (outcome, render_res) = tokio::join!(run, render);
-        let _ = tap_task.await;
-        render_res?;
-        outcome
-    } else {
-        let interactive_stdin = std::io::stdin().is_terminal();
-        let (outcome, render_res) = tokio::join!(
-            agent::run_cancellable_with_hooks(
+            });
+            let outcome = agent::run_cancellable_with_hooks(
                 rt,
                 turn_state,
-                raw_tx,
-                tokio::signal::ctrl_c(),
+                tap.raw_tx,
+                bridge.cancel.notified(),
                 hooks,
-            ),
-            cli::render_events(
-                fwd_rx,
-                env.app_config.show_reasoning,
-                env.price,
-                move |preview, allow_session| {
-                    if interactive_stdin {
-                        repl::prompt_approval(preview, allow_session)
-                    } else {
-                        cli::prompt_approval(preview, allow_session)
-                    }
-                },
-            ),
-        );
-        let _ = tap_task.await;
-        render_res?;
-        outcome
+            )
+            .await;
+            let _ = tap.tap_task.await;
+            let _ = fwd_task.await;
+            outcome
+        } else {
+            run_plain_chain_attempt(
+                env,
+                &mut state.collector,
+                rt,
+                turn_state,
+                tap,
+                hooks,
+                (&meta, emit_start),
+            )
+            .await?
+        }
+        #[cfg(not(feature = "tui"))]
+        {
+            run_plain_chain_attempt(
+                env,
+                &mut state.collector,
+                rt,
+                turn_state,
+                tap,
+                hooks,
+                (&meta, emit_start),
+            )
+            .await?
+        }
     };
 
     let recorded = feature_outcome
@@ -1688,6 +2165,73 @@ async fn run_chain_attempt(
         meta,
         phase,
     })
+}
+
+async fn run_plain_chain_attempt(
+    env: &ChainEnv<'_>,
+    collector: &mut headless::HeadlessCollector,
+    rt: agent::Runtime<'_>,
+    turn_state: agent::TurnState<'_>,
+    tap: TurnTapChannels,
+    hooks: agent::TurnHooks<'_>,
+    stream_meta: (&headless::RunMeta, bool),
+) -> anyhow::Result<agent::TurnOutcome> {
+    let (meta, emit_start) = stream_meta;
+    if env.opts.print {
+        let run = agent::run_cancellable_with_hooks(
+            rt,
+            turn_state,
+            tap.raw_tx,
+            tokio::signal::ctrl_c(),
+            hooks,
+        );
+        let render = async {
+            match env.opts.output_format {
+                headless::OutputFormat::Text => {
+                    headless::render_text_into(tap.fwd_rx, env.price, collector).await
+                }
+                headless::OutputFormat::Json => {
+                    headless::collect_json_into(tap.fwd_rx, env.price, collector).await
+                }
+                headless::OutputFormat::StreamJson => {
+                    headless::render_stream_json_into(
+                        tap.fwd_rx, meta, env.price, emit_start, collector,
+                    )
+                    .await
+                }
+            }
+        };
+        let (outcome, render_res) = tokio::join!(run, render);
+        let _ = tap.tap_task.await;
+        render_res?;
+        Ok(outcome)
+    } else {
+        let interactive_stdin = std::io::stdin().is_terminal();
+        let (outcome, render_res) = tokio::join!(
+            agent::run_cancellable_with_hooks(
+                rt,
+                turn_state,
+                tap.raw_tx,
+                tokio::signal::ctrl_c(),
+                hooks,
+            ),
+            cli::render_events(
+                tap.fwd_rx,
+                env.app_config.show_reasoning,
+                env.price,
+                move |preview, allow_session| {
+                    if interactive_stdin {
+                        repl::prompt_approval(preview, allow_session)
+                    } else {
+                        cli::prompt_approval(preview, allow_session)
+                    }
+                },
+            ),
+        );
+        let _ = tap.tap_task.await;
+        render_res?;
+        Ok(outcome)
+    }
 }
 
 async fn handle_terminal_outcome(
@@ -1724,6 +2268,7 @@ async fn handle_terminal_outcome(
     let _done = attempt.phase.finish(phase_outcome)?;
 
     let shutdown = finish_project_session(
+        env,
         ctx,
         chain_baseline,
         &attempt.recorded,
@@ -1732,7 +2277,7 @@ async fn handle_terminal_outcome(
         final_commit_policy(&env.opts),
     )
     .await?;
-    report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+    report_shutdown_for_env(env, shutdown).await;
 
     if env.opts.print {
         let (status, error, malformed) = headless::outcome_status_and_error(&attempt.outcome);
@@ -1757,6 +2302,17 @@ async fn handle_terminal_outcome(
     }
 }
 
+struct ProjectSessionRoles<'a> {
+    generator: (
+        &'a dyn capy_core::provider::Provider,
+        &'a config::ResolvedRoleConfig,
+    ),
+    evaluator: Option<(
+        &'a dyn capy_core::provider::Provider,
+        &'a config::ResolvedRoleConfig,
+    )>,
+}
+
 /// Runs a project-memory session chain for one feature (startup → optional sprint
 /// contract → guarded Generator loop + in-process resets → optional Evaluator grading
 /// loop up to `max_eval_rounds` → shutdown).
@@ -1775,15 +2331,99 @@ pub async fn run_project_session(
     opts: ProjectSessionOptions,
     emitted_json: &mut bool,
 ) -> anyhow::Result<u8> {
-    let (provider, role_config) = generator;
+    run_project_session_impl(
+        cwd,
+        app_config,
+        loaded_prompts,
+        ProjectSessionRoles {
+            generator,
+            evaluator,
+        },
+        opts,
+        emitted_json,
+        #[cfg(feature = "tui")]
+        None,
+    )
+    .await
+}
+
+/// Runs a project-memory feature session bridged directly into the live TUI.
+#[cfg(feature = "tui")]
+pub async fn run_project_session_with_bridge(
+    cwd: &Path,
+    app_config: &config::AppConfig,
+    loaded_prompts: &prompts::Prompts,
+    generator: (
+        &dyn capy_core::provider::Provider,
+        &config::ResolvedRoleConfig,
+    ),
+    evaluator: Option<(
+        &dyn capy_core::provider::Provider,
+        &config::ResolvedRoleConfig,
+    )>,
+    opts: ProjectSessionOptions,
+    bridge: TuiProjectBridge,
+) -> anyhow::Result<u8> {
+    let mut emitted_json = false;
+    run_project_session_impl(
+        cwd,
+        app_config,
+        loaded_prompts,
+        ProjectSessionRoles {
+            generator,
+            evaluator,
+        },
+        opts,
+        &mut emitted_json,
+        Some(bridge),
+    )
+    .await
+}
+
+async fn run_project_session_impl(
+    cwd: &Path,
+    app_config: &config::AppConfig,
+    loaded_prompts: &prompts::Prompts,
+    roles: ProjectSessionRoles<'_>,
+    opts: ProjectSessionOptions,
+    emitted_json: &mut bool,
+    #[cfg(feature = "tui")] tui_bridge: Option<TuiProjectBridge>,
+) -> anyhow::Result<u8> {
+    let (provider, role_config) = roles.generator;
+    let evaluator = roles.evaluator;
+    #[cfg(feature = "tui")]
+    let in_tui = tui_bridge.is_some();
+    #[cfg(not(feature = "tui"))]
+    let in_tui = false;
+    let quiet_banners = opts.print || in_tui;
+    let quiet_warnings = opts.output_format.is_json() || in_tui;
+    let sandbox_verbosity = if in_tui {
+        SandboxVerbosity::Silent
+    } else if quiet_banners {
+        SandboxVerbosity::QuietBanners
+    } else {
+        SandboxVerbosity::Normal
+    };
     let sandbox = crate::init_sandbox_runtime(
         cwd,
         app_config,
         None,
         opts.no_sandbox,
         opts.print,
-        opts.print,
+        sandbox_verbosity,
     )?;
+    #[cfg(feature = "tui")]
+    if let Some(ref bridge) = tui_bridge {
+        for w in sandbox.status().warnings() {
+            bridge.notice(format!("warning: {w}")).await;
+        }
+    }
+    let model_catalog = catalog::ModelCatalog::load_best();
+    let price =
+        app_config.price_for_with_catalog(role_config.provider, provider.model(), &model_catalog);
+    let eval_price = evaluator.and_then(|(ep, er)| {
+        app_config.price_for_with_catalog(er.provider, ep.model(), &model_catalog)
+    });
     let env = ChainEnv {
         app_config,
         loaded_prompts,
@@ -1791,15 +2431,34 @@ pub async fn run_project_session(
         provider,
         role_config,
         evaluator,
-        price: app_config.price_for(provider.model()),
+        price,
+        eval_price,
         timeout: Duration::from_secs(app_config.timeout_secs),
         resets_enabled: role_config.profile.strategy == context::ContextStrategy::Reset,
         max_resets: app_config.max_resets,
-        quiet_banners: opts.print,
-        quiet_warnings: opts.output_format.is_json(),
+        quiet_banners,
+        quiet_warnings,
         opts,
         sandbox,
+        #[cfg(feature = "tui")]
+        tui_bridge,
     };
+
+    #[cfg(feature = "tui")]
+    let mut trust_verified_in_tui = false;
+    #[cfg(not(feature = "tui"))]
+    let trust_verified_in_tui = false;
+
+    #[cfg(feature = "tui")]
+    if let Some(ref bridge) = env.tui_bridge {
+        if !env.opts.trust_override && !ensure_project_trust_via_tui(cwd, false, bridge).await? {
+            bridge
+                .notice("project verification commands were not trusted — cancelled")
+                .await;
+            return Ok(exit::EXIT_CANCELLED);
+        }
+        trust_verified_in_tui = true;
+    }
 
     let locked_feature = env
         .opts
@@ -1847,8 +2506,11 @@ pub async fn run_project_session(
                     &trust_store,
                     StartupOptions {
                         requested_feature: state.locked_feature.clone(),
-                        trust_override: env.opts.trust_override || total_resets > 0 || eval_round > 1,
-                        interactive: !env.opts.print,
+                        trust_override: env.opts.trust_override
+                            || trust_verified_in_tui
+                            || total_resets > 0
+                            || eval_round > 1,
+                        interactive: !env.opts.print && !in_tui,
                         default_timeout: env.timeout,
                         handoff_archive_dir: None,
                         handoff_archive_label: Some(format!(
@@ -1870,13 +2532,7 @@ pub async fn run_project_session(
 
                 let ctx = match startup_outcome {
                     StartupOutcome::AllPassing { project, total } => {
-                        return emit_all_passing(
-                            &project,
-                            total,
-                            env.provider,
-                            &env.opts,
-                            emitted_json,
-                        );
+                        return emit_all_passing(&project, total, &env, emitted_json).await;
                     }
                     StartupOutcome::Ready(ctx) => ctx,
                 };
@@ -1944,14 +2600,15 @@ pub async fn run_project_session(
                 }
 
                 if reset_index == 0 {
-                    log_startup_banner(&env, &ctx);
+                    log_startup_banner(&env, &ctx).await;
                     emit_role_phase(
                         &env,
                         Role::Generator,
                         "implementing feature",
                         eval_round,
                         env.provider.model(),
-                    )?;
+                    )
+                    .await?;
                 }
 
                 let mut attempt = run_chain_attempt(
@@ -1983,6 +2640,7 @@ pub async fn run_project_session(
                 if attempt.recorded.passed && env.evaluator.is_none() {
                     let _done = attempt.phase.finish(SessionOutcome::FeaturePassed)?;
                     let shutdown = finish_project_session(
+                        &env,
                         &ctx,
                         &chain_baseline,
                         &attempt.recorded,
@@ -1991,7 +2649,7 @@ pub async fn run_project_session(
                         final_commit_policy(&env.opts),
                     )
                     .await?;
-                    report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                    report_shutdown_for_env(&env, shutdown).await;
                     if env.opts.print {
                         let collector = std::mem::take(&mut state.collector);
                         let result = collector.into_result(
@@ -2027,6 +2685,7 @@ pub async fn run_project_session(
                     if eval_cancelled {
                         let _done = attempt.phase.finish(SessionOutcome::Stopped)?;
                         let shutdown = finish_project_session(
+                            &env,
                             &ctx,
                             &chain_baseline,
                             &attempt.recorded,
@@ -2035,7 +2694,7 @@ pub async fn run_project_session(
                             final_commit_policy(&env.opts),
                         )
                         .await?;
-                        report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                        report_shutdown_for_env(&env, shutdown).await;
                         if env.opts.print {
                             let collector = std::mem::take(&mut state.collector);
                             let result = collector.into_result(
@@ -2056,6 +2715,7 @@ pub async fn run_project_session(
                         attempt.recorded.passed = true;
                         let _done = attempt.phase.finish(SessionOutcome::FeaturePassed)?;
                         let shutdown = finish_project_session(
+                            &env,
                             &ctx,
                             &chain_baseline,
                             &attempt.recorded,
@@ -2064,7 +2724,7 @@ pub async fn run_project_session(
                             final_commit_policy(&env.opts),
                         )
                         .await?;
-                        report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                        report_shutdown_for_env(&env, shutdown).await;
                         if env.opts.print {
                             let collector = std::mem::take(&mut state.collector);
                             let result = collector.into_result(
@@ -2088,11 +2748,16 @@ pub async fn run_project_session(
                     };
 
                     if eval_round < max_eval_rounds {
+                        let msg = format!(
+                            "[evaluator] round {eval_round}/{max_eval_rounds} FAILED — launching fresh [generator] round {}…",
+                            eval_round + 1
+                        );
+                        #[cfg(feature = "tui")]
+                        if let Some(ref bridge) = env.tui_bridge {
+                            bridge.notice(msg.clone()).await;
+                        }
                         if !env.quiet_banners {
-                            eprintln!(
-                                "{DIM}[evaluator] round {eval_round}/{max_eval_rounds} FAILED — launching fresh [generator] round {}…{RESET}",
-                                eval_round + 1
-                            );
+                            eprintln!("{DIM}{msg}{RESET}");
                         }
                         previous_eval_feedback = Some(feedback_md);
                         break; // break inner reset loop → start next eval_round with fresh Generator session!
@@ -2101,6 +2766,7 @@ pub async fn run_project_session(
                     // Exhausted max_eval_rounds: leave passes=false, preserve tree + feedback.md, exit non-zero.
                     let _done = attempt.phase.finish(SessionOutcome::Stopped)?;
                     let shutdown = finish_project_session(
+                        &env,
                         &ctx,
                         &chain_baseline,
                         &attempt.recorded,
@@ -2109,13 +2775,17 @@ pub async fn run_project_session(
                         CommitPolicy::Skip,
                     )
                     .await?;
-                    report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                    report_shutdown_for_env(&env, shutdown).await;
                     let msg = format!(
                         "evaluator rejected feature `{}` after {max_eval_rounds} round(s); \
                          see {}/feedback.md for details",
                         ctx.picked_feature.id,
                         sp.rel_dir.display()
                     );
+                    #[cfg(feature = "tui")]
+                    if let Some(ref bridge) = env.tui_bridge {
+                        bridge.notice(format!("warning: {msg}")).await;
+                    }
                     if !env.quiet_warnings {
                         eprintln!("{DIM}⚠ {msg}{RESET}");
                     }
@@ -2173,6 +2843,7 @@ pub async fn run_project_session(
 
                     if reset_index < env.max_resets {
                         let shutdown = finish_project_session(
+                            &env,
                             &ctx,
                             &ctx.startup_fingerprint,
                             &attempt.recorded,
@@ -2181,18 +2852,23 @@ pub async fn run_project_session(
                             CommitPolicy::DeferCommit,
                         )
                         .await?;
-                        report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                        report_shutdown_for_env(&env, shutdown).await;
+                        let mode = if synthesized {
+                            "forced fallback"
+                        } else {
+                            "cooperative"
+                        };
+                        let reset_msg = format!(
+                            "context reset {}/{max_resets} ({mode}); starting fresh session…",
+                            reset_index + 1,
+                            max_resets = env.max_resets
+                        );
+                        #[cfg(feature = "tui")]
+                        if let Some(ref bridge) = env.tui_bridge {
+                            bridge.notice(reset_msg.clone()).await;
+                        }
                         if !env.quiet_banners {
-                            let mode = if synthesized {
-                                "forced fallback"
-                            } else {
-                                "cooperative"
-                            };
-                            eprintln!(
-                                "{DIM}→ context reset {}/{max_resets} ({mode}); starting fresh session…{RESET}",
-                                reset_index + 1,
-                                max_resets = env.max_resets
-                            );
+                            eprintln!("{DIM}→ {reset_msg}{RESET}");
                         }
                         total_resets += 1;
                         state.collector.begin_reset_session();
@@ -2201,6 +2877,7 @@ pub async fn run_project_session(
                     }
 
                     let shutdown = finish_project_session(
+                        &env,
                         &ctx,
                         &chain_baseline,
                         &attempt.recorded,
@@ -2209,12 +2886,16 @@ pub async fn run_project_session(
                         final_commit_policy(&env.opts),
                     )
                     .await?;
-                    report_shutdown(shutdown, env.quiet_banners, env.quiet_warnings);
+                    report_shutdown_for_env(&env, shutdown).await;
                     let msg = format!(
                         "reached max_resets limit ({}) on feature `{}`; \
-                         final handoff saved to .capy/handoff.json — run `capy` again to continue",
+                         final handoff saved to .capy/handoff.json — run `/feature` again to continue",
                         env.max_resets, ctx.picked_feature.id
                     );
+                    #[cfg(feature = "tui")]
+                    if let Some(ref bridge) = env.tui_bridge {
+                        bridge.notice(format!("warning: {msg}")).await;
+                    }
                     if !env.quiet_warnings {
                         eprintln!("{DIM}⚠ {msg}{RESET}");
                     }

@@ -226,7 +226,7 @@ impl SandboxConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
     #[default]
@@ -237,6 +237,26 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    pub const ALL: [Self; 4] = [Self::Ollama, Self::Anthropic, Self::OpenAi, Self::Gemini];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama (local)",
+            Self::Anthropic => "Anthropic (Claude)",
+            Self::OpenAi => "OpenAI (ChatGPT)",
+            Self::Gemini => "Google Gemini",
+        }
+    }
+
     pub fn default_endpoint(self) -> &'static str {
         match self {
             Self::Ollama => DEFAULT_ENDPOINT,
@@ -656,9 +676,163 @@ impl RunConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeName {
+    #[default]
+    Capy,
+    TokyoNight,
+    Gruvbox,
+    Catppuccin,
+    Nord,
+    Light,
+    Mono,
+    Custom,
+}
+
+impl ThemeName {
+    pub const ALL: [Self; 8] = [
+        Self::Capy,
+        Self::TokyoNight,
+        Self::Gruvbox,
+        Self::Catppuccin,
+        Self::Nord,
+        Self::Light,
+        Self::Mono,
+        Self::Custom,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Capy => "capy",
+            Self::TokyoNight => "tokyo-night",
+            Self::Gruvbox => "gruvbox",
+            Self::Catppuccin => "catppuccin",
+            Self::Nord => "nord",
+            Self::Light => "light",
+            Self::Mono => "mono",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Capy => "Capy (default)",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Gruvbox => "Gruvbox",
+            Self::Catppuccin => "Catppuccin Mocha",
+            Self::Nord => "Nord",
+            Self::Light => "Light",
+            Self::Mono => "Monochrome",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Capy => "Crisp cyan, emerald, and warm yuzu amber",
+            Self::TokyoNight => "Deep indigo blue, electric cyan, and violet accents",
+            Self::Gruvbox => "Warm retro amber, sage green, and terracotta",
+            Self::Catppuccin => "Soft pastel lavender, peach, and teal",
+            Self::Nord => "Arctic frost cyan, glacier blue, and aurora tones",
+            Self::Light => "High-contrast dark ink tuned for light terminal backgrounds",
+            Self::Mono => "Clean minimal monochrome contrast",
+            Self::Custom => "Your own colors from [theme_colors] (#RRGGBB or named)",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match norm.as_str() {
+            "capy" | "default" => Some(Self::Capy),
+            "tokyo-night" | "tokyonight" | "tokyo" => Some(Self::TokyoNight),
+            "gruvbox" | "gruv" => Some(Self::Gruvbox),
+            "catppuccin" | "mocha" => Some(Self::Catppuccin),
+            "nord" => Some(Self::Nord),
+            "light" => Some(Self::Light),
+            "mono" | "monochrome" => Some(Self::Mono),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+/// Optional custom color overrides used when `theme = "custom"` (`#RRGGBB` or ANSI color names).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeColorsConfig {
+    pub accent: Option<String>,
+    pub secondary: Option<String>,
+    pub highlight: Option<String>,
+    pub danger: Option<String>,
+    pub muted: Option<String>,
+    pub text: Option<String>,
+    pub border: Option<String>,
+}
+
+impl ThemeColorsConfig {
+    pub fn merge(&mut self, other: ThemeColorsConfig) {
+        if other.accent.is_some() {
+            self.accent = other.accent;
+        }
+        if other.secondary.is_some() {
+            self.secondary = other.secondary;
+        }
+        if other.highlight.is_some() {
+            self.highlight = other.highlight;
+        }
+        if other.danger.is_some() {
+            self.danger = other.danger;
+        }
+        if other.muted.is_some() {
+            self.muted = other.muted;
+        }
+        if other.text.is_some() {
+            self.text = other.text;
+        }
+        if other.border.is_some() {
+            self.border = other.border;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.accent.is_none()
+            && self.secondary.is_none()
+            && self.highlight.is_none()
+            && self.danger.is_none()
+            && self.muted.is_none()
+            && self.text.is_none()
+            && self.border.is_none()
+    }
+}
+
+pub fn is_valid_color_spec(raw: &str) -> bool {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        return hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "black"
+            | "red"
+            | "green"
+            | "yellow"
+            | "blue"
+            | "magenta"
+            | "cyan"
+            | "gray"
+            | "grey"
+            | "darkgray"
+            | "darkgrey"
+            | "white"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub provider: ProviderKind,
+    pub theme: ThemeName,
+    pub theme_colors: ThemeColorsConfig,
     pub providers: ProvidersConfig,
     pub pricing: BTreeMap<String, ModelPrice>,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -686,6 +860,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             provider: ProviderKind::default(),
+            theme: ThemeName::default(),
+            theme_colors: ThemeColorsConfig::default(),
             providers: ProvidersConfig::default(),
             pricing: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
@@ -716,6 +892,8 @@ impl Default for AppConfig {
 #[serde(deny_unknown_fields)]
 pub struct PartialConfig {
     pub provider: Option<ProviderKind>,
+    pub theme: Option<ThemeName>,
+    pub theme_colors: Option<ThemeColorsConfig>,
     pub providers: Option<ProvidersConfig>,
     pub pricing: Option<BTreeMap<String, ModelPrice>>,
     pub mcp_servers: Option<BTreeMap<String, McpServerConfig>>,
@@ -742,6 +920,12 @@ impl AppConfig {
     pub fn apply(&mut self, layer: PartialConfig) {
         if let Some(provider) = layer.provider {
             self.provider = provider;
+        }
+        if let Some(theme) = layer.theme {
+            self.theme = theme;
+        }
+        if let Some(theme_colors) = layer.theme_colors {
+            self.theme_colors.merge(theme_colors);
         }
         if let Some(providers) = layer.providers {
             self.providers.merge(providers);
@@ -987,6 +1171,46 @@ impl AppConfig {
             .filter(|(k, _)| !k.is_empty() && model.starts_with(k.as_str()))
             .max_by_key(|(k, _)| k.len())
             .map(|(_, &price)| price)
+    }
+
+    /// Resolves pricing with precedence: explicit user `[pricing.*]` > `ModelCatalog` (`models.dev` / bundled).
+    pub fn price_for_with_catalog(
+        &self,
+        provider: ProviderKind,
+        model: &str,
+        catalog: &crate::catalog::ModelCatalog,
+    ) -> Option<ModelPrice> {
+        self.price_for(model)
+            .or_else(|| catalog.price_for(provider, model))
+    }
+
+    /// Resolves a model profile, falling back to `ModelCatalog`'s context window when
+    /// neither CLI `--context-window` nor an explicit `[profiles.*]` entry overrides it.
+    pub fn resolve_profile_with_catalog(
+        &self,
+        provider: ProviderKind,
+        model: &str,
+        explicit_profile: Option<&str>,
+        catalog: &crate::catalog::ModelCatalog,
+    ) -> ResolvedProfile {
+        let mut resolved = self.resolve_profile_for(provider, model, explicit_profile);
+        let has_profile_window = resolved
+            .matched_pattern
+            .as_deref()
+            .and_then(|pat| self.profiles.get(pat))
+            .and_then(|p| p.context_window)
+            .is_some();
+        if self.cli_context_window.is_none()
+            && !has_profile_window
+            && self.context_window == DEFAULT_CONTEXT_WINDOW
+            && let Some(cat_window) = catalog.context_window_for(provider, model)
+        {
+            resolved.context_window = cat_window;
+            resolved.reserve_output_tokens = self
+                .effective_reserve_output_tokens_for(cat_window)
+                .min(cat_window.saturating_sub(MIN_USABLE_INPUT_TOKENS));
+        }
+        resolved
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1265,14 +1489,45 @@ impl AppConfig {
                 ));
             }
         }
+        for (field, val) in [
+            ("theme_colors.accent", self.theme_colors.accent.as_deref()),
+            (
+                "theme_colors.secondary",
+                self.theme_colors.secondary.as_deref(),
+            ),
+            (
+                "theme_colors.highlight",
+                self.theme_colors.highlight.as_deref(),
+            ),
+            ("theme_colors.danger", self.theme_colors.danger.as_deref()),
+            ("theme_colors.muted", self.theme_colors.muted.as_deref()),
+            ("theme_colors.text", self.theme_colors.text.as_deref()),
+            ("theme_colors.border", self.theme_colors.border.as_deref()),
+        ] {
+            if let Some(raw) = val
+                && !is_valid_color_spec(raw)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "{field}: invalid color `{raw}` (expected #RRGGBB or named color like cyan, green, yellow, red, blue, magenta, white, gray)"
+                )));
+            }
+        }
         Ok(())
     }
 }
 
 pub struct LoadedConfig {
     pub config: AppConfig,
+    /// Snapshot of the user-only config file (before project/folder/CLI overlays),
+    /// used as the diff baseline when `/setup` edits `~/.config/capy/config.toml`.
+    pub user_config: AppConfig,
     /// Set when a project `.capy/config.toml` file was loaded.
     pub project_file: Option<PathBuf>,
+}
+
+/// Returns the current user's home directory, if determinable.
+pub fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
 /// Returns `$XDG_CONFIG_HOME/capy`, falling back to `~/.config/capy` on all platforms.
@@ -1280,7 +1535,7 @@ pub fn user_config_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("capy"));
     }
-    directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".config").join("capy"))
+    home_dir().map(|h| h.join(".config").join("capy"))
 }
 
 /// Returns `$XDG_DATA_HOME/capy`, falling back to `~/.local/share/capy` on all platforms.
@@ -1288,8 +1543,7 @@ pub fn user_data_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("capy"));
     }
-    directories::BaseDirs::new()
-        .map(|dirs| dirs.home_dir().join(".local").join("share").join("capy"))
+    home_dir().map(|h| h.join(".local").join("share").join("capy"))
 }
 
 pub fn load(
@@ -1302,7 +1556,16 @@ pub fn load(
         Some(path) => (Some(path), true),
         None => (default_user_path.as_deref(), false),
     };
-    load_with_requirement(user_path, user_required, Some(&project_path))
+    let mut loaded = load_with_requirement(user_path, user_required, Some(&project_path))?;
+
+    // Apply per-folder user preferences unless an explicit `--config` path was passed
+    // (explicit `--config` is used for hermetic CI/eval runs).
+    if explicit_user_path.is_none()
+        && let Some(prefs) = crate::project_prefs::load_for_project(project_root)?
+    {
+        prefs.apply_to(&mut loaded.config);
+    }
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -1362,6 +1625,8 @@ fn load_with_requirement(
             None => {}
         }
     }
+
+    let user_config = config.clone();
 
     let mut project_file = None;
     if let Some(path) = project_path
@@ -1433,6 +1698,12 @@ fn load_with_requirement(
                 path.display()
             )));
         }
+        if layer.theme.is_some() || layer.theme_colors.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `theme` and `theme_colors` can only be set in user config (never in project .capy/config.toml)",
+                path.display()
+            )));
+        }
         if let Some(perms) = &layer.permissions
             && (!perms.allow_run.is_empty() || !perms.allow_bash.is_empty())
         {
@@ -1447,6 +1718,7 @@ fn load_with_requirement(
 
     Ok(LoadedConfig {
         config,
+        user_config,
         project_file,
     })
 }
@@ -2439,5 +2711,69 @@ extra_readable_paths = ["~/.aws"]
 
         cfg.providers.gemini.model = Some("gemini-2.5-pro/extra".into());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn theme_validation_project_rejection_and_catalog_profile_clamping() {
+        let dir = TempDir::new("theme_and_catalog");
+        let user = dir.write("user.toml", "model = \"gpt-4o\"\n");
+        let proj_theme = dir.write("proj_theme.toml", "theme = \"custom\"\n");
+        let err = load_from(Some(&user), Some(&proj_theme)).err().unwrap();
+        assert!(err.to_string().contains("theme"), "{err}");
+
+        let proj_colors = dir.write("proj_colors.toml", "[theme_colors]\ntext = \"black\"\n");
+        let err = load_from(Some(&user), Some(&proj_colors)).err().unwrap();
+        assert!(err.to_string().contains("theme_colors"), "{err}");
+
+        assert_eq!(ThemeName::parse_loose("capy"), Some(ThemeName::Capy));
+        assert_eq!(ThemeName::parse_loose("light"), Some(ThemeName::Light));
+        assert_eq!(
+            ThemeName::parse_loose("Tokyo_Night"),
+            Some(ThemeName::TokyoNight)
+        );
+        assert_eq!(ThemeName::parse_loose("nope"), None);
+        assert!(is_valid_color_spec("#ff00aa"));
+        assert!(is_valid_color_spec("cyan"));
+        assert!(!is_valid_color_spec("#中中"));
+        assert!(!is_valid_color_spec("not-a-color"));
+
+        let mut cfg = AppConfig {
+            provider: ProviderKind::OpenAi,
+            model: Some("gpt-4o".into()),
+            theme: ThemeName::Custom,
+            theme_colors: ThemeColorsConfig {
+                accent: Some("invalid".into()),
+                ..ThemeColorsConfig::default()
+            },
+            ..AppConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+        cfg.theme_colors.accent = Some("#112233".into());
+        assert!(cfg.validate().is_ok());
+
+        // Catalog pricing fallback and reserve_output_tokens clamping on small windows.
+        let small_catalog = crate::catalog::ModelCatalog::from_models_dev_json(
+            r#"{"openai":{"models":{"tiny-model":{"name":"Tiny","cost":{"input":1.0,"output":2.0},"limit":{"context":8192}}}}}"#,
+            crate::catalog::CatalogSource::Live,
+            None,
+        )
+        .unwrap();
+        assert!(
+            cfg.price_for_with_catalog(ProviderKind::OpenAi, "tiny-model", &small_catalog)
+                .is_some()
+        );
+        cfg.reserve_output_tokens = Some(16_384);
+        let resolved = cfg.resolve_profile_with_catalog(
+            ProviderKind::OpenAi,
+            "tiny-model",
+            None,
+            &small_catalog,
+        );
+        assert_eq!(resolved.context_window, 8_192);
+        assert!(
+            resolved.reserve_output_tokens <= 8_192 - MIN_USABLE_INPUT_TOKENS,
+            "got {}",
+            resolved.reserve_output_tokens
+        );
     }
 }

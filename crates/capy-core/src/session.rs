@@ -60,6 +60,10 @@ pub enum SessionEvent {
         model: String,
         ts: String,
     },
+    SessionRenamed {
+        name: String,
+        ts: String,
+    },
     UserMessage {
         text: String,
         ts: String,
@@ -154,9 +158,10 @@ pub fn utc_now_rfc3339() -> String {
         .expect("UTC OffsetDateTime always formats as RFC 3339")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionSummary {
     pub id: String,
+    pub name: Option<String>,
     pub started_at: Option<String>,
     pub updated_at: Option<String>,
     pub model: Option<String>,
@@ -220,6 +225,7 @@ impl std::fmt::Display for TokenTotals {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedSession {
     pub id: String,
+    pub name: Option<String>,
     pub path: PathBuf,
     pub model: Option<String>,
     pub chain_id: Option<String>,
@@ -350,6 +356,10 @@ enum SummaryEvent {
     },
     SessionResumed {
         model: String,
+        ts: String,
+    },
+    SessionRenamed {
+        name: String,
         ts: String,
     },
     UserMessage {
@@ -507,17 +517,51 @@ pub fn resolve_id_in(
         _ => {}
     }
 
-    // Fall back to matching a session chain ID or unique prefix, resolving to
-    // the latest (newest UUIDv7) session in that chain.
+    // Next, match by session name (exact case-insensitive first, then unique prefix).
+    let needle_lower = needle.to_ascii_lowercase();
+    let mut exact_name_matches: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut prefix_name_matches: Vec<(String, String, PathBuf)> = Vec::new();
     let mut chain_latest: std::collections::BTreeMap<String, PathBuf> =
         std::collections::BTreeMap::new();
     for (id, path) in entries {
-        if let Ok(Some(summary)) = summarize_file(&id, &path)
-            && let Some(cid) = summary.chain_id
-        {
-            // `entries` is already sorted newest-first, so first entry wins.
-            chain_latest.entry(cid).or_insert(path);
+        if let Ok(Some(summary)) = summarize_file(&id, &path) {
+            if let Some(name) = summary.name.as_deref() {
+                let name_lower = name.to_ascii_lowercase();
+                if name_lower == needle_lower {
+                    exact_name_matches.push((name.to_string(), id.clone(), path.clone()));
+                } else if name_lower.starts_with(&needle_lower) {
+                    prefix_name_matches.push((name.to_string(), id.clone(), path.clone()));
+                }
+            }
+            if let Some(cid) = summary.chain_id {
+                // `entries` is already sorted newest-first, so first entry wins.
+                chain_latest.entry(cid).or_insert(path);
+            }
         }
+    }
+    if exact_name_matches.len() == 1 {
+        return Ok(exact_name_matches.into_iter().next().unwrap().2);
+    }
+    if exact_name_matches.len() > 1 {
+        return Err(SessionError::Ambiguous {
+            prefix: needle.to_string(),
+            matches: exact_name_matches
+                .into_iter()
+                .map(|(n, id, _)| format!("{n} ({})", short_id_str(&id)))
+                .collect(),
+        });
+    }
+    if prefix_name_matches.len() == 1 {
+        return Ok(prefix_name_matches.into_iter().next().unwrap().2);
+    }
+    if prefix_name_matches.len() > 1 {
+        return Err(SessionError::Ambiguous {
+            prefix: needle.to_string(),
+            matches: prefix_name_matches
+                .into_iter()
+                .map(|(n, id, _)| format!("{n} ({})", short_id_str(&id)))
+                .collect(),
+        });
     }
     if let Some(path) = chain_latest.get(needle) {
         return Ok(path.clone());
@@ -546,6 +590,7 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
+    let mut name = None;
     let mut model = None;
     let mut chain_id = None;
     let mut parent_session_id = None;
@@ -577,6 +622,10 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
             ..
         } => {
             model = Some(resumed_model);
+        }
+        SessionEvent::SessionRenamed { name: renamed, .. } => {
+            let trimmed = renamed.trim();
+            name = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
         SessionEvent::UserMessage { text, .. } => {
             messages.push(Message::User(text));
@@ -618,6 +667,7 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
 
     Ok(LoadedSession {
         id,
+        name,
         path: path.to_path_buf(),
         model,
         chain_id,
@@ -664,6 +714,7 @@ fn session_files_in(
 fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, SessionError> {
     let mut summary = SessionSummary {
         id: id.to_string(),
+        name: None,
         started_at: None,
         updated_at: None,
         model: None,
@@ -695,6 +746,11 @@ fn summarize_file(id: &str, path: &Path) -> Result<Option<SessionSummary>, Sessi
         }
         SummaryEvent::SessionResumed { model, ts } => {
             summary.model = Some(model);
+            summary.updated_at = Some(ts);
+        }
+        SummaryEvent::SessionRenamed { name, ts } => {
+            let trimmed = name.trim();
+            summary.name = (!trimmed.is_empty()).then(|| trimmed.to_string());
             summary.updated_at = Some(ts);
         }
         SummaryEvent::UserMessage { text, ts } => {
@@ -747,11 +803,96 @@ pub fn new_chain_id() -> String {
 
 pub struct SessionWriter {
     id: String,
+    name: Option<String>,
     path: PathBuf,
     writer: BufWriter<File>,
     usage: TokenTotals,
     warned_write_err: bool,
     quiet: bool,
+}
+
+/// Appends a `SessionRenamed` event to any saved session JSONL file by ID or path.
+pub fn rename_session(
+    project_root: &Path,
+    id_or_name: &str,
+    new_name: &str,
+) -> Result<String, SessionError> {
+    let path = resolve_id(project_root, id_or_name)?;
+    rename_session_file(&path, new_name)
+}
+
+pub fn rename_session_file(path: &Path, new_name: &str) -> Result<String, SessionError> {
+    let cleaned = sanitize_session_name(new_name);
+    // Trim any half-written trailing crash line before appending so rename never turns
+    // a recoverable crash tail into mid-file corruption.
+    let meta = stream_raw_events::<SummaryEvent, _>(path, |_| {})?;
+    if let Some(valid_end) = meta.truncate_to {
+        let trunc_file = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        trunc_file
+            .set_len(valid_end)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let len = file
+        .metadata()
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if len > 0 {
+        file.seek(SeekFrom::End(-1))
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if last[0] != b'\n' {
+            file.write_all(b"\n").map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    let event = SessionEvent::SessionRenamed {
+        name: cleaned.clone(),
+        ts: utc_now_rfc3339(),
+    };
+    let mut line = serde_json::to_string(&event)?;
+    line.push('\n');
+    file.write_all(line.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(cleaned)
+}
+
+fn sanitize_session_name(raw: &str) -> String {
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    single.chars().take(64).collect()
 }
 
 impl SessionWriter {
@@ -831,6 +972,7 @@ impl SessionWriter {
 
         let mut session = Self {
             id: loaded.id.clone(),
+            name: loaded.name.clone(),
             path: path.clone(),
             writer: BufWriter::new(file),
             usage: loaded.usage,
@@ -898,6 +1040,7 @@ impl SessionWriter {
             fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
         let mut session = Self {
             id: id.clone(),
+            name: None,
             path,
             writer: BufWriter::new(file),
             usage: TokenTotals::default(),
@@ -919,6 +1062,20 @@ impl SessionWriter {
             role,
         })?;
         Ok(session)
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn rename(&mut self, new_name: &str) -> Result<String, SessionError> {
+        let cleaned = sanitize_session_name(new_name);
+        self.append(&SessionEvent::SessionRenamed {
+            name: cleaned.clone(),
+            ts: utc_now_rfc3339(),
+        })?;
+        self.name = (!cleaned.is_empty()).then(|| cleaned.clone());
+        Ok(cleaned)
     }
 
     pub fn append(&mut self, event: &SessionEvent) -> Result<(), SessionError> {
@@ -1915,5 +2072,73 @@ mod tests {
         let loaded_s2 = load_session(&resolved).unwrap();
         assert_eq!(loaded_s2.chain_id.as_deref(), Some(chain_id.as_str()));
         assert_eq!(loaded_s2.parent_session_id.as_deref(), Some(s1_id.as_str()));
+    }
+
+    #[test]
+    fn session_rename_persists_in_summary_and_resolves_by_name() {
+        let dir = TempDir::new("session_rename");
+        let data_dir = dir.root.join("data");
+        let project = dir.root.join("proj");
+        fs::create_dir_all(&project).unwrap();
+
+        let mut writer = SessionWriter::create_in(&data_dir, &project, "qwen3:8b").unwrap();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "fix auth bug".into(),
+                ts: utc_now_rfc3339(),
+            })
+            .unwrap();
+        let cleaned = writer.rename("  Auth   Fix  ").unwrap();
+        assert_eq!(cleaned, "Auth Fix");
+        assert_eq!(writer.name(), Some("Auth Fix"));
+        let path = writer.path().to_path_buf();
+        drop(writer);
+
+        let (listed, _) = list_in(&data_dir, &project).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name.as_deref(), Some("Auth Fix"));
+
+        // Case-insensitive exact and prefix resolution by session name.
+        assert_eq!(
+            resolve_id_in(&data_dir, &project, "auth fix").unwrap(),
+            path
+        );
+        assert_eq!(resolve_id_in(&data_dir, &project, "auth").unwrap(), path);
+
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(loaded.name.as_deref(), Some("Auth Fix"));
+
+        // Renaming a crash-truncated session trims the broken tail instead of corrupting it.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"{\"type\":\"user_message\",\"text\":\"truncated")
+            .unwrap();
+        drop(f);
+        assert_eq!(
+            rename_session_file(&path, "Recovered").unwrap(),
+            "Recovered"
+        );
+        let reloaded = load_session(&path).unwrap();
+        assert_eq!(reloaded.name.as_deref(), Some("Recovered"));
+
+        // Clearing a name with blank string removes it.
+        assert_eq!(rename_session_file(&path, "   ").unwrap(), "");
+        assert_eq!(load_session(&path).unwrap().name, None);
+
+        // Ambiguous duplicate names include short session IDs in the error.
+        let mut w2 = SessionWriter::create_in(&data_dir, &project, "qwen3:8b").unwrap();
+        w2.rename("Dup").unwrap();
+        rename_session_file(&path, "Dup").unwrap();
+        let err = resolve_id_in(&data_dir, &project, "dup").unwrap_err();
+        match err {
+            SessionError::Ambiguous { matches, .. } => {
+                assert_eq!(matches.len(), 2);
+                assert!(
+                    matches
+                        .iter()
+                        .all(|m| m.starts_with("Dup (") && m.ends_with(')'))
+                );
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
     }
 }

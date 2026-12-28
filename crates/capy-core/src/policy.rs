@@ -73,6 +73,31 @@ impl Policy {
         }
     }
 
+    pub fn rules(&self) -> &PermissionsConfig {
+        &self.rules
+    }
+
+    pub fn set_rules(&mut self, rules: PermissionsConfig) {
+        self.rules = rules;
+    }
+
+    pub fn allow_writes(&self) -> bool {
+        self.allow_writes
+    }
+
+    pub fn session_approvals(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .session_run
+            .iter()
+            .map(|argv| format!("run: {}", argv.join(" ")))
+            .collect();
+        for cmd in &self.session_bash {
+            out.push(format!("bash: {cmd}"));
+        }
+        out.sort();
+        out
+    }
+
     pub fn decide(&self, tool: &str, input: &Value) -> Decision {
         if let Some(decision) = self.overrides.get(tool) {
             return decision.clone();

@@ -1,0 +1,183 @@
+pub mod eval;
+pub mod exit;
+pub mod headless;
+
+use capy_core::{config, context, provider};
+#[cfg(feature = "anthropic")]
+use capy_providers::anthropic;
+#[cfg(feature = "gemini")]
+use capy_providers::gemini;
+use capy_providers::ollama;
+#[cfg(feature = "openai")]
+use capy_providers::openai;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliContextStrategy {
+    Compact,
+    Reset,
+}
+
+impl From<CliContextStrategy> for context::ContextStrategy {
+    fn from(value: CliContextStrategy) -> Self {
+        match value {
+            CliContextStrategy::Compact => Self::Compact,
+            CliContextStrategy::Reset => Self::Reset,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliProvider {
+    Ollama,
+    Anthropic,
+    #[value(name = "openai")]
+    OpenAi,
+    Gemini,
+}
+
+impl From<CliProvider> for config::ProviderKind {
+    fn from(value: CliProvider) -> Self {
+        match value {
+            CliProvider::Ollama => Self::Ollama,
+            CliProvider::Anthropic => Self::Anthropic,
+            CliProvider::OpenAi => Self::OpenAi,
+            CliProvider::Gemini => Self::Gemini,
+        }
+    }
+}
+
+impl From<config::ProviderKind> for CliProvider {
+    fn from(value: config::ProviderKind) -> Self {
+        match value {
+            config::ProviderKind::Ollama => Self::Ollama,
+            config::ProviderKind::Anthropic => Self::Anthropic,
+            config::ProviderKind::OpenAi => Self::OpenAi,
+            config::ProviderKind::Gemini => Self::Gemini,
+        }
+    }
+}
+
+pub fn parse_temperature(raw: &str) -> Result<f32, String> {
+    let val: f32 = raw.parse().map_err(|_| {
+        format!("invalid temperature `{raw}` (expected a number between 0.0 and 2.0)")
+    })?;
+    if !val.is_finite() || !(0.0..=2.0).contains(&val) {
+        return Err(format!(
+            "temperature must be between 0.0 and 2.0, got {val}"
+        ));
+    }
+    Ok(val)
+}
+
+pub fn provider_kind_name(kind: config::ProviderKind) -> &'static str {
+    match kind {
+        config::ProviderKind::Ollama => "ollama",
+        config::ProviderKind::Anthropic => "anthropic",
+        config::ProviderKind::OpenAi => "openai",
+        config::ProviderKind::Gemini => "gemini",
+    }
+}
+
+pub fn build_provider(
+    app_config: &config::AppConfig,
+    dry_run: bool,
+) -> anyhow::Result<Box<dyn provider::Provider>> {
+    let model = app_config
+        .resolved_model()
+        .expect("validate() ensures model is set")
+        .to_string();
+    let endpoint = app_config.resolved_endpoint();
+    let max_tokens = app_config.resolved_max_tokens();
+    build_provider_from_parts(app_config.provider, endpoint, model, max_tokens, dry_run)
+}
+
+pub fn build_provider_for_role(
+    app_config: &config::AppConfig,
+    role: config::RoleKind,
+    dry_run: bool,
+) -> anyhow::Result<(Box<dyn provider::Provider>, config::ResolvedRoleConfig)> {
+    let resolved = app_config.resolve_role(role);
+    let provider = build_provider_from_parts(
+        resolved.provider,
+        &resolved.endpoint,
+        resolved.model.clone(),
+        resolved.max_tokens,
+        dry_run,
+    )?;
+    Ok((provider, resolved))
+}
+
+fn build_provider_from_parts(
+    provider_kind: config::ProviderKind,
+    endpoint: &str,
+    model: String,
+    max_tokens: u32,
+    dry_run: bool,
+) -> anyhow::Result<Box<dyn provider::Provider>> {
+    match provider_kind {
+        config::ProviderKind::Ollama => Ok(Box::new(ollama::OllamaProvider::new(endpoint, model))),
+        #[cfg(feature = "openai")]
+        config::ProviderKind::OpenAi => {
+            let api_key = if dry_run {
+                openai::api_key_from_env().unwrap_or_default()
+            } else {
+                openai::api_key_from_env()?
+            };
+            Ok(Box::new(openai::OpenAiProvider::new(
+                endpoint,
+                model,
+                api_key,
+                Some(max_tokens),
+            )))
+        }
+        #[cfg(not(feature = "openai"))]
+        config::ProviderKind::OpenAi => {
+            let _ = (endpoint, model, max_tokens, dry_run);
+            Err(exit::UsageError::new(
+                "this capy binary was built without the `openai` feature; \
+                 rebuild with `--features openai`",
+            )
+            .into())
+        }
+        #[cfg(feature = "anthropic")]
+        config::ProviderKind::Anthropic => {
+            let api_key = if dry_run {
+                anthropic::api_key_from_env().unwrap_or_default()
+            } else {
+                anthropic::api_key_from_env()?
+            };
+            Ok(Box::new(anthropic::AnthropicProvider::new(
+                endpoint, model, api_key, max_tokens,
+            )))
+        }
+        #[cfg(not(feature = "anthropic"))]
+        config::ProviderKind::Anthropic => {
+            let _ = (endpoint, model, max_tokens, dry_run);
+            Err(exit::UsageError::new(
+                "this capy binary was built without the `anthropic` feature; \
+                 rebuild with `--features anthropic`",
+            )
+            .into())
+        }
+        #[cfg(feature = "gemini")]
+        config::ProviderKind::Gemini => {
+            let api_key = if dry_run {
+                gemini::api_key_from_env().unwrap_or_default()
+            } else {
+                gemini::api_key_from_env()?
+            };
+            Ok(Box::new(gemini::GeminiProvider::new(
+                endpoint, model, api_key, max_tokens,
+            )))
+        }
+        #[cfg(not(feature = "gemini"))]
+        config::ProviderKind::Gemini => {
+            let _ = (endpoint, model, max_tokens, dry_run);
+            Err(exit::UsageError::new(
+                "this capy binary was built without the `gemini` feature; \
+                 rebuild with `--features gemini`",
+            )
+            .into())
+        }
+    }
+}

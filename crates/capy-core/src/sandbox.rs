@@ -15,6 +15,7 @@ pub const DEFAULT_DENIED_READ_HOME_SUBPATHS: &[&str] = &[
     ".gnupg",
     ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".config/capy/credentials.toml",
 ];
 
 #[derive(Debug, Error)]
@@ -426,19 +427,25 @@ pub fn trusted_language_caches(language: &str, home: &Path) -> Vec<PathBuf> {
 
 fn default_denied_read_paths(home: &Path) -> Vec<PathBuf> {
     let canonical_home = canonicalize_or_normalize(home).unwrap_or_else(|_| home.to_path_buf());
-    DEFAULT_DENIED_READ_HOME_SUBPATHS
+    let mut paths: Vec<PathBuf> = DEFAULT_DENIED_READ_HOME_SUBPATHS
         .iter()
         .map(|rel| {
             let p = canonical_home.join(rel);
             canonicalize_or_normalize(&p).unwrap_or(p)
         })
-        .collect()
+        .collect();
+    if let Some(creds) = crate::credentials::credentials_path() {
+        let resolved = canonicalize_or_normalize(&creds).unwrap_or(creds);
+        if !paths.contains(&resolved) {
+            paths.push(resolved);
+        }
+    }
+    paths
 }
 
 fn is_sensitive_path(path: &Path, home: &Path) -> bool {
     let resolved = canonicalize_or_normalize(path).unwrap_or_else(|_| path.to_path_buf());
-    for rel in DEFAULT_DENIED_READ_HOME_SUBPATHS {
-        let sensitive = home.join(rel);
+    for sensitive in default_denied_read_paths(home) {
         if resolved == sensitive
             || resolved.starts_with(&sensitive)
             || sensitive.starts_with(&resolved)
@@ -752,5 +759,10 @@ mod tests {
 
         // Broad ancestor like `$HOME` covering `~/.ssh` must also be flagged as sensitive.
         assert!(is_sensitive_path(&canon, &canon));
+
+        // `~/.config/capy/credentials.toml` must be denied and flagged as sensitive.
+        let creds = canon.join(".config/capy/credentials.toml");
+        assert!(default_denied_read_paths(&canon).contains(&creds));
+        assert!(is_sensitive_path(&creds, &canon));
     }
 }

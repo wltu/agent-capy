@@ -6,7 +6,7 @@ use crate::{CliContextStrategy, CliProvider, parse_temperature};
 use anyhow::{Context, Result, bail};
 use capy_core::agent::MalformedKind;
 use capy_core::config::{self, AppConfig, ModelPrice, PartialConfig, ProviderKind};
-use clap::{Args, Subcommand};
+use clap::{Parser, Subcommand};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,10 +25,21 @@ use tokio::process::Command;
 pub const EVAL_SCHEMA_VERSION: u32 = 1;
 const CHECK_CMD_TIMEOUT_SECS: u64 = 60;
 
-#[derive(Args, Debug, Clone)]
+/// capy-eval: run cheat-proof eval suites or compare saved eval runs
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "capy-eval",
+    author,
+    version,
+    args_conflicts_with_subcommands = true
+)]
 pub struct EvalArgs {
     #[command(subcommand)]
     pub subcommand: Option<EvalSubcommand>,
+
+    /// Path to the `capy` binary to test (defaults to sibling `capy` or `CAPY_BIN`)
+    #[arg(long)]
+    pub capy_bin: Option<PathBuf>,
 
     /// Directory containing task subdirectories (each with task.toml + repo/)
     #[arg(long, default_value = "evals/suite")]
@@ -461,7 +472,7 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
     let mut writer = BufWriter::new(out_file);
     write_record(&mut writer, &EvalRecord::Header(header.clone()))?;
 
-    let exe = std::env::current_exe().context("failed to locate current capy binary")?;
+    let exe = resolve_capy_exe(args.capy_bin.as_deref(), cwd)?;
     let runner = TrialRunner {
         exe: &exe,
         provider_kind,
@@ -553,6 +564,35 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
     }
 
     Ok(exit::EXIT_OK)
+}
+
+fn resolve_capy_exe(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
+    let resolve_candidate = |p: PathBuf| -> PathBuf {
+        if !p.is_absolute() && p.components().count() > 1 {
+            let joined = cwd.join(&p);
+            joined.canonicalize().unwrap_or(joined)
+        } else {
+            p
+        }
+    };
+    if let Some(p) = explicit {
+        return Ok(resolve_candidate(p.to_path_buf()));
+    }
+    if let Ok(env_path) = std::env::var("CAPY_BIN")
+        && !env_path.trim().is_empty()
+    {
+        return Ok(resolve_candidate(PathBuf::from(env_path)));
+    }
+    let bin_name = format!("capy{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(curr) = std::env::current_exe()
+        && let Some(dir) = curr.parent()
+    {
+        let sibling = dir.join(&bin_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Ok(PathBuf::from(bin_name))
 }
 
 fn default_output_path(now: &OffsetDateTime, provider: &str, model: &str) -> PathBuf {
@@ -683,6 +723,24 @@ struct TrialProviderSettings<'a> {
 }
 
 #[derive(Serialize)]
+struct TrialV2Config {
+    use_planner: bool,
+    use_evaluator: bool,
+    use_sprint_contracts: bool,
+}
+
+#[derive(Serialize)]
+struct TrialRoleEntry<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct TrialRolesConfig<'a> {
+    evaluator: TrialRoleEntry<'a>,
+}
+
+#[derive(Serialize)]
 struct TrialConfigFile<'a> {
     provider: &'a str,
     endpoint: &'a str,
@@ -694,10 +752,17 @@ struct TrialConfigFile<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     reserve_output_tokens: Option<u32>,
     compact_threshold_pct: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_strategy: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_resets: Option<u32>,
     providers: BTreeMap<&'a str, TrialProviderSettings<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pricing: &'a BTreeMap<String, ModelPrice>,
     permissions: TrialPermissions<'a>,
+    v2: TrialV2Config,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roles: Option<TrialRolesConfig<'a>>,
 }
 
 #[derive(Serialize)]
@@ -740,6 +805,19 @@ impl<'a> TrialRunner<'a> {
             .app_config
             .reserve_output_tokens
             .filter(|&r| context_window.saturating_sub(r) >= 256);
+        let context_strategy = self.context_strategy.map(|strat| match strat {
+            CliContextStrategy::Compact => "compact",
+            CliContextStrategy::Reset => "reset",
+        });
+        let roles = self
+            .app_config
+            .roles
+            .evaluator
+            .model
+            .as_deref()
+            .map(|em| TrialRolesConfig {
+                evaluator: TrialRoleEntry { model: Some(em) },
+            });
         TrialConfigFile {
             provider: provider_name,
             endpoint: self.endpoint,
@@ -750,11 +828,19 @@ impl<'a> TrialRunner<'a> {
             context_window,
             reserve_output_tokens,
             compact_threshold_pct: self.app_config.compact_threshold_pct,
+            context_strategy,
+            max_resets: task.manifest.max_resets,
             providers,
             pricing: &self.app_config.pricing,
             permissions: TrialPermissions {
                 allow_run: &task.manifest.allow_run,
             },
+            v2: TrialV2Config {
+                use_planner: self.app_config.v2.use_planner,
+                use_evaluator: self.app_config.v2.use_evaluator,
+                use_sprint_contracts: self.app_config.v2.use_sprint_contracts,
+            },
+            roles,
         }
     }
 
@@ -770,10 +856,8 @@ impl<'a> TrialRunner<'a> {
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
-        if task.mode == TaskMode::LongRun {
-            cmd.arg("run");
-        }
-        cmd.arg("--config")
+        cmd.arg("-p")
+            .arg("--config")
             .arg(trial_cfg_path)
             .arg("--provider")
             .arg(crate::provider_kind_name(self.provider_kind))
@@ -784,7 +868,7 @@ impl<'a> TrialRunner<'a> {
             .arg("--temperature")
             .arg(self.temperature.to_string());
         if task.mode != TaskMode::LongRun {
-            cmd.arg("-p").arg("--output-format").arg("stream-json");
+            cmd.arg("--output-format").arg("stream-json");
         }
         if let Some(win) = self
             .context_window_override
@@ -795,48 +879,32 @@ impl<'a> TrialRunner<'a> {
         if task.manifest.allow_writes {
             cmd.arg("--allow-writes");
         }
-        if task.is_project_mode {
-            cmd.arg("--trust");
-            if let Some(strat) = self.context_strategy {
-                let s = match strat {
-                    CliContextStrategy::Compact => "compact",
-                    CliContextStrategy::Reset => "reset",
-                };
-                cmd.arg("--context-strategy").arg(s);
+        match task.mode {
+            TaskMode::Single => {
+                cmd.arg(&task.manifest.prompt);
             }
-            if let Some(mr) = task.manifest.max_resets {
-                cmd.arg("--max-resets").arg(mr.to_string());
+            TaskMode::Project => {
+                cmd.arg("--trust").arg("/feature");
             }
-            if task.mode == TaskMode::LongRun {
+            TaskMode::LongRun => {
+                cmd.arg("--trust");
+                let mut slash = String::from("/run");
                 if let Some(md) = task.manifest.max_duration.as_deref() {
-                    cmd.arg("--max-duration").arg(md);
+                    slash.push_str(&format!(" --max-duration {md}"));
                     if config::parse_duration_human(md)
                         .is_ok_and(|d| d.as_secs() > config::DEFAULT_RUN_MAX_DURATION_SECS)
                     {
-                        cmd.arg("--allow-long-run");
+                        slash.push_str(" --allow-long-run");
                     }
                 }
                 if let Some(mfd) = task.manifest.max_feature_duration.as_deref() {
-                    cmd.arg("--max-feature-duration").arg(mfd);
+                    slash.push_str(&format!(" --max-feature-duration {mfd}"));
                 }
                 if let Some(mt) = task.manifest.max_tokens {
-                    cmd.arg("--max-tokens").arg(mt.to_string());
+                    slash.push_str(&format!(" --max-tokens {mt}"));
                 }
+                cmd.arg(slash);
             }
-            if !self.app_config.v2.use_evaluator {
-                cmd.arg("--no-evaluator");
-            }
-            if !self.app_config.v2.use_sprint_contracts {
-                cmd.arg("--no-contracts");
-            }
-            if !self.app_config.v2.use_planner {
-                cmd.arg("--no-planner");
-            }
-            if let Some(em) = self.app_config.roles.evaluator.model.as_deref() {
-                cmd.arg("--evaluator-model").arg(em);
-            }
-        } else {
-            cmd.arg(&task.manifest.prompt);
         }
         cmd.current_dir(work_dir)
             .env("XDG_CONFIG_HOME", cfg_home)
@@ -1948,24 +2016,26 @@ mod tests {
         };
         let dir = TempDir::new().unwrap();
         let cfg_path = dir.path().join("trial.toml");
+        let rendered = toml::to_string_pretty(&runner.build_trial_config(task, 15)).unwrap();
+        fs::write(&cfg_path, &rendered).unwrap();
+        let loaded = config::load(dir.path(), Some(&cfg_path)).unwrap().config;
+        assert_eq!(
+            loaded.context_strategy,
+            Some(capy_core::context::ContextStrategy::Reset)
+        );
+        assert_eq!(loaded.max_resets, 5);
+
         let cmd = runner.build_trial_command(task, &cfg_path, dir.path(), dir.path(), dir.path());
         let args: Vec<String> = cmd
             .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        assert!(args.contains(&"-p".to_string()), "{args:?}");
         assert!(args.contains(&"--trust".to_string()), "{args:?}");
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--context-strategy", "reset"]),
-            "{args:?}"
-        );
+        assert!(args.contains(&"/feature".to_string()), "{args:?}");
         assert!(
             args.windows(2).any(|w| w == ["--context-window", "16384"]),
-            "{args:?}"
-        );
-        assert!(
-            args.windows(2).any(|w| w == ["--max-resets", "5"]),
             "{args:?}"
         );
     }
@@ -2020,14 +2090,13 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args.first().map(String::as_str), Some("run"), "{args:?}");
+        assert!(args.contains(&"-p".to_string()), "{args:?}");
         assert!(args.contains(&"--trust".to_string()), "{args:?}");
         assert!(args.contains(&"--allow-writes".to_string()), "{args:?}");
-        assert!(
-            args.windows(2).any(|w| w == ["--max-duration", "45m"]),
-            "{args:?}"
-        );
-        assert!(!args.contains(&"--allow-long-run".to_string()), "{args:?}");
+        let slash = args.last().expect("slash /run prompt");
+        assert!(slash.starts_with("/run"), "{args:?}");
+        assert!(slash.contains("--max-duration 45m"), "{slash}");
+        assert!(!slash.contains("--allow-long-run"), "{slash}");
 
         // Long-run tasks with max_duration > 1h automatically pass --allow-long-run.
         let mut long_task = task.clone();
@@ -2039,7 +2108,8 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(args2.contains(&"--allow-long-run".to_string()), "{args2:?}");
+        let slash2 = args2.last().expect("slash /run prompt");
+        assert!(slash2.contains("--allow-long-run"), "{slash2}");
     }
 
     #[test]
@@ -2115,5 +2185,23 @@ mod tests {
                 "fn ok() {}\n"
             );
         }
+    }
+
+    #[test]
+    fn resolve_capy_exe_resolves_relative_paths_against_caller_cwd() {
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("target/debug");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_bin = bin_dir.join("capy");
+        fs::write(&fake_bin, "").unwrap();
+
+        let resolved =
+            resolve_capy_exe(Some(Path::new("./target/debug/capy")), dir.path()).unwrap();
+        assert!(resolved.is_absolute(), "{}", resolved.display());
+        assert_eq!(resolved, fake_bin.canonicalize().unwrap());
+
+        // Bare command name stays bare so PATH lookup still works.
+        let bare = resolve_capy_exe(Some(Path::new("capy")), dir.path()).unwrap();
+        assert_eq!(bare, PathBuf::from("capy"));
     }
 }

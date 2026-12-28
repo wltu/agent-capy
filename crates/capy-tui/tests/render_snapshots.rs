@@ -38,10 +38,13 @@ fn base_repl_config(ascii_only: bool) -> TuiConfig {
         endpoint: "http://localhost:11434".into(),
         cwd_label: "agent-capy".into(),
         session_short_id: Some("019abc12".into()),
+        session_name: None,
         show_reasoning: true,
         price: None,
         ascii_only,
         mouse_capture: false,
+        theme: capy_core::config::ThemeName::Capy,
+        theme_colors: capy_core::config::ThemeColorsConfig::default(),
         initial_notices: vec!["→ config: .capy/config.toml".into()],
         initial_history: vec![],
         initial_context: Some(ContextMeter {
@@ -49,6 +52,7 @@ fn base_repl_config(ascii_only: bool) -> TuiConfig {
             threshold_tokens: 24_000,
             context_window: 32_768,
         }),
+        initial_setup: None,
     }
 }
 
@@ -381,5 +385,254 @@ fn word_wrapped_conversation_and_approval_modal_reach_final_line() {
     assert!(
         modal_bottom.contains("FINAL_SENTINEL"),
         "scrolling word-wrapped approval modal to max_scroll must reveal end:\n{modal_bottom}"
+    );
+}
+
+#[test]
+fn multiline_notices_render_separate_lines_and_new_modals_honor_ascii_and_small_sizes() {
+    use capy_core::catalog::ModelCatalog;
+    use capy_core::config::{AppConfig, ProviderKind};
+    use capy_core::credentials::Credentials;
+    use capy_tui::{
+        DriverEvent, FeatureBoardItem, ModelSwitchSnapshot, SessionListItem, SetupSnapshot,
+    };
+
+    // 1. Multi-line Notice renders distinct lines and reaches the final line on auto-follow.
+    let mut state = AppState::new(base_repl_config(true));
+    let help = (1..=16)
+        .map(|i| format!("line-{i:02}: /cmd{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.push_notice(help);
+    let rendered = render_to_string(&mut state, 80, 14);
+    assert!(
+        rendered.contains("line-16: /cmd16"),
+        "multi-line notice must reach last line:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("line-15: /cmd15line-16"),
+        "multi-line notice must not collapse newlines:\n{rendered}"
+    );
+    assert!(
+        rendered.is_ascii(),
+        "ascii mode must stay pure 7-bit ASCII:\n{rendered}"
+    );
+
+    // 2. Features, Sessions, Model switcher, and Setup modals stay 7-bit ASCII and never panic at tiny sizes.
+    state.messages.clear();
+    state.apply_driver_event(DriverEvent::FeaturesBoardOpened {
+        project: "proj\x1b]52;c;abc\x07".into(),
+        items: vec![FeatureBoardItem {
+            id: "F001".into(),
+            category: "core".into(),
+            description: "desc\nsecond".into(),
+            priority: 1,
+            passes: false,
+        }],
+    });
+    let out = render_to_string(&mut state, 80, 24);
+    assert!(out.is_ascii(), "features modal non-ASCII:\n{out}");
+    assert!(!out.contains('\x1b'));
+    state.features_modal = None;
+
+    state.apply_driver_event(DriverEvent::SessionsPickerOpened(vec![SessionListItem {
+        id: "019abc".into(),
+        short_id: "019abc".into(),
+        name: Some("Demo".into()),
+        first_prompt: Some("hi\nthere".into()),
+        model: Some("gpt-4o".into()),
+        turns: 1,
+        chain_badge: None,
+    }]));
+    let out = render_to_string(&mut state, 80, 24);
+    assert!(out.is_ascii(), "sessions modal non-ASCII:\n{out}");
+    state.sessions_modal = None;
+
+    state.apply_driver_event(DriverEvent::ModelPickerOpened(Box::new(
+        ModelSwitchSnapshot {
+            active_provider: ProviderKind::OpenAi,
+            active_model: "gpt-4o".into(),
+            catalog: ModelCatalog::bundled(),
+            configured_models: [None, None, Some("gpt-4o".into()), None],
+        },
+    )));
+    let out = render_to_string(&mut state, 80, 24);
+    assert!(out.is_ascii(), "model switcher non-ASCII:\n{out}");
+    state.model_switcher = None;
+
+    state.apply_driver_event(DriverEvent::SetupOpened(Box::new(SetupSnapshot {
+        first_run: false,
+        config_path: "~/.config/capy/config.toml".into(),
+        credentials_path: "~/.config/capy/credentials.toml".into(),
+        config: AppConfig::default(),
+        credentials: Credentials::default(),
+        env_keys: [false; 4],
+        catalog: ModelCatalog::bundled(),
+        sandbox_backend: "macOS Seatbelt".into(),
+    })));
+    let out = render_to_string(&mut state, 80, 24);
+    assert!(out.is_ascii(), "setup screen non-ASCII:\n{out}");
+
+    for (w, h) in [(0, 0), (1, 1), (20, 8), (80, 14)] {
+        let _ = render_to_string(&mut state, w, h);
+    }
+}
+
+#[test]
+fn context_chips_bar_shows_overflow_and_honors_ascii_mode() {
+    use capy_tui::ContextAttachment;
+
+    let cfg = base_repl_config(true);
+    let mut state = AppState::new(cfg);
+    state.messages.clear();
+
+    for i in 1..=4 {
+        state.apply_driver_event(DriverEvent::SelectionPinned(ContextAttachment {
+            path: format!("/repo/crates/capy-tui/src/module_{i}.rs"),
+            display_path: format!("crates/capy-tui/src/module_{i}.rs"),
+            start_line: Some(i * 10),
+            end_line: Some(i * 10 + 5),
+            text: "fn demo() {}".into(),
+            truncated: false,
+        }));
+    }
+    state.apply_driver_event(DriverEvent::LiveSelectionChanged(Some(ContextAttachment {
+        path: "/repo/src/main.rs".into(),
+        display_path: "src/main.rs".into(),
+        start_line: Some(1),
+        end_line: Some(3),
+        text: "fn main() {}".into(),
+        truncated: false,
+    })));
+
+    let narrow = render_to_string(&mut state, 80, 18);
+    assert!(narrow.is_ascii(), "ascii mode must stay 7-bit:\n{narrow}");
+    assert!(
+        narrow.contains("(+") && narrow.contains("more)"),
+        "overflow badge must appear when chips exceed bar width:\n{narrow}"
+    );
+
+    // Unicode mode shows live chip prefix cleanly when width fits.
+    state.ascii_only = false;
+    state.clear_pinned_context();
+    let unicode = render_to_string(&mut state, 100, 18);
+    assert!(
+        unicode.contains("✦ @src/main.rs:L1-L3 (selected)"),
+        "{unicode}"
+    );
+}
+
+#[test]
+fn assistant_markdown_renders_prettily_and_conversation_rows_never_include_tools_or_side_borders() {
+    let mut cfg = base_repl_config(false);
+    cfg.initial_notices.clear();
+    let mut state = AppState::new(cfg);
+
+    state.push_user_message("How does logging work?".into());
+    state.apply_agent_event(AgentEvent::ToolCallStarted {
+        id: "t1".into(),
+        name: "read_file".into(),
+    });
+    state.apply_agent_event(AgentEvent::ToolCallArguments {
+        id: "t1".into(),
+        arguments: r#"{"path":"src/logging.rs"}"#.into(),
+    });
+    state.apply_agent_event(AgentEvent::ToolResult {
+        id: "t1".into(),
+        name: "read_file".into(),
+        content: "ok".into(),
+        is_error: false,
+        malformed_kind: None,
+    });
+    state.apply_agent_event(AgentEvent::TextDelta(
+        "## Logging Behavior\n\n\
+         **The inputs aren\u{2019}t logged, only the outcomes.**\n\n\
+         - Uses `tracing` for structured output\n\
+         - [x] Redacts sensitive arguments\n\n\
+         ```rust\n\
+         fn log_outcome(ok: bool) {\n\
+             tracing::info!(ok);\n\
+         }\n\
+         ```"
+        .into(),
+    ));
+    state.apply_driver_event(DriverEvent::TurnFinished {
+        cancelled: false,
+        summary: None,
+    });
+
+    let rendered = render_to_string(&mut state, 110, 34);
+
+    // Markdown syntax markers and redundant `capy> ` prefix must not appear.
+    assert!(
+        rendered.contains("The inputs aren\u{2019}t logged, only the outcomes."),
+        "bold text missing:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("capy> "),
+        "assistant replies must not prefix lines with capy> :\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("**The inputs"),
+        "raw ** markers must not leak:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("## Logging"),
+        "raw ## heading markers must not leak:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("```"),
+        "raw code fences must not leak:\n{rendered}"
+    );
+    assert!(rendered.contains("• Uses tracing for structured output"));
+    assert!(rendered.contains("✓ Redacts sensitive arguments"));
+    assert!(rendered.contains("─── rust ───"));
+
+    // Copy-friendly layout invariant: no row containing conversation prose or
+    // code may share its line with Tools panel text or vertical box walls.
+    for target in [
+        "Logging Behavior",
+        "The inputs aren\u{2019}t logged, only the outcomes.",
+        "Uses tracing for structured output",
+        "fn log_outcome(ok: bool) {",
+    ] {
+        let row = rendered
+            .lines()
+            .find(|l| l.contains(target))
+            .unwrap_or_else(|| panic!("expected row containing `{target}` in:\n{rendered}"));
+        assert!(
+            !row.contains("read_file") && !row.contains("Tools ("),
+            "conversation row must not share horizontal line with Tools:\n{row}"
+        );
+        assert!(
+            !row.contains('│') && !row.contains('▎'),
+            "conversation prose/code row must have no vertical border chars for clean copy:\n{row}"
+        );
+    }
+
+    // Tools strip still appears cleanly below conversation and toggles off with F2.
+    assert!(rendered.contains("Tools (1)"));
+    assert!(rendered.contains("read_file"));
+    state.show_activity = false;
+    let hidden = render_to_string(&mut state, 110, 34);
+    assert!(
+        !hidden.contains("Tools (1)"),
+        "F2 toggle must hide stacked Tools strip:\n{hidden}"
+    );
+
+    // Pure 7-bit ASCII mode stays 100% ASCII even with rich Markdown.
+    state.ascii_only = true;
+    state.show_activity = true;
+    // Replace curly apostrophe for pure-ASCII verification of UI chrome & markdown glyphs.
+    state.messages.clear();
+    state.push_user_message("show summary".into());
+    state.apply_agent_event(AgentEvent::TextDelta(
+        "## Title\n- **Bold** `code`\n- [x] Done\n> Quote\n---\n| A | B |\n|---|---|\n| 1 | 2 |\n```rust\nlet x = 1;\n```"
+            .into(),
+    ));
+    let ascii = render_to_string(&mut state, 110, 34);
+    assert!(
+        ascii.is_ascii(),
+        "rich markdown in --ascii mode must emit pure 7-bit ASCII:\n{ascii}"
     );
 }

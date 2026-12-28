@@ -38,6 +38,7 @@ futures-util = "0.3.34"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 toml = "1.2.3"
+toml_edit = "0.22"
 directories = "6.0.0"
 uuid = { version = "1.30.0", features = ["v7"] }
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
@@ -93,3 +94,7 @@ wiremock.workspace = true
 [[bin]]
 name = "capy"
 path = "src/main.rs"
+
+[[bin]]
+name = "capy-eval"
+path = "src/bin/capy_eval.rs"

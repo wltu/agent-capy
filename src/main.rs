@@ -1,23 +1,20 @@
 mod cli;
-mod eval;
-mod exit;
-mod headless;
+mod diagnostics;
+mod ide;
 mod project;
 mod repl;
 mod run;
+mod setup;
 #[cfg(feature = "tui")]
 mod tui;
 
+pub(crate) use agent_capy::{
+    CliContextStrategy, CliProvider, build_provider, build_provider_for_role, exit, headless,
+    parse_temperature, provider_kind_name,
+};
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
-#[cfg(feature = "anthropic")]
-use capy_providers::anthropic;
-#[cfg(feature = "gemini")]
-use capy_providers::gemini;
-use capy_providers::ollama;
-#[cfg(feature = "openai")]
-use capy_providers::openai;
 use capy_tools as tools;
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use cli::{DIM, RESET};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -26,77 +23,59 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-#[derive(Subcommand, Debug)]
-enum Command {
-    /// Initialize durable project memory (.capy/features.json, verify.toml, progress.md)
-    Init(Box<project::InitArgs>),
-    /// List saved sessions for the current project (or inspect a session chain)
-    Sessions {
-        /// Inspect all sessions in a specific chain chronologically
-        #[arg(long, value_name = "ID")]
-        chain: Option<String>,
-    },
-    /// Run the cheat-proof eval suite or compare saved eval runs
-    Eval(Box<eval::EvalArgs>),
-    /// Drive a crash-resumable multi-feature long run
-    Run(Box<run::RunArgs>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum CliContextStrategy {
-    Compact,
-    Reset,
-}
-
-impl From<CliContextStrategy> for context::ContextStrategy {
-    fn from(value: CliContextStrategy) -> Self {
-        match value {
-            CliContextStrategy::Compact => Self::Compact,
-            CliContextStrategy::Reset => Self::Reset,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum CliProvider {
-    Ollama,
-    Anthropic,
-    #[value(name = "openai")]
-    OpenAi,
-    Gemini,
-}
-
-impl From<CliProvider> for config::ProviderKind {
-    fn from(value: CliProvider) -> Self {
-        match value {
-            CliProvider::Ollama => Self::Ollama,
-            CliProvider::Anthropic => Self::Anthropic,
-            CliProvider::OpenAi => Self::OpenAi,
-            CliProvider::Gemini => Self::Gemini,
-        }
-    }
-}
-
 /// capy: a small coding agent that drives local or cloud models
+///
+/// Run `capy` with no arguments for the interactive TUI (or first-run setup wizard).
+/// Use slash commands inside chat (`/setup`, `/model`, `/theme`, `/plan`, `/features`,
+/// `/feature`, `/run`, `/sessions`, `/doctor`), or pass `-p` for headless one-shot runs.
 #[derive(Parser, Debug)]
-#[command(author, version, args_conflicts_with_subcommands = true)]
+#[command(author, version)]
 struct Args {
-    #[command(subcommand)]
-    command: Option<Command>,
+    /// Run headlessly without TUI/REPL, printing the answer to stdout (supports `/plan`, `/features`, `/feature`, `/run`, `/sessions`)
+    #[arg(short = 'p', long = "print")]
+    print: bool,
 
-    /// Model provider to use [default: ollama]
+    /// Output format in headless (-p) mode: text, json, or stream-json
+    #[arg(long, value_enum, default_value_t = headless::OutputFormat::Text)]
+    output_format: headless::OutputFormat,
+
+    /// Allow write_file and edit_file without prompting (deny rules still win)
+    #[arg(long)]
+    allow_writes: bool,
+
+    /// Trust project .capy/verify.toml and .capy/features.json non-interactively (headless -p only)
+    #[arg(long, requires = "print")]
+    trust: bool,
+
+    /// Print the provider request payload JSON without calling the model (headless -p only)
+    #[arg(long, requires = "print")]
+    dry_run: bool,
+
+    /// Resume the most recent saved session for this project
+    #[arg(short = 'c', long, conflicts_with = "resume")]
+    r#continue: bool,
+
+    /// Resume a specific saved session by name, full ID, or unique prefix
+    #[arg(long, value_name = "NAME_OR_ID", conflicts_with = "continue")]
+    resume: Option<String>,
+
+    /// Model provider override [default: ollama]
     #[arg(long, value_enum)]
     provider: Option<CliProvider>,
 
-    /// Provider API base URL (defaults per provider)
-    #[arg(short, long)]
-    endpoint: Option<String>,
-
-    /// Model name (required here or in config)
+    /// Model name override (takes priority over saved config)
     #[arg(short, long)]
     model: Option<String>,
 
-    /// Model calls before capy gives up on the task [default: 20]
+    /// Provider API base URL override
+    #[arg(short, long)]
+    endpoint: Option<String>,
+
+    /// Sampling temperature forwarded to the provider (0.0..=2.0)
+    #[arg(long, value_parser = parse_temperature)]
+    temperature: Option<f32>,
+
+    /// Model calls before capy gives up on a turn [default: 20]
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     max_turns: Option<u32>,
 
@@ -104,19 +83,11 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: Option<u64>,
 
-    /// Show dimmed model reasoning on stderr (pass --show-reasoning=false to hide) [default: true]
-    #[arg(long, action = clap::ArgAction::Set)]
-    show_reasoning: Option<bool>,
-
-    /// Load project AGENTS.md into the system prompt (pass --load-agents-md=false to skip) [default: true]
-    #[arg(long, action = clap::ArgAction::Set)]
-    load_agents_md: Option<bool>,
-
-    /// Model context window in tokens [default: 32768]
+    /// Model context window override in tokens
     #[arg(long, value_parser = clap::value_parser!(u32).range(1024..))]
     context_window: Option<u32>,
 
-    /// Output tokens reserved inside the context window [default: min(4096, context_window / 4)]
+    /// Output tokens reserved inside the context window
     #[arg(long)]
     reserve_output: Option<u32>,
 
@@ -124,76 +95,17 @@ struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
 
-    /// Resume the most recent saved session for this project
-    #[arg(short = 'c', long, conflicts_with = "resume")]
-    r#continue: bool,
-
-    /// Resume a specific saved session by full ID or unique prefix
-    #[arg(long, value_name = "ID", conflicts_with = "continue")]
-    resume: Option<String>,
-
-    #[arg(long, requires = "task")]
-    dry_run: bool,
-
-    /// Run headlessly without prompts or REPL, printing the answer to stdout
-    #[arg(short = 'p', long = "print")]
-    print: bool,
-
-    /// Allow write_file and edit_file without prompting (deny rules still win)
-    #[arg(long)]
-    allow_writes: bool,
-
-    /// Sampling temperature forwarded to the provider (0.0..=2.0)
-    #[arg(long, value_parser = parse_temperature)]
-    temperature: Option<f32>,
-
-    /// Output format in headless (-p) mode: text, json, or stream-json
-    #[arg(long, value_enum, default_value_t = headless::OutputFormat::Text)]
-    output_format: headless::OutputFormat,
-
-    /// Disable automatic project-memory mode even when .capy/features.json exists
-    #[arg(long)]
-    no_project: bool,
-
-    /// Target a specific failing feature ID in project-memory mode (e.g. F002)
-    #[arg(long, value_name = "ID")]
-    feature: Option<String>,
-
-    /// Trust project .capy/verify.toml and .capy/features.json non-interactively
-    #[arg(long)]
-    trust: bool,
-
-    /// Context strategy override for project-memory sessions: compact or reset
-    #[arg(long, value_enum)]
-    context_strategy: Option<CliContextStrategy>,
-
-    /// Maximum in-process context resets per feature in project-memory mode [default: 5]
-    #[arg(long)]
-    max_resets: Option<u32>,
-
-    /// Commit changed files automatically at shutdown in headless (-p) project mode
-    #[arg(long)]
-    auto_commit: bool,
-
-    /// Disable the Evaluator sub-agent role (overrides `[v2] use_evaluator`)
-    #[arg(long)]
-    no_evaluator: bool,
-
-    /// Disable Generator–Evaluator sprint contract negotiation (overrides `[v2] use_sprint_contracts`)
-    #[arg(long)]
-    no_contracts: bool,
-
-    /// Disable the Planner sub-agent role (overrides `[v2] use_planner`)
-    #[arg(long)]
-    no_planner: bool,
-
-    /// Override the Evaluator role model (overrides `[roles.evaluator].model`)
-    #[arg(long, value_name = "MODEL")]
-    evaluator_model: Option<String>,
-
     /// Disable the OS sandbox (Seatbelt / Landlock) and run commands without kernel isolation
     #[arg(long)]
     no_sandbox: bool,
+
+    /// Load project AGENTS.md into the system prompt (pass --load-agents-md=false to skip) [default: true]
+    #[arg(long, action = clap::ArgAction::Set)]
+    load_agents_md: Option<bool>,
+
+    /// Show model reasoning (pass --show-reasoning=false to hide) [default: true]
+    #[arg(long, action = clap::ArgAction::Set)]
+    show_reasoning: Option<bool>,
 
     /// Disable the full-screen TUI and use the plain line REPL
     #[arg(long)]
@@ -203,24 +115,17 @@ struct Args {
     #[arg(long)]
     ascii: bool,
 
-    /// Enable mouse-wheel scrolling in the TUI (disables native terminal click-drag copy)
-    #[arg(long)]
+    /// Enable mouse-wheel scrolling in the TUI (now enabled by default; kept for compatibility)
+    #[arg(long, hide = true)]
     mouse: bool,
 
-    /// The task for capy, e.g. "what does this repo do?" (omit to start project mode or REPL)
-    task: Option<String>,
-}
+    /// Disable mouse-wheel scrolling and drag-to-copy in the TUI
+    #[arg(long)]
+    no_mouse: bool,
 
-pub fn parse_temperature(raw: &str) -> Result<f32, String> {
-    let val: f32 = raw.parse().map_err(|_| {
-        format!("invalid temperature `{raw}` (expected a number between 0.0 and 2.0)")
-    })?;
-    if !val.is_finite() || !(0.0..=2.0).contains(&val) {
-        return Err(format!(
-            "temperature must be between 0.0 and 2.0, got {val}"
-        ));
-    }
-    Ok(val)
+    /// Prompt for headless (-p) one-shot execution (omit to start interactive TUI)
+    #[arg(value_name = "PROMPT")]
+    task: Option<String>,
 }
 
 fn resolve_headless_task(
@@ -258,41 +163,28 @@ fn resolve_headless_task(
 }
 
 fn cli_overrides(args: &Args) -> config::PartialConfig {
-    let v2 = (args.no_evaluator || args.no_contracts || args.no_planner).then_some(
-        config::PartialV2Config {
-            use_planner: args.no_planner.then_some(false),
-            use_evaluator: args.no_evaluator.then_some(false),
-            use_sprint_contracts: args.no_contracts.then_some(false),
-            ..config::PartialV2Config::default()
-        },
-    );
-    let roles = args.evaluator_model.as_ref().map(|m| config::RolesConfig {
-        evaluator: config::RoleConfig {
-            model: Some(m.clone()),
-            ..config::RoleConfig::default()
-        },
-        ..config::RolesConfig::default()
-    });
     config::PartialConfig {
         provider: args.provider.map(Into::into),
+        theme: None,
+        theme_colors: None,
         providers: None,
         pricing: None,
         mcp_servers: None,
         profiles: None,
-        roles,
-        v2,
+        roles: None,
+        v2: None,
         run: None,
         endpoint: args.endpoint.clone(),
         model: args.model.clone(),
         max_turns: args.max_turns,
-        max_resets: args.max_resets,
+        max_resets: None,
         timeout_secs: args.timeout,
         show_reasoning: args.show_reasoning,
         load_agents_md: args.load_agents_md,
         context_window: args.context_window,
         reserve_output_tokens: args.reserve_output,
         compact_threshold_pct: None,
-        context_strategy: args.context_strategy.map(Into::into),
+        context_strategy: None,
         permissions: None,
         sandbox: args.no_sandbox.then_some(config::PartialSandboxConfig {
             enabled: Some(false),
@@ -301,113 +193,23 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
     }
 }
 
-pub(crate) fn build_provider(
-    app_config: &config::AppConfig,
-    dry_run: bool,
-) -> anyhow::Result<Box<dyn provider::Provider>> {
-    let model = app_config
-        .resolved_model()
-        .expect("validate() ensures model is set")
-        .to_string();
-    let endpoint = app_config.resolved_endpoint();
-    let max_tokens = app_config.resolved_max_tokens();
-    build_provider_from_parts(app_config.provider, endpoint, model, max_tokens, dry_run)
-}
+fn print_sessions(
+    cwd: &Path,
+    chain_filter: Option<&str>,
+    output_format: headless::OutputFormat,
+) -> anyhow::Result<()> {
+    use capy_core::text::sanitize_terminal_text;
 
-pub(crate) fn build_provider_for_role(
-    app_config: &config::AppConfig,
-    role: config::RoleKind,
-    dry_run: bool,
-) -> anyhow::Result<(Box<dyn provider::Provider>, config::ResolvedRoleConfig)> {
-    let resolved = app_config.resolve_role(role);
-    let provider = build_provider_from_parts(
-        resolved.provider,
-        &resolved.endpoint,
-        resolved.model.clone(),
-        resolved.max_tokens,
-        dry_run,
-    )?;
-    Ok((provider, resolved))
-}
-
-fn build_provider_from_parts(
-    provider_kind: config::ProviderKind,
-    endpoint: &str,
-    model: String,
-    max_tokens: u32,
-    dry_run: bool,
-) -> anyhow::Result<Box<dyn provider::Provider>> {
-    match provider_kind {
-        config::ProviderKind::Ollama => Ok(Box::new(ollama::OllamaProvider::new(endpoint, model))),
-        #[cfg(feature = "openai")]
-        config::ProviderKind::OpenAi => {
-            let api_key = if dry_run {
-                openai::api_key_from_env().unwrap_or_default()
-            } else {
-                openai::api_key_from_env()?
-            };
-            Ok(Box::new(openai::OpenAiProvider::new(
-                endpoint,
-                model,
-                api_key,
-                Some(max_tokens),
-            )))
-        }
-        #[cfg(not(feature = "openai"))]
-        config::ProviderKind::OpenAi => {
-            let _ = (endpoint, model, max_tokens, dry_run);
-            Err(exit::UsageError::new(
-                "this capy binary was built without the `openai` feature; \
-                 rebuild with `--features openai`",
-            )
-            .into())
-        }
-        #[cfg(feature = "anthropic")]
-        config::ProviderKind::Anthropic => {
-            let api_key = if dry_run {
-                anthropic::api_key_from_env().unwrap_or_default()
-            } else {
-                anthropic::api_key_from_env()?
-            };
-            Ok(Box::new(anthropic::AnthropicProvider::new(
-                endpoint, model, api_key, max_tokens,
-            )))
-        }
-        #[cfg(not(feature = "anthropic"))]
-        config::ProviderKind::Anthropic => {
-            let _ = (endpoint, model, max_tokens, dry_run);
-            Err(exit::UsageError::new(
-                "this capy binary was built without the `anthropic` feature; \
-                 rebuild with `--features anthropic`",
-            )
-            .into())
-        }
-        #[cfg(feature = "gemini")]
-        config::ProviderKind::Gemini => {
-            let api_key = if dry_run {
-                gemini::api_key_from_env().unwrap_or_default()
-            } else {
-                gemini::api_key_from_env()?
-            };
-            Ok(Box::new(gemini::GeminiProvider::new(
-                endpoint, model, api_key, max_tokens,
-            )))
-        }
-        #[cfg(not(feature = "gemini"))]
-        config::ProviderKind::Gemini => {
-            let _ = (endpoint, model, max_tokens, dry_run);
-            Err(exit::UsageError::new(
-                "this capy binary was built without the `gemini` feature; \
-                 rebuild with `--features gemini`",
-            )
-            .into())
-        }
-    }
-}
-
-fn print_sessions(cwd: &Path, chain_filter: Option<&str>) -> anyhow::Result<()> {
     if let Some(chain_prefix) = chain_filter {
         let chain = session::list_chain(cwd, chain_prefix)?;
+        if output_format.is_json() {
+            let encoded = match output_format {
+                headless::OutputFormat::StreamJson => serde_json::to_string(&chain)?,
+                _ => serde_json::to_string_pretty(&chain)?,
+            };
+            println!("{encoded}");
+            return Ok(());
+        }
         let chain_id = chain
             .first()
             .and_then(|s| s.chain_id.as_deref())
@@ -423,18 +225,18 @@ fn print_sessions(cwd: &Path, chain_filter: Option<&str>) -> anyhow::Result<()> 
                 .as_deref()
                 .or(s.started_at.as_deref())
                 .unwrap_or("-");
-            let model = s.model.as_deref().unwrap_or("-");
+            let model = sanitize_terminal_text(s.model.as_deref().unwrap_or("-"));
             let parent = s
                 .parent_session_id
                 .as_deref()
                 .map(|p| format!("parent {}", session::short_id_str(p)))
                 .unwrap_or_else(|| "root".into());
-            let prompt = s.first_prompt.as_deref().unwrap_or("(empty)");
+            let prompt = sanitize_terminal_text(s.first_prompt.as_deref().unwrap_or("(empty)"));
             let turn_word = if s.turns == 1 { "turn" } else { "turns" };
             let role_badge = s
                 .role
                 .as_deref()
-                .map(|r| format!(" [{r}]"))
+                .map(|r| format!(" [{}]", sanitize_terminal_text(r)))
                 .unwrap_or_default();
             println!(
                 "  #{:<2} {}  {}  {:>2} {:<5}  {}{role_badge}  ({parent})  {}",
@@ -451,8 +253,16 @@ fn print_sessions(cwd: &Path, chain_filter: Option<&str>) -> anyhow::Result<()> 
     }
 
     let (sessions, warnings) = session::list(cwd)?;
+    if output_format.is_json() {
+        let encoded = match output_format {
+            headless::OutputFormat::StreamJson => serde_json::to_string(&sessions)?,
+            _ => serde_json::to_string_pretty(&sessions)?,
+        };
+        println!("{encoded}");
+        return Ok(());
+    }
     for warning in warnings {
-        eprintln!("{DIM}warning: {warning}{RESET}");
+        eprintln!("{DIM}warning: {}{RESET}", sanitize_terminal_text(&warning));
     }
     if sessions.is_empty() {
         println!("No saved sessions for this project.");
@@ -477,8 +287,7 @@ fn print_sessions(cwd: &Path, chain_filter: Option<&str>) -> anyhow::Result<()> 
             .as_deref()
             .or(s.started_at.as_deref())
             .unwrap_or("-");
-        let model = s.model.as_deref().unwrap_or("-");
-        let prompt = s.first_prompt.as_deref().unwrap_or("(empty)");
+        let model = sanitize_terminal_text(s.model.as_deref().unwrap_or("-"));
         let turn_word = if s.turns == 1 { "turn" } else { "turns" };
         let chain_badge = s
             .chain_id
@@ -496,8 +305,21 @@ fn print_sessions(cwd: &Path, chain_filter: Option<&str>) -> anyhow::Result<()> 
         let role_badge = s
             .role
             .as_deref()
-            .map(|r| format!(" [{r}]"))
+            .map(|r| format!(" [{}]", sanitize_terminal_text(r)))
             .unwrap_or_default();
+        let label = s
+            .name
+            .as_deref()
+            .map(|n| {
+                format!(
+                    "[{}] {}",
+                    sanitize_terminal_text(n),
+                    sanitize_terminal_text(s.first_prompt.as_deref().unwrap_or(""))
+                )
+            })
+            .unwrap_or_else(|| {
+                sanitize_terminal_text(s.first_prompt.as_deref().unwrap_or("(empty)"))
+            });
         println!(
             "{}  {}  {:>2} {:<5}  {}{role_badge}{chain_badge}  {}",
             session::short_id_str(&s.id),
@@ -505,7 +327,7 @@ fn print_sessions(cwd: &Path, chain_filter: Option<&str>) -> anyhow::Result<()> 
             s.turns,
             turn_word,
             model,
-            prompt
+            label.trim()
         );
     }
     Ok(())
@@ -513,15 +335,6 @@ fn print_sessions(cwd: &Path, chain_filter: Option<&str>) -> anyhow::Result<()> 
 
 fn provider_name_for_cli(provider: Option<CliProvider>) -> &'static str {
     provider_kind_name(provider.map(Into::into).unwrap_or_default())
-}
-
-pub(crate) fn provider_kind_name(kind: config::ProviderKind) -> &'static str {
-    match kind {
-        config::ProviderKind::Ollama => "ollama",
-        config::ProviderKind::Anthropic => "anthropic",
-        config::ProviderKind::OpenAi => "openai",
-        config::ProviderKind::Gemini => "gemini",
-    }
 }
 
 #[tokio::main]
@@ -561,22 +374,35 @@ async fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SandboxVerbosity {
+    /// Emit startup line and warnings to stderr (normal REPL/CLI).
+    Normal,
+    /// Hide startup line, still emit warnings to stderr (headless `-p`).
+    QuietBanners,
+    /// Write nothing to stderr (live alternate-screen TUI; caller routes `runtime.status().warnings()`).
+    Silent,
+}
+
 /// Emits startup status/warnings for `status` and enforces fail-closed behavior in
 /// non-interactive modes when the OS sandbox fell back due to a runtime probe failure.
 #[cfg(any(feature = "sandbox", test))]
 fn report_and_check_sandbox_status(
     status: &capy_core::sandbox::SandboxStatus,
     fail_closed_on_fallback: bool,
-    quiet_banners: bool,
+    verbosity: SandboxVerbosity,
 ) -> anyhow::Result<()> {
     use capy_core::sandbox::SandboxStatus;
 
-    if !quiet_banners && let Some(line) = status.startup_line() {
+    if verbosity == SandboxVerbosity::Normal
+        && let Some(line) = status.startup_line()
+    {
         eprintln!("{DIM}→ {line}{RESET}");
     }
-    // High-visibility runtime warnings are never silenced, even under `-p` quiet mode.
-    for warning in status.warnings() {
-        eprintln!("{}⚠ {warning}{RESET}", cli::RED);
+    if verbosity != SandboxVerbosity::Silent {
+        for warning in status.warnings() {
+            eprintln!("{}⚠ {warning}{RESET}", cli::RED);
+        }
     }
 
     if fail_closed_on_fallback && matches!(status, SandboxStatus::Fallback { .. }) {
@@ -593,7 +419,7 @@ pub(crate) fn init_sandbox_runtime(
     explicit_language: Option<&str>,
     no_sandbox_flag: bool,
     fail_closed_on_fallback: bool,
-    quiet_banners: bool,
+    verbosity: SandboxVerbosity,
 ) -> anyhow::Result<std::sync::Arc<capy_core::sandbox::SandboxRuntime>> {
     let resolved_lang: Option<String> = explicit_language
         .map(ToString::to_string)
@@ -623,7 +449,7 @@ pub(crate) fn init_sandbox_runtime(
             resolved_lang.as_deref(),
             disable_reason,
         )?;
-        report_and_check_sandbox_status(runtime.status(), fail_closed_on_fallback, quiet_banners)?;
+        report_and_check_sandbox_status(runtime.status(), fail_closed_on_fallback, verbosity)?;
         Ok(std::sync::Arc::new(runtime))
     }
 
@@ -643,7 +469,7 @@ pub(crate) fn init_sandbox_runtime(
         } else {
             // Compiled explicitly without the `sandbox` feature (e.g. `--no-default-features`).
             // Warn in interactive mode without breaking minimal-feature headless builds.
-            if !quiet_banners {
+            if verbosity == SandboxVerbosity::Normal {
                 eprintln!(
                     "{DIM}⚠ this capy binary was built without the `sandbox` feature; \
                      running commands without kernel isolation (rebuild with `--features sandbox`){RESET}"
@@ -721,21 +547,14 @@ pub(crate) fn load_agents_with_notice(
     }
 }
 
-pub(crate) fn load_agents_with_warning(
-    app_config: &config::AppConfig,
-    guard: &tools::PathGuard,
-    quiet_warnings: bool,
-) -> Option<tools::LoadedAgentsMd> {
-    load_agents_with_notice(app_config, guard, quiet_warnings).0
-}
-
 pub(crate) fn build_context_manager(
     app_config: &config::AppConfig,
     loaded_prompts: &prompts::Prompts,
 ) -> context::ContextManager {
+    let catalog = capy_core::catalog::ModelCatalog::load_best();
     let profile = app_config
         .resolved_model()
-        .map(|m| app_config.resolve_profile(m));
+        .map(|m| app_config.resolve_profile_with_catalog(app_config.provider, m, None, &catalog));
     let (context_window, reserve_output_tokens) = match profile {
         Some(p) => (p.context_window, p.reserve_output_tokens),
         None => (
@@ -904,111 +723,155 @@ pub(crate) fn emit_headless_json(
     emit_json_result(format, result, emitted_json)
 }
 
-pub(crate) async fn run_interactive_turn(
-    rt: agent::Runtime<'_>,
-    turn_state: agent::TurnState<'_>,
-    show_reasoning: bool,
-    price: Option<config::ModelPrice>,
-    stop_flag: Option<Arc<AtomicBool>>,
-) -> anyhow::Result<agent::TurnOutcome> {
-    let (tx, rx) = tokio::sync::mpsc::channel(64);
-    let interactive = std::io::stdin().is_terminal();
-    let (outcome, render_res) = tokio::join!(
-        agent::run_cancellable_with_stop(rt, turn_state, tx, tokio::signal::ctrl_c(), stop_flag),
-        cli::render_events(rx, show_reasoning, price, move |preview, allow_session| {
-            if interactive {
-                repl::prompt_approval(preview, allow_session)
-            } else {
-                cli::prompt_approval(preview, allow_session)
-            }
-        },),
-    );
-    render_res?;
-    Ok(outcome)
-}
-
 #[derive(Debug, PartialEq, Eq)]
-enum ProjectModeDecision {
-    Project,
-    Standard { piped_task: Option<String> },
+enum HeadlessSlashCommand<'a> {
+    Plan(&'a str),
+    Features,
+    Feature(&'a str),
+    Run(&'a str),
+    Sessions(&'a str),
+    Attach(&'a str),
 }
 
-fn resolve_project_mode(
-    args: &Args,
-    has_project_features: bool,
-    stdin_is_tty: bool,
-    mut stdin: impl Read,
-) -> anyhow::Result<ProjectModeDecision> {
-    if args.auto_commit && !args.print {
-        return Err(exit::UsageError::new(
-            "--auto-commit requires -p / --print (interactive mode always prompts before committing)",
-        )
-        .into());
+fn parse_headless_slash_command(task: &str) -> Option<HeadlessSlashCommand<'_>> {
+    let trimmed = task.trim();
+    if !trimmed.starts_with('/') {
+        return None;
     }
+    let mut parts = trimmed.split_whitespace();
+    let cmd = parts.next()?;
+    let rest = trimmed[cmd.len()..].trim();
+    match cmd {
+        "/plan" => Some(HeadlessSlashCommand::Plan(rest)),
+        "/features" => Some(HeadlessSlashCommand::Features),
+        "/feature" => Some(HeadlessSlashCommand::Feature(rest)),
+        "/run" => Some(HeadlessSlashCommand::Run(rest)),
+        "/sessions" => Some(HeadlessSlashCommand::Sessions(rest)),
+        "/attach" => Some(HeadlessSlashCommand::Attach(rest)),
+        "/attach-zed" => Some(HeadlessSlashCommand::Attach("--zed")),
+        _ => None,
+    }
+}
 
-    let has_project_flags = args.feature.is_some()
-        || args.trust
-        || args.auto_commit
-        || args.context_strategy.is_some()
-        || args.max_resets.is_some()
-        || args.no_evaluator
-        || args.no_contracts
-        || args.no_planner
-        || args.evaluator_model.is_some();
-    let resuming = args.r#continue || args.resume.is_some();
+pub(crate) fn parse_bool_flag(flag: &str, inline_val: Option<&str>) -> Result<bool, String> {
+    match inline_val {
+        None => Ok(true),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(format!(
+            "invalid boolean value `{other}` for {flag} (expected `true` or `false`)"
+        )),
+    }
+}
 
-    let mut piped_task = None;
-    let use_project =
-        if !args.no_project && !resuming && args.task.is_none() && has_project_features {
-            if args.print {
-                if args.feature.is_some() || stdin_is_tty {
-                    true
-                } else {
-                    let mut buf = String::new();
-                    stdin.read_to_string(&mut buf)?;
-                    let trimmed = buf.trim().to_string();
-                    if trimmed.is_empty() {
-                        true
-                    } else {
-                        piped_task = Some(trimmed);
-                        false
-                    }
-                }
-            } else {
-                true
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParsedFeatureSlashArgs {
+    pub(crate) feature_id: Option<String>,
+    pub(crate) auto_commit: bool,
+    pub(crate) no_evaluator: bool,
+    pub(crate) no_contracts: bool,
+    pub(crate) evaluator_model: Option<String>,
+    pub(crate) context_strategy: Option<CliContextStrategy>,
+    pub(crate) max_resets: Option<u32>,
+}
+
+pub(crate) fn parse_feature_slash_args(raw: &str) -> Result<ParsedFeatureSlashArgs, String> {
+    let mut out = ParsedFeatureSlashArgs::default();
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let (flag, inline_val) = match tok.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+            _ => (tok, None),
+        };
+        let next_val = |idx: &mut usize, name: &str| -> Result<&str, String> {
+            if let Some(v) = inline_val {
+                return Ok(v);
             }
-        } else {
-            false
+            *idx += 1;
+            tokens
+                .get(*idx)
+                .copied()
+                .ok_or_else(|| format!("{name} requires a value"))
         };
-
-    if use_project {
-        return Ok(ProjectModeDecision::Project);
+        match flag {
+            "--auto-commit" => out.auto_commit = parse_bool_flag(flag, inline_val)?,
+            "--no-evaluator" => out.no_evaluator = parse_bool_flag(flag, inline_val)?,
+            "--no-contracts" => out.no_contracts = parse_bool_flag(flag, inline_val)?,
+            "--evaluator-model" => {
+                out.evaluator_model = Some(next_val(&mut i, "--evaluator-model")?.to_string());
+            }
+            "--context-strategy" => {
+                let v = next_val(&mut i, "--context-strategy")?;
+                out.context_strategy = Some(match v {
+                    "compact" => CliContextStrategy::Compact,
+                    "reset" => CliContextStrategy::Reset,
+                    other => {
+                        return Err(format!(
+                            "invalid --context-strategy `{other}` (expected compact or reset)"
+                        ));
+                    }
+                });
+            }
+            "--max-resets" => {
+                let v = next_val(&mut i, "--max-resets")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-resets value: {v}"))?;
+                out.max_resets = Some(n);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown /feature option: {other}"));
+            }
+            id => {
+                if out.feature_id.is_some() {
+                    return Err(format!("unexpected extra /feature argument: {id}"));
+                }
+                out.feature_id = Some(id.to_string());
+            }
+        }
+        i += 1;
     }
+    Ok(out)
+}
 
-    if has_project_flags {
-        let flags = "--feature, --trust, --auto-commit, --context-strategy, --max-resets, --no-evaluator, --no-contracts, --no-planner, and --evaluator-model";
-        let reason = if !has_project_features {
-            format!(
-                "{flags} require project memory (.capy/features.json not found in this directory)"
-            )
-        } else if args.no_project {
-            format!("{flags} cannot be used with --no-project")
-        } else if resuming {
-            format!("{flags} cannot be combined with --continue or --resume")
-        } else {
-            format!("{flags} cannot be used with an ad-hoc task")
-        };
-        return Err(exit::UsageError::new(reason).into());
+pub(crate) fn apply_feature_slash_overrides(
+    app_config: &mut config::AppConfig,
+    feat_args: &ParsedFeatureSlashArgs,
+) {
+    let mut overrides = config::PartialConfig::default();
+    if feat_args.no_evaluator || feat_args.no_contracts {
+        overrides.v2 = Some(config::PartialV2Config {
+            use_evaluator: feat_args.no_evaluator.then_some(false),
+            use_sprint_contracts: feat_args.no_contracts.then_some(false),
+            ..config::PartialV2Config::default()
+        });
     }
-
-    Ok(ProjectModeDecision::Standard { piped_task })
+    if let Some(em) = &feat_args.evaluator_model {
+        overrides.roles = Some(config::RolesConfig {
+            evaluator: config::RoleConfig {
+                model: Some(em.clone()),
+                ..config::RoleConfig::default()
+            },
+            ..config::RolesConfig::default()
+        });
+    }
+    if let Some(strat) = feat_args.context_strategy {
+        overrides.context_strategy = Some(strat.into());
+    }
+    if let Some(mr) = feat_args.max_resets {
+        overrides.max_resets = Some(mr);
+    }
+    app_config.apply_cli(overrides);
 }
 
 struct AppRuntime {
     cwd_path: PathBuf,
     app_config: config::AppConfig,
+    loaded_prompts: prompts::Prompts,
     registry: tool::Registry,
-    provider: Box<dyn provider::Provider>,
+    provider: Option<Box<dyn provider::Provider>>,
     agent_config: agent::Config,
     system_prompt: String,
     messages: Vec<message::Message>,
@@ -1019,6 +882,9 @@ struct AppRuntime {
     quiet_warnings: bool,
     #[cfg_attr(not(feature = "tui"), allow(dead_code))]
     startup_notices: Vec<String>,
+    sandbox_backend: String,
+    #[cfg(feature = "tui")]
+    initial_setup: Option<Box<capy_tui::SetupSnapshot>>,
     #[cfg(feature = "mcp")]
     mcp_manager: Option<capy_mcp::McpManager>,
 }
@@ -1028,6 +894,7 @@ async fn build_runtime(
     cwd_path: PathBuf,
     has_task: bool,
     collect_notices: bool,
+    allow_unconfigured_tui: bool,
     fallback_provider: &mut String,
     fallback_model: &mut String,
 ) -> anyhow::Result<AppRuntime> {
@@ -1056,10 +923,28 @@ async fn build_runtime(
     if let Some(m) = app_config.resolved_model() {
         *fallback_model = m.to_string();
     }
-    app_config.validate()?;
+    let needs_first_run_setup = allow_unconfigured_tui && app_config.resolved_model().is_none();
+    if !needs_first_run_setup {
+        app_config.validate()?;
+    }
 
     if loaded.project_file.is_some() {
         emit_notice(&mut startup_notices, "config: .capy/config.toml".into());
+    }
+    let features_path = cwd_path.join(capy_harness::features::FEATURES_REL_PATH);
+    if !args.print
+        && features_path.is_file()
+        && let Ok(list) = capy_harness::features::load_features(&features_path)
+    {
+        let passed = list.features.iter().filter(|f| f.passes()).count();
+        let total = list.features.len();
+        emit_notice(
+            &mut startup_notices,
+            format!(
+                "project '{}': {passed}/{total} features passing — use /features, /feature [id], or /run",
+                list.project
+            ),
+        );
     }
 
     let timeout_secs = app_config.timeout_secs;
@@ -1071,14 +956,25 @@ async fn build_runtime(
         );
     }
 
+    let sandbox_verbosity = if collect_notices {
+        SandboxVerbosity::Silent
+    } else if quiet_banners {
+        SandboxVerbosity::QuietBanners
+    } else {
+        SandboxVerbosity::Normal
+    };
     let sandbox = init_sandbox_runtime(
         &cwd_path,
         &app_config,
         None,
         args.no_sandbox,
         args.print && !args.dry_run,
-        quiet_banners,
+        sandbox_verbosity,
     )?;
+    let sandbox_backend = sandbox
+        .status()
+        .startup_line()
+        .unwrap_or_else(|| "disabled".into());
     if collect_notices {
         if let Some(line) = sandbox.status().startup_line() {
             startup_notices.push(line);
@@ -1104,8 +1000,14 @@ async fn build_runtime(
         startup_notices.push(warn);
     }
 
-    let provider = build_provider(&app_config, args.dry_run)?;
-    let price = app_config.price_for(provider.model());
+    let (provider, price) = if needs_first_run_setup {
+        (None, None)
+    } else {
+        let built = build_provider(&app_config, args.dry_run)?;
+        let catalog = capy_core::catalog::ModelCatalog::load_best();
+        let p = app_config.price_for_with_catalog(app_config.provider, built.model(), &catalog);
+        (Some(built), p)
+    };
     let agent_config = agent::Config {
         max_turns: app_config.max_turns,
         temperature: args.temperature,
@@ -1187,13 +1089,14 @@ async fn build_runtime(
             emit_warning(&mut startup_notices, warning.clone());
         }
         if let Some(prev_model) = loaded_session.model.as_deref()
-            && prev_model != provider.model()
+            && let Some(active_provider) = provider.as_deref()
+            && prev_model != active_provider.model()
         {
             emit_notice(
                 &mut startup_notices,
                 format!(
                     "note: session last used `{prev_model}`, now using `{}`",
-                    provider.model()
+                    active_provider.model()
                 ),
             );
         }
@@ -1206,9 +1109,23 @@ async fn build_runtime(
 
     let context = build_context_manager(&app_config, &loaded_prompts);
 
+    #[cfg(feature = "tui")]
+    let initial_setup = if needs_first_run_setup {
+        Some(Box::new(setup::build_setup_snapshot(
+            true,
+            args.config.as_deref(),
+            args.provider.map(Into::into),
+            &cwd_path,
+            sandbox_backend.clone(),
+        )?))
+    } else {
+        None
+    };
+
     Ok(AppRuntime {
         cwd_path,
         app_config,
+        loaded_prompts,
         registry,
         provider,
         agent_config,
@@ -1220,6 +1137,9 @@ async fn build_runtime(
         quiet_banners,
         quiet_warnings,
         startup_notices,
+        sandbox_backend,
+        #[cfg(feature = "tui")]
+        initial_setup,
         #[cfg(feature = "mcp")]
         mcp_manager,
     })
@@ -1245,10 +1165,14 @@ async fn run_headless(
     allow_writes: bool,
     emitted_json: &mut bool,
 ) -> anyhow::Result<u8> {
+    let active_provider = app
+        .provider
+        .as_deref()
+        .expect("headless mode validates model before run_headless");
     let mut session = open_session_writer(
         app.resumed.as_ref(),
         &app.cwd_path,
-        app.provider.model(),
+        active_provider.model(),
         app.quiet_warnings,
     )?;
     session.append_or_warn(&session::SessionEvent::UserMessage {
@@ -1260,7 +1184,7 @@ async fn run_headless(
         .with_headless(true)
         .with_allow_writes(allow_writes);
     let rt = agent::Runtime {
-        provider: &*app.provider,
+        provider: active_provider,
         config: &app.agent_config,
         registry: &app.registry,
     };
@@ -1273,8 +1197,8 @@ async fn run_headless(
     };
     let meta = headless::RunMeta {
         session_id: Some(session_id),
-        provider: app.provider.name().to_string(),
-        model: app.provider.model().to_string(),
+        provider: active_provider.name().to_string(),
+        model: active_provider.model().to_string(),
     };
     let (outcome, collector) = run_headless_turn(
         rt,
@@ -1297,65 +1221,6 @@ async fn run_headless(
     }
 }
 
-async fn run_oneshot(app: &mut AppRuntime, task: String, allow_writes: bool) -> anyhow::Result<u8> {
-    let mut session = open_session_writer(
-        app.resumed.as_ref(),
-        &app.cwd_path,
-        app.provider.model(),
-        false,
-    )?;
-    // Diagnostics go to stderr, so stdout holds only the answer.
-    eprintln!(
-        "{DIM}→ [{}] {} @ {} · session {}{RESET}",
-        app.provider.name(),
-        app.provider.model(),
-        app.provider.endpoint_display(),
-        session.short_id()
-    );
-    session.append_or_warn(&session::SessionEvent::UserMessage {
-        text: task,
-        ts: session::utc_now_rfc3339(),
-    });
-
-    let mut policy =
-        policy::Policy::from_config(&app.app_config.permissions).with_allow_writes(allow_writes);
-    let rt = agent::Runtime {
-        provider: &*app.provider,
-        config: &app.agent_config,
-        registry: &app.registry,
-    };
-    let turn_state = agent::TurnState {
-        policy: &mut policy,
-        history: &mut app.messages,
-        session: Some(&mut session),
-        context: &mut app.context,
-    };
-    let outcome = run_interactive_turn(
-        rt,
-        turn_state,
-        app.app_config.show_reasoning,
-        app.price,
-        None,
-    )
-    .await?;
-    if session.usage().model_calls > 0 {
-        eprintln!(
-            "{DIM}{}{RESET}",
-            session.usage().format_with_price(app.price)
-        );
-    }
-    match outcome {
-        agent::TurnOutcome::Completed(res) => res.map(|()| exit::EXIT_OK).map_err(Into::into),
-        agent::TurnOutcome::Cancelled => {
-            eprintln!("\n{DIM}[cancelled]{RESET}");
-            Ok(exit::EXIT_CANCELLED)
-        }
-        agent::TurnOutcome::ResetForced { .. } | agent::TurnOutcome::EarlyWrapUp { .. } => {
-            Ok(exit::EXIT_ERROR)
-        }
-    }
-}
-
 async fn run_cli(
     args: Args,
     emitted_json: &mut bool,
@@ -1364,26 +1229,17 @@ async fn run_cli(
 ) -> anyhow::Result<u8> {
     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-    match args.command {
-        Some(Command::Init(init_args)) => {
-            return project::run_init(*init_args, &cwd_path).await;
-        }
-        Some(Command::Sessions { chain }) => {
-            print_sessions(&cwd_path, chain.as_deref())?;
-            return Ok(exit::EXIT_OK);
-        }
-        Some(Command::Eval(eval_args)) => {
-            return eval::run_command(*eval_args, &cwd_path).await;
-        }
-        Some(Command::Run(run_args)) => {
-            return run::run_long(*run_args, &cwd_path).await;
-        }
-        None => {}
-    }
-
     if args.output_format.is_json() && !args.print {
         return Err(exit::UsageError::new(
             "--output-format json and stream-json require -p / --print",
+        )
+        .into());
+    }
+
+    if args.task.is_some() && !args.print {
+        return Err(exit::UsageError::new(
+            "one-shot prompts require -p / --print (e.g. `capy -p \"your prompt\"`); \
+             run `capy` with no arguments for interactive chat",
         )
         .into());
     }
@@ -1392,67 +1248,233 @@ async fn run_cli(
         .join(capy_harness::features::FEATURES_REL_PATH)
         .is_file();
 
-    let piped_task_override = match resolve_project_mode(
-        &args,
-        has_project_features,
-        std::io::stdin().is_terminal(),
-        std::io::stdin(),
-    )? {
-        ProjectModeDecision::Project => {
-            let loaded = config::load(&cwd_path, args.config.as_deref())?;
-            let mut app_config = loaded.config;
-            app_config.apply_cli(cli_overrides(&args));
-            *fallback_provider = provider_kind_name(app_config.provider).to_string();
-            if let Some(m) = app_config.resolved_model() {
-                *fallback_model = m.to_string();
-            }
-            app_config.validate()?;
-            let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
-            let (gen_provider, gen_role) =
-                build_provider_for_role(&app_config, config::RoleKind::Generator, false)?;
-            let eval_role_pair = if app_config.v2.use_evaluator {
-                Some(build_provider_for_role(
-                    &app_config,
-                    config::RoleKind::Evaluator,
-                    false,
-                )?)
-            } else {
-                None
-            };
-            return project::run_project_session(
-                &cwd_path,
-                &app_config,
-                &loaded_prompts,
-                (&*gen_provider, &gen_role),
-                eval_role_pair.as_ref().map(|(p, r)| (p.as_ref(), r)),
-                project::ProjectSessionOptions {
-                    requested_feature: args.feature.clone(),
-                    trust_override: args.trust,
-                    auto_commit: args.auto_commit,
-                    allow_writes: args.allow_writes,
-                    print: args.print,
-                    output_format: args.output_format,
-                    temperature: args.temperature,
-                    no_sandbox: args.no_sandbox,
-                },
-                emitted_json,
-            )
-            .await;
-        }
-        ProjectModeDecision::Standard { piped_task } => piped_task,
-    };
-
-    let resolved_task = if let Some(piped) = piped_task_override {
-        Some(piped)
-    } else if args.print {
+    let resolved_task = if args.print {
         Some(resolve_headless_task(
             args.task.clone(),
             std::io::stdin().is_terminal(),
             std::io::stdin(),
         )?)
     } else {
-        args.task.clone()
+        None
     };
+
+    // Headless slash-command dispatch: `capy -p "/feature F001"`, `capy -p "/run ..."`, etc.
+    // Unrecognized `/` prefixes (e.g. `capy -p "/src/main.rs"`) fall through as normal prompts.
+    if args.print
+        && !args.dry_run
+        && let Some(slash) = resolved_task
+            .as_deref()
+            .and_then(parse_headless_slash_command)
+    {
+        match slash {
+            HeadlessSlashCommand::Attach(raw) => {
+                let msg = ide::handle_headless_attach(raw).await?;
+                match args.output_format {
+                    headless::OutputFormat::Text => println!("{msg}"),
+                    headless::OutputFormat::Json => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "message": msg
+                            }))?
+                        );
+                    }
+                    headless::OutputFormat::StreamJson => {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "ok": true,
+                                "message": msg
+                            }))?
+                        );
+                    }
+                }
+                return Ok(exit::EXIT_OK);
+            }
+            HeadlessSlashCommand::Sessions(raw) => {
+                let mut parts = raw.split_whitespace();
+                let chain = match (parts.next(), parts.next()) {
+                    (Some("chain" | "--chain"), Some(id)) => Some(id),
+                    (Some("chain" | "--chain"), None) => {
+                        return Err(exit::UsageError::new(
+                            "/sessions chain requires a chain ID or prefix",
+                        )
+                        .into());
+                    }
+                    (None, _) => None,
+                    (Some(other), _) => {
+                        return Err(exit::UsageError::new(format!(
+                            "unknown /sessions argument `{other}` (expected empty or `chain <ID>`)"
+                        ))
+                        .into());
+                    }
+                };
+                print_sessions(&cwd_path, chain, args.output_format)?;
+                return Ok(exit::EXIT_OK);
+            }
+            HeadlessSlashCommand::Features => {
+                let path = cwd_path.join(capy_harness::features::FEATURES_REL_PATH);
+                if !path.is_file() {
+                    return Err(exit::UsageError::new(
+                        "no .capy/features.json found in this directory",
+                    )
+                    .into());
+                }
+                let list = capy_harness::features::load_features(&path)?;
+                match args.output_format {
+                    headless::OutputFormat::StreamJson => {
+                        println!("{}", serde_json::to_string(&list)?);
+                    }
+                    headless::OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    }
+                    headless::OutputFormat::Text => {
+                        println!("{}", diagnostics::format_features_plain(&list));
+                    }
+                }
+                return Ok(exit::EXIT_OK);
+            }
+            HeadlessSlashCommand::Plan(raw) => {
+                if args.output_format.is_json() {
+                    return Err(exit::UsageError::new(
+                        "/plan does not support --output-format json/stream-json",
+                    )
+                    .into());
+                }
+                if !args.trust {
+                    return Err(exit::UsageError::new(
+                        "/plan in headless (-p) mode requires --trust to approve writing .capy/ files without interactive prompts",
+                    )
+                    .into());
+                }
+                let mut force = false;
+                let mut no_planner = false;
+                let mut goal_parts = Vec::new();
+                for tok in raw.split_whitespace() {
+                    match tok {
+                        "--force" | "-f" => force = true,
+                        "--no-planner" => no_planner = true,
+                        other if other.starts_with("--") => {
+                            return Err(exit::UsageError::new(format!(
+                                "unknown /plan option: {other}"
+                            ))
+                            .into());
+                        }
+                        _ => goal_parts.push(tok),
+                    }
+                }
+                let goal = goal_parts.join(" ");
+                if goal.is_empty() {
+                    return Err(exit::UsageError::new(
+                        "/plan requires a project goal description (e.g. capy -p --trust \"/plan Build a CLI\")",
+                    )
+                    .into());
+                }
+                let init_args = project::InitArgs {
+                    description: goal,
+                    force,
+                    provider: args.provider,
+                    endpoint: args.endpoint.clone(),
+                    model: args.model.clone(),
+                    max_turns: args.max_turns,
+                    timeout: args.timeout,
+                    show_reasoning: args.show_reasoning,
+                    config: args.config.clone(),
+                    allow_writes: args.allow_writes,
+                    temperature: args.temperature,
+                    no_planner,
+                    no_sandbox: args.no_sandbox,
+                    auto_approve: true,
+                };
+                return project::run_init(init_args, &cwd_path).await;
+            }
+            HeadlessSlashCommand::Feature(raw) => {
+                if !has_project_features {
+                    return Err(exit::UsageError::new(
+                        "no .capy/features.json found in this directory — run /plan <goal> first",
+                    )
+                    .into());
+                }
+                let feat_args = parse_feature_slash_args(raw).map_err(exit::UsageError::new)?;
+                let loaded = config::load(&cwd_path, args.config.as_deref())?;
+                let mut app_config = loaded.config;
+                app_config.apply_cli(cli_overrides(&args));
+                apply_feature_slash_overrides(&mut app_config, &feat_args);
+                *fallback_provider = provider_kind_name(app_config.provider).to_string();
+                if let Some(m) = app_config.resolved_model() {
+                    *fallback_model = m.to_string();
+                }
+                app_config.validate()?;
+                let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+                let ((gen_provider, gen_role), eval_role_pair) =
+                    project::build_feature_roles(&app_config)?;
+                return project::run_project_session(
+                    &cwd_path,
+                    &app_config,
+                    &loaded_prompts,
+                    (&*gen_provider, &gen_role),
+                    eval_role_pair.as_ref().map(|(p, r)| (p.as_ref(), r)),
+                    project::ProjectSessionOptions {
+                        requested_feature: feat_args.feature_id,
+                        trust_override: args.trust,
+                        auto_commit: feat_args.auto_commit,
+                        allow_writes: args.allow_writes,
+                        print: true,
+                        output_format: args.output_format,
+                        temperature: args.temperature,
+                        no_sandbox: args.no_sandbox,
+                    },
+                    emitted_json,
+                )
+                .await;
+            }
+            HeadlessSlashCommand::Run(raw) => {
+                if args.output_format.is_json() {
+                    return Err(exit::UsageError::new(
+                        "/run does not support --output-format json/stream-json",
+                    )
+                    .into());
+                }
+                let mut run_args = run::parse_run_slash_args(raw, args.config.clone())
+                    .map_err(exit::UsageError::new)?;
+                run_args.headless = true;
+                if run_args.provider.is_none() {
+                    run_args.provider = args.provider;
+                }
+                if run_args.endpoint.is_none() {
+                    run_args.endpoint = args.endpoint.clone();
+                }
+                if run_args.model.is_none() {
+                    run_args.model = args.model.clone();
+                }
+                if run_args.max_turns.is_none() {
+                    run_args.max_turns = args.max_turns;
+                }
+                if run_args.timeout.is_none() {
+                    run_args.timeout = args.timeout;
+                }
+                if run_args.context_window.is_none() {
+                    run_args.context_window = args.context_window;
+                }
+                if run_args.show_reasoning.is_none() {
+                    run_args.show_reasoning = args.show_reasoning;
+                }
+                if run_args.temperature.is_none() {
+                    run_args.temperature = args.temperature;
+                }
+                run_args.allow_writes |= args.allow_writes;
+                run_args.trust |= args.trust;
+                run_args.no_sandbox |= args.no_sandbox;
+                return run::run_long(run_args, &cwd_path).await;
+            }
+        }
+    }
+
+    let interactive_tty = !args.print && !args.dry_run && std::io::stdin().is_terminal();
+    if interactive_tty {
+        setup::spawn_daily_catalog_refresh();
+    }
 
     #[cfg(feature = "tui")]
     let use_tui = resolved_task.is_none()
@@ -1463,10 +1485,30 @@ async fn run_cli(
     #[cfg(not(feature = "tui"))]
     let use_tui = false;
 
+    // Plain-terminal first-run wizard when `--no-tui` (or non-TUI build) is launched
+    // interactively with no configured model and no `--model` override.
+    if !use_tui && interactive_tty && resolved_task.is_none() && args.model.is_none() {
+        let preview_cfg = config::load(&cwd_path, args.config.as_deref())?;
+        let mut preview = preview_cfg.config;
+        preview.apply_cli(cli_overrides(&args));
+        if preview.resolved_model().is_none() {
+            let saved = setup::run_plain_terminal_setup(
+                args.config.as_deref(),
+                args.provider.map(Into::into),
+                &cwd_path,
+            )
+            .await?;
+            if !saved {
+                return Ok(exit::EXIT_OK);
+            }
+        }
+    }
+
     let mut app = build_runtime(
         &args,
         cwd_path,
         resolved_task.is_some(),
+        use_tui,
         use_tui,
         fallback_provider,
         fallback_model,
@@ -1482,18 +1524,22 @@ async fn run_cli(
             Some(task) => {
                 app.messages.push(message::Message::User(task.clone()));
                 if args.dry_run {
+                    let active_provider = app
+                        .provider
+                        .as_deref()
+                        .expect("dry-run requires configured provider");
                     if !app.quiet_banners {
                         eprintln!(
                             "{DIM}→ {} @ {}{RESET}",
-                            app.provider.model(),
-                            app.provider.endpoint_display()
+                            active_provider.model(),
+                            active_provider.endpoint_display()
                         );
                     }
                     let specs = app.registry.specs();
-                    let payload = app.provider.dry_run_request(&app.messages, &specs);
+                    let payload = active_provider.dry_run_request(&app.messages, &specs);
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                     Ok(exit::EXIT_OK)
-                } else if args.print {
+                } else {
                     run_headless(
                         &mut app,
                         task,
@@ -1502,23 +1548,18 @@ async fn run_cli(
                         emitted_json,
                     )
                     .await
-                } else {
-                    run_oneshot(&mut app, task, args.allow_writes).await
                 }
             }
             None => {
-                let session = app
-                    .resumed
-                    .as_ref()
-                    .map(|loaded_session| {
-                        session::SessionWriter::open_append(loaded_session, app.provider.model())
-                            .map(|w| w.with_quiet(use_tui))
-                    })
-                    .transpose()?;
-                let rt = agent::Runtime {
-                    provider: &*app.provider,
-                    config: &app.agent_config,
-                    registry: &app.registry,
+                let session = match (app.resumed.as_ref(), app.provider.as_deref()) {
+                    (Some(loaded_session), Some(active_provider)) => Some(
+                        session::SessionWriter::open_append(
+                            loaded_session,
+                            active_provider.model(),
+                        )?
+                        .with_quiet(use_tui),
+                    ),
+                    _ => None,
                 };
                 let state = repl::ReplState {
                     policy: policy::Policy::from_config(&app.app_config.permissions)
@@ -1531,26 +1572,46 @@ async fn run_cli(
                 #[cfg(feature = "tui")]
                 if use_tui {
                     return tui::run_repl_tui(
-                        rt,
+                        app.provider.take(),
                         &app.cwd_path,
                         state,
                         tui::ReplTuiOptions {
-                            show_reasoning: app.app_config.show_reasoning,
+                            app_config: app.app_config,
+                            explicit_config_path: args.config.clone(),
+                            loaded_prompts: app.loaded_prompts,
+                            registry: app.registry,
+                            allow_writes: args.allow_writes,
+                            temperature: args.temperature,
                             price: app.price,
                             ascii: args.ascii,
-                            mouse: args.mouse,
+                            mouse: !args.no_mouse,
                             initial_notices: app.startup_notices,
+                            initial_setup: app.initial_setup.take(),
+                            sandbox_backend: app.sandbox_backend,
+                            cli_no_sandbox: args.no_sandbox,
                         },
                     )
                     .await
                     .map(|()| exit::EXIT_OK);
                 }
+                let active_provider = app
+                    .provider
+                    .take()
+                    .expect("plain REPL requires configured provider");
                 repl::run(
-                    rt,
+                    repl::ReplRuntime {
+                        provider: active_provider,
+                        agent_config: app.agent_config,
+                        registry: app.registry,
+                        app_config: app.app_config,
+                        loaded_prompts: app.loaded_prompts,
+                        explicit_config_path: args.config.clone(),
+                        sandbox_backend: app.sandbox_backend,
+                        price: app.price,
+                        cli_no_sandbox: args.no_sandbox,
+                    },
                     &app.cwd_path,
                     state,
-                    app.app_config.show_reasoning,
-                    app.price,
                 )
                 .await
                 .map(|()| exit::EXIT_OK)
@@ -1633,44 +1694,42 @@ mod tests {
     }
 
     #[test]
-    fn task_is_optional_and_dry_run_requires_task() {
+    fn task_is_optional_and_dry_run_and_trust_require_print() {
         let repl_args = Args::try_parse_from(["capy"]).unwrap();
         assert_eq!(repl_args.task, None);
         assert!(!repl_args.dry_run);
+        assert!(!repl_args.print);
 
-        let one_shot = Args::try_parse_from(["capy", "hi"]).unwrap();
+        let one_shot = Args::try_parse_from(["capy", "-p", "hi"]).unwrap();
+        assert!(one_shot.print);
         assert_eq!(one_shot.task.as_deref(), Some("hi"));
 
-        assert!(Args::try_parse_from(["capy", "--dry-run", "hi"]).is_ok());
-        assert!(Args::try_parse_from(["capy", "--dry-run"]).is_err());
+        assert!(Args::try_parse_from(["capy", "-p", "--dry-run", "hi"]).is_ok());
+        assert!(Args::try_parse_from(["capy", "--dry-run", "hi"]).is_err());
+        assert!(Args::try_parse_from(["capy", "-p", "--trust", "/feature"]).is_ok());
+        assert!(Args::try_parse_from(["capy", "--trust"]).is_err());
     }
 
     #[test]
-    fn sessions_subcommand_and_resume_flags_parse_and_reject_conflicts() {
-        let sessions = Args::try_parse_from(["capy", "sessions"]).unwrap();
-        assert!(matches!(
-            sessions.command,
-            Some(Command::Sessions { chain: None })
-        ));
-
+    fn resume_flags_parse_and_reject_conflicts() {
         let cont = Args::try_parse_from(["capy", "--continue"]).unwrap();
         assert!(cont.r#continue);
         assert_eq!(cont.task, None);
 
-        let cont_task = Args::try_parse_from(["capy", "-c", "follow up"]).unwrap();
+        let cont_task = Args::try_parse_from(["capy", "-p", "-c", "follow up"]).unwrap();
         assert!(cont_task.r#continue);
+        assert!(cont_task.print);
         assert_eq!(cont_task.task.as_deref(), Some("follow up"));
 
         let resume = Args::try_parse_from(["capy", "--resume", "019b"]).unwrap();
         assert_eq!(resume.resume.as_deref(), Some("019b"));
         assert!(!resume.r#continue);
 
-        let resume_task = Args::try_parse_from(["capy", "--resume", "019b", "next"]).unwrap();
+        let resume_task = Args::try_parse_from(["capy", "-p", "--resume", "019b", "next"]).unwrap();
         assert_eq!(resume_task.resume.as_deref(), Some("019b"));
         assert_eq!(resume_task.task.as_deref(), Some("next"));
 
         assert!(Args::try_parse_from(["capy", "--continue", "--resume", "019b"]).is_err());
-        assert!(Args::try_parse_from(["capy", "sessions", "--continue"]).is_err());
     }
 
     #[test]
@@ -1770,117 +1829,79 @@ mod tests {
     }
 
     #[test]
-    fn project_memory_and_init_flags_parse_cleanly() {
-        let init = Args::try_parse_from([
-            "capy",
-            "init",
-            "Build a CLI todo app",
-            "--force",
-            "--model",
-            "qwen3",
-            "--allow-writes",
-        ])
-        .unwrap();
-        match init.command {
-            Some(Command::Init(init_args)) => {
-                assert_eq!(init_args.description, "Build a CLI todo app");
-                assert!(init_args.force);
-                assert_eq!(init_args.model.as_deref(), Some("qwen3"));
-                assert!(init_args.allow_writes);
-            }
-            other => panic!("expected Command::Init, got {other:?}"),
-        }
+    fn headless_slash_parser_and_workflow_arg_parsers_work() {
+        assert_eq!(
+            parse_headless_slash_command("/plan Build a CLI"),
+            Some(HeadlessSlashCommand::Plan("Build a CLI"))
+        );
+        assert_eq!(
+            parse_headless_slash_command("/features"),
+            Some(HeadlessSlashCommand::Features)
+        );
+        assert_eq!(
+            parse_headless_slash_command("/feature"),
+            Some(HeadlessSlashCommand::Feature(""))
+        );
+        assert_eq!(
+            parse_headless_slash_command("/feature F003 --auto-commit --no-evaluator"),
+            Some(HeadlessSlashCommand::Feature(
+                "F003 --auto-commit --no-evaluator"
+            ))
+        );
+        assert_eq!(
+            parse_headless_slash_command("/run resume --force-resume"),
+            Some(HeadlessSlashCommand::Run("resume --force-resume"))
+        );
+        assert_eq!(
+            parse_headless_slash_command("/sessions chain abc123"),
+            Some(HeadlessSlashCommand::Sessions("chain abc123"))
+        );
+        // Paths or unknown `/` strings stay normal prompts!
+        assert_eq!(parse_headless_slash_command("/src/main.rs"), None);
+        assert_eq!(parse_headless_slash_command("/usr/local/bin"), None);
+        assert_eq!(parse_headless_slash_command("explain /feature"), None);
 
-        let work = Args::try_parse_from([
-            "capy",
-            "-p",
-            "--trust",
-            "--auto-commit",
-            "--allow-writes",
-            "--feature",
-            "F002",
-        ])
+        let f_args = parse_feature_slash_args(
+            "F002 --auto-commit --no-evaluator --context-strategy reset --max-resets 3",
+        )
         .unwrap();
-        assert!(work.print);
-        assert!(work.trust);
-        assert!(work.auto_commit);
-        assert!(work.allow_writes);
-        assert_eq!(work.feature.as_deref(), Some("F002"));
-        assert!(!work.no_project);
+        assert_eq!(f_args.feature_id.as_deref(), Some("F002"));
+        assert!(f_args.auto_commit);
+        assert!(f_args.no_evaluator);
+        assert_eq!(f_args.context_strategy, Some(CliContextStrategy::Reset));
+        assert_eq!(f_args.max_resets, Some(3));
+        assert!(parse_feature_slash_args("--bogus").is_err());
 
-        let opt_out = Args::try_parse_from(["capy", "--no-project"]).unwrap();
-        assert!(opt_out.no_project);
+        let parsed = run::parse_run_slash_args(
+            "--max-duration 30m --max-tokens=50000 --context-strategy reset --max-resets 4 --allow-writes Build todo app",
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed.max_duration, Some(Duration::from_secs(1800)));
+        assert_eq!(parsed.max_tokens, Some(50_000));
+        assert_eq!(parsed.context_strategy, Some(CliContextStrategy::Reset));
+        assert_eq!(parsed.max_resets, Some(4));
+        assert!(parsed.allow_writes);
+        assert_eq!(parsed.goal.as_deref(), Some("Build todo app"));
+        assert!(!parsed.resume);
+
+        let resumed = run::parse_run_slash_args("resume --force-resume", None).unwrap();
+        assert!(resumed.resume);
+        assert!(resumed.force_resume);
+        assert!(resumed.goal.is_none());
+
+        assert!(run::parse_run_slash_args("resume build app", None).is_err());
+        assert!(run::parse_run_slash_args("--unknown-flag", None).is_err());
     }
 
     #[test]
-    fn resolve_project_mode_respects_resume_and_rejects_misused_project_flags() {
-        // `--continue` and `--resume` bypass project mode so saved sessions still resume.
-        let cont = Args::try_parse_from(["capy", "--continue"]).unwrap();
-        assert_eq!(
-            resolve_project_mode(&cont, true, true, &b""[..]).unwrap(),
-            ProjectModeDecision::Standard { piped_task: None }
-        );
-        let res = Args::try_parse_from(["capy", "--resume", "abc"]).unwrap();
-        assert_eq!(
-            resolve_project_mode(&res, true, true, &b""[..]).unwrap(),
-            ProjectModeDecision::Standard { piped_task: None }
-        );
-
-        // Project flags fail with a usage error when project mode is inactive or incompatible.
-        for (argv, has_features) in [
-            (&["capy", "--feature", "F001"][..], false),
-            (&["capy", "--trust"][..], false),
-            (&["capy", "--context-strategy", "reset"][..], false),
-            (&["capy", "--max-resets", "2"][..], false),
-            (
-                &["capy", "--context-strategy", "reset", "ad-hoc task"][..],
-                true,
-            ),
-            (&["capy", "--no-project", "--max-resets", "2"][..], true),
-            (&["capy", "--no-project", "--feature", "F001"][..], true),
-            (&["capy", "--continue", "--feature", "F001"][..], true),
-            (&["capy", "--feature", "F001", "ad-hoc task"][..], true),
-            (&["capy", "--auto-commit"][..], true),
-        ] {
-            let parsed = Args::try_parse_from(argv).unwrap();
-            let err = resolve_project_mode(&parsed, has_features, true, &b""[..]).unwrap_err();
-            assert_eq!(
-                exit::exit_code_for_error(&err),
-                exit::EXIT_USAGE,
-                "expected usage error for {argv:?}, got {err:#}"
-            );
-        }
-
-        // Valid headless project mode with `--auto-commit` and `--feature` activates project mode.
-        let ok =
-            Args::try_parse_from(["capy", "-p", "--auto-commit", "--feature", "F001"]).unwrap();
-        assert_eq!(
-            resolve_project_mode(&ok, true, true, &b""[..]).unwrap(),
-            ProjectModeDecision::Project
-        );
-    }
-
-    #[test]
-    fn role_ablation_flags_and_per_role_provider_factory_work() {
-        let parsed = Args::try_parse_from([
-            "capy",
-            "-p",
-            "--no-evaluator",
-            "--no-contracts",
-            "--no-planner",
-            "--evaluator-model",
-            "qwen3:70b",
-            "--model",
-            "qwen3:27b",
-        ])
-        .unwrap();
-        let mut cfg = config::AppConfig::default();
-        cfg.apply_cli(cli_overrides(&parsed));
+    fn per_role_provider_factory_resolves_generator_and_evaluator_from_config() {
+        let mut cfg = config::AppConfig {
+            model: Some("qwen3:27b".into()),
+            ..config::AppConfig::default()
+        };
+        cfg.roles.evaluator.model = Some("qwen3:70b".into());
         cfg.validate().unwrap();
-
-        assert!(!cfg.v2.use_evaluator);
-        assert!(!cfg.v2.use_sprint_contracts);
-        assert!(!cfg.v2.use_planner);
 
         let (gen_prov, gen_role) =
             build_provider_for_role(&cfg, config::RoleKind::Generator, true).unwrap();
@@ -1941,25 +1962,13 @@ mod tests {
     }
 
     #[test]
-    fn no_sandbox_flag_parses_across_commands_and_overrides_config() {
-        let top = Args::try_parse_from(["capy", "--no-sandbox", "hi"]).unwrap();
+    fn no_sandbox_flag_overrides_config() {
+        let top = Args::try_parse_from(["capy", "-p", "--no-sandbox", "hi"]).unwrap();
         assert!(top.no_sandbox);
         let mut cfg = config::AppConfig::default();
         assert!(cfg.sandbox.enabled);
         cfg.apply_cli(cli_overrides(&top));
         assert!(!cfg.sandbox.enabled);
-
-        let init = Args::try_parse_from(["capy", "init", "--no-sandbox", "demo"]).unwrap();
-        match init.command {
-            Some(Command::Init(a)) => assert!(a.no_sandbox),
-            other => panic!("expected Init, got {other:?}"),
-        }
-
-        let run = Args::try_parse_from(["capy", "run", "--no-sandbox", "goal"]).unwrap();
-        match run.command {
-            Some(Command::Run(a)) => assert!(a.no_sandbox),
-            other => panic!("expected Run, got {other:?}"),
-        }
     }
 
     #[test]
@@ -1968,7 +1977,8 @@ mod tests {
         let cfg = config::AppConfig::default();
 
         // Explicit `--no-sandbox` succeeds even when fail_closed_on_fallback is true.
-        let rt = init_sandbox_runtime(dir.path(), &cfg, None, true, true, true).unwrap();
+        let rt = init_sandbox_runtime(dir.path(), &cfg, None, true, true, SandboxVerbosity::Silent)
+            .unwrap();
         assert!(!rt.is_enforcing());
         assert!(matches!(
             rt.status(),
@@ -1978,7 +1988,15 @@ mod tests {
         // Explicit `[sandbox] enabled = false` also succeeds with fail_closed_on_fallback = true.
         let mut cfg_off = config::AppConfig::default();
         cfg_off.sandbox.enabled = false;
-        let rt2 = init_sandbox_runtime(dir.path(), &cfg_off, None, false, true, true).unwrap();
+        let rt2 = init_sandbox_runtime(
+            dir.path(),
+            &cfg_off,
+            None,
+            false,
+            true,
+            SandboxVerbosity::Silent,
+        )
+        .unwrap();
         assert!(!rt2.is_enforcing());
         assert!(matches!(
             rt2.status(),
@@ -1991,39 +2009,37 @@ mod tests {
         let fallback = capy_core::sandbox::SandboxStatus::Fallback {
             reason: "sandbox binary unavailable".into(),
         };
-        assert!(report_and_check_sandbox_status(&fallback, false, true).is_ok());
-        let err = report_and_check_sandbox_status(&fallback, true, true).unwrap_err();
+        assert!(
+            report_and_check_sandbox_status(&fallback, false, SandboxVerbosity::Silent).is_ok()
+        );
+        let err =
+            report_and_check_sandbox_status(&fallback, true, SandboxVerbosity::Silent).unwrap_err();
         assert!(err.to_string().contains("--no-sandbox"), "{err}");
 
         let disabled = capy_core::sandbox::SandboxStatus::Disabled {
             reason: "--no-sandbox".into(),
         };
-        assert!(report_and_check_sandbox_status(&disabled, true, true).is_ok());
+        assert!(report_and_check_sandbox_status(&disabled, true, SandboxVerbosity::Silent).is_ok());
 
         let active = capy_core::sandbox::SandboxStatus::Active {
             backend: "macOS Seatbelt",
             detail: "network off".into(),
             warnings: vec![],
         };
-        assert!(report_and_check_sandbox_status(&active, true, true).is_ok());
+        assert!(report_and_check_sandbox_status(&active, true, SandboxVerbosity::Silent).is_ok());
     }
 
     #[test]
-    fn tui_flags_parse_on_root_and_run_subcommand() {
+    fn tui_flags_parse_on_root() {
+        let default_root = Args::try_parse_from(["capy"]).unwrap();
+        assert!(!default_root.no_mouse);
+
         let root = Args::try_parse_from(["capy", "--no-tui", "--ascii", "--mouse"]).unwrap();
         assert!(root.no_tui);
         assert!(root.ascii);
         assert!(root.mouse);
 
-        let run = Args::try_parse_from(["capy", "run", "--no-tui", "--ascii", "--mouse", "goal"])
-            .unwrap();
-        match run.command {
-            Some(Command::Run(a)) => {
-                assert!(a.no_tui);
-                assert!(a.ascii);
-                assert!(a.mouse);
-            }
-            other => panic!("expected Run, got {other:?}"),
-        }
+        let no_mouse = Args::try_parse_from(["capy", "--no-mouse"]).unwrap();
+        assert!(no_mouse.no_mouse);
     }
 }

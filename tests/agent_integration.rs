@@ -2268,6 +2268,7 @@ async fn session_writer_logs_full_tool_turn_in_order() {
         .map(|e| match e {
             SessionEvent::SessionStarted { .. } => "started",
             SessionEvent::SessionResumed { .. } => "resumed",
+            SessionEvent::SessionRenamed { .. } => "renamed",
             SessionEvent::UserMessage { .. } => "user",
             SessionEvent::AssistantMessage { .. } => "assistant",
             SessionEvent::ToolResult { .. } => "tool",
