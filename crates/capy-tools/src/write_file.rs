@@ -1,10 +1,14 @@
 use super::file_ops::{read_existing_utf8, unified_diff, write_atomic};
 use super::{PathGuard, Tool, ToolError, ToolFuture, Typed, TypedTool};
+use capy_core::tool::PostEditHook;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 pub struct WriteFileTool {
     guard: PathGuard,
+    post_edit: Option<Arc<dyn PostEditHook>>,
 }
 
 impl WriteFileTool {
@@ -20,10 +24,18 @@ impl WriteFileTool {
         guard: PathGuard,
         description: impl Into<String>,
     ) -> Box<dyn Tool> {
+        Self::boxed_with_description_and_hook(guard, description, None)
+    }
+
+    pub fn boxed_with_description_and_hook(
+        guard: PathGuard,
+        description: impl Into<String>,
+        post_edit: Option<Arc<dyn PostEditHook>>,
+    ) -> Box<dyn Tool> {
         Box::new(Typed::new(
             "write_file",
             description,
-            WriteFileTool { guard },
+            WriteFileTool { guard, post_edit },
         ))
     }
 }
@@ -33,9 +45,26 @@ impl TypedTool for WriteFileTool {
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
         let guard = self.guard.clone();
+        let post_edit = self.post_edit.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || write_file_in(&guard, &input.path, &input.content))
-                .await?
+            let content = input.content;
+            let outcome = tokio::task::spawn_blocking(move || {
+                write_file_outcome(&guard, &input.path, content)
+            })
+            .await??;
+            let mut summary = outcome.summary;
+            if let Some(hook) = post_edit
+                && let Some(note) = hook
+                    .on_file_written(outcome.abs_path, outcome.rel_display, outcome.content)
+                    .await
+                && !note.trim().is_empty()
+            {
+                summary.push('\n');
+                summary.push_str(note.trim_end());
+                let total = summary.len() as u64;
+                summary = capy_core::tool::truncate(summary, total);
+            }
+            Ok(summary)
         })
     }
 
@@ -69,16 +98,35 @@ fn preview_write_in(guard: &PathGuard, path: &str, content: &str) -> Result<Stri
     ))
 }
 
-fn write_file_in(guard: &PathGuard, path: &str, content: &str) -> Result<String, ToolError> {
+struct WriteOutcome {
+    summary: String,
+    abs_path: PathBuf,
+    rel_display: String,
+    content: String,
+}
+
+fn write_file_outcome(
+    guard: &PathGuard,
+    path: &str,
+    content: String,
+) -> Result<WriteOutcome, ToolError> {
     let target = guard.resolve_write(path)?;
     read_existing_utf8(&target, path)?;
     write_atomic(&target, content.as_bytes())?;
     let lines = content.split_inclusive('\n').count();
     let rel = guard.rel_display(&target, path);
-    Ok(format!(
-        "wrote {rel} ({} bytes, {lines} lines)",
-        content.len()
-    ))
+    let summary = format!("wrote {rel} ({} bytes, {lines} lines)", content.len());
+    Ok(WriteOutcome {
+        summary,
+        abs_path: target,
+        rel_display: rel,
+        content,
+    })
+}
+
+#[cfg(test)]
+fn write_file_in(guard: &PathGuard, path: &str, content: &str) -> Result<String, ToolError> {
+    write_file_outcome(guard, path, content.to_string()).map(|o| o.summary)
 }
 
 #[cfg(test)]
@@ -224,5 +272,55 @@ mod tests {
 
         assert!(diff.contains("[... "), "{diff}");
         assert!(!tree.root.join("big.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn post_edit_hook_fires_only_on_successful_write_and_ignores_blank_notes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHook {
+            calls: AtomicUsize,
+            note: Option<String>,
+        }
+        impl PostEditHook for CountingHook {
+            fn on_file_written(
+                &self,
+                _abs_path: PathBuf,
+                _rel_display: String,
+                _new_content: String,
+            ) -> capy_core::tool::PostEditFuture<'_> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let note = self.note.clone();
+                Box::pin(async move { note })
+            }
+        }
+
+        let tree = TempTree::new("write_hook");
+        let guard = PathGuard::default_for(&tree.root).unwrap();
+        let hook = Arc::new(CountingHook {
+            calls: AtomicUsize::new(0),
+            note: Some("   \n\t ".into()),
+        });
+        let tool =
+            WriteFileTool::boxed_with_description_and_hook(guard, "write", Some(hook.clone()));
+
+        tool.preview(&json!({ "path": "a.txt", "content": "hi\n" }))
+            .unwrap();
+        assert!(
+            tool.run(json!({ "path": "../escape.txt", "content": "hi\n" }))
+                .await
+                .is_err()
+        );
+        assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+
+        let out = tool
+            .run(json!({ "path": "a.txt", "content": "hi\n" }))
+            .await
+            .unwrap();
+        assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !out.ends_with('\n'),
+            "blank note must not add trailing newline: {out:?}"
+        );
     }
 }

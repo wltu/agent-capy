@@ -3,6 +3,7 @@ pub mod lang;
 pub mod model;
 pub mod repomap;
 pub mod tools;
+pub mod watcher;
 
 pub use index::{CodeIndex, IndexOptions, IndexStats};
 pub use lang::{ExtractedFile, LanguageAdapter, adapter_for};
@@ -11,6 +12,7 @@ pub use repomap::{RankedFile, RepoMap, RepoMapOptions, build_repo_map, rank_file
 pub use tools::{
     FindDefinitionTool, FindReferencesTool, LspLocation, LspNavFuture, LspNavProvider, OutlineTool,
 };
+pub use watcher::{IndexOnlyPostEditHook, IndexWatcher, refresh_index_sync};
 
 use std::path::PathBuf;
 
