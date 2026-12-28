@@ -920,12 +920,16 @@ impl WorkerRuntime {
             .iter()
             .all(|s| !s.grammar.as_ref().is_some_and(|g| g.is_active()));
 
-        if active.len() == 1
-            && all_stage_a
-            && lookahead.is_none()
-            && self.try_step_speculative(active)
-        {
-            return;
+        if active.len() == 1 && all_stage_a && lookahead.is_none() {
+            if self.try_step_speculative(active) {
+                return;
+            }
+            // If a solo Stage A sequence lost its DFlash cache earlier (e.g. after a multi-stream
+            // batch drained back to B=1 or after exiting Stage B grammar), re-arm DFlash with a
+            // single hidden-capturing forward step so subsequent tokens resume full spec speed.
+            if self.try_step_rearm_dflash(active) {
+                return;
+            }
         }
 
         // Any batched step (>1 active) or constrained Stage B step skips hidden-state capture,
@@ -941,12 +945,92 @@ impl WorkerRuntime {
             if let Some(la) = lookahead.take() {
                 la.rollback(active);
             }
-            if self.use_ff_tokens && active.len() == 1 && self.try_step_ff_tokens(active) {
+            if self.use_ff_tokens && self.try_step_ff_tokens_any(active) {
                 return;
             }
         }
 
         self.step_batched_decode(active, lookahead, all_stage_a);
+    }
+
+    /// Re-arm DFlash-2 on a solo Stage A sequence whose `draft_cache` was invalidated earlier
+    /// (for example after leaving a multi-stream batch or returning from Stage B grammar).
+    /// Runs ONE normal target decode step with hidden-state capture so the very next iteration
+    /// resumes DFlash-2 speculative decoding with zero wasted compute.
+    fn try_step_rearm_dflash(&mut self, active: &mut Vec<ActiveSeq>) -> bool {
+        let Some(dm) = self.draft_model.as_ref() else {
+            return false;
+        };
+        if active.len() != 1 || active[0].draft_cache.is_some() {
+            return false;
+        }
+        let remaining = active[0]
+            .max_tokens
+            .saturating_sub(active[0].generated_ids.len());
+        if remaining < 3 {
+            return false;
+        }
+
+        let seq = &mut active[0];
+        let prev_offset = seq.cache.offset();
+        let last_tok = *seq.generated_ids.last().unwrap() as i32;
+        let x = Array::from_slice(&[last_tok], &[1, 1]);
+        let (logits, cap) = match self.engine.model.forward_capture_hidden(
+            &x,
+            &mut seq.cache,
+            &dm.config.target_layer_ids,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let msg = format!("dflash re-arm decode error: {e:#}");
+                let s = active.remove(0);
+                let _ = s.tx.send(WorkerEvent::Error(msg));
+                return true;
+            }
+        };
+
+        let row = logits.index((0, 0, ..));
+        let next_id = match sample_with_optional_grammar(&row, seq.temperature, None) {
+            Ok(tok) => tok,
+            Err(e) => {
+                let msg = format!("dflash re-arm sampling error: {e:#}");
+                let s = active.remove(0);
+                let _ = s.tx.send(WorkerEvent::Error(msg));
+                return true;
+            }
+        };
+
+        let mut dc = dm.make_cache();
+        dc.advance_all_offsets(prev_offset);
+        seq.draft_cache = Some(dc);
+        seq.draft_pending_hidden = Some(cap);
+        seq.draft_recent.clear();
+
+        seq.generated_ids.push(next_id);
+        let keep = match emit_step(&self.engine, seq, next_id, true) {
+            Ok(k) => k,
+            Err(e) => {
+                let _ = seq
+                    .tx
+                    .send(WorkerEvent::Error(format!("decode error: {e:#}")));
+                active.remove(0);
+                return true;
+            }
+        };
+        let hit_stop = seq.stop_ids.contains(&next_id);
+        let reached_max = seq.generated_ids.len() >= seq.max_tokens;
+        if hit_stop || !keep || reached_max || seq.cancel.load(Ordering::Relaxed) {
+            let reason = if hit_stop {
+                "stop"
+            } else if !keep || seq.cancel.load(Ordering::Relaxed) {
+                "cancelled"
+            } else {
+                "length"
+            };
+            let finished = active.remove(0);
+            self.finalize_seq(finished, reason);
+        }
+        true
     }
 
     /// Lever 4 (`--spec-ngram <k>`) & Lever 5 (`--draft-model <dir>` DFlash-2):
@@ -1191,17 +1275,30 @@ impl WorkerRuntime {
         }
     }
 
-    /// Lever 2 (`--ff-tokens`): feed grammar-forced boilerplate tokens `[prev_tok, ff[0..k]]` in
-    /// ONE pass and immediately sample the next token from the last position.
-    /// Returns `true` if a fast-forward step was executed.
-    fn try_step_ff_tokens(&mut self, active: &mut Vec<ActiveSeq>) -> bool {
-        let remaining = active[0]
+    /// Lever 2 (`--ff-tokens`): advance any active Stage B sequence(s) with grammar-forced
+    /// boilerplate tokens in ONE pass each (both solo and inside mixed multi-stream batches,
+    /// so deterministic tool-call XML/JSON boilerplate doesn't hold sibling streams in Stage B).
+    /// Returns `true` if at least one fast-forward step was executed.
+    fn try_step_ff_tokens_any(&mut self, active: &mut Vec<ActiveSeq>) -> bool {
+        let mut any_stepped = false;
+        let mut idx = active.len();
+        while idx > 0 {
+            idx -= 1;
+            if self.try_step_ff_tokens_at(active, idx) {
+                any_stepped = true;
+            }
+        }
+        any_stepped
+    }
+
+    fn try_step_ff_tokens_at(&mut self, active: &mut Vec<ActiveSeq>, idx: usize) -> bool {
+        let remaining = active[idx]
             .max_tokens
-            .saturating_sub(active[0].generated_ids.len());
+            .saturating_sub(active[idx].generated_ids.len());
         if remaining == 0 {
             return false;
         }
-        let take_ff = active[0]
+        let take_ff = active[idx]
             .grammar
             .as_mut()
             .filter(|g| g.is_active())
@@ -1211,7 +1308,7 @@ impl WorkerRuntime {
             return false;
         }
 
-        let seq = &mut active[0];
+        let seq = &mut active[idx];
         let prev_tok = *seq.generated_ids.last().unwrap() as i32;
         let can_sample_bonus = seq.generated_ids.len() + take_ff.len() < seq.max_tokens;
         let mut chunk_in = Vec::with_capacity(take_ff.len() + 1);
@@ -1232,7 +1329,7 @@ impl WorkerRuntime {
             Err(e) => {
                 seq.cache = prev_cache;
                 let msg = format!("fast-forward error: {e:#}");
-                let s = active.remove(0);
+                let s = active.remove(idx);
                 let _ = s.tx.send(WorkerEvent::Error(msg));
                 return true;
             }
@@ -1254,7 +1351,7 @@ impl WorkerRuntime {
                     let _ = seq
                         .tx
                         .send(WorkerEvent::Error(format!("decode error: {e:#}")));
-                    active.remove(0);
+                    active.remove(idx);
                     return true;
                 }
             }
@@ -1284,7 +1381,7 @@ impl WorkerRuntime {
                             let _ = seq
                                 .tx
                                 .send(WorkerEvent::Error(format!("decode error: {e:#}")));
-                            active.remove(0);
+                            active.remove(idx);
                             return true;
                         }
                     }
@@ -1301,7 +1398,7 @@ impl WorkerRuntime {
                     let _ = seq
                         .tx
                         .send(WorkerEvent::Error(format!("sampling error: {e:#}")));
-                    active.remove(0);
+                    active.remove(idx);
                     return true;
                 }
             }
@@ -1317,7 +1414,7 @@ impl WorkerRuntime {
             let _ = seq.tx.send(WorkerEvent::Error(format!(
                 "fast-forward rollback error: {e:#}"
             )));
-            active.remove(0);
+            active.remove(idx);
             return true;
         }
 
@@ -1330,7 +1427,7 @@ impl WorkerRuntime {
             } else {
                 "length"
             };
-            let finished = active.remove(0);
+            let finished = active.remove(idx);
             self.finalize_seq(finished, reason);
         }
         true
@@ -1445,16 +1542,50 @@ impl WorkerRuntime {
                 }
             };
 
-            let mut ids = Vec::with_capacity(active.len());
-            for (idx, seq) in active.iter_mut().enumerate() {
+            // Mixed Stage A + Stage B batch: sample all unconstrained Stage A siblings in ONE
+            // batched GPU pass (single sync) and run CPU grammar masking only on Stage B rows.
+            let mut ids = vec![u32::MAX; active.len()];
+            let mut stage_a_indices: Vec<usize> = Vec::new();
+            let mut stage_a_temps: Vec<f32> = Vec::new();
+            let mut stage_b_indices: Vec<usize> = Vec::new();
+            for (idx, seq) in active.iter().enumerate() {
+                if seq.grammar.as_ref().is_some_and(|g| g.is_active()) {
+                    stage_b_indices.push(idx);
+                } else {
+                    stage_a_indices.push(idx);
+                    stage_a_temps.push(seq.temperature);
+                }
+            }
+            if !stage_a_indices.is_empty() {
+                let row_ids: Vec<i32> = stage_a_indices.iter().map(|&i| i as i32).collect();
+                let idx_arr = Array::from_slice(&row_ids, &[row_ids.len() as i32]);
+                let sub_logits = batch_logits.index(&idx_arr);
+                let sampled_a = sample_batch_with_temps(&sub_logits, &stage_a_temps)
+                    .and_then(|arr| read_u32_vec(&arr));
+                match sampled_a {
+                    Ok(toks) => {
+                        for (&idx, tok) in stage_a_indices.iter().zip(toks) {
+                            ids[idx] = tok;
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("batched Stage A sampling error: {e:#}");
+                        for &idx in &stage_a_indices {
+                            let _ = active[idx].tx.send(WorkerEvent::Error(msg.clone()));
+                        }
+                    }
+                }
+            }
+            for idx in stage_b_indices {
+                let seq = &mut active[idx];
                 let row = batch_logits.index((idx as i32, ..));
                 match sample_with_optional_grammar(&row, seq.temperature, seq.grammar.as_mut()) {
-                    Ok(tok) => ids.push(tok),
+                    Ok(tok) => ids[idx] = tok,
                     Err(e) => {
                         let _ = seq
                             .tx
                             .send(WorkerEvent::Error(format!("sampling error: {e:#}")));
-                        ids.push(u32::MAX);
+                        ids[idx] = u32::MAX;
                     }
                 }
             }
@@ -2384,5 +2515,22 @@ mod tests {
             .err()
             .expect("oversized schema must be rejected");
         assert!(err.contains("exceeds maximum allowed"), "got: {err}");
+    }
+
+    #[test]
+    fn mixed_batch_stage_a_subgather_samples_exact_rows() -> Result<()> {
+        let batch_logits = Array::from_slice(
+            &[
+                0.1f32, 5.0, -1.0, 0.0, // row 0 (Stage A): argmax = 1
+                9.0, 0.0, 0.0, 0.0, // row 1 (Stage B, skipped by subgather)
+                -2.0, 0.5, 0.1, 8.0, // row 2 (Stage A): argmax = 3
+            ],
+            &[3, 4],
+        );
+        let idx_arr = Array::from_slice(&[0i32, 2], &[2]);
+        let sub = batch_logits.index(&idx_arr);
+        let sampled = sample_batch_with_temps(&sub, &[0.0, 0.0])?;
+        assert_eq!(read_u32_vec(&sampled)?, vec![1, 3]);
+        Ok(())
     }
 }
