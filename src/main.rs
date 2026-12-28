@@ -5,6 +5,7 @@ mod project;
 mod repl;
 mod run;
 mod setup;
+mod time_travel;
 #[cfg(feature = "tui")]
 mod tui;
 
@@ -655,26 +656,26 @@ pub(crate) fn warn_disabled_mcp(
     Some(format!("warning: {msg}"))
 }
 
-pub(crate) struct HeadlessTurnOptions {
+pub(crate) struct HeadlessTurnOptions<'a> {
     pub format: headless::OutputFormat,
     pub price: Option<config::ModelPrice>,
     pub stop_flag: Option<Arc<AtomicBool>>,
+    pub checkpoint_hook: Option<&'a mut dyn agent::CheckpointHook>,
 }
 
 pub(crate) async fn run_headless_turn(
     rt: agent::Runtime<'_>,
     turn_state: agent::TurnState<'_>,
     meta: &headless::RunMeta,
-    opts: HeadlessTurnOptions,
+    opts: HeadlessTurnOptions<'_>,
 ) -> anyhow::Result<(agent::TurnOutcome, headless::HeadlessCollector)> {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
-    let run = agent::run_cancellable_with_stop(
-        rt,
-        turn_state,
-        tx,
-        tokio::signal::ctrl_c(),
-        opts.stop_flag,
-    );
+    let hooks = agent::TurnHooks {
+        stop_flag: opts.stop_flag,
+        checkpoint_hook: opts.checkpoint_hook,
+        ..agent::TurnHooks::default()
+    };
+    let run = agent::run_cancellable_with_hooks(rt, turn_state, tx, tokio::signal::ctrl_c(), hooks);
     match opts.format {
         headless::OutputFormat::Text => {
             let (outcome, render_res) = tokio::join!(run, headless::render_text(rx, opts.price));
@@ -1151,12 +1152,15 @@ pub(crate) fn open_session_writer(
     cwd: &Path,
     model: &str,
     quiet: bool,
+    record_full_requests: bool,
 ) -> Result<session::SessionWriter, session::SessionError> {
     let writer = match resumed {
         Some(loaded_session) => session::SessionWriter::open_append(loaded_session, model)?,
         None => session::SessionWriter::create(cwd, model)?,
     };
-    Ok(writer.with_quiet(quiet))
+    Ok(writer
+        .with_quiet(quiet)
+        .with_record_full_requests(record_full_requests))
 }
 
 async fn run_headless(
@@ -1175,6 +1179,7 @@ async fn run_headless(
         &app.cwd_path,
         active_provider.model(),
         app.quiet_warnings,
+        app.app_config.checkpoints.record_full_requests,
     )?;
     session.append_or_warn(&session::SessionEvent::UserMessage {
         text: task,
@@ -1201,6 +1206,10 @@ async fn run_headless(
         provider: active_provider.name().to_string(),
         model: active_provider.model().to_string(),
     };
+    let mut cp_hook = capy_replay::AgentCheckpointHook::new(time_travel::checkpoint_manager_for(
+        &app.cwd_path,
+        &app.app_config,
+    ));
     let (outcome, collector) = run_headless_turn(
         rt,
         turn_state,
@@ -1209,9 +1218,18 @@ async fn run_headless(
             format: output_format,
             price: app.price,
             stop_flag: None,
+            checkpoint_hook: Some(&mut cp_hook),
         },
     )
     .await?;
+    if !app.quiet_warnings {
+        for w in cp_hook.take_warnings() {
+            eprintln!(
+                "{DIM}{}{RESET}",
+                capy_core::text::sanitize_terminal_text(&w)
+            );
+        }
+    }
     emit_headless_json(output_format, meta, &outcome, collector, emitted_json)?;
     match outcome {
         agent::TurnOutcome::Completed(res) => res.map(|()| exit::EXIT_OK).map_err(Into::into),
@@ -1558,7 +1576,8 @@ async fn run_cli(
                             loaded_session,
                             active_provider.model(),
                         )?
-                        .with_quiet(use_tui),
+                        .with_quiet(use_tui)
+                        .with_record_full_requests(app.app_config.checkpoints.record_full_requests),
                     ),
                     _ => None,
                 };

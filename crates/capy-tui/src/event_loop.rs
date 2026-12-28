@@ -709,6 +709,19 @@ where
             }))
         }
         "/continue" => Some(Some(UiCommand::ContinueLatestSession)),
+        "/undo" => Some(Some(UiCommand::UndoTurn(rest.to_string()))),
+        "/redo" => Some(Some(UiCommand::RedoTurn(rest.to_string()))),
+        "/fork" => {
+            if rest.is_empty() {
+                state.push_error(
+                    "usage: /fork [session] --at <step> [--no-restore-files] [--model <m>] (or /fork <step>)",
+                );
+                return Some(None);
+            }
+            Some(Some(UiCommand::ForkSession(rest.to_string())))
+        }
+        "/replay" => Some(Some(UiCommand::ReplaySession(rest.to_string()))),
+        "/checkpoints" => Some(Some(UiCommand::Checkpoints(rest.to_string()))),
         "/model" => {
             if rest.is_empty() {
                 return Some(Some(UiCommand::OpenModelPicker));
@@ -2494,5 +2507,32 @@ mod tests {
         );
         assert!(!wheel);
         assert!(!state.dirty);
+    }
+
+    #[test]
+    fn time_travel_slash_commands_dispatch_expected_ui_commands() {
+        let cases: &[(&str, UiCommand)] = &[
+            ("/undo 2 --steps", UiCommand::UndoTurn("2 --steps".into())),
+            ("/redo --force", UiCommand::RedoTurn("--force".into())),
+            (
+                "/fork 3 --model qwen3:8b",
+                UiCommand::ForkSession("3 --model qwen3:8b".into()),
+            ),
+            (
+                "/replay --strict",
+                UiCommand::ReplaySession("--strict".into()),
+            ),
+            ("/checkpoints gc", UiCommand::Checkpoints("gc".into())),
+        ];
+        for (line, expected) in cases {
+            let mut state = sample_state();
+            state.input.text = (*line).to_string();
+            state.input.cursor = state.input.text.len();
+            let got = handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+            assert_eq!(got.as_ref(), Some(expected), "failed for {line}");
+        }
     }
 }

@@ -211,6 +211,11 @@ pub enum UiCommand {
     ShowSessionChain(String),
     ResumeSession(String),
     ContinueLatestSession,
+    UndoTurn(String),
+    RedoTurn(String),
+    ForkSession(String),
+    ReplaySession(String),
+    Checkpoints(String),
     RenameSession {
         session_id: Option<String>,
         name: String,
@@ -299,6 +304,11 @@ impl fmt::Debug for UiCommand {
             Self::ShowSessionChain(id) => f.debug_tuple("ShowSessionChain").field(id).finish(),
             Self::ResumeSession(id) => f.debug_tuple("ResumeSession").field(id).finish(),
             Self::ContinueLatestSession => f.write_str("ContinueLatestSession"),
+            Self::UndoTurn(args) => f.debug_tuple("UndoTurn").field(args).finish(),
+            Self::RedoTurn(args) => f.debug_tuple("RedoTurn").field(args).finish(),
+            Self::ForkSession(args) => f.debug_tuple("ForkSession").field(args).finish(),
+            Self::ReplaySession(args) => f.debug_tuple("ReplaySession").field(args).finish(),
+            Self::Checkpoints(args) => f.debug_tuple("Checkpoints").field(args).finish(),
             Self::RenameSession { session_id, name } => f
                 .debug_struct("RenameSession")
                 .field("session_id", session_id)
