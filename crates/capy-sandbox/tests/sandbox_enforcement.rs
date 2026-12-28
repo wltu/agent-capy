@@ -371,6 +371,7 @@ async fn network_off_blocks_tcp_and_allow_network_for_enables_run_only() {
         allow_network_for: vec![vec!["python3".into(), "-c".into()]],
         extra_writable_paths: vec![],
         extra_readable_paths: vec![],
+        ..SandboxConfig::default()
     };
     let Some(rt) = native_runtime(project.path(), &cfg, Some("python")) else {
         return;

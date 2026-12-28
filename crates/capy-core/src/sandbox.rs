@@ -1,7 +1,13 @@
-use crate::config::SandboxConfig;
+use crate::config::{
+    DEFAULT_SANDBOX_ALLOWED_PORTS, DEFAULT_SANDBOX_CPU_QUOTA_PCT, DEFAULT_SANDBOX_MAX_FILE_SIZE_MB,
+    DEFAULT_SANDBOX_MAX_PIDS, DEFAULT_SANDBOX_MEMORY_MB, IsolationMode, SandboxConfig,
+};
 use crate::policy::match_argv_prefix;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 
 /// Default subpaths inside `project_root` that sandboxed commands can read but never modify.
@@ -72,6 +78,78 @@ impl SandboxStatus {
     }
 }
 
+/// Resource limits applied to sandboxed commands (`cgroups v2` on Linux, `rlimit` fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLimits {
+    pub memory_mb: Option<u64>,
+    pub max_pids: Option<u32>,
+    pub cpu_quota_pct: Option<u32>,
+    pub max_file_size_mb: Option<u64>,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            memory_mb: Some(DEFAULT_SANDBOX_MEMORY_MB),
+            max_pids: Some(DEFAULT_SANDBOX_MAX_PIDS),
+            cpu_quota_pct: Some(DEFAULT_SANDBOX_CPU_QUOTA_PCT),
+            max_file_size_mb: Some(DEFAULT_SANDBOX_MAX_FILE_SIZE_MB),
+        }
+    }
+}
+
+/// Verified isolation capabilities active for the current runtime.
+///
+/// Used by `--yolo` to verify strong isolation without silent degradation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IsolationCapabilities {
+    /// Kernel filesystem isolation is enforcing (Seatbelt, Landlock, or MicroVM).
+    pub filesystem_sandbox: bool,
+    /// Outbound network is kernel-enforced (offline, NetNS+Proxy, Seatbelt-proxy-only, or MicroVM).
+    pub egress_enforced: bool,
+    /// Commands operate on a throwaway CoW or MicroVM workspace leaving the real checkout untouched.
+    pub cow_workspace: bool,
+    /// Kernel-enforced memory/PID/CPU isolation is active (Linux cgroups v2 or MicroVM).
+    pub resource_limits_enforced: bool,
+    /// Hardware-virtualized microVM is active (Firecracker or Apple Virtualization.framework).
+    pub microvm: bool,
+}
+
+impl IsolationCapabilities {
+    /// Returns true if isolation meets the bar for unattended `capy run --yolo`.
+    ///
+    /// Requires either an active MicroVM or the full Linux stack (filesystem sandbox +
+    /// kernel-enforced egress + throwaway CoW workspace + kernel resource limits).
+    pub fn supports_yolo(&self) -> bool {
+        self.microvm
+            || (self.filesystem_sandbox
+                && self.egress_enforced
+                && self.cow_workspace
+                && self.resource_limits_enforced)
+    }
+
+    /// Human-readable list of isolation layers missing for `--yolo`.
+    pub fn missing_for_yolo(&self) -> Vec<&'static str> {
+        if self.supports_yolo() {
+            return Vec::new();
+        }
+        let mut missing = Vec::new();
+        if !self.filesystem_sandbox {
+            missing.push("kernel filesystem sandbox (Seatbelt/Landlock/MicroVM)");
+        }
+        if !self.egress_enforced {
+            missing.push("kernel-enforced network/egress isolation");
+        }
+        if !self.cow_workspace {
+            missing.push("throwaway CoW or MicroVM workspace");
+        }
+        if !self.resource_limits_enforced {
+            missing.push("kernel resource limits (Linux cgroups v2 or MicroVM)");
+        }
+        missing
+    }
+}
+
 /// Kernel isolation policy applied to a single sandboxed child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxPolicy {
@@ -89,8 +167,20 @@ pub struct SandboxPolicy {
     pub denied_read_paths: Vec<PathBuf>,
     /// User-configured extra readable paths (also overrides overlapping `denied_read_paths`).
     pub extra_readable_paths: Vec<PathBuf>,
-    /// Whether outbound/inbound IP networking is allowed (`false` by default).
+    /// Whether unrestricted outbound/inbound IP networking is allowed (`false` by default).
     pub allow_network: bool,
+    /// Hostnames permitted via the egress allowlist proxy (exact or `*.domain.tld`).
+    pub allowed_hosts: Vec<String>,
+    /// TCP ports permitted by the egress allowlist proxy (defaults to `[443, 80]`).
+    pub allowed_ports: Vec<u16>,
+    /// Optional localhost proxy port (`127.0.0.1:<port>`) permitted when `allowed_hosts` is active.
+    pub proxy_localhost_port: Option<u16>,
+    /// Optional Unix domain socket path for host egress proxy (Linux NetNS).
+    pub proxy_uds_path: Option<PathBuf>,
+    /// Resource limits enforced on child processes.
+    pub resource_limits: ResourceLimits,
+    /// Requested isolation tier.
+    pub isolation_mode: IsolationMode,
     /// Optional per-command private scratch directory exposed via `TMPDIR`.
     pub temp_dir: Option<PathBuf>,
 }
@@ -129,6 +219,12 @@ impl SandboxPolicy {
             denied_read_paths,
             extra_readable_paths: Vec::new(),
             allow_network: false,
+            allowed_hosts: Vec::new(),
+            allowed_ports: DEFAULT_SANDBOX_ALLOWED_PORTS.to_vec(),
+            proxy_localhost_port: None,
+            proxy_uds_path: None,
+            resource_limits: ResourceLimits::default(),
+            isolation_mode: IsolationMode::Auto,
             temp_dir: None,
         })
     }
@@ -141,6 +237,15 @@ impl SandboxPolicy {
     ) -> Result<Self, SandboxError> {
         let mut policy = Self::for_project(project_root)?;
         policy.allow_network = config.network;
+        policy.allowed_hosts = config.allowed_hosts.clone();
+        policy.allowed_ports = config.allowed_ports.clone();
+        policy.resource_limits = ResourceLimits {
+            memory_mb: config.memory_mb,
+            max_pids: config.max_pids,
+            cpu_quota_pct: config.cpu_quota_pct,
+            max_file_size_mb: config.max_file_size_mb,
+        };
+        policy.isolation_mode = config.isolation_mode;
 
         let home = user_home_dir();
         if let (Some(lang), Some(home_dir)) = (language, home.as_deref()) {
@@ -189,6 +294,23 @@ impl SandboxPolicy {
         cloned
     }
 
+    pub fn with_proxy_localhost_port(&self, port: Option<u16>) -> Self {
+        let mut cloned = self.clone();
+        cloned.proxy_localhost_port = port;
+        cloned
+    }
+
+    pub fn with_proxy_uds_path(&self, path: Option<PathBuf>) -> Self {
+        let mut cloned = self.clone();
+        cloned.proxy_uds_path = path;
+        cloned
+    }
+
+    /// Whether egress traffic should route through the allowlist proxy (rather than offline or unrestricted).
+    pub fn uses_egress_proxy(&self) -> bool {
+        !self.allow_network && !self.allowed_hosts.is_empty()
+    }
+
     /// All writable paths outside `project_root`, including trusted caches and per-command `temp_dir`.
     pub fn effective_writable_paths(&self) -> Vec<PathBuf> {
         let mut paths = self.trusted_cache_paths.clone();
@@ -202,12 +324,36 @@ impl SandboxPolicy {
     }
 }
 
-/// OS-level process isolation backend.
+/// Structured request for backends that execute commands directly (e.g. MicroVMs over `vsock`).
+#[derive(Debug, Clone)]
+pub struct SandboxExecRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub timeout: Duration,
+    pub policy: SandboxPolicy,
+    pub env_overrides: Vec<(String, String)>,
+}
+
+/// Raw execution result returned by direct-execution sandbox backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxExecOutput {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+pub type SandboxExecFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<SandboxExecOutput, SandboxError>> + Send + 'a>>;
+
+/// OS-level or hardware-virtualized process isolation backend.
 pub trait Sandbox: Send + Sync {
-    /// Human-readable backend identifier (e.g. `"macOS Seatbelt"`, `"Linux Landlock"`).
+    /// Human-readable backend identifier (e.g. `"macOS Seatbelt"`, `"Linux Landlock"`, `"Firecracker microVM"`).
     fn name(&self) -> &'static str;
 
-    /// Whether this implementation enforces kernel restrictions (false for `PassThroughSandbox`).
+    /// Whether this implementation enforces kernel/hypervisor restrictions (false for `PassThroughSandbox`).
     fn is_enforcing(&self) -> bool {
         true
     }
@@ -222,6 +368,13 @@ pub trait Sandbox: Send + Sync {
         args: &[String],
         policy: &SandboxPolicy,
     ) -> Result<tokio::process::Command, SandboxError>;
+
+    /// Optional direct async execution path for backends that do not spawn a local host
+    /// subprocess per command (e.g. Firecracker or Apple `Virtualization.framework` over `vsock`,
+    /// or cgroup-managed execution). Returning `None` falls back to `wrap_command`.
+    fn execute_direct<'a>(&'a self, _req: SandboxExecRequest) -> Option<SandboxExecFuture<'a>> {
+        None
+    }
 }
 
 /// No-op sandbox used when sandboxing is disabled, unavailable (fallback), or in unit tests.
@@ -250,13 +403,14 @@ impl Sandbox for PassThroughSandbox {
 }
 
 /// Shared runtime handle combining the active `Sandbox` backend, base `SandboxPolicy`,
-/// per-command network allowlist, and startup diagnostics.
+/// per-command network allowlist, verified isolation capabilities, and startup diagnostics.
 #[derive(Clone)]
 pub struct SandboxRuntime {
     sandbox: Arc<dyn Sandbox>,
     base_policy: SandboxPolicy,
     allow_network_for: Vec<Vec<String>>,
     status: SandboxStatus,
+    capabilities: IsolationCapabilities,
 }
 
 impl std::fmt::Debug for SandboxRuntime {
@@ -265,6 +419,7 @@ impl std::fmt::Debug for SandboxRuntime {
             .field("backend", &self.sandbox.name())
             .field("enforcing", &self.sandbox.is_enforcing())
             .field("status", &self.status)
+            .field("capabilities", &self.capabilities)
             .field("base_policy", &self.base_policy)
             .field("allow_network_for", &self.allow_network_for)
             .finish()
@@ -278,12 +433,31 @@ impl SandboxRuntime {
         allow_network_for: Vec<Vec<String>>,
         status: SandboxStatus,
     ) -> Self {
+        let capabilities = IsolationCapabilities {
+            filesystem_sandbox: sandbox.is_enforcing() && status.is_active(),
+            egress_enforced: sandbox.is_enforcing()
+                && status.is_active()
+                && !base_policy.allow_network,
+            cow_workspace: false,
+            resource_limits_enforced: false,
+            microvm: false,
+        };
         Self {
             sandbox,
             base_policy,
             allow_network_for,
             status,
+            capabilities,
         }
+    }
+
+    pub fn with_capabilities(mut self, capabilities: IsolationCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    pub fn capabilities(&self) -> &IsolationCapabilities {
+        &self.capabilities
     }
 
     /// Creates a non-enforcing pass-through runtime for tests or explicit fallback/disabled states.
@@ -294,6 +468,7 @@ impl SandboxRuntime {
             base_policy: policy,
             allow_network_for: Vec::new(),
             status,
+            capabilities: IsolationCapabilities::default(),
         })
     }
 
@@ -320,13 +495,16 @@ impl SandboxRuntime {
         config: &SandboxConfig,
         language: Option<&str>,
     ) -> Result<Self, SandboxError> {
-        let base_policy =
+        let mut base_policy =
             SandboxPolicy::from_config(&self.base_policy.project_root, config, language)?;
+        base_policy.proxy_localhost_port = self.base_policy.proxy_localhost_port;
+        base_policy.proxy_uds_path = self.base_policy.proxy_uds_path.clone();
         Ok(Self {
             sandbox: Arc::clone(&self.sandbox),
             base_policy,
             allow_network_for: self.allow_network_for.clone(),
             status: self.status.clone(),
+            capabilities: self.capabilities.clone(),
         })
     }
 
@@ -343,6 +521,7 @@ impl SandboxRuntime {
             base_policy,
             allow_network_for: self.allow_network_for.clone(),
             status: self.status.clone(),
+            capabilities: self.capabilities.clone(),
         }
     }
 
@@ -350,13 +529,20 @@ impl SandboxRuntime {
     ///
     /// `allow_network_rules` must be `true` only for structured argv commands (`run` and verify
     /// checks) and `false` for freeform `bash` strings so shell chaining cannot bypass rules.
+    ///
+    /// When `allowed_hosts` is configured and unrestricted `allow_network` is false, commands
+    /// matching `allow_network_for` remain routed through the allowlist proxy rather than
+    /// opening raw outbound sockets.
     pub fn policy_for_command(
         &self,
         program: &str,
         args: &[String],
         allow_network_rules: bool,
     ) -> SandboxPolicy {
-        if self.base_policy.allow_network || !allow_network_rules {
+        if self.base_policy.allow_network
+            || self.base_policy.uses_egress_proxy()
+            || !allow_network_rules
+        {
             return self.base_policy.clone();
         }
         let mut argv = Vec::with_capacity(args.len() + 1);
@@ -370,6 +556,32 @@ impl SandboxRuntime {
 
         self.base_policy.with_allow_network(allowed)
     }
+
+    /// Updates the loopback TCP proxy port on this runtime's base policy.
+    pub fn with_proxy_localhost_port(mut self, port: Option<u16>) -> Self {
+        self.base_policy.proxy_localhost_port = port;
+        self
+    }
+
+    /// Updates the host Unix-domain-socket proxy path on this runtime's base policy.
+    pub fn with_proxy_uds_path(mut self, path: Option<PathBuf>) -> Self {
+        self.base_policy.proxy_uds_path = path;
+        self
+    }
+}
+
+/// Standard proxy environment variables injected into sandboxed child processes.
+pub fn proxy_env_vars(proxy_url: &str) -> Vec<(String, String)> {
+    vec![
+        ("HTTP_PROXY".into(), proxy_url.to_string()),
+        ("HTTPS_PROXY".into(), proxy_url.to_string()),
+        ("ALL_PROXY".into(), proxy_url.to_string()),
+        ("http_proxy".into(), proxy_url.to_string()),
+        ("https_proxy".into(), proxy_url.to_string()),
+        ("all_proxy".into(), proxy_url.to_string()),
+        ("NO_PROXY".into(), String::new()),
+        ("no_proxy".into(), String::new()),
+    ]
 }
 
 /// Returns the trusted built-in external cache directories for a known language identifier.
@@ -586,6 +798,7 @@ mod tests {
             allow_network_for: vec![vec!["cargo".into(), "fetch".into()]],
             extra_writable_paths: vec![extra_w.display().to_string()],
             extra_readable_paths: vec!["~/.aws".into()],
+            ..SandboxConfig::default()
         };
         let policy = SandboxPolicy::from_config(&dir.root, &cfg, Some("rust")).unwrap();
         assert!(policy.writable_paths.contains(&extra_w_canon));
@@ -780,5 +993,57 @@ mod tests {
         let creds = canon.join(".config/capy/credentials.toml");
         assert!(default_denied_read_paths(&canon).contains(&creds));
         assert!(is_sensitive_path(&creds, &canon));
+    }
+
+    #[test]
+    fn allowed_hosts_forces_proxy_even_when_allow_network_for_matches() {
+        let dir = TempDir::new("sandbox_proxy_routing");
+        let cfg = SandboxConfig {
+            allowed_hosts: vec!["crates.io".into()],
+            allow_network_for: vec![vec!["cargo".into(), "fetch".into()]],
+            ..SandboxConfig::default()
+        };
+        let policy = SandboxPolicy::from_config(&dir.root, &cfg, Some("rust")).unwrap();
+        assert!(policy.uses_egress_proxy());
+        let rt = SandboxRuntime::new(
+            Arc::new(PassThroughSandbox),
+            policy,
+            cfg.allow_network_for.clone(),
+            SandboxStatus::Disabled {
+                reason: "test".into(),
+            },
+        );
+        let eff = rt.policy_for_command("cargo", &["fetch".into()], true);
+        assert!(
+            !eff.allow_network,
+            "allow_network_for must not bypass allowlist proxy when allowed_hosts is configured"
+        );
+        assert!(eff.uses_egress_proxy());
+    }
+
+    #[test]
+    fn isolation_capabilities_gate_yolo_strictly() {
+        let macos_cow = IsolationCapabilities {
+            filesystem_sandbox: true,
+            egress_enforced: true,
+            cow_workspace: true,
+            resource_limits_enforced: false,
+            microvm: false,
+        };
+        assert!(!macos_cow.supports_yolo());
+        assert_eq!(macos_cow.missing_for_yolo().len(), 1);
+
+        let linux_full = IsolationCapabilities {
+            resource_limits_enforced: true,
+            ..macos_cow
+        };
+        assert!(linux_full.supports_yolo());
+        assert!(linux_full.missing_for_yolo().is_empty());
+
+        let microvm = IsolationCapabilities {
+            microvm: true,
+            ..IsolationCapabilities::default()
+        };
+        assert!(microvm.supports_yolo());
     }
 }

@@ -570,6 +570,94 @@ fn apply_sandbox(root: &mut Table, base: &SandboxConfig, upd: &SandboxConfig) {
             tbl["allow_network_for"] = nested_string_array(&upd.allow_network_for);
         }
     }
+    if upd.allowed_hosts != base.allowed_hosts {
+        if upd.allowed_hosts.is_empty() {
+            tbl.remove("allowed_hosts");
+        } else {
+            tbl["allowed_hosts"] = string_array(&upd.allowed_hosts);
+        }
+    }
+    if upd.allowed_ports != base.allowed_ports {
+        let mut arr = Array::new();
+        for &port in &upd.allowed_ports {
+            arr.push(i64::from(port));
+        }
+        tbl["allowed_ports"] = Item::Value(Value::Array(arr));
+    }
+    if upd.memory_mb != base.memory_mb {
+        match upd.memory_mb {
+            Some(v) => tbl["memory_mb"] = value(u64_to_toml_i64(v)),
+            None => {
+                tbl.remove("memory_mb");
+            }
+        }
+    }
+    if upd.max_pids != base.max_pids {
+        match upd.max_pids {
+            Some(v) => tbl["max_pids"] = value(i64::from(v)),
+            None => {
+                tbl.remove("max_pids");
+            }
+        }
+    }
+    if upd.cpu_quota_pct != base.cpu_quota_pct {
+        match upd.cpu_quota_pct {
+            Some(v) => tbl["cpu_quota_pct"] = value(i64::from(v)),
+            None => {
+                tbl.remove("cpu_quota_pct");
+            }
+        }
+    }
+    if upd.max_file_size_mb != base.max_file_size_mb {
+        match upd.max_file_size_mb {
+            Some(v) => tbl["max_file_size_mb"] = value(u64_to_toml_i64(v)),
+            None => {
+                tbl.remove("max_file_size_mb");
+            }
+        }
+    }
+    if upd.isolation_mode != base.isolation_mode {
+        tbl["isolation_mode"] = value(upd.isolation_mode.as_str());
+    }
+    if upd.microvm != base.microvm {
+        if upd.microvm.is_empty() {
+            tbl.remove("microvm");
+        } else {
+            let vm = ensure_table(tbl, "microvm");
+            if upd.microvm.kernel_path != base.microvm.kernel_path {
+                set_or_remove_opt_str(vm, "kernel_path", upd.microvm.kernel_path.as_deref());
+            }
+            if upd.microvm.rootfs_path != base.microvm.rootfs_path {
+                set_or_remove_opt_str(vm, "rootfs_path", upd.microvm.rootfs_path.as_deref());
+            }
+            if upd.microvm.firecracker_bin != base.microvm.firecracker_bin {
+                set_or_remove_opt_str(
+                    vm,
+                    "firecracker_bin",
+                    upd.microvm.firecracker_bin.as_deref(),
+                );
+            }
+            if upd.microvm.vcpus != base.microvm.vcpus {
+                match upd.microvm.vcpus {
+                    Some(v) => vm["vcpus"] = value(i64::from(v)),
+                    None => {
+                        vm.remove("vcpus");
+                    }
+                }
+            }
+            if upd.microvm.memory_mb != base.microvm.memory_mb {
+                match upd.microvm.memory_mb {
+                    Some(v) => vm["memory_mb"] = value(u64_to_toml_i64(v)),
+                    None => {
+                        vm.remove("memory_mb");
+                    }
+                }
+            }
+            if vm.is_empty() {
+                tbl.remove("microvm");
+            }
+        }
+    }
     if upd.extra_writable_paths != base.extra_writable_paths {
         if upd.extra_writable_paths.is_empty() {
             tbl.remove("extra_writable_paths");
@@ -583,6 +671,9 @@ fn apply_sandbox(root: &mut Table, base: &SandboxConfig, upd: &SandboxConfig) {
         } else {
             tbl["extra_readable_paths"] = string_array(&upd.extra_readable_paths);
         }
+    }
+    if tbl.is_empty() {
+        root.remove("sandbox");
     }
 }
 
@@ -789,6 +880,14 @@ allow_run = [[\"cargo\", \"test\"]]
         updated.run.max_cost_usd = Some(5.0);
         updated.run.notify = true;
         updated.sandbox.network = true;
+        updated.sandbox.allowed_hosts = vec!["crates.io".into(), "*.pypi.org".into()];
+        updated.sandbox.allowed_ports = vec![443];
+        updated.sandbox.memory_mb = Some(4096);
+        updated.sandbox.max_pids = Some(256);
+        updated.sandbox.cpu_quota_pct = Some(400);
+        updated.sandbox.max_file_size_mb = Some(512);
+        updated.sandbox.isolation_mode = crate::config::IsolationMode::Cow;
+        updated.sandbox.microvm.vcpus = Some(4);
         updated.permissions.deny_paths = vec!["secrets/**".into()];
         updated.mcp_servers.insert(
             "docs".into(),
@@ -815,6 +914,17 @@ allow_run = [[\"cargo\", \"test\"]]
         assert_eq!(cfg.run.max_cost_usd, Some(5.0));
         assert!(cfg.run.notify);
         assert!(cfg.sandbox.network);
+        assert_eq!(cfg.sandbox.allowed_hosts, vec!["crates.io", "*.pypi.org"]);
+        assert_eq!(cfg.sandbox.allowed_ports, vec![443]);
+        assert_eq!(cfg.sandbox.memory_mb, Some(4096));
+        assert_eq!(cfg.sandbox.max_pids, Some(256));
+        assert_eq!(cfg.sandbox.cpu_quota_pct, Some(400));
+        assert_eq!(cfg.sandbox.max_file_size_mb, Some(512));
+        assert_eq!(
+            cfg.sandbox.isolation_mode,
+            crate::config::IsolationMode::Cow
+        );
+        assert_eq!(cfg.sandbox.microvm.vcpus, Some(4));
         assert_eq!(cfg.permissions.deny_paths, vec!["secrets/**"]);
         assert_eq!(cfg.mcp_servers["docs"].command, "npx");
         assert_eq!(cfg.profiles["qwen*"].context_window, Some(65_536));

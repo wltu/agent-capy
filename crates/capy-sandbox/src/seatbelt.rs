@@ -274,6 +274,12 @@ mod tests {
             ],
             extra_readable_paths: vec![],
             allow_network: false,
+            allowed_hosts: vec![],
+            allowed_ports: vec![443, 80],
+            proxy_localhost_port: None,
+            proxy_uds_path: None,
+            resource_limits: Default::default(),
+            isolation_mode: Default::default(),
             temp_dir: Some(PathBuf::from("/private/tmp/capy-sbx-123")),
         };
 
@@ -325,6 +331,12 @@ mod tests {
                 PathBuf::from("/Users/dev/.ssh/known_hosts"),
             ],
             allow_network: false,
+            allowed_hosts: vec![],
+            allowed_ports: vec![443, 80],
+            proxy_localhost_port: None,
+            proxy_uds_path: None,
+            resource_limits: Default::default(),
+            isolation_mode: Default::default(),
             temp_dir: None,
         };
 

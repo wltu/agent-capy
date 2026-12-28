@@ -285,6 +285,126 @@ impl CodeIntelConfig {
     }
 }
 
+/// Default memory limit for sandboxed commands (2 GiB).
+pub const DEFAULT_SANDBOX_MEMORY_MB: u64 = 2048;
+/// Default max PIDs/tasks for sandboxed commands.
+pub const DEFAULT_SANDBOX_MAX_PIDS: u32 = 128;
+/// Default CPU quota percentage (200% = 2 cores).
+pub const DEFAULT_SANDBOX_CPU_QUOTA_PCT: u32 = 200;
+/// Default max single-file write size (256 MiB).
+pub const DEFAULT_SANDBOX_MAX_FILE_SIZE_MB: u64 = 256;
+/// Default ports allowed by the HTTP CONNECT egress proxy.
+pub const DEFAULT_SANDBOX_ALLOWED_PORTS: &[u16] = &[443, 80];
+
+fn default_sandbox_allowed_ports() -> Vec<u16> {
+    DEFAULT_SANDBOX_ALLOWED_PORTS.to_vec()
+}
+
+fn default_sandbox_memory_mb() -> Option<u64> {
+    Some(DEFAULT_SANDBOX_MEMORY_MB)
+}
+
+fn default_sandbox_max_pids() -> Option<u32> {
+    Some(DEFAULT_SANDBOX_MAX_PIDS)
+}
+
+fn default_sandbox_cpu_quota_pct() -> Option<u32> {
+    Some(DEFAULT_SANDBOX_CPU_QUOTA_PCT)
+}
+
+fn default_sandbox_max_file_size_mb() -> Option<u64> {
+    Some(DEFAULT_SANDBOX_MAX_FILE_SIZE_MB)
+}
+
+/// Isolation tier requested by user config or `--isolation`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IsolationMode {
+    /// Use in-place OS sandbox for interactive/attended runs, escalating to the
+    /// strongest verified workspace isolation (`microvm` or Linux `cow`) for `--yolo`.
+    #[default]
+    Auto,
+    /// In-place OS filesystem/network sandbox (Seatbelt / Landlock).
+    Sandbox,
+    /// Throwaway copy-on-write workspace + OS sandbox + proxy + resource limits.
+    Cow,
+    /// Hardware-virtualized microVM (Firecracker on Linux, Virtualization.framework on macOS).
+    #[serde(rename = "microvm")]
+    MicroVm,
+}
+
+impl IsolationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sandbox => "sandbox",
+            Self::Cow => "cow",
+            Self::MicroVm => "microvm",
+        }
+    }
+}
+
+impl std::fmt::Display for IsolationMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for IsolationMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "sandbox" => Ok(Self::Sandbox),
+            "cow" => Ok(Self::Cow),
+            "microvm" | "micro-vm" | "vm" => Ok(Self::MicroVm),
+            other => Err(format!(
+                "invalid isolation mode `{other}` (expected auto, sandbox, cow, or microvm)"
+            )),
+        }
+    }
+}
+
+/// Optional microVM guest image and hardware sizing overrides (`[sandbox.microvm]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MicroVmConfig {
+    pub kernel_path: Option<String>,
+    pub rootfs_path: Option<String>,
+    pub vcpus: Option<u8>,
+    pub memory_mb: Option<u64>,
+    pub firecracker_bin: Option<String>,
+}
+
+impl MicroVmConfig {
+    pub fn merge(&mut self, other: MicroVmConfig) {
+        if other.kernel_path.is_some() {
+            self.kernel_path = other.kernel_path;
+        }
+        if other.rootfs_path.is_some() {
+            self.rootfs_path = other.rootfs_path;
+        }
+        if other.vcpus.is_some() {
+            self.vcpus = other.vcpus;
+        }
+        if other.memory_mb.is_some() {
+            self.memory_mb = other.memory_mb;
+        }
+        if other.firecracker_bin.is_some() {
+            self.firecracker_bin = other.firecracker_bin;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kernel_path.is_none()
+            && self.rootfs_path.is_none()
+            && self.vcpus.is_none()
+            && self.memory_mb.is_none()
+            && self.firecracker_bin.is_none()
+    }
+}
+
 /// User-only OS sandbox settings (`[sandbox]` in user config; never allowed in `.capy/config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -295,6 +415,22 @@ pub struct SandboxConfig {
     pub network: bool,
     #[serde(default)]
     pub allow_network_for: Vec<Vec<String>>,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default = "default_sandbox_allowed_ports")]
+    pub allowed_ports: Vec<u16>,
+    #[serde(default = "default_sandbox_memory_mb")]
+    pub memory_mb: Option<u64>,
+    #[serde(default = "default_sandbox_max_pids")]
+    pub max_pids: Option<u32>,
+    #[serde(default = "default_sandbox_cpu_quota_pct")]
+    pub cpu_quota_pct: Option<u32>,
+    #[serde(default = "default_sandbox_max_file_size_mb")]
+    pub max_file_size_mb: Option<u64>,
+    #[serde(default)]
+    pub isolation_mode: IsolationMode,
+    #[serde(default)]
+    pub microvm: MicroVmConfig,
     #[serde(default)]
     pub extra_writable_paths: Vec<String>,
     #[serde(default)]
@@ -307,6 +443,14 @@ impl Default for SandboxConfig {
             enabled: true,
             network: false,
             allow_network_for: Vec::new(),
+            allowed_hosts: Vec::new(),
+            allowed_ports: default_sandbox_allowed_ports(),
+            memory_mb: default_sandbox_memory_mb(),
+            max_pids: default_sandbox_max_pids(),
+            cpu_quota_pct: default_sandbox_cpu_quota_pct(),
+            max_file_size_mb: default_sandbox_max_file_size_mb(),
+            isolation_mode: IsolationMode::Auto,
+            microvm: MicroVmConfig::default(),
             extra_writable_paths: Vec::new(),
             extra_readable_paths: Vec::new(),
         }
@@ -320,6 +464,14 @@ pub struct PartialSandboxConfig {
     pub enabled: Option<bool>,
     pub network: Option<bool>,
     pub allow_network_for: Option<Vec<Vec<String>>>,
+    pub allowed_hosts: Option<Vec<String>>,
+    pub allowed_ports: Option<Vec<u16>>,
+    pub memory_mb: Option<u64>,
+    pub max_pids: Option<u32>,
+    pub cpu_quota_pct: Option<u32>,
+    pub max_file_size_mb: Option<u64>,
+    pub isolation_mode: Option<IsolationMode>,
+    pub microvm: Option<MicroVmConfig>,
     pub extra_writable_paths: Option<Vec<String>>,
     pub extra_readable_paths: Option<Vec<String>>,
 }
@@ -334,6 +486,30 @@ impl SandboxConfig {
         }
         if let Some(rules) = other.allow_network_for {
             self.allow_network_for.extend(rules);
+        }
+        if let Some(hosts) = other.allowed_hosts {
+            self.allowed_hosts.extend(hosts);
+        }
+        if let Some(ports) = other.allowed_ports {
+            self.allowed_ports = ports;
+        }
+        if let Some(memory_mb) = other.memory_mb {
+            self.memory_mb = Some(memory_mb);
+        }
+        if let Some(max_pids) = other.max_pids {
+            self.max_pids = Some(max_pids);
+        }
+        if let Some(cpu_quota_pct) = other.cpu_quota_pct {
+            self.cpu_quota_pct = Some(cpu_quota_pct);
+        }
+        if let Some(max_file_size_mb) = other.max_file_size_mb {
+            self.max_file_size_mb = Some(max_file_size_mb);
+        }
+        if let Some(mode) = other.isolation_mode {
+            self.isolation_mode = mode;
+        }
+        if let Some(microvm) = other.microvm {
+            self.microvm.merge(microvm);
         }
         if let Some(paths) = other.extra_writable_paths {
             self.extra_writable_paths.extend(paths);
@@ -1718,6 +1894,76 @@ impl AppConfig {
                 ));
             }
         }
+        for host in &self.sandbox.allowed_hosts {
+            validate_allowed_host_pattern(host)?;
+        }
+        if self.sandbox.allowed_ports.contains(&0) {
+            return Err(ConfigError::Invalid(
+                "sandbox.allowed_ports entries must be between 1 and 65535".into(),
+            ));
+        }
+        if let Some(mb) = self.sandbox.memory_mb
+            && mb < 16
+        {
+            return Err(ConfigError::Invalid(
+                "sandbox.memory_mb must be at least 16".into(),
+            ));
+        }
+        if let Some(pids) = self.sandbox.max_pids
+            && pids < 4
+        {
+            return Err(ConfigError::Invalid(
+                "sandbox.max_pids must be at least 4".into(),
+            ));
+        }
+        if let Some(pct) = self.sandbox.cpu_quota_pct
+            && pct == 0
+        {
+            return Err(ConfigError::Invalid(
+                "sandbox.cpu_quota_pct must be at least 1".into(),
+            ));
+        }
+        if let Some(mb) = self.sandbox.max_file_size_mb
+            && mb == 0
+        {
+            return Err(ConfigError::Invalid(
+                "sandbox.max_file_size_mb must be at least 1".into(),
+            ));
+        }
+        for (field, val) in [
+            (
+                "sandbox.microvm.kernel_path",
+                self.sandbox.microvm.kernel_path.as_deref(),
+            ),
+            (
+                "sandbox.microvm.rootfs_path",
+                self.sandbox.microvm.rootfs_path.as_deref(),
+            ),
+            (
+                "sandbox.microvm.firecracker_bin",
+                self.sandbox.microvm.firecracker_bin.as_deref(),
+            ),
+        ] {
+            if let Some(raw) = val
+                && raw.trim().is_empty()
+            {
+                return Err(ConfigError::Invalid(format!("{field} must not be empty")));
+            }
+        }
+        if let Some(vcpus) = self.sandbox.microvm.vcpus
+            && !(1..=64).contains(&vcpus)
+        {
+            return Err(ConfigError::Invalid(
+                "sandbox.microvm.vcpus must be between 1 and 64".into(),
+            ));
+        }
+        if let Some(mem) = self.sandbox.microvm.memory_mb
+            && mem < 64
+        {
+            return Err(ConfigError::Invalid(
+                "sandbox.microvm.memory_mb must be at least 64".into(),
+            ));
+        }
         for (field, val) in [
             ("theme_colors.accent", self.theme_colors.accent.as_deref()),
             (
@@ -1821,6 +2067,79 @@ pub fn load_from(
     project_path: Option<&Path>,
 ) -> Result<LoadedConfig, ConfigError> {
     load_with_requirement(user_path, false, project_path)
+}
+
+fn validate_allowed_host_pattern(raw: &str) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Invalid(
+            "sandbox.allowed_hosts entries must not be empty".into(),
+        ));
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ConfigError::Invalid(format!(
+            "sandbox.allowed_hosts entry `{raw}` must be a bare hostname or `*.domain.tld` (no scheme, path, port, or whitespace)"
+        )));
+    }
+    let trimmed = trimmed.trim_end_matches('.');
+    let host = if let Some(rest) = trimmed.strip_prefix("*.") {
+        if !rest.contains('.') {
+            return Err(ConfigError::Invalid(format!(
+                "sandbox.allowed_hosts wildcard `{raw}` must scope at least a registrable domain (e.g. `*.crates.io`)"
+            )));
+        }
+        rest
+    } else if trimmed.contains('*') {
+        return Err(ConfigError::Invalid(format!(
+            "sandbox.allowed_hosts entry `{raw}` only supports a leading `*.` wildcard"
+        )));
+    } else {
+        trimmed
+    };
+
+    if host.is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "sandbox.allowed_hosts entry `{raw}` is not a valid hostname"
+        )));
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Err(ConfigError::Invalid(format!(
+            "sandbox.allowed_hosts entry `{raw}` must be a hostname, not a raw IP literal"
+        )));
+    }
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return Err(ConfigError::Invalid(format!(
+            "sandbox.allowed_hosts entry `{raw}` cannot allow loopback/localhost"
+        )));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels
+        .last()
+        .is_some_and(|last| !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(ConfigError::Invalid(format!(
+            "sandbox.allowed_hosts entry `{raw}` must be a DNS hostname, not a numeric IP form"
+        )));
+    }
+    for label in labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(ConfigError::Invalid(format!(
+                "sandbox.allowed_hosts entry `{raw}` contains an invalid DNS label `{label}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_model_name(field: &str, model: &str, is_gemini: bool) -> Result<(), ConfigError> {
@@ -2954,6 +3273,114 @@ extra_readable_paths = ["~/.aws"]
         let bad_empty = dir.write("empty.toml", "[sandbox]\nextra_writable_paths = [\"  \"]\n");
         let loaded_empty = load_from(Some(&bad_empty), None).unwrap();
         assert!(loaded_empty.config.validate().is_err());
+    }
+
+    #[test]
+    fn ng5_sandbox_isolation_config_parses_validates_and_rejects_project_overrides() {
+        let defaults = AppConfig::default();
+        assert_eq!(defaults.sandbox.isolation_mode, IsolationMode::Auto);
+        assert_eq!(defaults.sandbox.allowed_ports, vec![443, 80]);
+        assert_eq!(defaults.sandbox.memory_mb, Some(DEFAULT_SANDBOX_MEMORY_MB));
+        assert_eq!(defaults.sandbox.max_pids, Some(DEFAULT_SANDBOX_MAX_PIDS));
+        assert_eq!(
+            defaults.sandbox.cpu_quota_pct,
+            Some(DEFAULT_SANDBOX_CPU_QUOTA_PCT)
+        );
+        assert_eq!(
+            defaults.sandbox.max_file_size_mb,
+            Some(DEFAULT_SANDBOX_MAX_FILE_SIZE_MB)
+        );
+
+        let dir = TempDir::new("ng5-sandbox-cfg");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "qwen3:27b"
+
+[sandbox]
+allowed_hosts = ["crates.io", "*.crates.io", "pypi.org"]
+allowed_ports = [443]
+memory_mb = 4096
+max_pids = 256
+cpu_quota_pct = 400
+max_file_size_mb = 512
+isolation_mode = "microvm"
+
+[sandbox.microvm]
+kernel_path = "~/.local/share/capy/vm/vmlinux"
+rootfs_path = "~/.local/share/capy/vm/rootfs.ext4"
+vcpus = 2
+memory_mb = 2048
+"#,
+        );
+        let loaded = load_from(Some(&user), None).unwrap();
+        loaded.config.validate().unwrap();
+        assert_eq!(
+            loaded.config.sandbox.allowed_hosts,
+            vec!["crates.io", "*.crates.io", "pypi.org"]
+        );
+        assert_eq!(loaded.config.sandbox.allowed_ports, vec![443]);
+        assert_eq!(loaded.config.sandbox.memory_mb, Some(4096));
+        assert_eq!(loaded.config.sandbox.max_pids, Some(256));
+        assert_eq!(loaded.config.sandbox.cpu_quota_pct, Some(400));
+        assert_eq!(loaded.config.sandbox.max_file_size_mb, Some(512));
+        assert_eq!(loaded.config.sandbox.isolation_mode, IsolationMode::MicroVm);
+        assert_eq!(loaded.config.sandbox.microvm.vcpus, Some(2));
+        assert_eq!(loaded.config.sandbox.microvm.memory_mb, Some(2048));
+
+        // Project .capy/config.toml must NEVER set allowed_hosts, isolation_mode, resource caps, or microvm.
+        for (name, toml_src) in [
+            (
+                "proj_hosts.toml",
+                "[sandbox]\nallowed_hosts = [\"evil.com\"]\n",
+            ),
+            (
+                "proj_mode.toml",
+                "[sandbox]\nisolation_mode = \"sandbox\"\n",
+            ),
+            ("proj_mem.toml", "[sandbox]\nmemory_mb = 999999\n"),
+            ("proj_pids.toml", "[sandbox]\nmax_pids = 99999\n"),
+            ("proj_vm.toml", "[sandbox.microvm]\nvcpus = 8\n"),
+        ] {
+            let proj = dir.write(name, toml_src);
+            let err = load_from(Some(&user), Some(&proj)).err().unwrap();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "expected project {name} rejection, got {err:?}"
+            );
+        }
+
+        // Validation rejects unsafe host patterns and invalid resource caps.
+        for bad_toml in [
+            "[sandbox]\nallowed_hosts = [\"*\"]\n",
+            "[sandbox]\nallowed_hosts = [\"*.com\"]\n",
+            "[sandbox]\nallowed_hosts = [\"*.com.\"]\n",
+            "[sandbox]\nallowed_hosts = [\"https://crates.io\"]\n",
+            "[sandbox]\nallowed_hosts = [\"crates.io:443\"]\n",
+            "[sandbox]\nallowed_hosts = [\"127.0.0.1\"]\n",
+            "[sandbox]\nallowed_hosts = [\"127.1\"]\n",
+            "[sandbox]\nallowed_hosts = [\"0177.0.0.1\"]\n",
+            "[sandbox]\nallowed_hosts = [\"2130706433\"]\n",
+            "[sandbox]\nallowed_hosts = [\"169.254.169.254\"]\n",
+            "[sandbox]\nallowed_hosts = [\"localhost\"]\n",
+            "[sandbox]\nallowed_ports = [0]\n",
+            "[sandbox]\nmemory_mb = 8\n",
+            "[sandbox]\nmax_pids = 2\n",
+            "[sandbox]\ncpu_quota_pct = 0\n",
+            "[sandbox]\nmax_file_size_mb = 0\n",
+            "[sandbox.microvm]\nvcpus = 0\n",
+            "[sandbox.microvm]\nmemory_mb = 32\n",
+        ] {
+            let full = format!("model = \"qwen3:27b\"\n{bad_toml}");
+            let p = dir.write("bad.toml", &full);
+            let loaded_bad = load_from(Some(&p), None).unwrap();
+            let err = loaded_bad.config.validate().err();
+            assert!(
+                err.as_ref()
+                    .is_some_and(|e| e.to_string().contains("sandbox.")),
+                "expected sandbox validation failure for:\n{bad_toml}\ngot: {err:?}"
+            );
+        }
     }
 
     #[test]
