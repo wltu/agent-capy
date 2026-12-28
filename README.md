@@ -66,9 +66,11 @@ Type `/` as the first character of your input to open the searchable slash-comma
 | `/run [goal \| resume] [opts]` | Launch a crash-resumable multi-feature autonomous run in the live Run Dashboard and return to chat on completion |
 | `/usage` · `/config` · `/doctor` | Inspect token/USD usage, effective merged config, or run connectivity & sandbox diagnostics |
 | `/mcp` · `/sandbox` · `/permissions` | Inspect connected MCP servers/tools, active OS sandbox rules, and effective permission policy |
+| `/ide [status \| target \| install <vscode\|cursor\|zed> \| live <on\|off>]` | Install, target, or inspect IDE code-selection bridge (`Cmd+Shift+L` / live highlight chips) |
+| `/clear-context` | Remove all pinned IDE code-selection context chips above the input box |
 | `/reasoning` · `/help [cmd]` · `/exit` | Toggle reasoning display, view command help, or quit |
 
-In interactive TUI mode, streaming text/reasoning, scrollable diff approvals (`y`/`n`/`Esc`/`a`/`Ctrl-C`, scroll with `j`/`k`/`PgUp`/`PgDn`), live tool activity (`F2`/`Alt+T`), word delete (`Cmd+Delete`, `Option+Delete`, `Ctrl+W`, `Ctrl+U`), and the capybara bath-level context meter run in a panic-safe alternate screen (diagnostic logs go to `$XDG_DATA_HOME/capy/logs/tui.log`).
+In interactive TUI mode, streaming text/reasoning, scrollable diff approvals (`y`/`n`/`Esc`/`a`/`Ctrl-C`, scroll with `j`/`k`/`PgUp`/`PgDn`), live tool activity (`F2`/`Alt+T`), IDE selection chips (`Cmd+Shift+L` in VS Code/Cursor/Zed, `Ctrl+X` to remove last chip), word delete (`Cmd+Delete`, `Option+Delete`, `Ctrl+W`, `Ctrl+U`), and the capybara bath-level context meter run in a panic-safe alternate screen (diagnostic logs go to `$XDG_DATA_HOME/capy/logs/tui.log`).
 
 ## Headless mode (`-p` / `--print`)
 
