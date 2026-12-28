@@ -115,9 +115,13 @@ struct Args {
     #[arg(long)]
     ascii: bool,
 
-    /// Enable mouse-wheel scrolling in the TUI (disables native terminal click-drag copy)
-    #[arg(long)]
+    /// Enable mouse-wheel scrolling in the TUI (now enabled by default; kept for compatibility)
+    #[arg(long, hide = true)]
     mouse: bool,
+
+    /// Disable mouse-wheel scrolling and drag-to-copy in the TUI
+    #[arg(long)]
+    no_mouse: bool,
 
     /// Prompt for headless (-p) one-shot execution (omit to start interactive TUI)
     #[arg(value_name = "PROMPT")]
@@ -1580,7 +1584,7 @@ async fn run_cli(
                             temperature: args.temperature,
                             price: app.price,
                             ascii: args.ascii,
-                            mouse: args.mouse,
+                            mouse: !args.no_mouse,
                             initial_notices: app.startup_notices,
                             initial_setup: app.initial_setup.take(),
                             sandbox_backend: app.sandbox_backend,
@@ -2027,9 +2031,15 @@ mod tests {
 
     #[test]
     fn tui_flags_parse_on_root() {
+        let default_root = Args::try_parse_from(["capy"]).unwrap();
+        assert!(!default_root.no_mouse);
+
         let root = Args::try_parse_from(["capy", "--no-tui", "--ascii", "--mouse"]).unwrap();
         assert!(root.no_tui);
         assert!(root.ascii);
         assert!(root.mouse);
+
+        let no_mouse = Args::try_parse_from(["capy", "--no-mouse"]).unwrap();
+        assert!(no_mouse.no_mouse);
     }
 }

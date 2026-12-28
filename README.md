@@ -68,9 +68,10 @@ Type `/` as the first character of your input to open the searchable slash-comma
 | `/mcp` · `/sandbox` · `/permissions` | Inspect connected MCP servers/tools, active OS sandbox rules, and effective permission policy |
 | `/ide [status \| target \| install <vscode\|cursor\|zed> \| live <on\|off>]` | Install, target, or inspect IDE code-selection bridge (`Cmd+Shift+L` / live highlight chips) |
 | `/clear-context` | Remove all pinned IDE code-selection context chips above the input box |
+| `/copy [code \| all \| <n>]` | Copy the last reply, last fenced code block, full transcript, or Nth-latest reply (`Alt+Y` copies the last reply) |
 | `/reasoning` · `/help [cmd]` · `/exit` | Toggle reasoning display, view command help, or quit |
 
-In interactive TUI mode, streaming text/reasoning, scrollable diff approvals (`y`/`n`/`Esc`/`a`/`Ctrl-C`, scroll with `j`/`k`/`PgUp`/`PgDn`), live tool activity (`F2`/`Alt+T`), IDE selection chips (`Cmd+Shift+L` in VS Code/Cursor/Zed, `Ctrl+X` to remove last chip), word delete (`Cmd+Delete`, `Option+Delete`, `Ctrl+W`, `Ctrl+U`), and the capybara bath-level context meter run in a panic-safe alternate screen (diagnostic logs go to `$XDG_DATA_HOME/capy/logs/tui.log`).
+In interactive TUI mode, streaming Markdown/reasoning, scrollable diff approvals (`y`/`n`/`Esc`/`a`/`Ctrl-C`, scroll with `j`/`k`/`PgUp`/`PgDn` or mouse wheel), drag-to-copy inside the conversation pane (`--no-mouse` disables mouse capture; `Alt+Y` or `/copy` copies cleanly), live tool activity (`F2`/`Alt+T`), IDE selection chips (`Cmd+Shift+L` in VS Code/Cursor/Zed, `Ctrl+X` to remove last chip), word delete (`Cmd+Delete`, `Option+Delete`, `Ctrl+W`, `Ctrl+U`), `Ctrl-D` / double `Ctrl-C` exit, and the capybara bath-level context meter run in a panic-safe alternate screen (diagnostic logs go to `$XDG_DATA_HOME/capy/logs/tui.log`).
 
 ## Headless mode (`-p` / `--print`)
 
@@ -157,7 +158,7 @@ capy-eval compare evals/results/<baseline>.jsonl evals/results/<current>.jsonl
 | `--show-reasoning` | `true` | Pass `--show-reasoning=false` to hide reasoning |
 | `--no-tui` | `false` | Disable the full-screen `ratatui` TUI and use the plain `reedline` REPL |
 | `--ascii` | `false` | Force pure 7-bit ASCII borders and mascot frames in the TUI (auto-enabled for `TERM=dumb`) |
-| `--mouse` | `false` | Enable mouse-wheel scrolling in the TUI (off by default so native terminal text selection works) |
+| `--no-mouse` | `false` | Disable mouse-wheel chat scrolling and built-in drag-to-copy in the TUI |
 
 ## Configuration
 
