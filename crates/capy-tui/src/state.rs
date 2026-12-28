@@ -936,6 +936,11 @@ pub struct AppState {
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
     pub model_calls: u32,
+    /// Exact decode speed (tokens/sec) from the latest completed model call.
+    pub last_decode_tok_s: Option<f64>,
+    /// Start timestamp and streamed character count for live tok/s estimation while a turn runs.
+    stream_first_delta_at: Option<std::time::Instant>,
+    stream_chars: usize,
     pub context: Option<ContextMeter>,
 
     pub pending_approval: Option<PendingApproval>,
@@ -1019,6 +1024,9 @@ impl AppState {
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             model_calls: 0,
+            last_decode_tok_s: None,
+            stream_first_delta_at: None,
+            stream_chars: 0,
             context: config.initial_context,
             pending_approval: None,
             pending_plan_review: None,
@@ -1326,6 +1334,10 @@ impl AppState {
         match event {
             AgentEvent::TextDelta(chunk) => {
                 if !chunk.is_empty() {
+                    if self.stream_first_delta_at.is_none() {
+                        self.stream_first_delta_at = Some(std::time::Instant::now());
+                    }
+                    self.stream_chars = self.stream_chars.saturating_add(chunk.chars().count());
                     let safe = sanitize_terminal_text(&chunk);
                     let entry = self.ensure_active_assistant();
                     if let ConversationItem::Assistant { text, .. } = entry {
@@ -1336,6 +1348,10 @@ impl AppState {
             }
             AgentEvent::ReasoningDelta(chunk) => {
                 if !chunk.is_empty() {
+                    if self.stream_first_delta_at.is_none() {
+                        self.stream_first_delta_at = Some(std::time::Instant::now());
+                    }
+                    self.stream_chars = self.stream_chars.saturating_add(chunk.chars().count());
                     let safe = sanitize_terminal_text(&chunk);
                     let entry = self.ensure_active_assistant();
                     if let ConversationItem::Assistant { reasoning, .. } = entry {
@@ -1347,6 +1363,7 @@ impl AppState {
             AgentEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                decode_ms,
             } => {
                 self.model_calls = self.model_calls.saturating_add(1);
                 self.total_prompt_tokens = self
@@ -1355,6 +1372,13 @@ impl AppState {
                 self.total_completion_tokens = self
                     .total_completion_tokens
                     .saturating_add(u64::from(completion_tokens));
+                if let Some(rate) = decode_ms
+                    .and_then(|ms| capy_core::provider::decode_tok_s(completion_tokens, ms))
+                {
+                    self.last_decode_tok_s = Some(rate);
+                }
+                self.stream_first_delta_at = None;
+                self.stream_chars = 0;
                 self.dirty = true;
             }
             AgentEvent::ToolCallStarted { id, name } => {
@@ -1571,6 +1595,9 @@ impl AppState {
                 self.total_prompt_tokens = prompt_tokens;
                 self.total_completion_tokens = completion_tokens;
                 self.model_calls = model_calls;
+                self.last_decode_tok_s = None;
+                self.stream_first_delta_at = None;
+                self.stream_chars = 0;
                 self.conv_scroll = 0;
                 self.conv_follow = true;
                 for notice in notices {
@@ -1602,6 +1629,8 @@ impl AppState {
                 self.close_active_assistant();
                 self.turn_active = false;
                 self.last_turn_done = !cancelled;
+                self.stream_first_delta_at = None;
+                self.stream_chars = 0;
                 self.cancel_pending_modals();
                 if let Some(text) = summary {
                     self.push_notice(text);
@@ -1618,6 +1647,9 @@ impl AppState {
                 self.total_prompt_tokens = 0;
                 self.total_completion_tokens = 0;
                 self.model_calls = 0;
+                self.last_decode_tok_s = None;
+                self.stream_first_delta_at = None;
+                self.stream_chars = 0;
                 self.last_turn_done = false;
                 self.conv_scroll = 0;
                 self.conv_follow = true;
@@ -1934,6 +1966,27 @@ impl AppState {
             "{}in/{}out{cost}",
             self.total_prompt_tokens, self.total_completion_tokens
         )
+    }
+
+    /// Returns `(badge_text, is_live_estimate)` for the status bar throughput indicator:
+    /// - Live estimate (`~42.1 tok/s`, `true`) while deltas are actively streaming (>=250ms, >=16 chars)
+    /// - Exact latest call throughput (`48.2 tok/s`, `false`) once `AgentEvent::Usage` reports `decode_ms`
+    pub fn formatted_speed_inline(&self) -> Option<(String, bool)> {
+        if self.turn_active
+            && self.stream_chars >= 16
+            && let Some(started) = self.stream_first_delta_at
+        {
+            let elapsed_s = started.elapsed().as_secs_f64();
+            if elapsed_s >= 0.25 {
+                let est = (self.stream_chars as f64 / 4.0) / elapsed_s;
+                if est.is_finite() && est > 0.0 {
+                    return Some((format!("~{est:.1} tok/s"), true));
+                }
+            }
+        }
+        self.last_decode_tok_s
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .map(|r| (format!("{r:.1} tok/s"), false))
     }
 
     fn ensure_active_assistant(&mut self) -> &mut ConversationItem {
@@ -2294,5 +2347,39 @@ mod tests {
             dragging: false,
         });
         assert_eq!(state.extract_selected_text().as_deref(), Some("世界b"));
+    }
+
+    #[test]
+    fn formatted_speed_inline_shows_live_estimate_then_exact_usage_rate() {
+        let mut state = AppState::new(test_config());
+        assert_eq!(state.formatted_speed_inline(), None);
+
+        // Simulate active streaming with >=250ms elapsed and >=16 chars
+        state.turn_active = true;
+        state.stream_first_delta_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(500));
+        state.stream_chars = 80; // ~20 tokens over 0.5s => ~40 tok/s
+        let (live_badge, is_live) = state.formatted_speed_inline().expect("live speed badge");
+        assert!(is_live);
+        assert!(
+            live_badge.starts_with('~') && live_badge.ends_with(" tok/s"),
+            "{live_badge}"
+        );
+
+        // Exact Usage event replaces live estimate with exact server/client decode tok/s
+        state.apply_agent_event(AgentEvent::Usage {
+            prompt_tokens: 120,
+            completion_tokens: 101,
+            decode_ms: Some(2000),
+        });
+        state.turn_active = false;
+        assert_eq!(
+            state.formatted_speed_inline(),
+            Some(("50.0 tok/s".to_string(), false))
+        );
+
+        // Clearing the session resets the speed indicator
+        state.apply_driver_event(DriverEvent::Cleared);
+        assert_eq!(state.formatted_speed_inline(), None);
     }
 }

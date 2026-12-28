@@ -1433,6 +1433,14 @@ fn render_status_bar(frame: &mut Frame, area: Rect, state: &AppState, pal: &Them
         ));
     }
 
+    if let Some((speed, is_live)) = state.formatted_speed_inline() {
+        let color = if is_live { pal.accent } else { pal.muted };
+        spans.push(Span::styled(
+            format!("{sep}{speed}"),
+            Style::default().fg(color),
+        ));
+    }
+
     let reasoning_badge = if state.show_reasoning { "on" } else { "off" };
     spans.push(Span::styled(
         format!("{sep}think:{reasoning_badge}"),

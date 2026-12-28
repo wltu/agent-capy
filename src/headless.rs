@@ -66,6 +66,8 @@ pub struct UsageRecord {
     pub completion_tokens: u64,
     pub model_calls: u32,
     pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_tok_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +182,8 @@ pub enum StreamJsonEvent {
         prompt_tokens: u32,
         completion_tokens: u32,
         cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decode_tok_s: Option<f64>,
     },
     ContextWarning {
         estimated_tokens: u32,
@@ -297,10 +301,16 @@ impl HeadlessCollector {
             AgentEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                decode_ms,
             } => {
                 self.usage.prompt_tokens += u64::from(*prompt_tokens);
                 self.usage.completion_tokens += u64::from(*completion_tokens);
                 self.usage.model_calls += 1;
+                if let Some(rate) = decode_ms
+                    .and_then(|ms| capy_core::provider::decode_tok_s(*completion_tokens, ms))
+                {
+                    self.usage.decode_tok_s = Some((rate * 100.0).round() / 100.0);
+                }
                 if self.reorienting {
                     self.turn_tokens += u64::from(*prompt_tokens) + u64::from(*completion_tokens);
                     self.turn_has_activity = true;
@@ -759,13 +769,18 @@ async fn render_stream_json_into_writer(
             AgentEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                decode_ms,
             } => {
                 let cost_usd = price
                     .map(|p| p.cost_usd(u64::from(prompt_tokens), u64::from(completion_tokens)));
+                let decode_tok_s = decode_ms
+                    .and_then(|ms| capy_core::provider::decode_tok_s(completion_tokens, ms))
+                    .map(|rate| (rate * 100.0).round() / 100.0);
                 Some(StreamJsonEvent::Usage {
                     prompt_tokens,
                     completion_tokens,
                     cost_usd,
+                    decode_tok_s,
                 })
             }
             AgentEvent::ContextWarning {
@@ -872,6 +887,7 @@ mod tests {
             tx.send(AgentEvent::Usage {
                 prompt_tokens: 100,
                 completion_tokens: 25,
+                decode_ms: None,
             })
             .await
             .unwrap();
@@ -983,6 +999,7 @@ mod tests {
         tx.send(AgentEvent::Usage {
             prompt_tokens: 1_000,
             completion_tokens: 200,
+            decode_ms: None,
         })
         .await
         .unwrap();
@@ -1064,6 +1081,7 @@ mod tests {
         tx.send(AgentEvent::Usage {
             prompt_tokens: 400,
             completion_tokens: 80,
+            decode_ms: None,
         })
         .await
         .unwrap();
@@ -1073,6 +1091,7 @@ mod tests {
         tx.send(AgentEvent::Usage {
             prompt_tokens: 550,
             completion_tokens: 20,
+            decode_ms: None,
         })
         .await
         .unwrap();
@@ -1145,6 +1164,7 @@ mod tests {
         tx.send(AgentEvent::Usage {
             prompt_tokens: 200,
             completion_tokens: 40,
+            decode_ms: None,
         })
         .await
         .unwrap();
@@ -1154,6 +1174,7 @@ mod tests {
         tx.send(AgentEvent::Usage {
             prompt_tokens: 260,
             completion_tokens: 10,
+            decode_ms: None,
         })
         .await
         .unwrap();
@@ -1231,6 +1252,7 @@ mod tests {
         tx1.send(AgentEvent::Usage {
             prompt_tokens: 500,
             completion_tokens: 50,
+            decode_ms: None,
         })
         .await
         .unwrap();
@@ -1259,6 +1281,7 @@ mod tests {
         tx2.send(AgentEvent::Usage {
             prompt_tokens: 900,
             completion_tokens: 100,
+            decode_ms: None,
         })
         .await
         .unwrap();
@@ -1280,6 +1303,7 @@ mod tests {
         tx2.send(AgentEvent::Usage {
             prompt_tokens: 1200,
             completion_tokens: 80,
+            decode_ms: None,
         })
         .await
         .unwrap();
@@ -1328,6 +1352,7 @@ mod tests {
         tx.send(AgentEvent::Usage {
             prompt_tokens: 700,
             completion_tokens: 40,
+            decode_ms: None,
         })
         .await
         .unwrap();
@@ -1373,6 +1398,7 @@ mod tests {
         tx2.send(AgentEvent::Usage {
             prompt_tokens: 600,
             completion_tokens: 60,
+            decode_ms: None,
         })
         .await
         .unwrap();

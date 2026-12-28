@@ -127,6 +127,7 @@ impl CapyInferProvider {
             max_tokens: self.max_tokens.map(|m| m as usize),
             temperature: options.temperature,
             reasoning_effort: options.reasoning_effort.map(str::to_owned),
+            session_id: options.session_id.map(str::to_owned),
         }
     }
 }
@@ -142,6 +143,8 @@ struct UdsRequestPayload {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
 }
 
 #[cfg(unix)]
@@ -161,6 +164,8 @@ enum UdsEvent {
     },
     Done {
         usage: UdsUsage,
+        #[serde(default)]
+        decode_ms: Option<f64>,
     },
     Error {
         message: String,
@@ -394,9 +399,12 @@ impl Provider for CapyInferProvider {
                                 break;
                             }
                         }
-                        UdsEvent::Done { usage } => {
+                        UdsEvent::Done { usage, decode_ms } => {
                             let total_ms = started.elapsed().as_millis() as u64;
                             let ttft_ms = first_token_ms.unwrap_or(total_ms);
+                            let decode_ms = decode_ms
+                                .filter(|ms| ms.is_finite() && *ms > 0.0)
+                                .map(|ms| ms.round() as u64);
                             return Ok(Reply {
                                 text: (!text.is_empty()).then_some(text),
                                 tool_calls,
@@ -405,6 +413,7 @@ impl Provider for CapyInferProvider {
                                     prompt_tokens: usage.prompt_tokens,
                                     ttft_ms,
                                     total_ms,
+                                    decode_ms,
                                 }),
                             });
                         }
@@ -461,6 +470,7 @@ mod tests {
             assert_eq!(req["messages"][0]["content"], "read main.rs");
             assert_eq!(req["reasoning_effort"], "low");
             assert_eq!(req["temperature"], 0.0);
+            assert_eq!(req["session_id"], "sess-kv-42");
             assert_eq!(req["tools"][0]["function"]["name"], "read_file");
 
             let frames = [
@@ -512,6 +522,7 @@ mod tests {
                     reasoning_effort: Some("low"),
                     temperature: Some(0.0),
                     seed: None,
+                    session_id: Some("sess-kv-42"),
                 },
                 Some(tx),
             ),
@@ -531,7 +542,14 @@ mod tests {
         assert_eq!(reply.tool_calls[0].name, "read_file");
         assert_eq!(reply.tool_calls[0].arguments, r#"{"path":"src/main.rs"}"#);
         assert_eq!(reply.usage, Some((42, 18)));
-        assert_eq!(reply.timing.unwrap().prompt_tokens, 42);
+        let timing = reply.timing.unwrap();
+        assert_eq!(timing.prompt_tokens, 42);
+        assert_eq!(timing.decode_ms, Some(340));
+        let tok_s = timing.decode_tok_s(18).unwrap();
+        assert!(
+            (tok_s - 50.0).abs() < 0.01,
+            "expected 50.0 tok/s, got {tok_s}"
+        );
         assert_eq!(
             events,
             vec![

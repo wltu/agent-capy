@@ -188,22 +188,27 @@ pub async fn render_events_to(
             AgentEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                decode_ms,
             } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 text_since_diag = false;
+                let speed = decode_ms
+                    .and_then(|ms| capy_core::provider::decode_tok_s(completion_tokens, ms))
+                    .map(|rate| format!(", {rate:.1} tok/s"))
+                    .unwrap_or_default();
                 if let Some(p) = price {
                     let usd = format_usd(
                         p.cost_usd(u64::from(prompt_tokens), u64::from(completion_tokens)),
                     );
                     writeln!(
                         err,
-                        "{DIM}tokens: {prompt_tokens} in, {completion_tokens} out ({usd}){RESET}"
+                        "{DIM}tokens: {prompt_tokens} in, {completion_tokens} out{speed} ({usd}){RESET}"
                     )?;
                 } else {
                     writeln!(
                         err,
-                        "{DIM}tokens: {prompt_tokens} in, {completion_tokens} out{RESET}"
+                        "{DIM}tokens: {prompt_tokens} in, {completion_tokens} out{speed}{RESET}"
                     )?;
                 }
             }
@@ -519,6 +524,7 @@ mod tests {
                 tx.send(AgentEvent::Usage {
                     prompt_tokens: 12,
                     completion_tokens: 34,
+                    decode_ms: None,
                 })
                 .await
                 .unwrap();
@@ -721,6 +727,7 @@ mod tests {
                 tx.send(AgentEvent::Usage {
                     prompt_tokens: 5,
                     completion_tokens: 2,
+                    decode_ms: None,
                 })
                 .await
                 .unwrap();
@@ -760,6 +767,7 @@ mod tests {
                 tx.send(AgentEvent::Usage {
                     prompt_tokens: 57,
                     completion_tokens: 170,
+                    decode_ms: None,
                 })
                 .await
                 .unwrap();
@@ -801,6 +809,7 @@ mod tests {
                 tx.send(AgentEvent::Usage {
                     prompt_tokens: 336,
                     completion_tokens: 44,
+                    decode_ms: None,
                 })
                 .await
                 .unwrap();
@@ -951,6 +960,7 @@ mod tests {
                 tx.send(AgentEvent::Usage {
                     prompt_tokens: 1_000,
                     completion_tokens: 200,
+                    decode_ms: None,
                 })
                 .await
                 .unwrap();
@@ -1018,5 +1028,33 @@ mod tests {
         assert!(!err_s.contains("\x1b]52"), "OSC 52 escaped raw: {err_s:?}");
         assert!(!err_s.contains('\r'), "CR escaped raw: {err_s:?}");
         assert!(err_s.contains("\\u{1b}"), "{err_s:?}");
+    }
+
+    #[tokio::test]
+    async fn usage_prints_tok_per_sec_when_decode_ms_present() {
+        let (tx, rx) = mpsc::channel(16);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let ((), res) = tokio::join!(
+            async move {
+                tx.send(AgentEvent::Usage {
+                    prompt_tokens: 500,
+                    completion_tokens: 101,
+                    decode_ms: Some(2000),
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::TextDelta("ok".into())).await.unwrap();
+                tx.send(AgentEvent::TurnDone).await.unwrap();
+            },
+            render_events_to(rx, &mut out, &mut err, true, None, |_, _| {
+                ApprovalDecision::Approve
+            })
+        );
+        res.unwrap();
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            format!("{DIM}tokens: 500 in, 101 out, 50.0 tok/s{RESET}\n")
+        );
     }
 }

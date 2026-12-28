@@ -115,6 +115,7 @@ mod tests {
                     reasoning_effort: Some("low"),
                     temperature: Some(0.0),
                     seed: None,
+                    session_id: None,
                 },
                 Some(tx),
             ),

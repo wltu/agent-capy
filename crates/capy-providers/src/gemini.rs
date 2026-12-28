@@ -584,6 +584,7 @@ impl GeminiProvider {
                 prompt_tokens: usage.map(|(p, _)| p).unwrap_or(0),
                 ttft_ms,
                 total_ms,
+                decode_ms: None,
             }),
         })
     }
@@ -865,6 +866,7 @@ mod tests {
                         capy_core::agent::AgentEvent::Usage {
                             prompt_tokens,
                             completion_tokens,
+                            ..
                         } => usages.push((prompt_tokens, completion_tokens)),
                         _ => {}
                     }
