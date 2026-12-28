@@ -295,6 +295,53 @@ pub async fn run_repl_tui(
     let driver_handle = tokio::spawn(async move {
         let cwd = cwd_buf.as_path();
         let mut bg_tasks: JoinSet<()> = JoinSet::new();
+
+        // Start local same-user Unix socket IPC bridge for VS Code / Cursor / Zed selections.
+        let mut ide_live_enabled = true;
+        let (ide_bridge, ide_socket_path, ide_bridge_error) =
+            match capy_tools::PathGuard::with_extra_denies(cwd, &app_config.permissions.deny_paths)
+                .map_err(anyhow::Error::from)
+                .and_then(|guard| crate::ide::IdeBridgeHandle::start(cwd.to_path_buf(), guard))
+            {
+                Ok((handle, mut ide_rx)) => {
+                    let sock = handle.socket_path().map(Path::to_path_buf);
+                    let tx = driver_tx.clone();
+                    bg_tasks.spawn(async move {
+                        while let Some(ev) = ide_rx.recv().await {
+                            match ev {
+                                crate::ide::IdeIncomingEvent::Pinned(sel) => {
+                                    if tx
+                                        .send(DriverEvent::SelectionPinned(sel.into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                crate::ide::IdeIncomingEvent::Live(opt) => {
+                                    if tx
+                                        .send(DriverEvent::LiveSelectionChanged(
+                                            opt.map(Into::into),
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                crate::ide::IdeIncomingEvent::Warning(msg) => {
+                                    if tx.send(DriverEvent::Notice(msg)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    (Some(handle), sock, None)
+                }
+                Err(err) => (None, None, Some(format!("{err:#}"))),
+            };
+
         if let Some((kind, endpoint)) = initial_setup_provider {
             spawn_setup_discovery(
                 &mut bg_tasks,
@@ -772,6 +819,38 @@ pub async fn run_repl_tui(
                     let report = diagnostics::format_permissions_report(&state.policy);
                     let _ = driver_tx.send(DriverEvent::Notice(report)).await;
                 }
+                UiCommand::TerminalFocused => {
+                    if let Some(ref bridge) = ide_bridge {
+                        bridge.touch_active();
+                    }
+                }
+                UiCommand::IdeCommand(args_raw) => {
+                    match crate::ide::handle_ide_slash_command(
+                        &args_raw,
+                        cwd,
+                        ide_socket_path.as_deref(),
+                        ide_bridge_error.as_deref(),
+                        ide_live_enabled,
+                    ) {
+                        Ok(outcome) => {
+                            if outcome.claim_target
+                                && let Some(ref bridge) = ide_bridge
+                            {
+                                bridge.touch_active();
+                            }
+                            if let Some(live) = outcome.set_live {
+                                ide_live_enabled = live;
+                                let _ = driver_tx
+                                    .send(DriverEvent::IdeLiveTrackingChanged(live))
+                                    .await;
+                            }
+                            let _ = driver_tx.send(DriverEvent::Notice(outcome.message)).await;
+                        }
+                        Err(err) => {
+                            let _ = driver_tx.send(DriverEvent::Error(format!("{err:#}"))).await;
+                        }
+                    }
+                }
                 UiCommand::OpenFeaturesBoard => {
                     let features_path = cwd.join(capy_harness::features::FEATURES_REL_PATH);
                     if !features_path.is_file() {
@@ -1207,6 +1286,9 @@ pub async fn run_repl_tui(
                                         new_sandbox,
                                         |t| t,
                                     );
+                                    if let Some(ref bridge) = ide_bridge {
+                                        bridge.update_path_guard(new_guard);
+                                    }
                                     specs = registry.specs();
 
                                     provider = Some(new_provider);
@@ -1284,8 +1366,24 @@ pub async fn run_repl_tui(
                     let report = diagnostics::format_usage_summary(&usage, price, &status);
                     let _ = driver_tx.send(DriverEvent::UsageReport(report)).await;
                 }
-                UiCommand::SubmitPrompt(task) => {
+                cmd @ (UiCommand::SubmitPrompt(_) | UiCommand::SubmitPromptWithContext { .. }) => {
+                    if let Some(ref bridge) = ide_bridge {
+                        bridge.touch_active();
+                    }
+                    let (prompt, attachments) = match cmd {
+                        UiCommand::SubmitPrompt(p) => (p, Vec::new()),
+                        UiCommand::SubmitPromptWithContext {
+                            prompt,
+                            attachments,
+                        } => (prompt, attachments),
+                        _ => unreachable!(),
+                    };
                     let Some(active_provider) = provider.as_deref() else {
+                        if !attachments.is_empty() {
+                            let _ = driver_tx
+                                .send(DriverEvent::RestorePinnedContext(attachments))
+                                .await;
+                        }
                         let _ = driver_tx
                             .send(DriverEvent::Error(
                                 "no provider configured yet — run /setup first".into(),
@@ -1299,6 +1397,8 @@ pub async fn run_repl_tui(
                             .await;
                         continue;
                     };
+                    let task =
+                        crate::ide::format_prompt_with_tui_attachments(&prompt, &attachments);
 
                     if state.session.is_none() {
                         match SessionWriter::create(cwd, active_provider.model()) {

@@ -87,6 +87,7 @@ enum ReplInput<'a> {
     Mcp,
     Sandbox,
     Permissions,
+    Ide(&'a str),
     Reasoning,
     Plan(&'a str),
     Features,
@@ -120,6 +121,7 @@ fn classify_input(line: &str) -> ReplInput<'_> {
         "/mcp" => ReplInput::Mcp,
         "/sandbox" => ReplInput::Sandbox,
         "/permissions" => ReplInput::Permissions,
+        "/ide" => ReplInput::Ide(rest),
         "/reasoning" => ReplInput::Reasoning,
         "/plan" => ReplInput::Plan(rest),
         "/features" => ReplInput::Features,
@@ -579,6 +581,12 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                         "{DIM}{}{RESET}",
                         diagnostics::format_permissions_report(&state.policy)
                     );
+                }
+                ReplInput::Ide(raw) => {
+                    match crate::ide::handle_ide_slash_command(raw, cwd, None, None, false) {
+                        Ok(outcome) => eprintln!("{DIM}{}{RESET}", outcome.message),
+                        Err(err) => eprintln!("{RED}{err:#}{RESET}"),
+                    }
                 }
                 ReplInput::Plan(raw) => {
                     let mut force = false;

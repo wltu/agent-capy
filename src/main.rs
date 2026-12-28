@@ -1,5 +1,6 @@
 mod cli;
 mod diagnostics;
+mod ide;
 mod project;
 mod repl;
 mod run;
@@ -725,6 +726,7 @@ enum HeadlessSlashCommand<'a> {
     Feature(&'a str),
     Run(&'a str),
     Sessions(&'a str),
+    Attach(&'a str),
 }
 
 fn parse_headless_slash_command(task: &str) -> Option<HeadlessSlashCommand<'_>> {
@@ -741,6 +743,8 @@ fn parse_headless_slash_command(task: &str) -> Option<HeadlessSlashCommand<'_>> 
         "/feature" => Some(HeadlessSlashCommand::Feature(rest)),
         "/run" => Some(HeadlessSlashCommand::Run(rest)),
         "/sessions" => Some(HeadlessSlashCommand::Sessions(rest)),
+        "/attach" => Some(HeadlessSlashCommand::Attach(rest)),
+        "/attach-zed" => Some(HeadlessSlashCommand::Attach("--zed")),
         _ => None,
     }
 }
@@ -1259,6 +1263,31 @@ async fn run_cli(
             .and_then(parse_headless_slash_command)
     {
         match slash {
+            HeadlessSlashCommand::Attach(raw) => {
+                let msg = ide::handle_headless_attach(raw).await?;
+                match args.output_format {
+                    headless::OutputFormat::Text => println!("{msg}"),
+                    headless::OutputFormat::Json => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "message": msg
+                            }))?
+                        );
+                    }
+                    headless::OutputFormat::StreamJson => {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "ok": true,
+                                "message": msg
+                            }))?
+                        );
+                    }
+                }
+                return Ok(exit::EXIT_OK);
+            }
             HeadlessSlashCommand::Sessions(raw) => {
                 let mut parts = raw.split_whitespace();
                 let chain = match (parts.next(), parts.next()) {
