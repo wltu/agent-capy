@@ -11,8 +11,8 @@ mod time_travel;
 mod tui;
 
 pub(crate) use agent_capy::{
-    CliContextStrategy, CliProvider, build_provider, build_provider_for_role, exit, headless,
-    parse_temperature, provider_kind_name,
+    CliCodeIntelMode, CliContextStrategy, CliProvider, build_provider, build_provider_for_role,
+    exit, headless, parse_temperature, provider_kind_name,
 };
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
 use capy_tools as tools;
@@ -145,6 +145,10 @@ struct Args {
     #[arg(long)]
     no_sandbox: bool,
 
+    /// Code intelligence mode: off, treesitter (repo map + AST tools), or full (+ LSP diagnostics)
+    #[arg(long, value_enum)]
+    codeintel: Option<CliCodeIntelMode>,
+
     /// Load project AGENTS.md into the system prompt (pass --load-agents-md=false to skip) [default: true]
     #[arg(long, action = clap::ArgAction::Set)]
     load_agents_md: Option<bool>,
@@ -237,6 +241,7 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
             enabled: Some(false),
             ..config::PartialSandboxConfig::default()
         }),
+        codeintel: args.codeintel.map(CliCodeIntelMode::to_partial_config),
     }
 }
 

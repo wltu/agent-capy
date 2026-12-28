@@ -178,6 +178,113 @@ impl PermissionsConfig {
     }
 }
 
+pub const DEFAULT_REPO_MAP_TOKENS: u32 = 1_500;
+pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 1_500;
+pub const DEFAULT_MAX_DIAGNOSTICS: usize = 10;
+
+/// Diagnostic severity filter for post-edit LSP feedback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverityFilter {
+    #[default]
+    ErrorsAndWarnings,
+    ErrorsOnly,
+}
+
+impl DiagnosticSeverityFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ErrorsAndWarnings => "errors_and_warnings",
+            Self::ErrorsOnly => "errors_only",
+        }
+    }
+}
+
+/// Code intelligence settings (`[codeintel]` in config.toml).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodeIntelConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub repo_map: bool,
+    #[serde(default = "default_repo_map_tokens")]
+    pub repo_map_tokens: u32,
+    #[serde(default = "default_true")]
+    pub lsp: bool,
+    #[serde(default = "default_lsp_timeout_ms")]
+    pub lsp_timeout_ms: u64,
+    #[serde(default)]
+    pub diagnostic_severity: DiagnosticSeverityFilter,
+    #[serde(default = "default_max_diagnostics")]
+    pub max_diagnostics: usize,
+}
+
+fn default_repo_map_tokens() -> u32 {
+    DEFAULT_REPO_MAP_TOKENS
+}
+
+fn default_lsp_timeout_ms() -> u64 {
+    DEFAULT_LSP_TIMEOUT_MS
+}
+
+fn default_max_diagnostics() -> usize {
+    DEFAULT_MAX_DIAGNOSTICS
+}
+
+impl Default for CodeIntelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            repo_map: true,
+            repo_map_tokens: DEFAULT_REPO_MAP_TOKENS,
+            lsp: true,
+            lsp_timeout_ms: DEFAULT_LSP_TIMEOUT_MS,
+            diagnostic_severity: DiagnosticSeverityFilter::default(),
+            max_diagnostics: DEFAULT_MAX_DIAGNOSTICS,
+        }
+    }
+}
+
+/// Sparse `[codeintel]` layer for config/CLI merging without clobbering unset fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartialCodeIntelConfig {
+    pub enabled: Option<bool>,
+    pub repo_map: Option<bool>,
+    pub repo_map_tokens: Option<u32>,
+    pub lsp: Option<bool>,
+    pub lsp_timeout_ms: Option<u64>,
+    pub diagnostic_severity: Option<DiagnosticSeverityFilter>,
+    pub max_diagnostics: Option<usize>,
+}
+
+impl CodeIntelConfig {
+    pub fn merge(&mut self, other: PartialCodeIntelConfig) {
+        if let Some(enabled) = other.enabled {
+            self.enabled = enabled;
+        }
+        if let Some(repo_map) = other.repo_map {
+            self.repo_map = repo_map;
+        }
+        if let Some(tokens) = other.repo_map_tokens {
+            self.repo_map_tokens = tokens;
+        }
+        if let Some(lsp) = other.lsp {
+            self.lsp = lsp;
+        }
+        if let Some(timeout_ms) = other.lsp_timeout_ms {
+            self.lsp_timeout_ms = timeout_ms;
+        }
+        if let Some(severity) = other.diagnostic_severity {
+            self.diagnostic_severity = severity;
+        }
+        if let Some(max) = other.max_diagnostics {
+            self.max_diagnostics = max;
+        }
+    }
+}
+
 /// User-only OS sandbox settings (`[sandbox]` in user config; never allowed in `.capy/config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -961,6 +1068,7 @@ pub struct AppConfig {
     pub context_strategy: Option<ContextStrategy>,
     pub permissions: PermissionsConfig,
     pub sandbox: SandboxConfig,
+    pub codeintel: CodeIntelConfig,
     pub cli_context_window: Option<u32>,
 }
 
@@ -991,6 +1099,7 @@ impl Default for AppConfig {
             context_strategy: None,
             permissions: PermissionsConfig::default(),
             sandbox: SandboxConfig::default(),
+            codeintel: CodeIntelConfig::default(),
             cli_context_window: None,
         }
     }
@@ -1024,6 +1133,7 @@ pub struct PartialConfig {
     pub context_strategy: Option<ContextStrategy>,
     pub permissions: Option<PermissionsConfig>,
     pub sandbox: Option<PartialSandboxConfig>,
+    pub codeintel: Option<PartialCodeIntelConfig>,
 }
 
 impl AppConfig {
@@ -1099,6 +1209,9 @@ impl AppConfig {
         }
         if let Some(sandbox) = layer.sandbox {
             self.sandbox.merge(sandbox);
+        }
+        if let Some(codeintel) = layer.codeintel {
+            self.codeintel.merge(codeintel);
         }
     }
 
@@ -1628,6 +1741,24 @@ impl AppConfig {
                 )));
             }
         }
+        if self.codeintel.lsp_timeout_ms > 300_000 {
+            return Err(ConfigError::Invalid(format!(
+                "codeintel.lsp_timeout_ms must be <= 300000 (got {})",
+                self.codeintel.lsp_timeout_ms
+            )));
+        }
+        if self.codeintel.repo_map_tokens > 32_768 {
+            return Err(ConfigError::Invalid(format!(
+                "codeintel.repo_map_tokens must be <= 32768 (got {})",
+                self.codeintel.repo_map_tokens
+            )));
+        }
+        if self.codeintel.max_diagnostics > 200 {
+            return Err(ConfigError::Invalid(format!(
+                "codeintel.max_diagnostics must be <= 200 (got {})",
+                self.codeintel.max_diagnostics
+            )));
+        }
         Ok(())
     }
 }
@@ -1805,6 +1936,12 @@ fn load_with_requirement(
         if layer.checkpoints.is_some() {
             return Err(ConfigError::Invalid(format!(
                 "{}: `checkpoints` can only be set in user config (never in project .capy/config.toml)",
+                path.display()
+            )));
+        }
+        if layer.codeintel.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `codeintel` can only be set in user config or via --codeintel (never in project .capy/config.toml)",
                 path.display()
             )));
         }
@@ -2932,5 +3069,82 @@ extra_readable_paths = ["~/.aws"]
         cfg.providers.capy_infer.endpoint = Some("   ".into());
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("endpoint"), "{err}");
+    }
+
+    #[test]
+    fn codeintel_config_defaults_parses_and_merges_sparsely() {
+        let dir = TempDir::new("codeintel_cfg");
+        let user = dir.write(
+            "user.toml",
+            r#"
+model = "qwen3:27b"
+
+[codeintel]
+enabled = true
+repo_map = true
+repo_map_tokens = 2000
+lsp = true
+lsp_timeout_ms = 2500
+diagnostic_severity = "errors_only"
+max_diagnostics = 5
+"#,
+        );
+        let mut loaded = load_from(Some(&user), None).unwrap();
+        assert!(loaded.config.codeintel.enabled);
+        assert!(loaded.config.codeintel.repo_map);
+        assert_eq!(loaded.config.codeintel.repo_map_tokens, 2000);
+        assert!(loaded.config.codeintel.lsp);
+        assert_eq!(loaded.config.codeintel.lsp_timeout_ms, 2500);
+        assert_eq!(
+            loaded.config.codeintel.diagnostic_severity,
+            DiagnosticSeverityFilter::ErrorsOnly
+        );
+        assert_eq!(loaded.config.codeintel.max_diagnostics, 5);
+
+        // Sparse merge (e.g. --codeintel treesitter) only overrides specified fields.
+        loaded.config.apply(PartialConfig {
+            codeintel: Some(PartialCodeIntelConfig {
+                lsp: Some(false),
+                ..PartialCodeIntelConfig::default()
+            }),
+            ..PartialConfig::default()
+        });
+        assert!(!loaded.config.codeintel.lsp);
+        assert_eq!(loaded.config.codeintel.repo_map_tokens, 2000);
+        assert_eq!(loaded.config.codeintel.max_diagnostics, 5);
+
+        // Project .capy/config.toml must never be allowed to set `[codeintel]`.
+        let proj = dir.write(
+            "project.toml",
+            r#"
+[codeintel]
+enabled = true
+lsp = true
+"#,
+        );
+        let err = load_from(Some(&user), Some(&proj)).err().unwrap();
+        assert!(err.to_string().contains("codeintel"), "{err}");
+
+        // Extreme values must fail validation rather than overflowing Instant or blowing context.
+        let mut bad = AppConfig {
+            model: Some("test-model".into()),
+            ..AppConfig::default()
+        };
+        bad.codeintel.lsp_timeout_ms = u64::MAX;
+        assert!(
+            bad.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("lsp_timeout_ms")
+        );
+
+        bad.codeintel.lsp_timeout_ms = 3000;
+        bad.codeintel.repo_map_tokens = 100_000_000;
+        assert!(
+            bad.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("repo_map_tokens")
+        );
     }
 }
