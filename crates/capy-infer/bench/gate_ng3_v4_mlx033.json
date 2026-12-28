@@ -1,0 +1,186 @@
+{
+  "tool_suite": {
+    "valid": 5,
+    "malformed": 0,
+    "total": 5,
+    "details": [
+      {
+        "prompt": "Read lines 1 to 40 of src/main.rs using read_file.",
+        "ok": true,
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "arguments": "{\"path\":\"src/main.rs\",\"start_line\":1,\"end_line\":40}"
+            }
+          }
+        ],
+        "timings": {
+          "prompt_eval_ms": 1568.201708,
+          "decode_ms": 4404.584417,
+          "prefill_tok_s": 505.0370726926921,
+          "decode_tok_s": 24.065834586091896,
+          "grammar_masked_steps": 34,
+          "grammar_avg_mask_us": 248.2941176470588,
+          "ff_tokens_skipped": 31,
+          "spec_drafted": 0,
+          "spec_accepted": 0
+        },
+        "wall_ms": 5985.1
+      },
+      {
+        "prompt": "Run `cargo test` with timeout_s 60 using run_command.",
+        "ok": true,
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "run_command",
+              "arguments": "{\"command\":\"cargo test\",\"timeout_s\":60}"
+            }
+          }
+        ],
+        "timings": {
+          "prompt_eval_ms": 116.392667,
+          "decode_ms": 3845.742584,
+          "prefill_tok_s": 146.05731132529164,
+          "decode_tok_s": 23.66253019081425,
+          "grammar_masked_steps": 25,
+          "grammar_avg_mask_us": 324.52,
+          "ff_tokens_skipped": 24,
+          "spec_drafted": 0,
+          "spec_accepted": 0
+        },
+        "wall_ms": 3965.8
+      },
+      {
+        "prompt": "Read Cargo.toml using read_file.",
+        "ok": true,
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "arguments": "{\"path\":\"Cargo.toml\"}"
+            }
+          }
+        ],
+        "timings": {
+          "prompt_eval_ms": 89.63062500000001,
+          "decode_ms": 2808.631833,
+          "prefill_tok_s": 100.41210802669288,
+          "decode_tok_s": 23.498985956270047,
+          "grammar_masked_steps": 17,
+          "grammar_avg_mask_us": 470.0,
+          "ff_tokens_skipped": 17,
+          "spec_drafted": 0,
+          "spec_accepted": 0
+        },
+        "wall_ms": 2901.5
+      },
+      {
+        "prompt": "Edit src/lib.rs to replace `foo` with `bar` using edit_file.",
+        "ok": true,
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "arguments": "{\"path\":\"src/lib.rs\"}"
+            }
+          }
+        ],
+        "timings": {
+          "prompt_eval_ms": 113.51325,
+          "decode_ms": 3541.39075,
+          "prefill_tok_s": 176.19088520503115,
+          "decode_tok_s": 21.742870368089147,
+          "grammar_masked_steps": 18,
+          "grammar_avg_mask_us": 447.3888888888889,
+          "ff_tokens_skipped": 17,
+          "spec_drafted": 0,
+          "spec_accepted": 0
+        },
+        "wall_ms": 3658.6
+      },
+      {
+        "prompt": "Run `git status` using run_command.",
+        "ok": true,
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "run_command",
+              "arguments": "{\"command\":\"git status\"}"
+            }
+          }
+        ],
+        "timings": {
+          "prompt_eval_ms": 92.38312499999999,
+          "decode_ms": 3096.970417,
+          "prefill_tok_s": 108.24487697293202,
+          "decode_tok_s": 22.27983826427361,
+          "grammar_masked_steps": 17,
+          "grammar_avg_mask_us": 493.3529411764706,
+          "ff_tokens_skipped": 17,
+          "spec_drafted": 0,
+          "spec_accepted": 0
+        },
+        "wall_ms": 3193.0
+      }
+    ]
+  },
+  "json_schema": {
+    "valid": true,
+    "parsed": {
+      "language": "Rust",
+      "memory_safe": true,
+      "edition": 2024
+    },
+    "has_reasoning": true,
+    "timings": {
+      "prompt_eval_ms": 444.505125,
+      "decode_ms": 7630.327333,
+      "prefill_tok_s": 449.93856932470686,
+      "decode_tok_s": 18.347836716587686,
+      "grammar_masked_steps": 15,
+      "grammar_avg_mask_us": 37.13333333333333,
+      "ff_tokens_skipped": 4,
+      "spec_drafted": 0,
+      "spec_accepted": 0
+    },
+    "wall_ms": 8078.1
+  },
+  "parallel_attempts": {
+    "attempts": 4,
+    "warm_turn_ms": 9092.0,
+    "warm_prompt_tokens": 4598,
+    "parallel_wall_s": 10.67,
+    "total_completion_tokens": 512,
+    "aggregate_tok_s": 47.98,
+    "prompt_tokens": [
+      4662,
+      4665,
+      4665,
+      4662
+    ],
+    "cached_tokens": [
+      4647,
+      4598,
+      4647,
+      4647
+    ],
+    "prefill_ms": [
+      100.17475,
+      232.66045799999998,
+      133.930459,
+      99.48145799999999
+    ]
+  }
+}

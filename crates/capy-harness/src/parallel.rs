@@ -438,6 +438,7 @@ impl Provider for SemaphoreTimedProvider {
                 prompt_tokens,
                 ttft_ms,
                 total_ms,
+                decode_ms: None,
             });
             reply.timing = Some(timing);
             timings
@@ -818,6 +819,7 @@ async fn run_single_attempt(args: SingleAttemptArgs) -> (AttemptSummary, Option<
                 AgentEvent::Usage {
                     prompt_tokens: p,
                     completion_tokens: c,
+                    ..
                 } => {
                     turns += 1;
                     prompt_tokens += u64::from(p);
@@ -1366,6 +1368,7 @@ mod tests {
                 prompt_tokens,
                 ttft_ms: 40,
                 total_ms: 100,
+                decode_ms: None,
             }),
         }
     }

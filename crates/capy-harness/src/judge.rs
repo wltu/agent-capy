@@ -381,6 +381,7 @@ async fn run_model_judge_vote(
                 reasoning_effort: Some("low"),
                 temperature: Some(0.0),
                 seed: None,
+                session_id: None,
             },
             None,
         )

@@ -354,6 +354,7 @@ impl AnthropicProvider {
                 prompt_tokens: usage.map(|(p, _)| p).unwrap_or(0),
                 ttft_ms,
                 total_ms,
+                decode_ms: None,
             }),
         })
     }

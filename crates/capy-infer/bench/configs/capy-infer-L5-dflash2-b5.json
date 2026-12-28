@@ -1,0 +1,18 @@
+{
+  "name": "capy-infer-L5-dflash2-b5-stoch",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "muse-glimmer-1.5-4bit",
+  "health_timeout_s": 180,
+  "concurrency": 4,
+  "prefill_lengths": [4096],
+  "extra_body": {
+    "reasoning_effort": "low"
+  },
+  "temperature": 0.6,
+  "memory": {
+    "cap_gib": 42,
+    "probe": ["bash", "bench/mem_macos.sh", "capy-infer"],
+    "interval_s": 3
+  },
+  "require_ac": true
+}

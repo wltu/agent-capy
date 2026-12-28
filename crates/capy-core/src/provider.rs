@@ -89,6 +89,41 @@ pub struct RequestTiming {
     pub prompt_tokens: u32,
     pub ttft_ms: u64,
     pub total_ms: u64,
+    /// Server-measured decode duration in milliseconds when reported by the backend
+    /// (falls back to `total_ms.saturating_sub(ttft_ms)` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_ms: Option<u64>,
+}
+
+impl RequestTiming {
+    /// Decode duration in milliseconds, preferring server-reported `decode_ms` over
+    /// client-measured `total_ms - ttft_ms`.
+    pub fn effective_decode_ms(&self) -> u64 {
+        self.decode_ms
+            .unwrap_or_else(|| self.total_ms.saturating_sub(self.ttft_ms))
+    }
+
+    /// Compute decode throughput in tokens/sec for `completion_tokens`.
+    pub fn decode_tok_s(&self, completion_tokens: u32) -> Option<f64> {
+        decode_tok_s(completion_tokens, self.effective_decode_ms())
+    }
+}
+
+/// Compute decode throughput (tokens/second) from completion tokens and decode duration in ms.
+///
+/// Uses `(completion_tokens - 1) / (decode_ms / 1000)` when `completion_tokens > 1` so the first
+/// token (counted in TTFT / prefill) is excluded, matching standard inference benchmarks.
+pub fn decode_tok_s(completion_tokens: u32, decode_ms: u64) -> Option<f64> {
+    if completion_tokens == 0 || decode_ms == 0 {
+        return None;
+    }
+    let tokens = if completion_tokens > 1 {
+        f64::from(completion_tokens - 1)
+    } else {
+        1.0
+    };
+    let rate = tokens / (decode_ms as f64 / 1000.0);
+    rate.is_finite().then_some(rate)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -111,6 +146,7 @@ pub struct ChatOptions<'a> {
     pub reasoning_effort: Option<&'a str>,
     pub temperature: Option<f32>,
     pub seed: Option<u32>,
+    pub session_id: Option<&'a str>,
 }
 
 pub type ChatFuture<'a> = Pin<Box<dyn Future<Output = Result<Reply, ProviderError>> + Send + 'a>>;
@@ -127,4 +163,35 @@ pub trait Provider: Send + Sync {
         sink: Option<mpsc::Sender<StreamEvent>>,
     ) -> ChatFuture<'a>;
     fn dry_run_request(&self, messages: &[Message], tools: &[ToolSpec]) -> serde_json::Value;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_tok_s_prefers_server_decode_ms_and_handles_edges() {
+        assert_eq!(decode_tok_s(0, 1000), None);
+        assert_eq!(decode_tok_s(10, 0), None);
+        let rate = decode_tok_s(51, 1000).unwrap();
+        assert!((rate - 50.0).abs() < 1e-6);
+
+        let timing_server = RequestTiming {
+            prompt_tokens: 100,
+            ttft_ms: 200,
+            total_ms: 1400,
+            decode_ms: Some(1000),
+        };
+        assert_eq!(timing_server.effective_decode_ms(), 1000);
+        assert!((timing_server.decode_tok_s(51).unwrap() - 50.0).abs() < 1e-6);
+
+        let timing_client = RequestTiming {
+            prompt_tokens: 100,
+            ttft_ms: 200,
+            total_ms: 1200,
+            decode_ms: None,
+        };
+        assert_eq!(timing_client.effective_decode_ms(), 1000);
+        assert!((timing_client.decode_tok_s(51).unwrap() - 50.0).abs() < 1e-6);
+    }
 }

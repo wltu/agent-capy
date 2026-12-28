@@ -1245,6 +1245,7 @@ fn build_parallel_json_result(params: ParallelJsonParams<'_>) -> headless::JsonR
             completion_tokens: total_completion,
             model_calls: outcome.telemetry.model_calls.saturating_add(judge_calls),
             cost_usd: total_cost,
+            decode_tok_s: None,
         },
         error,
         malformed_kind: None,

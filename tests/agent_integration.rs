@@ -620,6 +620,7 @@ async fn collect_run(
                     AgentEvent::Usage {
                         prompt_tokens,
                         completion_tokens,
+                        ..
                     } => RecordedEvent::Usage {
                         prompt_tokens,
                         completion_tokens,
@@ -1038,7 +1039,8 @@ async fn streaming_plain_fixture_emits_deltas_usage_and_turn_done() {
         events.get(events.len() - 2),
         Some(AgentEvent::Usage {
             prompt_tokens: 57,
-            completion_tokens: 170
+            completion_tokens: 170,
+            ..
         })
     ));
     assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));

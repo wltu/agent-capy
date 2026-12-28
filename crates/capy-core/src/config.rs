@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const DEFAULT_ENDPOINT: &str = "http://localhost:11434/v1";
+const DEFAULT_CAPY_INFER_ENDPOINT: &str = "/tmp/capy-infer.sock";
 const DEFAULT_ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1";
 const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1";
 const DEFAULT_GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -244,10 +245,22 @@ pub enum ProviderKind {
     Anthropic,
     OpenAi,
     Gemini,
+    #[serde(rename = "capy-infer", alias = "capy_infer")]
+    CapyInfer,
 }
 
 impl ProviderKind {
-    pub const ALL: [Self; 4] = [Self::Ollama, Self::Anthropic, Self::OpenAi, Self::Gemini];
+    pub const ALL: [Self; 5] = [
+        Self::Ollama,
+        Self::Anthropic,
+        Self::OpenAi,
+        Self::Gemini,
+        Self::CapyInfer,
+    ];
+
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Ollama | Self::CapyInfer)
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -255,6 +268,7 @@ impl ProviderKind {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
+            Self::CapyInfer => "capy-infer",
         }
     }
 
@@ -264,6 +278,7 @@ impl ProviderKind {
             Self::Anthropic => "Anthropic (Claude)",
             Self::OpenAi => "OpenAI (ChatGPT)",
             Self::Gemini => "Google Gemini",
+            Self::CapyInfer => "capy-infer (local MLX)",
         }
     }
 
@@ -273,6 +288,7 @@ impl ProviderKind {
             Self::Anthropic => DEFAULT_ANTHROPIC_ENDPOINT,
             Self::OpenAi => DEFAULT_OPENAI_ENDPOINT,
             Self::Gemini => DEFAULT_GEMINI_ENDPOINT,
+            Self::CapyInfer => DEFAULT_CAPY_INFER_ENDPOINT,
         }
     }
 }
@@ -306,6 +322,8 @@ pub struct ProvidersConfig {
     pub anthropic: ProviderSettings,
     pub openai: ProviderSettings,
     pub gemini: ProviderSettings,
+    #[serde(alias = "capy-infer")]
+    pub capy_infer: ProviderSettings,
 }
 
 impl ProvidersConfig {
@@ -314,6 +332,7 @@ impl ProvidersConfig {
         self.anthropic.merge(other.anthropic);
         self.openai.merge(other.openai);
         self.gemini.merge(other.gemini);
+        self.capy_infer.merge(other.capy_infer);
     }
 
     pub fn get(&self, kind: ProviderKind) -> &ProviderSettings {
@@ -322,6 +341,7 @@ impl ProvidersConfig {
             ProviderKind::Anthropic => &self.anthropic,
             ProviderKind::OpenAi => &self.openai,
             ProviderKind::Gemini => &self.gemini,
+            ProviderKind::CapyInfer => &self.capy_infer,
         }
     }
 
@@ -331,6 +351,7 @@ impl ProvidersConfig {
             ProviderKind::Anthropic => &mut self.anthropic,
             ProviderKind::OpenAi => &mut self.openai,
             ProviderKind::Gemini => &mut self.gemini,
+            ProviderKind::CapyInfer => &mut self.capy_infer,
         }
     }
 
@@ -339,6 +360,7 @@ impl ProvidersConfig {
             || self.anthropic.endpoint.is_some()
             || self.openai.endpoint.is_some()
             || self.gemini.endpoint.is_some()
+            || self.capy_infer.endpoint.is_some()
     }
 
     fn has_any_max_tokens(&self) -> bool {
@@ -346,6 +368,7 @@ impl ProvidersConfig {
             || self.anthropic.max_tokens.is_some()
             || self.openai.max_tokens.is_some()
             || self.gemini.max_tokens.is_some()
+            || self.capy_infer.max_tokens.is_some()
     }
 }
 
@@ -1141,7 +1164,9 @@ impl AppConfig {
         };
 
         let (default_strategy, default_unit) = match provider {
-            ProviderKind::Ollama => (ContextStrategy::Reset, WorkUnitSize::Small),
+            ProviderKind::Ollama | ProviderKind::CapyInfer => {
+                (ContextStrategy::Reset, WorkUnitSize::Small)
+            }
             ProviderKind::Anthropic | ProviderKind::OpenAi | ProviderKind::Gemini => {
                 (ContextStrategy::Compact, WorkUnitSize::Medium)
             }
@@ -1322,6 +1347,7 @@ impl AppConfig {
             ("anthropic", &self.providers.anthropic),
             ("openai", &self.providers.openai),
             ("gemini", &self.providers.gemini),
+            ("capy-infer", &self.providers.capy_infer),
         ] {
             if let Some(ep) = settings.endpoint.as_deref()
                 && ep.trim().is_empty()
@@ -2889,5 +2915,22 @@ extra_readable_paths = ["~/.aws"]
         let proj = dir.write("proj.toml", "[checkpoints]\nbackend = \"off\"\n");
         let err = load_from(Some(&user), Some(&proj)).err().unwrap();
         assert!(err.to_string().contains("checkpoints"), "{err}");
+    }
+
+    #[test]
+    fn validate_checks_capy_infer_provider_settings() {
+        let mut cfg = AppConfig {
+            provider: ProviderKind::CapyInfer,
+            ..AppConfig::default()
+        };
+        cfg.providers.capy_infer.model = Some("muse-glimmer-1.5-4bit".into());
+        cfg.providers.capy_infer.max_tokens = Some(0);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("capy-infer"), "{err}");
+
+        cfg.providers.capy_infer.max_tokens = Some(4096);
+        cfg.providers.capy_infer.endpoint = Some("   ".into());
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("endpoint"), "{err}");
     }
 }

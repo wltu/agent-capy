@@ -1335,6 +1335,7 @@ async fn tap_run_events(
             agent::AgentEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                ..
             } => {
                 let p = u64::from(*prompt_tokens);
                 let c = u64::from(*completion_tokens);

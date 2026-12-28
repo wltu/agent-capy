@@ -1,0 +1,15 @@
+{
+  "name": "mlxlm-muse-glimmer-4bit",
+  "base_url": "http://127.0.0.1:8081",
+  "model": "bench/models/Muse-Glimmer-1.5-30B-MLX-4bit",
+  "health_timeout_s": 180,
+  "concurrency": 4,
+  "prefill_lengths": [4096, 32768],
+  "temperature": 0.6,
+  "memory": {
+    "cap_gib": 42,
+    "probe": ["bash", "mem_macos.sh", "python3.12"],
+    "interval_s": 3
+  },
+  "require_ac": true
+}

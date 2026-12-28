@@ -874,6 +874,7 @@ pub fn parse_model_spec(raw: &str) -> (Option<capy_core::config::ProviderKind>, 
             "anthropic" | "claude" => Some(ProviderKind::Anthropic),
             "openai" => Some(ProviderKind::OpenAi),
             "gemini" | "google" => Some(ProviderKind::Gemini),
+            "capy-infer" | "capy_infer" => Some(ProviderKind::CapyInfer),
             _ => None,
         };
         if let Some(kind) = parsed
@@ -2025,7 +2026,7 @@ mod tests {
                 active_provider: ProviderKind::OpenAi,
                 active_model: "gpt-4o".into(),
                 catalog: ModelCatalog::bundled(),
-                configured_models: [None, None, Some("gpt-4o".into()), None],
+                configured_models: [None, None, Some("gpt-4o".into()), None, None],
             },
         )));
         handle_key_event(&mut state, press(KeyCode::Char('g')));

@@ -592,6 +592,7 @@ async fn run_init_impl(
                 if let agent::AgentEvent::Usage {
                     prompt_tokens: p,
                     completion_tokens: c,
+                    ..
                 } = &ev
                 {
                     let mut u = tap_usage.lock().expect("init usage mutex poisoned");

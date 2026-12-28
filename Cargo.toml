@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["evals"]
+exclude = ["evals", "crates/capy-infer"]
 
 [workspace.package]
 version = "1.0.0"
@@ -65,10 +65,11 @@ readme = "README.md"
 default-run = "capy"
 
 [features]
-default = ["openai", "anthropic", "gemini", "mcp", "sandbox", "tui"]
+default = ["openai", "anthropic", "gemini", "capy-infer", "mcp", "sandbox", "tui"]
 openai = ["capy-providers/openai"]
 anthropic = ["capy-providers/anthropic"]
 gemini = ["capy-providers/gemini"]
+capy-infer = ["capy-providers/capy-infer"]
 mcp = ["dep:capy-mcp"]
 sandbox = ["dep:capy-sandbox"]
 tui = ["dep:capy-tui"]

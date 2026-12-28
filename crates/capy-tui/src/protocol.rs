@@ -60,7 +60,7 @@ pub struct ModelSwitchSnapshot {
     pub active_provider: ProviderKind,
     pub active_model: String,
     pub catalog: ModelCatalog,
-    pub configured_models: [Option<String>; 4],
+    pub configured_models: [Option<String>; 5],
 }
 
 /// User decision returned from the in-TUI `/plan` approval modal.

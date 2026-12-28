@@ -569,6 +569,10 @@ fn render_model_switcher(
         ),
         (Some(capy_core::config::ProviderKind::OpenAi), "OpenAI"),
         (Some(capy_core::config::ProviderKind::Gemini), "Gemini"),
+        (
+            Some(capy_core::config::ProviderKind::CapyInfer),
+            "capy-infer",
+        ),
         (None, "All"),
     ];
     let mut tab_spans = Vec::new();
@@ -1426,6 +1430,14 @@ fn render_status_bar(frame: &mut Frame, area: Rect, state: &AppState, pal: &Them
         spans.push(Span::styled(
             format!("{sep}{usage}"),
             Style::default().fg(pal.muted),
+        ));
+    }
+
+    if let Some((speed, is_live)) = state.formatted_speed_inline() {
+        let color = if is_live { pal.accent } else { pal.muted };
+        spans.push(Span::styled(
+            format!("{sep}{speed}"),
+            Style::default().fg(color),
         ));
     }
 

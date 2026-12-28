@@ -1,0 +1,42 @@
+{
+  "name": "capy-infer-v4-mlx033-dflash-b16",
+  "mlx_version": "v0.33.0 (patched vendor/mlx-sys)",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "muse-glimmer-1.5-4bit",
+  "draft_model": "seudonym/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit",
+  "launch_args": [
+    "serve",
+    "--model", "bench/models/Muse-Glimmer-1.5-30B-MLX-4bit",
+    "--draft-model", "bench/models/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit",
+    "--draft-block-size", "16",
+    "--draft-adaptive", "false",
+    "--spec-ngram", "0",
+    "--http", "127.0.0.1:8080",
+    "--socket", "/tmp/capy-infer.sock",
+    "--kv-budget-gb", "14",
+    "--kv-disk-dir", "/tmp/capy-infer-kv",
+    "--kv-disk-budget-gb", "8",
+    "--mem-cap-gb", "42",
+    "--prefill-step-size", "2048",
+    "--interleave-prefill-chunk", "512",
+    "--max-batch-size", "8",
+    "--eager-load",
+    "--async-eval", "true",
+    "--ff-tokens", "true",
+    "--batched-sdpa", "true",
+    "--compile-fusion", "true"
+  ],
+  "health_timeout_s": 180,
+  "concurrency": 4,
+  "prefill_lengths": [4096, 16384],
+  "extra_body": {
+    "reasoning_effort": "low"
+  },
+  "temperature": 0.6,
+  "memory": {
+    "cap_gib": 42,
+    "probe": ["bash", "bench/mem_macos.sh", "capy-infer"],
+    "interval_s": 3
+  },
+  "require_ac": true
+}

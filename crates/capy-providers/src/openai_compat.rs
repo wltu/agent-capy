@@ -120,6 +120,7 @@ pub fn build_request_with_reasoning<'a>(
             reasoning_effort,
             temperature: None,
             seed: None,
+            session_id: None,
         },
         None,
     )
@@ -299,6 +300,7 @@ async fn chat_stream_with_reasoning(
                 reasoning_effort,
                 temperature: None,
                 seed: None,
+                session_id: None,
             },
             ClosureSink(on_event),
         )
@@ -457,6 +459,7 @@ impl OpenAiCompatClient {
                 prompt_tokens: usage.map(|(p, _)| p).unwrap_or(0),
                 ttft_ms,
                 total_ms,
+                decode_ms: None,
             }),
         })
     }
@@ -1558,6 +1561,7 @@ mod tests {
                 reasoning_effort: None,
                 temperature: Some(0.7),
                 seed: Some(1001),
+                session_id: None,
             },
             None,
         ))
@@ -1576,6 +1580,7 @@ mod tests {
                 reasoning_effort: None,
                 temperature: Some(0.5),
                 seed: Some(1002),
+                session_id: None,
             },
             None,
         ))

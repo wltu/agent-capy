@@ -71,6 +71,7 @@ pub enum AgentEvent {
     Usage {
         prompt_tokens: u32,
         completion_tokens: u32,
+        decode_ms: Option<u64>,
     },
     ToolCallStarted {
         id: String,
@@ -908,11 +909,16 @@ async fn run_inner(
                                             ts: session::utc_now_rfc3339(),
                                         });
                                     }
+                                    let decode_ms = summary_reply
+                                        .timing
+                                        .map(|t| t.effective_decode_ms())
+                                        .filter(|&ms| ms > 0);
                                     if !emit(
                                         &events,
                                         AgentEvent::Usage {
                                             prompt_tokens,
                                             completion_tokens,
+                                            decode_ms,
                                         },
                                     )
                                     .await
@@ -1015,10 +1021,12 @@ async fn run_inner(
         let sent_msg_count = history.len();
         let (stx, srx) = mpsc::channel(64);
         // say what already happened: earlier commands' effects remain
+        let session_id = session.as_deref().map(|w| w.id().to_string());
         let options = ChatOptions {
             reasoning_effort: None,
             temperature: *temperature,
             seed: None,
+            session_id: session_id.as_deref(),
         };
         let step = if let Some(writer) = session.as_deref_mut() {
             let step = writer.current_step().saturating_add(1);
@@ -1082,11 +1090,16 @@ async fn run_inner(
             {
                 return TurnOutcome::Completed(Ok(()));
             }
+            let decode_ms = reply
+                .timing
+                .map(|t| t.effective_decode_ms())
+                .filter(|&ms| ms > 0);
             if !emit(
                 &events,
                 AgentEvent::Usage {
                     prompt_tokens,
                     completion_tokens,
+                    decode_ms,
                 },
             )
             .await
@@ -1597,6 +1610,7 @@ async fn run_stage2_summary(
                 reasoning_effort: effort,
                 temperature: None,
                 seed: None,
+                session_id: None,
             },
             None,
         ),
@@ -2318,6 +2332,7 @@ mod tests {
                         AgentEvent::Usage {
                             prompt_tokens,
                             completion_tokens,
+                            ..
                         } => usages.push((prompt_tokens, completion_tokens)),
                         AgentEvent::TurnDone => saw_done = true,
                         _ => {}
