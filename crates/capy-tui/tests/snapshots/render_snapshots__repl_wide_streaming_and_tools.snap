@@ -2,33 +2,33 @@
 source: crates/capy-tui/tests/render_snapshots.rs
 expression: rendered
 ---
-╭ Conversation ────────────────────────────────────────────────────────────────╮╭ Capybara ──────────────────╮
-│· → config: .capy/config.toml                                                 ││   _(o)>  (oo)              │
-│                                                                              ││   (==)   (__)              │
-│you> What crate is this?                                                      ││    o_______o               │
-│                                                                              ││   /  -   -  \              │
-│capy> This is agent-capy.                                                     ││  |    _w_    |             │
-│                                                                              ││╭─┴───────────┴─╮           │
-│you> Inspect Cargo.toml and src/main.rs                                       │││ ~~~~~~~~~~~~~ │           │
-│                                                                              ││╰───────────────╯           │
-│thinking:                                                                     ││  [tools x2+]               │
-│  I should read both files in parallel.                                       ││Bath ███░░░░░░░  31%        │
-│capy> Checking Cargo.toml and src/main.rs now.                                ││ 10.2k / 32.8k tok          │
-│                                                                              │╰────────────────────────────╯
-│                                                                              │╭ Tools (2 active) ──────────╮
-│                                                                              ││⠋ read_file 0.0s            │
-│                                                                              ││{"path":"src/main.rs"}      │
-│                                                                              ││⠋ read_file 0.0s            │
-│                                                                              ││{"path":"Cargo.toml"}       │
-│                                                                              ││                            │
-│                                                                              ││                            │
-│                                                                              ││                            │
-│                                                                              ││                            │
-│                                                                              ││                            │
-│                                                                              ││                            │
-│                                                                              ││                            │
-╰──────────────────────────────────────────────────────────────────────────────╯│                            │
-⠋ qwen3:8b · s:019abc12 · ctx:31% · think:on                                    │                            │
-╭ Running (Ctrl-C to cancel) ──────────────────────────────────────────────────╮│                            │
-│                                                                              ││                            │
-╰──────────────────────────────────────────────────────────────────────────────╯╰────────────────────────────╯
+ Conversation ────────────────────────────────────────────────────────────────────────────────────────────────
+   _(o)>  (oo)
+   (==)   (__)
+    o_______o       Capybara · qwen3:8b · agent-capy
+   /  -   -  \      [tools x2+]
+  |    _w_    |     Bath ███░░░░░░░  31%  (10.2k / 32.8k tok)
+╭─┴───────────┴─╮   / commands · /copy reply · F2 tools · Ctrl-D / 2x Ctrl-C exit
+│ ~~~~~~~~~~~~~ │
+╰───────────────╯
+
+· → config: .capy/config.toml
+
+❯ What crate is this?
+────────────────────────────────────────────────
+This is agent-capy.
+
+❯ Inspect Cargo.toml and src/main.rs
+────────────────────────────────────────────────
+thinking:
+  I should read both files in parallel.
+
+Checking Cargo.toml and src/main.rs now.
+
+ Tools (2 active) · F2 hide ──────────────────────────────────────────────────────────────────────────────────
+  ⠋ read_file 0.0s  {"path":"src/main.rs"}
+  ⠋ read_file 0.0s  {"path":"Cargo.toml"}
+⠋ qwen3:8b · s:019abc12 · ctx:31% · think:on
+╭ Running · Ctrl-C cancel · 2x Ctrl-C / Ctrl-D exit ─────────────────────────────────────────────────────────╮
+│                                                                                                            │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

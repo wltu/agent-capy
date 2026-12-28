@@ -6,23 +6,23 @@ expression: med
 │Feat 4/10 active:F004  stage:building  role:generator  sp#1  rst:1            │
 │Budget: 7m 00s/1h 00m 00s  tok:48500/120000  $0.4200                          │
 ╰──────────────────────────────────────────────────────────────────────────────╯
-╭ Conversation ────────────────────────────────────────────────────────────────╮
-│                                                                              │
-│· feature F004 (attempt 1): Support --group-by column aggregation             │
-│                                                                              │
-│· stage → contracting                                                         │
-│                                                                              │
-│· stage → building                                                            │
-│                                                                              │
-│· role [generator] qwen3:8b (session 019def34)                                │
-│                                                                              │
-│· context reset #1 (context threshold)                                        │
-│                                                                              │
-│· ✓ F003 passed (4/10)                                                        │
-│                                                                              │
-│· evaluator sprint #1 F003: PASS — All CLI checks passed                      │
-│                                                                              │
-│capy> Implementing --group-by aggregation in src/agg.rs.                      │
-╰──────────────────────────────────────────────────────────────────────────────╯
+ Conversation ──────────────────────────────────────────────────────────────────
+· run run-019abc started (10 feature(s))
+
+· feature F004 (attempt 1): Support --group-by column aggregation
+
+· stage → contracting
+
+· stage → building
+
+· role [generator] qwen3:8b (session 019def34)
+
+· context reset #1 (context threshold)
+
+· ✓ F003 passed (4/10)
+
+· evaluator sprint #1 F003: PASS — All CLI checks passed
+
+Implementing --group-by aggregation in src/agg.rs.
 ⠋ qwen3:8b · s:019abc12 · ctx:31% · think:on
 capy run active · Ctrl-C graceful stop · PgUp/PgDn scroll · Alt+R think · F2 too

@@ -1,4 +1,5 @@
 use crate::protocol::{BathLevel, ContextMeter};
+use crate::theme::ThemePalette;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -149,6 +150,86 @@ pub fn frame_lines(state: MascotState, tick: u64, ascii_only: bool) -> [&'static
     }
 }
 
+struct MascotVisuals {
+    raw: [&'static str; ART_HEIGHT],
+    water_color: Color,
+    top_accent: Style,
+    body_style: Style,
+    tub_style: Style,
+    water_style: Style,
+    pct: u8,
+    detail: String,
+    bar: String,
+}
+
+impl MascotVisuals {
+    fn build(
+        state: MascotState,
+        tick: u64,
+        context: Option<ContextMeter>,
+        ascii_only: bool,
+        pal: &ThemePalette,
+    ) -> Self {
+        let raw = frame_lines(state, tick, ascii_only);
+        let water_color = match context.map(|c| c.level()) {
+            Some(BathLevel::High) => pal.danger,
+            Some(BathLevel::Warm) => pal.highlight,
+            _ => pal.accent,
+        };
+        let top_accent = match state {
+            MascotState::Done | MascotState::WaitingApproval => Style::default()
+                .fg(pal.highlight)
+                .add_modifier(Modifier::BOLD),
+            MascotState::RunningTools { .. } => Style::default().fg(pal.secondary),
+            MascotState::Thinking | MascotState::Idle => Style::default().fg(pal.muted),
+        };
+        let bar_width: usize = 10;
+        let (pct, detail) = match context {
+            Some(c) => (
+                c.pct(),
+                format!(
+                    "{} / {}",
+                    compact_tokens(c.estimated_tokens),
+                    compact_tokens(c.context_window)
+                ),
+            ),
+            None => (0, "0 / ?".to_string()),
+        };
+        let filled = (((usize::from(pct) * bar_width) + 50) / 100).min(bar_width);
+        let empty = bar_width - filled;
+        let (fill_ch, empty_ch) = if ascii_only {
+            ('#', '-')
+        } else {
+            ('█', '░')
+        };
+        let bar = format!(
+            "{}{}",
+            fill_ch.to_string().repeat(filled),
+            empty_ch.to_string().repeat(empty)
+        );
+        Self {
+            raw,
+            water_color,
+            top_accent,
+            body_style: Style::default().fg(Color::Rgb(210, 175, 130)),
+            tub_style: Style::default().fg(Color::Rgb(165, 115, 70)),
+            water_style: Style::default().fg(water_color),
+            pct,
+            detail,
+            bar,
+        }
+    }
+
+    fn row_style(&self, idx: usize) -> Style {
+        match idx {
+            0 | 1 => self.top_accent,
+            2..=4 => self.body_style,
+            5 | 7 => self.tub_style,
+            _ => self.water_style,
+        }
+    }
+}
+
 /// Builds styled `ratatui::text::Line`s for the mascot + integrated bath-level
 /// context meter.
 pub fn styled_lines(
@@ -157,80 +238,101 @@ pub fn styled_lines(
     context: Option<ContextMeter>,
     ascii_only: bool,
 ) -> Vec<Line<'static>> {
-    let raw = frame_lines(state, tick, ascii_only);
-    let water_color = match context.map(|c| c.level()) {
-        Some(BathLevel::High) => Color::Red,
-        Some(BathLevel::Warm) => Color::Yellow,
-        _ => Color::Cyan,
-    };
-    let top_accent = match state {
-        MascotState::Done => Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-        MascotState::Thinking => Style::default().fg(Color::DarkGray),
-        MascotState::RunningTools { .. } => Style::default().fg(Color::Green),
-        MascotState::WaitingApproval => Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-        MascotState::Idle => Style::default().fg(Color::DarkGray),
-    };
-    let body_style = Style::default().fg(Color::Rgb(210, 175, 130));
-    let tub_style = Style::default().fg(Color::Rgb(165, 115, 70));
-    let water_style = Style::default().fg(water_color);
+    let default_pal = ThemePalette::for_theme(capy_core::config::ThemeName::Capy);
+    let vis = MascotVisuals::build(state, tick, context, ascii_only, &default_pal);
 
     let mut lines = Vec::with_capacity(ART_HEIGHT + 3);
-    for (idx, row) in raw.into_iter().enumerate() {
-        let style = match idx {
-            0 | 1 => top_accent,
-            2..=4 => body_style,
-            5 | 7 => tub_style,
-            _ => water_style,
-        };
-        lines.push(Line::from(Span::styled(row.to_string(), style)));
+    for (idx, row) in vis.raw.into_iter().enumerate() {
+        lines.push(Line::from(Span::styled(
+            row.to_string(),
+            vis.row_style(idx),
+        )));
     }
-
-    // Status label
     lines.push(Line::from(Span::styled(
         format!("  [{}]", state.label()),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(default_pal.muted),
     )));
-
-    // Bath-level context meter
-    let bar_width: usize = 10;
-    let (pct, detail) = match context {
-        Some(c) => (
-            c.pct(),
-            format!(
-                "{} / {}",
-                compact_tokens(c.estimated_tokens),
-                compact_tokens(c.context_window)
-            ),
-        ),
-        None => (0, "0 / ?".to_string()),
-    };
-    let filled = ((usize::from(pct) * bar_width) + 50) / 100;
-    let filled = filled.min(bar_width);
-    let empty = bar_width - filled;
-    let (fill_ch, empty_ch) = if ascii_only {
-        ('#', '-')
-    } else {
-        ('█', '░')
-    };
-    let bar = format!(
-        "{}{}",
-        fill_ch.to_string().repeat(filled),
-        empty_ch.to_string().repeat(empty)
-    );
     lines.push(Line::from(vec![
-        Span::styled("Bath ", Style::default().fg(Color::DarkGray)),
-        Span::styled(bar, Style::default().fg(water_color)),
-        Span::styled(format!(" {pct:>3}%"), Style::default().fg(water_color)),
+        Span::styled("Bath ", Style::default().fg(default_pal.muted)),
+        Span::styled(vis.bar, Style::default().fg(vis.water_color)),
+        Span::styled(
+            format!(" {:>3}%", vis.pct),
+            Style::default().fg(vis.water_color),
+        ),
     ]));
     lines.push(Line::from(Span::styled(
-        format!(" {detail} tok"),
-        Style::default().fg(Color::DarkGray),
+        format!(" {} tok", vis.detail),
+        Style::default().fg(default_pal.muted),
     )));
+    lines
+}
 
+/// Builds a compact 8-row horizontal banner placing the capybara art on the
+/// left and live status + Bath context meter to its right. Used at the top of
+/// the scrollable REPL conversation so it never sits beside chat messages.
+pub fn banner_lines(
+    state: MascotState,
+    tick: u64,
+    context: Option<ContextMeter>,
+    model: &str,
+    cwd_label: &str,
+    ascii_only: bool,
+    pal: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let vis = MascotVisuals::build(state, tick, context, ascii_only, pal);
+    let sep = if ascii_only { " | " } else { " · " };
+
+    let mut lines = Vec::with_capacity(ART_HEIGHT);
+    for (idx, row) in vis.raw.into_iter().enumerate() {
+        let mut spans = vec![Span::styled(row.to_string(), vis.row_style(idx))];
+        match idx {
+            2 => {
+                spans.push(Span::raw("   "));
+                spans.push(Span::styled(
+                    "Capybara",
+                    Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    format!("{sep}{model}{sep}{cwd_label}"),
+                    Style::default().fg(pal.muted),
+                ));
+            }
+            3 => {
+                spans.push(Span::raw("   "));
+                spans.push(Span::styled(
+                    format!("[{}]", state.label()),
+                    Style::default().fg(pal.muted),
+                ));
+            }
+            4 => {
+                spans.push(Span::raw("   "));
+                spans.push(Span::styled("Bath ", Style::default().fg(pal.muted)));
+                spans.push(Span::styled(
+                    vis.bar.clone(),
+                    Style::default().fg(vis.water_color),
+                ));
+                spans.push(Span::styled(
+                    format!(" {:>3}%", vis.pct),
+                    Style::default().fg(vis.water_color),
+                ));
+                spans.push(Span::styled(
+                    format!("  ({} tok)", vis.detail),
+                    Style::default().fg(pal.muted),
+                ));
+            }
+            5 => {
+                spans.push(Span::raw("   "));
+                let hint = if ascii_only {
+                    "/ commands | /copy reply | F2 tools | Ctrl-D / 2x Ctrl-C exit"
+                } else {
+                    "/ commands · /copy reply · F2 tools · Ctrl-D / 2x Ctrl-C exit"
+                };
+                spans.push(Span::styled(hint, Style::default().fg(pal.muted)));
+            }
+            _ => {}
+        }
+        lines.push(Line::from(spans));
+    }
     lines
 }
 

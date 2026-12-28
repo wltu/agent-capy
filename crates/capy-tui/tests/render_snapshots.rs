@@ -521,3 +521,118 @@ fn context_chips_bar_shows_overflow_and_honors_ascii_mode() {
         "{unicode}"
     );
 }
+
+#[test]
+fn assistant_markdown_renders_prettily_and_conversation_rows_never_include_tools_or_side_borders() {
+    let mut cfg = base_repl_config(false);
+    cfg.initial_notices.clear();
+    let mut state = AppState::new(cfg);
+
+    state.push_user_message("How does logging work?".into());
+    state.apply_agent_event(AgentEvent::ToolCallStarted {
+        id: "t1".into(),
+        name: "read_file".into(),
+    });
+    state.apply_agent_event(AgentEvent::ToolCallArguments {
+        id: "t1".into(),
+        arguments: r#"{"path":"src/logging.rs"}"#.into(),
+    });
+    state.apply_agent_event(AgentEvent::ToolResult {
+        id: "t1".into(),
+        name: "read_file".into(),
+        content: "ok".into(),
+        is_error: false,
+        malformed_kind: None,
+    });
+    state.apply_agent_event(AgentEvent::TextDelta(
+        "## Logging Behavior\n\n\
+         **The inputs aren\u{2019}t logged, only the outcomes.**\n\n\
+         - Uses `tracing` for structured output\n\
+         - [x] Redacts sensitive arguments\n\n\
+         ```rust\n\
+         fn log_outcome(ok: bool) {\n\
+             tracing::info!(ok);\n\
+         }\n\
+         ```"
+        .into(),
+    ));
+    state.apply_driver_event(DriverEvent::TurnFinished {
+        cancelled: false,
+        summary: None,
+    });
+
+    let rendered = render_to_string(&mut state, 110, 34);
+
+    // Markdown syntax markers and redundant `capy> ` prefix must not appear.
+    assert!(
+        rendered.contains("The inputs aren\u{2019}t logged, only the outcomes."),
+        "bold text missing:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("capy> "),
+        "assistant replies must not prefix lines with capy> :\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("**The inputs"),
+        "raw ** markers must not leak:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("## Logging"),
+        "raw ## heading markers must not leak:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("```"),
+        "raw code fences must not leak:\n{rendered}"
+    );
+    assert!(rendered.contains("• Uses tracing for structured output"));
+    assert!(rendered.contains("✓ Redacts sensitive arguments"));
+    assert!(rendered.contains("─── rust ───"));
+
+    // Copy-friendly layout invariant: no row containing conversation prose or
+    // code may share its line with Tools panel text or vertical box walls.
+    for target in [
+        "Logging Behavior",
+        "The inputs aren\u{2019}t logged, only the outcomes.",
+        "Uses tracing for structured output",
+        "fn log_outcome(ok: bool) {",
+    ] {
+        let row = rendered
+            .lines()
+            .find(|l| l.contains(target))
+            .unwrap_or_else(|| panic!("expected row containing `{target}` in:\n{rendered}"));
+        assert!(
+            !row.contains("read_file") && !row.contains("Tools ("),
+            "conversation row must not share horizontal line with Tools:\n{row}"
+        );
+        assert!(
+            !row.contains('│') && !row.contains('▎'),
+            "conversation prose/code row must have no vertical border chars for clean copy:\n{row}"
+        );
+    }
+
+    // Tools strip still appears cleanly below conversation and toggles off with F2.
+    assert!(rendered.contains("Tools (1)"));
+    assert!(rendered.contains("read_file"));
+    state.show_activity = false;
+    let hidden = render_to_string(&mut state, 110, 34);
+    assert!(
+        !hidden.contains("Tools (1)"),
+        "F2 toggle must hide stacked Tools strip:\n{hidden}"
+    );
+
+    // Pure 7-bit ASCII mode stays 100% ASCII even with rich Markdown.
+    state.ascii_only = true;
+    state.show_activity = true;
+    // Replace curly apostrophe for pure-ASCII verification of UI chrome & markdown glyphs.
+    state.messages.clear();
+    state.push_user_message("show summary".into());
+    state.apply_agent_event(AgentEvent::TextDelta(
+        "## Title\n- **Bold** `code`\n- [x] Done\n> Quote\n---\n| A | B |\n|---|---|\n| 1 | 2 |\n```rust\nlet x = 1;\n```"
+            .into(),
+    ));
+    let ascii = render_to_string(&mut state, 110, 34);
+    assert!(
+        ascii.is_ascii(),
+        "rich markdown in --ascii mode must emit pure 7-bit ASCII:\n{ascii}"
+    );
+}

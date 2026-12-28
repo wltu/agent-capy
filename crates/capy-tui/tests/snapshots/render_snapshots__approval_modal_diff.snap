@@ -2,31 +2,31 @@
 source: crates/capy-tui/tests/render_snapshots.rs
 expression: rendered
 ---
-╭ Conversation ──────────────────────────────────────────────────────────╮╭ Capybara ──────────────────╮
-│· → config: .capy/config.toml                                           ││                            │
-│                                                                        ││     /\   /\                │
-│       ╭ Approval needed: edit_file ─────────────────────────────────────────────────────────╮        │
-│       │--- a/src/lib.rs                                                                     │        │
-│       │+++ b/src/lib.rs                                                                     │        │
-│       │@@ -1,3 +1,50 @@                                                                     │        │
-│       │-old \u{1b}[31m\u{202e}spoof                                                         │        │
-│       │+added line 0                                                                        │        │
-│       │+added line 1                                                                        │        │
-│       │+added line 2                                                                        │        │
-│       │+added line 3                                                                        │        │
-│       │+added line 4                                                                        │────────╯
-│       │+added line 5                                                                        │────────╮
-│       │+added line 6                                                                        │        │
-│       │+added line 7                                                                        │        │
-│       │+added line 8                                                                        │        │
-│       │+added line 9                                                                        │        │
-│       │+added line 10                                                                       │        │
-│       │+added line 11                                                                       │        │
-│       │+added line 12                                                                       │        │
-│       │[y] Approve  [n/Esc] Decline  [a] Always (session)  [Ctrl-C] Cancel                  │        │
-│       │Scroll: j/k, Up/Down, PgUp/PgDn  [0/48]                                              │        │
-╰───────╰─────────────────────────────────────────────────────────────────────────────────────╯        │
-qwen3:8b · s:019abc12 · ctx:31% · think:on                                │                            │
-╭ Prompt · Enter send · Alt+Enter newline ───────────────────────────────╮│                            │
-│                                                                        ││                            │
-╰────────────────────────────────────────────────────────────────────────╯╰────────────────────────────╯
+ Conversation ──────────────────────────────────────────────────────────────────────────────────────────
+
+     /\   /\
+    /___╭ Approval needed: edit_file ─────────────────────────────────────────────────────────╮
+   /  O │--- a/src/lib.rs                                                                     │
+  |    _│+++ b/src/lib.rs                                                                     │
+╭─┴─────│@@ -1,3 +1,50 @@                                                                     │
+│ ~~~~~~│-old \u{1b}[31m\u{202e}spoof                                                         │
+╰───────│+added line 0                                                                        │
+        │+added line 1                                                                        │
+· → conf│+added line 2                                                                        │
+        │+added line 3                                                                        │
+        │+added line 4                                                                        │
+        │+added line 5                                                                        │
+        │+added line 6                                                                        │
+        │+added line 7                                                                        │
+        │+added line 8                                                                        │
+        │+added line 9                                                                        │
+        │+added line 10                                                                       │
+        │+added line 11                                                                       │
+        │+added line 12                                                                       │
+        │[y] Approve  [n/Esc] Decline  [a] Always (session)  [Ctrl-C] Cancel                  │
+        │Scroll: j/k, Up/Down, PgUp/PgDn  [0/48]                                              │
+        ╰─────────────────────────────────────────────────────────────────────────────────────╯
+qwen3:8b · s:019abc12 · ctx:31% · think:on
+╭ Prompt · Enter send · Alt+Enter newline · Ctrl-D / 2x Ctrl-C exit ───────────────────────────────────╮
+│                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯

@@ -59,6 +59,25 @@ pub(crate) fn styled_block<'a>(
     block
 }
 
+/// Top-only divider block with no left/right vertical border walls so native
+/// terminal mouse-drag selection copies pure text with zero box-drawing chars.
+fn section_header_block<'a>(
+    title: impl Into<String>,
+    ascii_only: bool,
+    border_color: Color,
+) -> Block<'a> {
+    let mut block = Block::default()
+        .borders(Borders::TOP)
+        .title(format!(" {} ", title.into()))
+        .border_style(Style::default().fg(border_color));
+    if ascii_only {
+        block = block.border_set(ASCII_BORDER);
+    } else {
+        block = block.border_set(symbols::border::ROUNDED);
+    }
+    block
+}
+
 /// Pure immediate-mode renderer for the entire TUI. Updates scroll bounds inside
 /// `state` from the rendered viewport sizes so keyboard scrolling and resizes
 /// stay exact.
@@ -108,14 +127,24 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
 }
 
 fn render_wide(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &ThemePalette) {
-    let rail_width = 30.min(area.width / 3).max(24);
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(40), Constraint::Length(rail_width)])
-        .split(area);
+    if state.is_run_mode() {
+        if state.show_activity {
+            let rail_width = 30.min(area.width / 3).max(24);
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(40), Constraint::Length(rail_width)])
+                .split(area);
 
-    render_left_column(frame, cols[0], state, false, pal);
-    render_right_rail(frame, cols[1], state, pal);
+            render_left_column(frame, cols[0], state, false, pal);
+            render_right_rail(frame, cols[1], state, pal);
+        } else {
+            render_medium(frame, area, state, pal);
+        }
+    } else {
+        // REPL mode always renders single-column full-width so native terminal
+        // text selection never copies a side-by-side Tools or Mascot column.
+        render_left_column(frame, area, state, false, pal);
+    }
 }
 
 fn render_medium(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &ThemePalette) {
@@ -217,21 +246,31 @@ fn render_left_column(
         let line_count = state.input.text.split('\n').count().clamp(1, 5) as u16;
         let chips_h = if state.has_context_chips() { 1 } else { 0 };
         let input_h = (line_count + 2).min(area.height.saturating_sub(4 + chips_h).max(3));
+        let max_tools_h = area.height.saturating_sub(input_h + chips_h + 8).min(5);
+        let tools_h = if state.show_activity && !state.tools.is_empty() && max_tools_h >= 2 {
+            ((state.tools.len().min(4) as u16) + 1).min(max_tools_h)
+        } else {
+            0
+        };
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(1),
+                Constraint::Length(tools_h),
                 Constraint::Length(1),
                 Constraint::Length(chips_h),
                 Constraint::Length(input_h),
             ])
             .split(area);
         render_conversation(frame, rows[0], state, compact, pal);
-        render_status_bar(frame, rows[1], state, pal);
-        if chips_h > 0 {
-            render_context_chips(frame, rows[2], state, pal);
+        if tools_h > 0 {
+            render_tools_strip(frame, rows[1], state, pal);
         }
-        render_input_box(frame, rows[3], state, false, pal);
+        render_status_bar(frame, rows[2], state, pal);
+        if chips_h > 0 {
+            render_context_chips(frame, rows[3], state, pal);
+        }
+        render_input_box(frame, rows[4], state, false, pal);
         render_slash_popup(frame, rows[0], state, pal);
     }
 }
@@ -813,8 +852,53 @@ fn render_conversation(
     compact: bool,
     pal: &ThemePalette,
 ) {
+    let title = if state.conv_follow {
+        "Conversation".to_string()
+    } else if state.ascii_only {
+        "Conversation [scrolled - PgDn]".to_string()
+    } else {
+        "Conversation [↑ scrolled · PgDn]".to_string()
+    };
+
+    let (inner, block) = if compact && area.height < 6 {
+        (area, None)
+    } else {
+        let blk = section_header_block(title, state.ascii_only, pal.border);
+        (blk.inner(area), Some(blk))
+    };
+
+    let viewport_h = inner.height.max(1);
+    let inner_w = inner.width.max(1);
+
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut line_is_user: Vec<bool> = Vec::new();
     let bullet = if state.ascii_only { "*" } else { "·" };
+    let user_prompt = if state.ascii_only { "> " } else { "❯ " };
+    let rule_w = usize::from(inner_w.clamp(12, 48));
+    let turn_rule = if state.ascii_only {
+        "-".repeat(rule_w)
+    } else {
+        "─".repeat(rule_w)
+    };
+
+    // Scrollable Capybara welcome/mood banner at the top of REPL conversation:
+    // sits above messages (never beside them) so mouse drag never captures it,
+    // and scrolls smoothly out of the way as the conversation grows.
+    let show_banner = !state.is_run_mode() && !compact && inner_w >= 54 && viewport_h >= 12;
+    if show_banner {
+        let banner = mascot::banner_lines(
+            state.mascot_state(),
+            state.tick,
+            state.context,
+            &state.model,
+            &state.cwd_label,
+            state.ascii_only,
+            pal,
+        );
+        line_is_user.resize(line_is_user.len() + banner.len() + 1, false);
+        lines.extend(banner);
+        lines.push(Line::default());
+    }
 
     if state.messages.is_empty() {
         let welcome = if state.is_run_mode() {
@@ -826,10 +910,33 @@ fn render_conversation(
             welcome.to_string(),
             Style::default().fg(pal.muted),
         )));
+        line_is_user.push(false);
     } else {
+        let show_reasoning = state.show_reasoning;
+        let ascii_only = state.ascii_only;
+        let user_text_style = if state.theme == capy_core::config::ThemeName::Mono {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
         for (idx, item) in state.messages.iter().enumerate() {
+            let prev = idx.checked_sub(1).and_then(|p| state.messages.get(p));
             if idx > 0 {
-                lines.push(Line::default());
+                // Place a subtle turn divider directly between a user message
+                // and capy's response so the boundary is unmistakable without
+                // repeating a `capy> ` prefix on every reply.
+                if matches!(item, ConversationItem::Assistant { .. })
+                    && matches!(prev, Some(ConversationItem::User(_)))
+                {
+                    lines.push(Line::from(Span::styled(
+                        turn_rule.clone(),
+                        Style::default().fg(pal.border),
+                    )));
+                    line_is_user.push(false);
+                } else {
+                    lines.push(Line::default());
+                    line_is_user.push(false);
+                }
             }
             match item {
                 ConversationItem::User(text) => {
@@ -837,17 +944,18 @@ fn render_conversation(
                         if line_idx == 0 {
                             lines.push(Line::from(vec![
                                 Span::styled(
-                                    "you> ",
+                                    user_prompt,
                                     Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
                                 ),
-                                Span::raw(raw_line.to_string()),
+                                Span::styled(raw_line.to_string(), user_text_style),
                             ]));
                         } else {
                             lines.push(Line::from(vec![
-                                Span::styled("     ", Style::default().fg(pal.muted)),
-                                Span::raw(raw_line.to_string()),
+                                Span::raw("  "),
+                                Span::styled(raw_line.to_string(), user_text_style),
                             ]));
                         }
+                        line_is_user.push(true);
                     }
                 }
                 ConversationItem::Assistant {
@@ -855,13 +963,15 @@ fn render_conversation(
                     reasoning,
                     complete,
                 } => {
-                    if state.show_reasoning && !reasoning.trim().is_empty() {
+                    let has_reasoning = show_reasoning && !reasoning.trim().is_empty();
+                    if has_reasoning {
                         lines.push(Line::from(Span::styled(
                             "thinking:".to_string(),
                             Style::default()
                                 .fg(pal.muted)
                                 .add_modifier(Modifier::ITALIC),
                         )));
+                        line_is_user.push(false);
                         for rline in reasoning.split('\n') {
                             lines.push(Line::from(Span::styled(
                                 format!("  {rline}"),
@@ -869,29 +979,45 @@ fn render_conversation(
                                     .fg(pal.muted)
                                     .add_modifier(Modifier::ITALIC),
                             )));
+                            line_is_user.push(false);
                         }
                     }
                     if !text.is_empty() {
-                        for (line_idx, raw_line) in text.split('\n').enumerate() {
-                            if line_idx == 0 {
-                                lines.push(Line::from(vec![
-                                    Span::styled(
-                                        "capy> ",
-                                        Style::default()
-                                            .fg(pal.secondary)
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
-                                    Span::raw(raw_line.to_string()),
-                                ]));
+                        if *complete {
+                            let cached =
+                                state.md_cache.get_or_render(text, pal, ascii_only, inner_w);
+                            if !cached.is_empty() {
+                                if has_reasoning {
+                                    lines.push(Line::default());
+                                    line_is_user.push(false);
+                                }
+                                line_is_user.resize(line_is_user.len() + cached.len(), false);
+                                lines.extend(cached.iter().cloned());
+                            }
+                        } else {
+                            let rendered =
+                                crate::markdown::render_markdown(text, pal, ascii_only, inner_w);
+                            if rendered.is_empty() {
+                                lines.push(Line::from(Span::styled(
+                                    "...".to_string(),
+                                    Style::default().fg(pal.muted),
+                                )));
+                                line_is_user.push(false);
                             } else {
-                                lines.push(Line::from(raw_line.to_string()));
+                                if has_reasoning {
+                                    lines.push(Line::default());
+                                    line_is_user.push(false);
+                                }
+                                line_is_user.resize(line_is_user.len() + rendered.len(), false);
+                                lines.extend(rendered);
                             }
                         }
                     } else if !complete {
                         lines.push(Line::from(Span::styled(
-                            "capy> ...".to_string(),
+                            "...".to_string(),
                             Style::default().fg(pal.muted),
                         )));
+                        line_is_user.push(false);
                     }
                 }
                 ConversationItem::Notice(msg) => {
@@ -905,6 +1031,7 @@ fn render_conversation(
                             text,
                             Style::default().fg(pal.muted),
                         )));
+                        line_is_user.push(false);
                     }
                 }
                 ConversationItem::Error(msg) => {
@@ -916,30 +1043,20 @@ fn render_conversation(
                             format!("  {raw_line}")
                         };
                         lines.push(Line::from(Span::styled(text, style)));
+                        line_is_user.push(false);
                     }
                 }
             }
         }
     }
 
-    let title = if state.conv_follow {
-        "Conversation".to_string()
-    } else if state.ascii_only {
-        "Conversation [scrolled - PgDn]".to_string()
-    } else {
-        "Conversation [↑ scrolled · PgDn]".to_string()
-    };
-
-    let (inner, block) = if compact && area.height < 6 {
-        (area, None)
-    } else {
-        let blk = styled_block(title, state.ascii_only, pal.border);
-        (blk.inner(area), Some(blk))
-    };
-
-    let viewport_h = inner.height.max(1);
-    let inner_w = inner.width.max(1);
-    let total_lines = wrapped_line_count(&lines, inner_w).min(usize::from(u16::MAX)) as u16;
+    let max_w = usize::from(inner_w.max(1));
+    let mut visual_row_is_user: Vec<bool> = Vec::with_capacity(lines.len());
+    for (line, &is_user) in lines.iter().zip(line_is_user.iter()) {
+        let wrapped = count_wrapped_line(line, max_w);
+        visual_row_is_user.resize(visual_row_is_user.len() + wrapped, is_user);
+    }
+    let total_lines = visual_row_is_user.len().min(usize::from(u16::MAX)) as u16;
     let max_scroll = total_lines.saturating_sub(viewport_h);
     let mut para = Paragraph::new(lines).wrap(Wrap { trim: false });
 
@@ -957,6 +1074,213 @@ fn render_conversation(
     } else {
         frame.render_widget(para, area);
     }
+
+    // Record visible conversation viewport cells for drag-to-select & copy,
+    // tint user-message rows across full width, and paint selection highlight.
+    state.conv_inner_area = inner;
+    capture_conversation_cells_and_highlight(frame, inner, state, pal, &visual_row_is_user);
+}
+
+fn user_message_bg(theme: capy_core::config::ThemeName, pal: &ThemePalette) -> Option<Color> {
+    use capy_core::config::ThemeName;
+    match theme {
+        ThemeName::Light => Some(Color::Rgb(232, 237, 245)),
+        ThemeName::Mono => None,
+        ThemeName::Gruvbox => Some(Color::Rgb(50, 48, 47)),
+        ThemeName::Nord => Some(Color::Rgb(59, 66, 82)),
+        ThemeName::Catppuccin => Some(Color::Rgb(42, 43, 60)),
+        ThemeName::TokyoNight => Some(Color::Rgb(36, 40, 59)),
+        ThemeName::Capy => Some(Color::Rgb(30, 35, 46)),
+        ThemeName::Custom => match pal.text {
+            Color::Black | Color::DarkGray => Some(Color::Rgb(232, 237, 245)),
+            Color::White | Color::Gray => Some(Color::Rgb(30, 35, 46)),
+            Color::Rgb(r, g, b) => {
+                // Relative luminance proxy (0..=255): dark text implies a light background.
+                let luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
+                if luma < 128 {
+                    Some(Color::Rgb(232, 237, 245))
+                } else {
+                    Some(Color::Rgb(30, 35, 46))
+                }
+            }
+            _ => None,
+        },
+    }
+}
+
+fn capture_conversation_cells_and_highlight(
+    frame: &mut Frame,
+    inner: Rect,
+    state: &mut AppState,
+    pal: &ThemePalette,
+    visual_row_is_user: &[bool],
+) {
+    use unicode_width::UnicodeWidthStr;
+
+    state.conv_visible_cells.clear();
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let sel_range = state
+        .selection
+        .filter(|s| s.is_non_empty())
+        .map(crate::state::TextSelection::ordered);
+    let sel_style = Style::default().bg(pal.accent).fg(pal.accent_fg);
+    let user_bg = user_message_bg(state.theme, pal);
+    let scroll_off = usize::from(state.conv_scroll);
+
+    let buf = frame.buffer_mut();
+    let h = usize::from(inner.height);
+    let w = usize::from(inner.width);
+    state.conv_visible_cells.reserve(h);
+
+    for rel_y in 0..inner.height {
+        let abs_y = inner.y.saturating_add(rel_y);
+        let is_user_row = visual_row_is_user
+            .get(scroll_off + usize::from(rel_y))
+            .copied()
+            .unwrap_or(false);
+        let mut row: Vec<Option<String>> = vec![None; w];
+        let mut skip_cols = 0usize;
+        for rel_x in 0..inner.width {
+            let abs_x = inner.x.saturating_add(rel_x);
+            let Some(cell) = buf.cell_mut((abs_x, abs_y)) else {
+                continue;
+            };
+            if skip_cols > 0 {
+                skip_cols -= 1;
+            } else {
+                let sym = cell.symbol().to_string();
+                let cw = UnicodeWidthStr::width(sym.as_str());
+                if cw > 1 {
+                    skip_cols = cw - 1;
+                }
+                row[usize::from(rel_x)] = Some(sym);
+            }
+
+            if is_user_row && let Some(bg) = user_bg {
+                cell.set_bg(bg);
+            }
+            if let Some(((c0, r0), (c1, r1))) = sel_range
+                && cell_in_selection(rel_x, rel_y, (c0, r0), (c1, r1))
+            {
+                cell.set_style(sel_style);
+            }
+        }
+        state.conv_visible_cells.push(row);
+    }
+}
+
+fn cell_in_selection(col: u16, row: u16, start: (u16, u16), end: (u16, u16)) -> bool {
+    let pos = (row, col);
+    pos >= (start.1, start.0) && pos <= (end.1, end.0)
+}
+
+/// Compact horizontal Tools strip stacked below Conversation in REPL mode so
+/// tool activity stays visible without sharing rows with conversation text.
+fn render_tools_strip(frame: &mut Frame, area: Rect, state: &AppState, pal: &ThemePalette) {
+    use unicode_width::UnicodeWidthStr;
+
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let active = state.active_tool_count();
+    let sep = if state.ascii_only { " | " } else { " · " };
+    let title = if active > 0 {
+        format!("Tools ({active} active){sep}F2 hide")
+    } else {
+        format!("Tools ({}){sep}F2 hide", state.tools.len())
+    };
+    let block = section_header_block(title, state.ascii_only, pal.border);
+    let inner = block.inner(area);
+
+    let max_items = usize::from(inner.height.max(1));
+    let max_w = usize::from(inner.width);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(max_items);
+
+    for entry in state.tools.iter().rev().take(max_items) {
+        let (badge, color) = match entry.status {
+            ToolStatus::Running => (
+                spinner_char(state.tick, state.ascii_only).to_string(),
+                pal.highlight,
+            ),
+            ToolStatus::Ok => (
+                if state.ascii_only { "+" } else { "✓" }.to_string(),
+                pal.secondary,
+            ),
+            ToolStatus::Err => (
+                if state.ascii_only { "x" } else { "✗" }.to_string(),
+                pal.danger,
+            ),
+        };
+        let elapsed = entry.elapsed_display(state.tick);
+        let head = format!("  {badge} {} {elapsed}", entry.name);
+        let head_w = UnicodeWidthStr::width(head.as_str());
+
+        let mut spans = vec![
+            Span::raw("  "),
+            Span::styled(format!("{badge} "), Style::default().fg(color)),
+            Span::styled(
+                entry.name.clone(),
+                Style::default().fg(pal.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {elapsed}"), Style::default().fg(pal.muted)),
+        ];
+
+        let detail = entry
+            .preview
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!entry.arguments.is_empty()).then_some(entry.arguments.as_str()));
+        if let Some(text) = detail
+            && max_w > head_w + 3
+        {
+            let avail = max_w - head_w - 2;
+            let truncated = truncate_display(text, avail, state.ascii_only);
+            spans.push(Span::styled(
+                format!("  {truncated}"),
+                Style::default().fg(pal.muted),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn truncate_display(text: &str, max_cols: usize, ascii_only: bool) -> String {
+    use unicode_width::UnicodeWidthChar;
+
+    if max_cols == 0 {
+        return String::new();
+    }
+    let ellipsis = if ascii_only { "..." } else { "…" };
+    let ell_w = if ascii_only { 3 } else { 1 };
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > max_cols {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    if !truncated {
+        return out;
+    }
+    while used + ell_w > max_cols && !out.is_empty() {
+        if let Some(popped) = out.pop() {
+            used = used.saturating_sub(popped.width().unwrap_or(0));
+        }
+    }
+    if max_cols >= ell_w {
+        out.push_str(ellipsis);
+    }
+    out
 }
 
 fn render_input_box(
@@ -969,12 +1293,18 @@ fn render_input_box(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let prompt_hint = if state.turn_active {
-        "Running (Ctrl-C to cancel)"
+    let prompt_hint = if state.ctrl_c_exit_armed() {
+        "Press Ctrl-C again (or Ctrl-D) to exit"
+    } else if state.turn_active {
+        if state.ascii_only {
+            "Running (Ctrl-C cancel | 2x Ctrl-C / Ctrl-D exit)"
+        } else {
+            "Running · Ctrl-C cancel · 2x Ctrl-C / Ctrl-D exit"
+        }
     } else if state.ascii_only {
-        "Prompt (Enter send, Alt+Enter newline)"
+        "Prompt (Enter send, Alt+Enter newline, Ctrl-D / 2x Ctrl-C exit)"
     } else {
-        "Prompt · Enter send · Alt+Enter newline"
+        "Prompt · Enter send · Alt+Enter newline · Ctrl-D / 2x Ctrl-C exit"
     };
     let show_cursor = !state.has_modal_open() && !state.turn_active;
 
@@ -1013,7 +1343,7 @@ fn render_input_box(
         return;
     }
 
-    let border_color = if state.turn_active {
+    let border_color = if state.turn_active || state.ctrl_c_exit_armed() {
         pal.highlight
     } else {
         pal.accent
@@ -1104,6 +1434,15 @@ fn render_status_bar(frame: &mut Frame, area: Rect, state: &AppState, pal: &Them
         format!("{sep}think:{reasoning_badge}"),
         Style::default().fg(pal.muted),
     ));
+
+    if let Some((toast, _)) = state.status_toast.as_ref() {
+        spans.push(Span::styled(
+            format!("{sep}{toast}"),
+            Style::default()
+                .fg(pal.secondary)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 
     let bar = if state.theme == capy_core::config::ThemeName::Light {
         Paragraph::new(Line::from(spans))
