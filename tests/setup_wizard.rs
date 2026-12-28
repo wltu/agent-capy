@@ -96,36 +96,39 @@ fn cli_flags_override_saved_config_and_credentials_file_works() {
     assert!(!stdout.contains("saved-model"), "{stdout}");
 
     // Verify saved API keys in `credentials.toml` resolve when the env var is absent.
-    fs::write(
-        capy_cfg_dir.join("credentials.toml"),
-        "openai = \"sk-from-credentials-file\"\n",
-    )
-    .unwrap();
-    let cred_out = Command::new(env!("CARGO_BIN_EXE_capy"))
-        .args([
-            "-p",
-            "--provider",
-            "openai",
-            "--model",
-            "gpt-4o",
-            "--dry-run",
-            "ping",
-        ])
-        .current_dir(dir.path())
-        .env("XDG_CONFIG_HOME", &cfg_home)
-        .env("XDG_DATA_HOME", &data_home)
-        .env_remove("OPENAI_API_KEY")
-        .stdin(Stdio::null())
-        .output()
+    #[cfg(feature = "openai")]
+    {
+        fs::write(
+            capy_cfg_dir.join("credentials.toml"),
+            "openai = \"sk-from-credentials-file\"\n",
+        )
         .unwrap();
-    assert_eq!(
-        cred_out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&cred_out.stderr)
-    );
-    let cred_stdout = String::from_utf8_lossy(&cred_out.stdout);
-    assert!(cred_stdout.contains("gpt-4o"), "{cred_stdout}");
+        let cred_out = Command::new(env!("CARGO_BIN_EXE_capy"))
+            .args([
+                "-p",
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-4o",
+                "--dry-run",
+                "ping",
+            ])
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", &cfg_home)
+            .env("XDG_DATA_HOME", &data_home)
+            .env_remove("OPENAI_API_KEY")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            cred_out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&cred_out.stderr)
+        );
+        let cred_stdout = String::from_utf8_lossy(&cred_out.stdout);
+        assert!(cred_stdout.contains("gpt-4o"), "{cred_stdout}");
+    }
 }
 
 #[test]
