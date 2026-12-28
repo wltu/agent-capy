@@ -836,6 +836,68 @@ pub struct FeaturesModalState {
     pub selected: usize,
 }
 
+/// Mouse drag selection inside the visible `Conversation` viewport, stored in
+/// coordinates relative to `AppState::conv_inner_area`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor: (u16, u16),
+    pub focus: (u16, u16),
+    pub dragging: bool,
+}
+
+impl TextSelection {
+    /// Returns `(start, end)` ordered in reading order `(row, col)`.
+    pub fn ordered(self) -> ((u16, u16), (u16, u16)) {
+        if (self.anchor.1, self.anchor.0) <= (self.focus.1, self.focus.0) {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub fn is_non_empty(self) -> bool {
+        self.anchor != self.focus
+    }
+}
+
+/// Per-frame Markdown render cache for completed assistant messages.
+/// Automatically invalidates whenever the resolved palette, ASCII mode, or
+/// conversation inner width changes.
+#[derive(Default)]
+pub(crate) struct MarkdownCache {
+    context: Option<(crate::theme::ThemePalette, bool, u16)>,
+    entries: std::collections::HashMap<String, Vec<ratatui::text::Line<'static>>>,
+}
+
+impl MarkdownCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn get_or_render(
+        &mut self,
+        text: &str,
+        pal: &crate::theme::ThemePalette,
+        ascii_only: bool,
+        max_width: u16,
+    ) -> &[ratatui::text::Line<'static>] {
+        const MAX_ENTRIES: usize = 256;
+        let ctx = (*pal, ascii_only, max_width);
+        if self.context != Some(ctx) {
+            self.entries.clear();
+            self.context = Some(ctx);
+        }
+        if !self.entries.contains_key(text) {
+            if self.entries.len() >= MAX_ENTRIES {
+                self.entries.clear();
+            }
+            let rendered = crate::markdown::render_markdown(text, pal, ascii_only, max_width);
+            self.entries.insert(text.to_string(), rendered);
+        }
+        self.entries.get(text).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
 pub struct AppState {
     pub mode: UiMode,
     pub model: String,
@@ -855,6 +917,11 @@ pub struct AppState {
     pub conv_follow: bool,
     pub conv_max_scroll: u16,
     pub conv_viewport_height: u16,
+    pub conv_inner_area: ratatui::layout::Rect,
+    pub conv_visible_cells: Vec<Vec<Option<String>>>,
+    pub selection: Option<TextSelection>,
+    pub status_toast: Option<(String, u64)>,
+    pub(crate) md_cache: MarkdownCache,
 
     pub input: InputState,
     pub pinned_context: Vec<ContextAttachment>,
@@ -885,6 +952,7 @@ pub struct AppState {
     pub tick: u64,
     pub dirty: bool,
     pub ctrl_c_in_run: u8,
+    pub ctrl_c_exit_until: Option<u64>,
     pub should_quit: bool,
 }
 
@@ -933,6 +1001,11 @@ impl AppState {
             conv_follow: true,
             conv_max_scroll: 0,
             conv_viewport_height: 10,
+            conv_inner_area: ratatui::layout::Rect::default(),
+            conv_visible_cells: Vec::new(),
+            selection: None,
+            status_toast: None,
+            md_cache: MarkdownCache::default(),
             input: InputState::default(),
             pinned_context: Vec::new(),
             live_selection: None,
@@ -961,6 +1034,7 @@ impl AppState {
             tick: 0,
             dirty: true,
             ctrl_c_in_run: 0,
+            ctrl_c_exit_until: None,
             should_quit: false,
         }
     }
@@ -1131,6 +1205,18 @@ impl AppState {
 
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        if let Some((_, expires_tick)) = self.status_toast
+            && self.tick >= expires_tick
+        {
+            self.status_toast = None;
+            self.dirty = true;
+        }
+        if let Some(until) = self.ctrl_c_exit_until
+            && self.tick >= until
+        {
+            self.ctrl_c_exit_until = None;
+            self.dirty = true;
+        }
         // Spinner advances every 3 ticks (~100ms) while active; idle mascot ripples every 12 ticks (~400ms).
         let active = self.turn_active || self.active_tool_count() > 0;
         let frame_changed = if active {
@@ -1141,6 +1227,69 @@ impl AppState {
         if frame_changed {
             self.dirty = true;
         }
+    }
+
+    pub fn ctrl_c_exit_armed(&self) -> bool {
+        self.ctrl_c_exit_until.is_some()
+    }
+
+    pub fn set_status_toast(&mut self, msg: impl Into<String>) {
+        let safe = sanitize_single_line(&msg.into());
+        // ~3 seconds at 33ms tick interval.
+        self.status_toast = Some((safe, self.tick.wrapping_add(90)));
+        self.dirty = true;
+    }
+
+    /// Extracts clean selected text from the last rendered Conversation viewport
+    /// cells, trimming trailing whitespace on every row and skipping wide-char
+    /// continuation cells.
+    pub fn extract_selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        if !sel.is_non_empty() || self.conv_visible_cells.is_empty() {
+            return None;
+        }
+        let ((c0, r0), (c1, r1)) = sel.ordered();
+        let max_row = self.conv_visible_cells.len().saturating_sub(1);
+        let r0 = usize::from(r0).min(max_row);
+        let r1 = usize::from(r1).min(max_row);
+
+        let mut lines: Vec<String> = Vec::with_capacity(r1 - r0 + 1);
+        for row_idx in r0..=r1 {
+            let row = &self.conv_visible_cells[row_idx];
+            if row.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let mut start_col = if row_idx == r0 {
+                usize::from(c0).min(row.len().saturating_sub(1))
+            } else {
+                0
+            };
+            // If drag started on the right half (continuation cell) of a 2-column
+            // wide glyph, step back one cell so the glyph is included instead of dropped.
+            if row[start_col].is_none() && start_col > 0 {
+                start_col -= 1;
+            }
+            let end_col = if row_idx == r1 {
+                usize::from(c1).min(row.len().saturating_sub(1))
+            } else {
+                row.len().saturating_sub(1)
+            };
+            let mut s = String::new();
+            if start_col <= end_col {
+                for sym in row[start_col..=end_col].iter().flatten() {
+                    s.push_str(sym);
+                }
+            }
+            lines.push(s.trim_end().to_string());
+        }
+
+        // Trim leading/trailing completely empty lines if any, while keeping internal blank lines.
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        let joined = lines.join("\n");
+        (!joined.trim().is_empty()).then_some(joined)
     }
 
     pub fn push_user_message(&mut self, text: String) {
@@ -1241,6 +1390,7 @@ impl AppState {
                 if respond.is_closed() {
                     return;
                 }
+                self.selection = None;
                 self.pending_approval = Some(PendingApproval {
                     tool: sanitize_terminal_text(&tool),
                     preview: sanitize_terminal_text(&preview),
@@ -1411,6 +1561,7 @@ impl AppState {
             } => {
                 self.sessions_modal = None;
                 self.messages.clear();
+                self.md_cache.clear();
                 self.tools.clear();
                 self.session_short_id = Some(sanitize_single_line(&short_id));
                 self.session_name = name.map(|n| sanitize_single_line(&n));
@@ -1457,6 +1608,7 @@ impl AppState {
             }
             DriverEvent::Cleared => {
                 self.messages.clear();
+                self.md_cache.clear();
                 self.tools.clear();
                 self.pinned_context.clear();
                 self.session_short_id = None;
@@ -1470,6 +1622,7 @@ impl AppState {
                 self.push_notice("started a fresh session");
             }
             DriverEvent::SetupOpened(snap) => {
+                self.selection = None;
                 self.setup = Some(SetupState::from_snapshot(*snap));
                 self.dirty = true;
             }
@@ -1555,6 +1708,7 @@ impl AppState {
                         *m = sanitize_single_line(m);
                     }
                 }
+                self.selection = None;
                 self.model_switcher = Some(ModelSwitchModalState::from_snapshot(*snap));
                 self.dirty = true;
             }
@@ -1585,6 +1739,7 @@ impl AppState {
                         s
                     })
                     .collect();
+                self.selection = None;
                 self.sessions_modal = Some(SessionsModalState::new(safe_items));
                 self.dirty = true;
             }
@@ -1605,6 +1760,7 @@ impl AppState {
                 self.dirty = true;
             }
             DriverEvent::PlanReviewNeeded { summary, respond } => {
+                self.selection = None;
                 self.pending_plan_review = Some(PendingPlanReview {
                     summary: sanitize_terminal_text(&summary),
                     respond,
@@ -1619,6 +1775,7 @@ impl AppState {
                 body,
                 respond,
             } => {
+                self.selection = None;
                 self.pending_confirm = Some(PendingConfirm {
                     title: sanitize_single_line(&title),
                     body: sanitize_terminal_text(&body),
@@ -1638,6 +1795,7 @@ impl AppState {
                         f
                     })
                     .collect();
+                self.selection = None;
                 self.features_modal = Some(FeaturesModalState {
                     project: sanitize_single_line(&project),
                     items: safe_items,
@@ -1718,6 +1876,7 @@ impl AppState {
     pub fn scroll_conversation_up(&mut self, lines: u16) {
         self.conv_follow = false;
         self.conv_scroll = self.conv_scroll.saturating_sub(lines);
+        self.selection = None;
         self.dirty = true;
     }
 
@@ -1729,6 +1888,7 @@ impl AppState {
         if self.conv_scroll >= self.conv_max_scroll {
             self.conv_follow = true;
         }
+        self.selection = None;
         self.dirty = true;
     }
 
@@ -1748,6 +1908,7 @@ impl AppState {
 
     pub fn clamp_scrolls_on_resize(&mut self) {
         self.conv_scroll = self.conv_scroll.min(self.conv_max_scroll);
+        self.selection = None;
         if let Some(pending) = self.pending_approval.as_mut() {
             pending.scroll = pending.scroll.min(pending.max_scroll);
         }
@@ -2110,5 +2271,26 @@ mod tests {
         assert!(!fm.project.contains('\x1b') && !fm.project.contains('\n'));
         assert!(!fm.items[0].category.contains('\x1b'));
         assert!(!fm.items[0].description.contains('\n'));
+    }
+
+    #[test]
+    fn extract_selected_text_includes_wide_char_when_drag_starts_on_right_half() {
+        let mut state = AppState::new(test_config());
+        // Row: "a" (col 0), "世" (col 1, continuation at col 2), "界" (col 3, continuation at col 4), "b" (col 5)
+        state.conv_visible_cells = vec![vec![
+            Some("a".into()),
+            Some("世".into()),
+            None,
+            Some("界".into()),
+            None,
+            Some("b".into()),
+        ]];
+        // Drag starts at col 2 (right half of "世") to col 5 ("b").
+        state.selection = Some(TextSelection {
+            anchor: (2, 0),
+            focus: (5, 0),
+            dragging: false,
+        });
+        assert_eq!(state.extract_selected_text().as_deref(), Some("世界b"));
     }
 }
