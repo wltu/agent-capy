@@ -2,7 +2,7 @@
   "name": "capy-ide",
   "displayName": "Capy IDE Bridge",
   "description": "Send highlighted code from VS Code or Cursor directly into a running capy terminal session as context chips.",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "publisher": "capy",
   "engines": {
     "vscode": "^1.80.0"

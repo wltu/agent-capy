@@ -4,9 +4,12 @@ members = ["crates/*"]
 exclude = ["evals"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
-rust-version = "1.99" # the toolchain this is tested on; lower it after checking with `cargo msrv`
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/wltu/agent-capy"
+homepage = "https://github.com/wltu/agent-capy"
 
 [workspace.dependencies]
 capy-core = { path = "crates/capy-core" }
@@ -49,9 +52,14 @@ wiremock = "0.6.5"
 
 [package]
 name = "agent-capy"
+description = "Terminal AI coding agent with TUI, multi-provider streaming, MCP, OS sandboxing, and durable project memory"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
 default-run = "capy"
 
 [features]
@@ -98,3 +106,8 @@ path = "src/main.rs"
 [[bin]]
 name = "capy-eval"
 path = "src/bin/capy_eval.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
