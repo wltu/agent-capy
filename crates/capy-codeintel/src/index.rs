@@ -1,0 +1,754 @@
+use crate::lang::adapter_for;
+use crate::model::{Language, ParsedFile};
+use crate::{CodeIntelError, MAX_INDEX_FILE_BYTES, MAX_INDEXED_FILES};
+use capy_tools::PathGuard;
+use ignore::WalkBuilder;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+use tree_sitter::{InputEdit, Parser, Point, Tree};
+
+/// Configuration limits for indexing a workspace.
+#[derive(Debug, Clone)]
+pub struct IndexOptions {
+    pub max_file_bytes: u64,
+    pub max_files: usize,
+    pub path_guard: Option<PathGuard>,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: MAX_INDEX_FILE_BYTES,
+            max_files: MAX_INDEXED_FILES,
+            path_guard: None,
+        }
+    }
+}
+
+/// Summary counters from building or updating a [`CodeIndex`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexStats {
+    pub files_indexed: usize,
+    pub files_skipped_large: usize,
+    pub files_skipped_binary: usize,
+    pub files_skipped_cap: usize,
+    pub parse_count: u64,
+    pub build_duration_ms: u64,
+}
+
+/// In-memory syntax and symbol index for a project root.
+///
+/// Backed by a [`BTreeMap`] keyed by normalized relative paths so iteration and
+/// downstream repo-map generation are 100% deterministic across platforms and runs.
+pub struct CodeIndex {
+    root: PathBuf,
+    files: BTreeMap<PathBuf, ParsedFile>,
+    options: IndexOptions,
+    stats: IndexStats,
+}
+
+struct CandidateFile {
+    rel: PathBuf,
+    language: Language,
+    source: String,
+}
+
+impl CodeIndex {
+    /// Builds a fresh index for `root` using default limits.
+    pub fn build(root: impl AsRef<Path>) -> Result<Self, CodeIntelError> {
+        Self::build_with_options(root, IndexOptions::default())
+    }
+
+    /// Builds a fresh index for `root` with custom [`IndexOptions`].
+    pub fn build_with_options(
+        root: impl AsRef<Path>,
+        options: IndexOptions,
+    ) -> Result<Self, CodeIntelError> {
+        let started = Instant::now();
+        let root_path = root.as_ref();
+        let root = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.to_path_buf());
+
+        let mut stats = IndexStats::default();
+        let mut candidates = Vec::new();
+
+        let filter_guard = options.path_guard.clone();
+        let walker = WalkBuilder::new(&root)
+            .hidden(false)
+            .follow_links(false)
+            .sort_by_file_path(Ord::cmp)
+            .filter_entry(move |entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if is_ignored_dir(entry) {
+                    return false;
+                }
+                if let Some(guard) = &filter_guard
+                    && guard.is_denied(entry.path())
+                {
+                    return false;
+                }
+                true
+            })
+            .build();
+
+        for entry in walker.filter_map(Result::ok) {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let abs_path = entry.into_path();
+            if let Some(guard) = &options.path_guard
+                && guard.is_denied(&abs_path)
+            {
+                continue;
+            }
+            let Some(language) = Language::from_path(&abs_path) else {
+                continue;
+            };
+
+            if candidates.len() >= options.max_files {
+                stats.files_skipped_cap += 1;
+                continue;
+            }
+
+            let Ok(meta) = std::fs::metadata(&abs_path) else {
+                continue;
+            };
+            if meta.len() > options.max_file_bytes {
+                stats.files_skipped_large += 1;
+                continue;
+            }
+
+            let Ok(bytes) = std::fs::read(&abs_path) else {
+                continue;
+            };
+            if bytes.contains(&0) {
+                stats.files_skipped_binary += 1;
+                continue;
+            }
+            let Ok(source) = String::from_utf8(bytes) else {
+                stats.files_skipped_binary += 1;
+                continue;
+            };
+
+            let rel = normalize_rel_path(&root, &abs_path);
+            candidates.push(CandidateFile {
+                rel,
+                language,
+                source,
+            });
+        }
+
+        let files = parse_candidates_parallel(candidates)?;
+        stats.parse_count = files.len() as u64;
+        stats.files_indexed = files.len();
+        stats.build_duration_ms = started.elapsed().as_millis() as u64;
+
+        Ok(Self {
+            root,
+            files,
+            options,
+            stats,
+        })
+    }
+
+    /// Re-parses a single file (using incremental `old_tree.edit(...)` when previously indexed),
+    /// or removes it from the index if deleted, unsupported, binary, or over limits.
+    pub fn refresh_file(&mut self, path: &Path) -> Result<bool, CodeIntelError> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        };
+        let abs = abs.canonicalize().unwrap_or(abs);
+        let rel = normalize_rel_path(&self.root, &abs);
+
+        if !abs.is_file() {
+            let removed = self.files.remove(&rel).is_some();
+            self.stats.files_indexed = self.files.len();
+            return Ok(removed);
+        }
+        if let Some(guard) = &self.options.path_guard
+            && guard.is_denied(&abs)
+        {
+            let removed = self.files.remove(&rel).is_some();
+            self.stats.files_indexed = self.files.len();
+            return Ok(removed);
+        }
+        let Some(language) = Language::from_path(&abs) else {
+            let removed = self.files.remove(&rel).is_some();
+            self.stats.files_indexed = self.files.len();
+            return Ok(removed);
+        };
+
+        let meta = std::fs::metadata(&abs).map_err(|source| CodeIntelError::Io {
+            path: abs.clone(),
+            source,
+        })?;
+        if meta.len() > self.options.max_file_bytes {
+            self.files.remove(&rel);
+            self.stats.files_indexed = self.files.len();
+            return Ok(false);
+        }
+
+        let bytes = std::fs::read(&abs).map_err(|source| CodeIntelError::Io {
+            path: abs.clone(),
+            source,
+        })?;
+        if bytes.contains(&0) {
+            self.files.remove(&rel);
+            self.stats.files_indexed = self.files.len();
+            return Ok(false);
+        }
+        let Ok(source) = String::from_utf8(bytes) else {
+            self.files.remove(&rel);
+            self.stats.files_indexed = self.files.len();
+            return Ok(false);
+        };
+
+        // Fast no-op if content is identical to what is already indexed.
+        if let Some(existing) = self.files.get(&rel)
+            && existing.language == language
+            && existing.source == source
+        {
+            return Ok(false);
+        }
+
+        let mut parser = Parser::new();
+        let adapter = adapter_for(language);
+        parser
+            .set_language(&adapter.ts_language())
+            .map_err(|err| CodeIntelError::Grammar {
+                language,
+                message: err.to_string(),
+            })?;
+
+        let edited_old_tree = self.files.get(&rel).and_then(|existing| {
+            if existing.language != language {
+                return None;
+            }
+            let edit = compute_input_edit(&existing.source, &source)?;
+            let mut cloned = existing.tree.clone();
+            cloned.edit(&edit);
+            Some(cloned)
+        });
+
+        let parsed = parse_source(&mut parser, language, &rel, source, edited_old_tree.as_ref())?;
+        self.stats.parse_count += 1;
+        self.files.insert(rel, parsed);
+        self.stats.files_indexed = self.files.len();
+        Ok(true)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn files(&self) -> &BTreeMap<PathBuf, ParsedFile> {
+        &self.files
+    }
+
+    pub fn get(&self, rel_path: impl AsRef<Path>) -> Option<&ParsedFile> {
+        self.files.get(rel_path.as_ref())
+    }
+
+    pub fn stats(&self) -> &IndexStats {
+        &self.stats
+    }
+
+    pub fn total_symbols(&self) -> usize {
+        self.files.values().map(|f| f.symbols.len()).sum()
+    }
+}
+
+fn parse_candidates_parallel(
+    candidates: Vec<CandidateFile>,
+) -> Result<BTreeMap<PathBuf, ParsedFile>, CodeIntelError> {
+    if candidates.len() <= 4 {
+        let mut parsers = HashMap::new();
+        let mut files = BTreeMap::new();
+        for c in candidates {
+            let parser = parser_for(&mut parsers, c.language)?;
+            let parsed = parse_source(parser, c.language, &c.rel, c.source, None)?;
+            files.insert(c.rel, parsed);
+        }
+        return Ok(files);
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(candidates.len());
+
+    // Move each candidate into an Option slot so scoped workers can take ownership cleanly
+    // without cloning source buffers.
+    let mut slots: Vec<std::sync::Mutex<Option<CandidateFile>>> = candidates
+        .into_iter()
+        .map(|c| std::sync::Mutex::new(Some(c)))
+        .collect();
+    let next = AtomicUsize::new(0);
+
+    let per_worker_results: Vec<Result<Vec<(PathBuf, ParsedFile)>, CodeIntelError>> =
+        std::thread::scope(|scope| {
+            let slots_ref = &slots;
+            let next_ref = &next;
+            let handles: Vec<_> = (0..worker_count)
+                .map(|_| {
+                    scope.spawn(move || {
+                        let mut parsers = HashMap::new();
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= slots_ref.len() {
+                                break;
+                            }
+                            let Some(c) = slots_ref[idx].lock().unwrap().take() else {
+                                continue;
+                            };
+                            let parser = parser_for(&mut parsers, c.language)?;
+                            let parsed =
+                                parse_source(parser, c.language, &c.rel, c.source, None)?;
+                            local.push((c.rel, parsed));
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("parser worker panicked"))
+                .collect()
+        });
+    drop(slots.drain(..));
+
+    let mut files = BTreeMap::new();
+    for worker_res in per_worker_results {
+        for (rel, parsed) in worker_res? {
+            files.insert(rel, parsed);
+        }
+    }
+    Ok(files)
+}
+
+fn parser_for(
+    parsers: &mut HashMap<Language, Parser>,
+    language: Language,
+) -> Result<&mut Parser, CodeIntelError> {
+    match parsers.entry(language) {
+        std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let mut parser = Parser::new();
+            let adapter = adapter_for(language);
+            parser
+                .set_language(&adapter.ts_language())
+                .map_err(|err| CodeIntelError::Grammar {
+                    language,
+                    message: err.to_string(),
+                })?;
+            Ok(entry.insert(parser))
+        }
+    }
+}
+
+fn parse_source(
+    parser: &mut Parser,
+    language: Language,
+    rel_path: &Path,
+    source: String,
+    old_tree: Option<&Tree>,
+) -> Result<ParsedFile, CodeIntelError> {
+    let tree = parser
+        .parse(&source, old_tree)
+        .ok_or_else(|| CodeIntelError::ParseFailed {
+            path: rel_path.to_path_buf(),
+        })?;
+    let adapter = adapter_for(language);
+    let extracted = adapter.extract(&source, &tree);
+    let source_bytes = source.len();
+    let line_count = if source.is_empty() {
+        0
+    } else {
+        source.as_bytes().iter().filter(|&&b| b == b'\n').count()
+            + usize::from(!source.ends_with('\n'))
+    };
+    Ok(ParsedFile {
+        language,
+        source,
+        source_bytes,
+        line_count,
+        symbols: extracted.symbols,
+        references: extracted.references,
+        tree,
+    })
+}
+
+/// Computes a minimal single-range [`InputEdit`] transforming `old` into `new`.
+fn compute_input_edit(old: &str, new: &str) -> Option<InputEdit> {
+    if old == new {
+        return None;
+    }
+    let old_b = old.as_bytes();
+    let new_b = new.as_bytes();
+
+    let mut start = 0;
+    let min_len = old_b.len().min(new_b.len());
+    while start < min_len && old_b[start] == new_b[start] {
+        start += 1;
+    }
+
+    let mut old_end = old_b.len();
+    let mut new_end = new_b.len();
+    while old_end > start && new_end > start && old_b[old_end - 1] == new_b[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let start_position = byte_offset_to_point(old, start);
+    let old_end_position = byte_offset_to_point(old, old_end);
+    let new_end_position = byte_offset_to_point(new, new_end);
+
+    Some(InputEdit {
+        start_byte: start,
+        old_end_byte: old_end,
+        new_end_byte: new_end,
+        start_position,
+        old_end_position,
+        new_end_position,
+    })
+}
+
+fn byte_offset_to_point(source: &str, byte_offset: usize) -> Point {
+    let prefix = &source.as_bytes()[..byte_offset.min(source.len())];
+    let mut row = 0;
+    let mut last_nl = None;
+    for (idx, &b) in prefix.iter().enumerate() {
+        if b == b'\n' {
+            row += 1;
+            last_nl = Some(idx);
+        }
+    }
+    let col = match last_nl {
+        Some(idx) => prefix.len() - (idx + 1),
+        None => prefix.len(),
+    };
+    Point::new(row, col)
+}
+
+fn is_ignored_dir(entry: &ignore::DirEntry) -> bool {
+    if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+        return false;
+    }
+    let name = entry.file_name();
+    name.eq_ignore_ascii_case(".git")
+        || name == "target"
+        || name == "node_modules"
+        || name == ".worktrees"
+}
+
+fn normalize_rel_path(root: &Path, abs: &Path) -> PathBuf {
+    let rel = abs.strip_prefix(root).unwrap_or(abs);
+    if cfg!(windows) {
+        PathBuf::from(rel.to_string_lossy().replace('\\', "/"))
+    } else {
+        rel.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::SymbolKind;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn write_fixture(root: &Path, rel: &str, content: &str) {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn extracts_rust_symbols_nested_impls_and_exact_positions() {
+        let dir = TempDir::new().unwrap();
+        write_fixture(
+            dir.path(),
+            "src/lib.rs",
+            r#"pub mod config;
+
+pub const DEFAULT_PORT: u16 = 8080;
+pub static APP_NAME: &str = "demo";
+pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+pub trait Service {
+    fn name(&self) -> &str;
+    fn start(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Server<T> {
+    inner: T,
+}
+
+pub struct Wrapper(pub usize);
+
+pub enum Error {
+    Io(std::io::Error),
+    Stopped,
+}
+
+impl<T> Server<T> {
+    pub fn new(inner: T) -> Self {
+        Self { inner }
+    }
+
+    pub async fn run(
+        &mut self,
+        port: u16,
+    ) -> Result<(), Error> {
+        let _ = DEFAULT_PORT;
+        let _ = port;
+        Ok(())
+    }
+}
+
+impl<T> Service for Server<T> {
+    fn name(&self) -> &str {
+        APP_NAME
+    }
+}
+
+pub mod helpers {
+    pub fn greet(who: &str) -> String {
+        format!("hi {who}")
+    }
+}
+
+macro_rules! make_err {
+    () => {
+        Error::Stopped
+    };
+}
+"#,
+        );
+
+        let index = CodeIndex::build(dir.path()).unwrap();
+        assert_eq!(index.stats().files_indexed, 1);
+        let parsed = index.get("src/lib.rs").expect("src/lib.rs indexed");
+
+        // Snapshot all extracted symbols (names, kinds, exact line ranges, UTF-16 cols, signatures, parents).
+        insta::assert_json_snapshot!("rust_fixture_symbols", &parsed.symbols);
+
+        // Verify references capture cross-symbol usages and omit defining name spans.
+        let ref_names: Vec<&str> = parsed.references.iter().map(|r| r.name.as_str()).collect();
+        assert!(ref_names.contains(&"DEFAULT_PORT"), "{ref_names:?}");
+        assert!(ref_names.contains(&"APP_NAME"), "{ref_names:?}");
+        assert!(ref_names.contains(&"Error"), "{ref_names:?}");
+        assert!(ref_names.contains(&"Service"), "{ref_names:?}");
+        assert!(ref_names.contains(&"Server"), "{ref_names:?}");
+
+        // The defining `DEFAULT_PORT` on line 3 should NOT appear as a reference on line 3.
+        assert!(
+            !parsed
+                .references
+                .iter()
+                .any(|r| r.name == "DEFAULT_PORT" && r.line == 3),
+            "defining token should be excluded from references"
+        );
+        // The usage on line 35 SHOULD appear.
+        assert!(
+            parsed
+                .references
+                .iter()
+                .any(|r| r.name == "DEFAULT_PORT" && r.line == 35),
+            "usage of DEFAULT_PORT should be recorded: {:?}",
+            parsed.references
+        );
+    }
+
+    #[test]
+    fn utf16_columns_handle_multibyte_unicode_prefixes() {
+        let dir = TempDir::new().unwrap();
+        // Leading comment with 2-byte (`é`) and 4-byte (`🦀` = 2 UTF-16 code units) chars on same line
+        write_fixture(dir.path(), "src/uni.rs", "/* café 🦀 */ pub fn hello() {}\n");
+
+        let index = CodeIndex::build(dir.path()).unwrap();
+        let parsed = index.get("src/uni.rs").unwrap();
+        let sym = parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == "hello")
+            .expect("hello symbol");
+        assert_eq!(sym.kind, SymbolKind::Function);
+        assert_eq!(sym.name_line, 1);
+        let expected_col: usize = "/* café 🦀 */ pub fn "
+            .chars()
+            .map(char::len_utf16)
+            .sum();
+        assert_eq!(sym.name_col_utf16, expected_col);
+    }
+
+    #[test]
+    fn respects_gitignore_size_cap_file_cap_and_binary_files() {
+        let dir = TempDir::new().unwrap();
+        // Initialize a git repo so `.gitignore` is honored by `ignore::WalkBuilder`.
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        write_fixture(dir.path(), ".gitignore", "ignored_dir/\n*.gen.rs\n");
+        write_fixture(dir.path(), "src/ok.rs", "pub fn ok() {}\n");
+        write_fixture(dir.path(), "ignored_dir/skip.rs", "pub fn nope() {}\n");
+        write_fixture(dir.path(), "src/auto.gen.rs", "pub fn nope2() {}\n");
+        write_fixture(dir.path(), "target/debug/out.rs", "pub fn target_skip() {}\n");
+        fs::write(dir.path().join("src/bin.rs"), b"pub fn x() {}\0binary").unwrap();
+        write_fixture(dir.path(), "src/big.rs", &"a".repeat(2048));
+
+        let index = CodeIndex::build_with_options(
+            dir.path(),
+            IndexOptions {
+                max_file_bytes: 1024,
+                max_files: 10,
+                path_guard: None,
+            },
+        )
+        .unwrap();
+
+        let keys: Vec<&Path> = index.files().keys().map(PathBuf::as_path).collect();
+        assert_eq!(keys, vec![Path::new("src/ok.rs")]);
+        assert_eq!(index.stats().files_skipped_large, 1);
+        assert_eq!(index.stats().files_skipped_binary, 1);
+        assert_eq!(index.stats().files_skipped_cap, 0);
+    }
+
+    #[test]
+    fn enforces_max_files_cap_deterministically() {
+        let dir = TempDir::new().unwrap();
+        for i in 0..5 {
+            write_fixture(dir.path(), &format!("src/f{i}.rs"), "pub fn f() {}\n");
+        }
+        let index = CodeIndex::build_with_options(
+            dir.path(),
+            IndexOptions {
+                max_file_bytes: MAX_INDEX_FILE_BYTES,
+                max_files: 3,
+                path_guard: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(index.stats().files_indexed, 3);
+        assert_eq!(index.stats().files_skipped_cap, 2);
+        let keys: Vec<String> = index
+            .files()
+            .keys()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(keys, vec!["src/f0.rs", "src/f1.rs", "src/f2.rs"]);
+    }
+
+    #[test]
+    fn refresh_file_incrementally_updates_middle_eof_noop_and_deletion() {
+        let dir = TempDir::new().unwrap();
+        write_fixture(dir.path(), "src/a.rs", "pub fn alpha() {}\n");
+        write_fixture(dir.path(), "src/b.rs", "pub fn beta() {}\n");
+
+        let mut index = CodeIndex::build(dir.path()).unwrap();
+        assert_eq!(index.stats().parse_count, 2);
+
+        // Unchanged file is a fast no-op.
+        assert!(!index.refresh_file(Path::new("src/a.rs")).unwrap());
+        assert_eq!(index.stats().parse_count, 2);
+
+        // Append at EOF via incremental InputEdit.
+        write_fixture(
+            dir.path(),
+            "src/a.rs",
+            "pub fn alpha() {}\npub fn gamma() {}\n",
+        );
+        assert!(index.refresh_file(Path::new("src/a.rs")).unwrap());
+        assert_eq!(index.stats().parse_count, 3);
+        let a_names: Vec<&str> = index
+            .get("src/a.rs")
+            .unwrap()
+            .symbols
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(a_names, vec!["alpha", "gamma"]);
+
+        // Insert in middle and check updated line ranges.
+        write_fixture(
+            dir.path(),
+            "src/a.rs",
+            "pub fn alpha() {}\n/* café 🦀 */\npub fn middle() {}\npub fn gamma() {}\n",
+        );
+        assert!(index.refresh_file(Path::new("src/a.rs")).unwrap());
+        assert_eq!(index.stats().parse_count, 4);
+        let a_syms = &index.get("src/a.rs").unwrap().symbols;
+        let summary: Vec<(&str, usize)> = a_syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.line_range.start))
+            .collect();
+        assert_eq!(summary, vec![("alpha", 1), ("middle", 3), ("gamma", 4)]);
+
+        // Deletion removes entry.
+        fs::remove_file(dir.path().join("src/b.rs")).unwrap();
+        assert!(index.refresh_file(Path::new("src/b.rs")).unwrap());
+        assert!(index.get("src/b.rs").is_none());
+    }
+
+    #[test]
+    fn indexes_agent_capy_workspace_under_200ms() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let index = CodeIndex::build(repo_root).unwrap();
+
+        eprintln!(
+            "indexed {} files ({} symbols) in {}ms",
+            index.stats().files_indexed,
+            index.total_symbols(),
+            index.stats().build_duration_ms
+        );
+
+        assert!(
+            index.stats().files_indexed >= 40,
+            "expected >= 40 Rust files in agent-capy, got {}",
+            index.stats().files_indexed
+        );
+        assert!(
+            index.total_symbols() >= 400,
+            "expected >= 400 symbols in agent-capy, got {}",
+            index.total_symbols()
+        );
+        assert!(
+            index.stats().build_duration_ms < 200,
+            "indexing agent-capy took {}ms (budget < 200ms)",
+            index.stats().build_duration_ms
+        );
+
+        // Spot-check key core symbols in agent-capy.
+        let tool_rs = index
+            .get("crates/capy-core/src/tool.rs")
+            .expect("tool.rs indexed");
+        assert!(
+            tool_rs
+                .symbols
+                .iter()
+                .any(|s| s.name == "TypedTool" && s.kind == SymbolKind::Trait)
+        );
+        assert!(
+            tool_rs
+                .symbols
+                .iter()
+                .any(|s| s.name == "Registry" && s.kind == SymbolKind::Struct)
+        );
+    }
+}

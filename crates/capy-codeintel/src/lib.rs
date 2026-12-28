@@ -1,0 +1,32 @@
+pub mod index;
+pub mod lang;
+pub mod model;
+
+pub use index::{CodeIndex, IndexOptions, IndexStats};
+pub use lang::{ExtractedFile, LanguageAdapter, adapter_for};
+pub use model::{IdentifierRef, Language, LineRange, ParsedFile, Symbol, SymbolKind};
+
+use std::path::PathBuf;
+
+/// Maximum individual source file size indexed (512 KiB).
+pub const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024;
+
+/// Maximum total source files indexed in a single workspace scan.
+pub const MAX_INDEXED_FILES: usize = 5_000;
+
+/// Maximum length in bytes for normalized single-line symbol signatures.
+pub const MAX_SIGNATURE_BYTES: usize = 160;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CodeIntelError {
+    #[error("failed to read {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("tree-sitter language error for {language:?}: {message}")]
+    Grammar { language: Language, message: String },
+    #[error("tree-sitter failed to parse {}", path.display())]
+    ParseFailed { path: PathBuf },
+}
