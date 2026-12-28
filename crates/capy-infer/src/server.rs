@@ -1,6 +1,7 @@
 use crate::chat::{ChatMessage, MuseStreamParser, ParsedEvent, TemplateOptions};
 use crate::engine::{Engine, GenerateParams, GenerateResult};
 use crate::grammar::{apply_mask_to_logits, sample_masked_logits, TwoStageGrammar};
+use crate::kv_cache::ModelCache;
 use crate::kv_store::KvDiskStore;
 use crate::radix::RadixCache;
 use anyhow::{Context, Result};
@@ -43,7 +44,12 @@ pub struct ServeConfig {
     pub kv_disk_budget_gb: f64,
     pub mem_cap_gb: f64,
     pub prefill_step_size: usize,
+    pub max_batch_size: usize,
+    pub eager_load: bool,
+    pub async_eval: bool,
     pub ff_tokens: bool,
+    pub batched_sdpa: bool,
+    pub compile_fusion: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +65,27 @@ struct InferenceJob {
     tools: Option<Vec<JsonValue>>,
     template_opts: TemplateOptions,
     gen_params: GenerateParams,
+    session_id: Option<String>,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+}
+
+/// Active sequence executing inside the continuous iteration-level batching loop (NG3.8).
+struct ActiveSeq {
+    prompt_ids: Vec<u32>,
+    generated_ids: Vec<u32>,
+    cache: ModelCache,
+    cache_hit_tokens: usize,
+    prefill_ms: f64,
+    decode_start: Instant,
+    prev_decoded: String,
+    parser: Option<MuseStreamParser>,
+    use_muse_parser: bool,
+    need_raw_decode: bool,
+    grammar: Option<TwoStageGrammar>,
+    max_tokens: usize,
+    temperature: f32,
+    stop_ids: Vec<u32>,
     session_id: Option<String>,
     cancel: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<WorkerEvent>,
@@ -95,10 +122,15 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
     let kv_disk_dir = cfg.kv_disk_dir.clone();
     let kv_disk_budget_bytes = (cfg.kv_disk_budget_gb.max(0.0) * (1u64 << 30) as f64) as usize;
     let default_prefill_step = cfg.prefill_step_size.max(1);
+    let max_batch_size = cfg.max_batch_size.max(1);
+    let eager_load = cfg.eager_load;
+    let use_async_eval = cfg.async_eval;
     let use_ff_tokens = cfg.ff_tokens;
+    crate::model::set_batched_sdpa(cfg.batched_sdpa);
+    crate::model::set_compiled_fusion(cfg.compile_fusion);
     let (job_tx, mut job_rx) = mpsc::channel::<InferenceJob>(128);
 
-    // Dedicated Metal GPU worker thread running RadixCache + KvDiskStore.
+    // Dedicated Metal GPU worker thread running RadixCache + KvDiskStore + continuous batching.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<f64>>();
     std::thread::Builder::new()
         .name("capy-infer-gpu".into())
@@ -110,6 +142,17 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                     return;
                 }
             };
+            if eager_load {
+                let t_w = Instant::now();
+                if let Err(err) = engine.model.eval_weights() {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+                tracing::info!(
+                    warmup_s = format_args!("{:.2}", t_w.elapsed().as_secs_f64()),
+                    "eagerly materialized text weights in Metal memory"
+                );
+            }
             let load_s = engine.load_s;
             let mut radix = RadixCache::new(&engine.model.config, kv_budget_bytes);
             let disk_store = kv_disk_dir.and_then(|dir| {
@@ -118,17 +161,68 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
             });
             let _ = ready_tx.send(Ok(load_s));
 
-            while let Some(job) = job_rx.blocking_recv() {
-                if job.cancel.load(Ordering::Relaxed) {
+            let mut active: Vec<ActiveSeq> = Vec::new();
+            let mut pending: std::collections::VecDeque<InferenceJob> =
+                std::collections::VecDeque::new();
+            let mut lookahead: Option<PendingLookahead> = None;
+
+            loop {
+                if active.is_empty() && pending.is_empty() {
+                    lookahead = None;
+                    match job_rx.blocking_recv() {
+                        Some(job) => pending.push_back(job),
+                        None => break,
+                    }
+                }
+
+                // Drain all immediately queued jobs so simultaneous parallel requests batch together!
+                while let Ok(job) = job_rx.try_recv() {
+                    pending.push_back(job);
+                }
+
+                if !pending.is_empty() && active.len() < max_batch_size {
+                    if let Some(la) = lookahead.take() {
+                        la.rollback(&mut active);
+                    }
+                    while active.len() < max_batch_size {
+                        let Some(job) = pending.pop_front() else {
+                            break;
+                        };
+                        if job.cancel.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        match admit_prefill_job(
+                            &engine,
+                            &mut radix,
+                            disk_store.as_ref(),
+                            default_prefill_step,
+                            job,
+                        ) {
+                            Ok(Some(seq)) => active.push(seq),
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::error!(error = %e, "job prefill error");
+                            }
+                        }
+                        while let Ok(job) = job_rx.try_recv() {
+                            pending.push_back(job);
+                        }
+                    }
+                }
+
+                if active.is_empty() {
+                    lookahead = None;
                     continue;
                 }
-                run_single_job(
+
+                step_active_batch(
                     &engine,
                     &mut radix,
                     disk_store.as_ref(),
-                    default_prefill_step,
+                    &mut active,
+                    &mut lookahead,
+                    use_async_eval,
                     use_ff_tokens,
-                    job,
                 );
             }
         })
@@ -143,6 +237,7 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
         load_s = format_args!("{load_s:.2}"),
         mlx_active_gib = format_args!("{active_gib:.2}"),
         kv_budget_gb = cfg.kv_budget_gb,
+        max_batch_size = max_batch_size,
         "capy-infer ready"
     );
 
@@ -214,14 +309,13 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
     Ok(())
 }
 
-fn run_single_job(
+fn admit_prefill_job(
     engine: &Engine,
     radix: &mut RadixCache,
     disk_store: Option<&KvDiskStore>,
     default_prefill_step: usize,
-    use_ff_tokens: bool,
     job: InferenceJob,
-) {
+) -> Result<Option<ActiveSeq>> {
     let InferenceJob {
         messages,
         tools,
@@ -242,14 +336,14 @@ fn run_single_job(
                 Ok(r) => r,
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Error(format!("chat template error: {e:#}")));
-                    return;
+                    return Ok(None);
                 }
             };
             let ids = match engine.encode_chat_prompt(&rendered) {
                 Ok(ids) => ids,
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Error(format!("tokenize error: {e:#}")));
-                    return;
+                    return Ok(None);
                 }
             };
             (ids, true)
@@ -264,7 +358,7 @@ fn run_single_job(
                 Ok(ids) => ids,
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Error(format!("tokenize error: {e:#}")));
-                    return;
+                    return Ok(None);
                 }
             };
             (ids, false)
@@ -273,7 +367,7 @@ fn run_single_job(
 
     if prompt_ids.is_empty() {
         let _ = tx.send(WorkerEvent::Error("prompt tokenized to 0 tokens".into()));
-        return;
+        return Ok(None);
     }
 
     let prefilled_user = template_opts.enable_thinking == Some(false)
@@ -295,51 +389,12 @@ fn run_single_job(
         None => None,
     };
 
-    if let Err(e) = run_single_job_inner(
-        engine,
-        radix,
-        disk_store,
-        &prompt_ids,
-        &gen_params,
-        session_id.as_deref(),
-        use_muse_parser,
-        prefilled_user,
-        &mut grammar,
-        use_ff_tokens,
-        cancel,
-        &tx,
-    ) {
-        let _ = tx.send(WorkerEvent::Error(format!("inference error: {e:#}")));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_single_job_inner(
-    engine: &Engine,
-    radix: &mut RadixCache,
-    disk_store: Option<&KvDiskStore>,
-    prompt_ids: &[u32],
-    params: &GenerateParams,
-    session_key: Option<&str>,
-    use_muse_parser: bool,
-    prefilled_user: bool,
-    grammar: &mut Option<TwoStageGrammar>,
-    use_ff_tokens: bool,
-    cancel: Arc<AtomicBool>,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) -> Result<()> {
-    let stop_ids: &[u32] = if params.stop_token_ids.is_empty() {
-        &engine.model.config.eos_token_ids
-    } else {
-        &params.stop_token_ids
-    };
-
-    // Check in-memory RadixAttention prefix tree first; fall back to disk KV store on `--resume`.
-    let (mut cache, cache_hit_tokens) = match radix.match_prefix(prompt_ids)? {
+    // 1. Check in-memory RadixAttention prefix tree first; fall back to disk KV store on `--resume`.
+    let (mut cache, cache_hit_tokens) = match radix.match_prefix(&prompt_ids)? {
         Some((c, hit)) => (c, hit),
         None => {
-            if let (Some(ds), Some(sid)) = (disk_store, session_key) {
-                match ds.load(sid, prompt_ids)? {
+            if let (Some(ds), Some(sid)) = (disk_store, session_id.as_deref()) {
+                match ds.load(sid, &prompt_ids)? {
                     Some((c, hit)) => {
                         tracing::info!(session_id = sid, hit_tokens = hit, "restored KV cache from disk");
                         (c, hit)
@@ -353,13 +408,13 @@ fn run_single_job_inner(
     };
 
     let uncached = &prompt_ids[cache_hit_tokens..];
-    let step_size = params.prefill_step_size.max(1);
+    let step_size = gen_params.prefill_step_size.max(1);
     let t_prefill = Instant::now();
     let mut last_logits: Option<Array> = None;
     let mut pos = 0;
     while pos < uncached.len() {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(None);
         }
         let end = (pos + step_size).min(uncached.len());
         let chunk_i32: Vec<i32> = uncached[pos..end].iter().map(|&id| id as i32).collect();
@@ -383,91 +438,251 @@ fn run_single_job_inner(
     }
 
     let first_logits = last_logits.expect("uncached slice was non-empty");
-    let _ = radix.insert(prompt_ids, &cache);
-    let first_id = sample_row(&first_logits, params.temperature, grammar.as_mut())?;
+    // Immediately insert the full prompt KV into RadixCache so concurrent sibling attempts
+    // waiting behind us in the batch get a 100% shared prefix hit right away!
+    let _ = radix.insert(&prompt_ids, &cache);
+
+    let first_id = sample_row(&first_logits, gen_params.temperature, grammar.as_mut())?;
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
-    let max_tokens = params.max_tokens.max(1);
-    let mut generated_ids = Vec::with_capacity(max_tokens);
-    let mut prev_decoded = String::new();
+    let stop_ids = if gen_params.stop_token_ids.is_empty() {
+        engine.model.config.eos_token_ids.clone()
+    } else {
+        gen_params.stop_token_ids
+    };
+
     let need_raw_decode = (use_muse_parser && !prefilled_user) || grammar.is_some();
-    let mut parser = if use_muse_parser {
+    let parser = if use_muse_parser {
         Some(MuseStreamParser::new(prefilled_user))
     } else {
         None
     };
 
-    let emit = |gen_ids: &[u32],
-                prev: &mut String,
-                parser: &mut Option<MuseStreamParser>,
-                grammar: Option<&mut TwoStageGrammar>,
-                tok: u32|
-     -> Result<bool> {
-        let decoded = if need_raw_decode {
-            engine.decode_raw(gen_ids)?
+    let mut seq = ActiveSeq {
+        prompt_ids,
+        generated_ids: vec![first_id],
+        cache,
+        cache_hit_tokens,
+        prefill_ms,
+        decode_start: Instant::now(),
+        prev_decoded: String::new(),
+        parser,
+        use_muse_parser,
+        need_raw_decode,
+        grammar,
+        max_tokens: gen_params.max_tokens.max(1),
+        temperature: gen_params.temperature,
+        stop_ids,
+        session_id,
+        cancel,
+        tx,
+    };
+
+    let keep_going = emit_step(engine, &mut seq, first_id)?;
+    let hit_stop = seq.stop_ids.contains(&first_id);
+    let reached_max = seq.generated_ids.len() >= seq.max_tokens;
+
+    if hit_stop || reached_max || !keep_going || seq.cancel.load(Ordering::Relaxed) {
+        let reason = if hit_stop {
+            "stop"
+        } else if !keep_going || seq.cancel.load(Ordering::Relaxed) {
+            "cancelled"
         } else {
-            engine.decode_tokens(gen_ids)?
+            "length"
         };
-        let delta = if decoded.len() >= prev.len() && decoded.is_char_boundary(prev.len()) {
-            decoded[prev.len()..].to_string()
-        } else {
-            String::new()
-        };
-        *prev = decoded;
-        if let Some(g) = grammar {
-            let _ = g.on_token(tok, &delta);
+        finalize_seq(engine, radix, disk_store, seq, reason);
+        Ok(None)
+    } else {
+        Ok(Some(seq))
+    }
+}
+
+struct PendingLookahead {
+    /// Sampled GPU token IDs `[B]` for the already-queued next decode step.
+    next_tokens: Array,
+    /// Copy-on-write O(1) cache snapshots from BEFORE the lookahead step ran,
+    /// used to cleanly roll back if any sequence hits EOS/cancel/admission.
+    prev_caches: Vec<ModelCache>,
+}
+
+impl PendingLookahead {
+    fn rollback(self, active: &mut [ActiveSeq]) {
+        for (seq, prev) in active.iter_mut().zip(self.prev_caches.into_iter()) {
+            seq.cache = prev;
         }
-        if let Some(p) = parser.as_mut() {
-            for ev in p.push(&delta) {
-                if tx.send(WorkerEvent::Parsed(ev)).is_err() {
-                    return Ok(false);
+    }
+}
+
+/// Sample an entire unconstrained batch `[B, vocab]` in ONE GPU kernel (no per-seq eval loop!).
+fn sample_batch_unconstrained(batch_logits: &Array, active: &[ActiveSeq]) -> Result<Array> {
+    let b = active.len();
+    let all_greedy = active.iter().all(|s| s.temperature <= 0.0);
+    if all_greedy {
+        return Ok(ops::indexing::argmax_axis(batch_logits, -1, None)?);
+    }
+    let first_t = active[0].temperature;
+    let same_pos_temp = first_t > 0.0 && active.iter().all(|s| (s.temperature - first_t).abs() < 1e-6);
+    if same_pos_temp {
+        let inv_t = Array::from_f32(1.0 / first_t).as_dtype(batch_logits.dtype())?;
+        let scaled = batch_logits.multiply(&inv_t)?;
+        return Ok(mlx_rs::random::categorical(&scaled, None, None, None)?);
+    }
+    // Mixed temperatures: build lazy 1D tokens and stack into one `[B]` GPU array
+    let mut parts = Vec::with_capacity(b);
+    for (idx, seq) in active.iter().enumerate() {
+        let row = batch_logits.index((idx as i32, ..));
+        let tok = if seq.temperature <= 0.0 {
+            ops::indexing::argmax(&row, None)?
+        } else {
+            let inv_t = Array::from_f32(1.0 / seq.temperature).as_dtype(row.dtype())?;
+            let scaled = row.multiply(&inv_t)?;
+            mlx_rs::random::categorical(&scaled, None, None, None)?
+        };
+        parts.push(tok.reshape(&[1])?);
+    }
+    let refs: Vec<&Array> = parts.iter().collect();
+    Ok(ops::concatenate(&refs, 0)?)
+}
+
+fn read_u32_vec(arr: &Array) -> Result<Vec<u32>> {
+    let arr_u32 = arr.as_dtype(Dtype::Uint32)?;
+    arr_u32.eval()?;
+    Ok(arr_u32.as_slice::<u32>().to_vec())
+}
+
+/// Execute ONE batched Metal decode forward pass across all active sequences simultaneously,
+/// using single-sync batched GPU sampling + optional 1-step `async_eval` GPU pipelining!
+#[allow(clippy::too_many_arguments)]
+fn step_active_batch(
+    engine: &Engine,
+    radix: &mut RadixCache,
+    disk_store: Option<&KvDiskStore>,
+    active: &mut Vec<ActiveSeq>,
+    lookahead: &mut Option<PendingLookahead>,
+    use_async_eval: bool,
+    use_ff_tokens: bool,
+) {
+    // Check if any active sequence was cancelled before stepping.
+    let any_cancelled = active.iter().any(|s| s.cancel.load(Ordering::Relaxed));
+    if any_cancelled {
+        if let Some(la) = lookahead.take() {
+            la.rollback(active);
+        }
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].cancel.load(Ordering::Relaxed) {
+                let seq = active.swap_remove(i);
+                finalize_seq(engine, radix, disk_store, seq, "cancelled");
+            } else {
+                i += 1;
+            }
+        }
+        if active.is_empty() {
+            return;
+        }
+    }
+
+    let all_unconstrained = active.iter().all(|s| s.grammar.is_none());
+
+    // Fast path: ALL active sequences are unconstrained -> single batched GPU sample + optional 1-step async_eval!
+    let sampled_ids: Vec<u32> = if all_unconstrained {
+        // 1. Obtain the GPU `[B]` token array for THIS step (either already queued by lookahead or computed now).
+        let cur_tokens_gpu = match lookahead.take() {
+            Some(la) => la.next_tokens,
+            None => {
+                let last_tokens: Vec<i32> = active
+                    .iter()
+                    .map(|s| *s.generated_ids.last().unwrap() as i32)
+                    .collect();
+                let mut cache_refs: Vec<&mut ModelCache> =
+                    active.iter_mut().map(|s| &mut s.cache).collect();
+                match engine
+                    .model
+                    .forward_batch_decode(&last_tokens, &mut cache_refs)
+                    .and_then(|logits| sample_batch_unconstrained(&logits, active))
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let msg = format!("batched decode error: {e:#}");
+                        for seq in active.drain(..) {
+                            let _ = seq.tx.send(WorkerEvent::Error(msg.clone()));
+                        }
+                        return;
+                    }
                 }
             }
-        } else if !use_muse_parser && !delta.is_empty() {
-            if tx.send(WorkerEvent::RawText(delta)).is_err() {
-                return Ok(false);
+        };
+
+        // 2. If async_eval pipelining is enabled AND every sequence has >= 2 tokens left before max_tokens,
+        //    immediately enqueue NEXT step's GPU graph BEFORE syncing `cur_tokens_gpu` to CPU!
+        let can_pipeline = use_async_eval
+            && active
+                .iter()
+                .all(|s| s.generated_ids.len() + 1 < s.max_tokens);
+        if can_pipeline {
+            let prev_caches: Vec<ModelCache> = active.iter().map(|s| s.cache.clone()).collect();
+            let b = active.len() as i32;
+            let next_in = cur_tokens_gpu
+                .as_dtype(Dtype::Int32)
+                .and_then(|a| a.reshape(&[b, 1]));
+            if let Ok(x_next) = next_in {
+                let mut cache_refs: Vec<&mut ModelCache> =
+                    active.iter_mut().map(|s| &mut s.cache).collect();
+                if let Ok(next_toks) = engine
+                    .model
+                    .forward_batch_decode_array(&x_next, &mut cache_refs)
+                    .and_then(|logits| sample_batch_unconstrained(&logits, active))
+                {
+                    let _ = mlx_rs::transforms::async_eval([&next_toks]);
+                    *lookahead = Some(PendingLookahead {
+                        next_tokens: next_toks,
+                        prev_caches,
+                    });
+                } else {
+                    for (seq, prev) in active.iter_mut().zip(prev_caches.into_iter()) {
+                        seq.cache = prev;
+                    }
+                }
             }
         }
-        Ok(true)
-    };
 
-    generated_ids.push(first_id);
-    let mut keep = emit(
-        &generated_ids,
-        &mut prev_decoded,
-        &mut parser,
-        grammar.as_mut(),
-        first_id,
-    )?;
-    let mut finish_reason = if stop_ids.contains(&first_id) {
-        "stop"
-    } else if !keep || cancel.load(Ordering::Relaxed) {
-        "cancelled"
+        // 3. Now sync THIS step's `[B]` tokens to CPU (overlapped with Metal running next step!).
+        match read_u32_vec(&cur_tokens_gpu) {
+            Ok(ids) => ids,
+            Err(e) => {
+                if let Some(la) = lookahead.take() {
+                    la.rollback(active);
+                }
+                let msg = format!("sampling readback error: {e:#}");
+                for seq in active.drain(..) {
+                    let _ = seq.tx.send(WorkerEvent::Error(msg.clone()));
+                }
+                return;
+            }
+        }
     } else {
-        "length"
-    };
-
-    let t_decode = Instant::now();
-    while finish_reason == "length" && generated_ids.len() < max_tokens {
-        if cancel.load(Ordering::Relaxed) {
-            finish_reason = "cancelled";
-            break;
+        // Mixed/constrained path: discard any lookahead.
+        if let Some(la) = lookahead.take() {
+            la.rollback(active);
         }
 
-        // Lever 2 (`--ff-tokens`): feed grammar-forced boilerplate tokens in ONE pass and
-        // sample the next token from the last position (k+1 tokens in 1 GPU forward pass).
-        if use_ff_tokens {
-            let ff = grammar
+        // Lever 2 (`--ff-tokens`): if a single constrained sequence has grammar-forced
+        // boilerplate tokens ready right now, feed `[prev_tok, ff[0..k]]` in ONE pass and
+        // immediately sample the next token from the last position (k+1 tokens in 1 GPU pass!).
+        if use_ff_tokens && active.len() == 1 {
+            let ff = active[0]
+                .grammar
                 .as_mut()
                 .filter(|g| g.is_active())
                 .map(|g| g.consume_ff_tokens())
                 .unwrap_or_default();
             if !ff.is_empty() {
-                let remaining = max_tokens.saturating_sub(generated_ids.len());
+                let seq = &mut active[0];
+                let remaining = seq.max_tokens.saturating_sub(seq.generated_ids.len());
                 let take_ff: Vec<u32> = ff.into_iter().take(remaining).collect();
                 if !take_ff.is_empty() {
-                    let prev_tok = *generated_ids.last().unwrap() as i32;
-                    let can_sample_bonus = generated_ids.len() + take_ff.len() < max_tokens;
+                    let prev_tok = *seq.generated_ids.last().unwrap() as i32;
+                    let can_sample_bonus = seq.generated_ids.len() + take_ff.len() < seq.max_tokens;
                     let mut chunk_in = Vec::with_capacity(take_ff.len() + 1);
                     chunk_in.push(prev_tok);
                     if can_sample_bonus {
@@ -480,99 +695,242 @@ fn run_single_job_inner(
                         }
                     }
                     let x = Array::from_slice(&chunk_in, &[1, chunk_in.len() as i32]);
-                    let logits = engine.model.forward(&x, &mut cache)?;
-                    let mut hit_stop = false;
-                    for &tok in &take_ff {
-                        generated_ids.push(tok);
-                        keep = emit(&generated_ids, &mut prev_decoded, &mut parser, None, tok)?;
-                        if !keep {
-                            break;
+                    match engine.model.forward(&x, &mut seq.cache) {
+                        Ok(logits) => {
+                            let mut keep = true;
+                            let mut hit_stop = false;
+                            for &tok in &take_ff {
+                                seq.generated_ids.push(tok);
+                                if let Ok(k) = emit_step_no_grammar(engine, seq, tok) {
+                                    if !k {
+                                        keep = false;
+                                        break;
+                                    }
+                                }
+                                if seq.stop_ids.contains(&tok) {
+                                    hit_stop = true;
+                                    break;
+                                }
+                            }
+                            if can_sample_bonus && keep && !hit_stop && !seq.cancel.load(Ordering::Relaxed) {
+                                let last_pos = (chunk_in.len() - 1) as i32;
+                                let last_row = logits.index((0, last_pos, ..));
+                                if let Ok(bonus_id) = sample_row(&last_row, seq.temperature, seq.grammar.as_mut()) {
+                                    seq.generated_ids.push(bonus_id);
+                                    if let Ok(k) = emit_step(engine, seq, bonus_id) {
+                                        if !k {
+                                            keep = false;
+                                        }
+                                    }
+                                    if seq.stop_ids.contains(&bonus_id) {
+                                        hit_stop = true;
+                                    }
+                                }
+                            }
+                            let reached_max = seq.generated_ids.len() >= seq.max_tokens;
+                            if hit_stop || !keep || reached_max || seq.cancel.load(Ordering::Relaxed) {
+                                let reason = if hit_stop {
+                                    "stop"
+                                } else if !keep || seq.cancel.load(Ordering::Relaxed) {
+                                    "cancelled"
+                                } else {
+                                    "length"
+                                };
+                                let finished = active.remove(0);
+                                finalize_seq(engine, radix, disk_store, finished, reason);
+                            }
+                            return;
                         }
-                        if stop_ids.contains(&tok) {
-                            hit_stop = true;
-                            break;
+                        Err(e) => {
+                            let msg = format!("fast-forward error: {e:#}");
+                            let s = active.remove(0);
+                            let _ = s.tx.send(WorkerEvent::Error(msg));
+                            return;
                         }
                     }
-                    if can_sample_bonus && keep && !hit_stop && !cancel.load(Ordering::Relaxed) {
-                        let last_row = logits.index((0, (chunk_in.len() - 1) as i32, ..));
-                        let bonus_id =
-                            sample_row(&last_row, params.temperature, grammar.as_mut())?;
-                        generated_ids.push(bonus_id);
-                        keep = emit(
-                            &generated_ids,
-                            &mut prev_decoded,
-                            &mut parser,
-                            grammar.as_mut(),
-                            bonus_id,
-                        )?;
-                        if stop_ids.contains(&bonus_id) {
-                            hit_stop = true;
-                        }
-                    }
-                    if hit_stop {
-                        finish_reason = "stop";
-                    } else if !keep || cancel.load(Ordering::Relaxed) {
-                        finish_reason = "cancelled";
-                    }
-                    continue;
                 }
             }
         }
 
-        let cur_id = *generated_ids.last().unwrap() as i32;
-        let x_step = Array::from_slice(&[cur_id], &[1, 1]);
-        let logits = engine.model.forward(&x_step, &mut cache)?;
-        let step_logits = logits.index((0, 0, ..));
-        let next_id = sample_row(&step_logits, params.temperature, grammar.as_mut())?;
-        generated_ids.push(next_id);
-        keep = emit(
-            &generated_ids,
-            &mut prev_decoded,
-            &mut parser,
-            grammar.as_mut(),
-            next_id,
-        )?;
-        if stop_ids.contains(&next_id) {
-            finish_reason = "stop";
-        } else if !keep || cancel.load(Ordering::Relaxed) {
-            finish_reason = "cancelled";
+        let last_tokens: Vec<i32> = active
+            .iter()
+            .map(|s| *s.generated_ids.last().unwrap() as i32)
+            .collect();
+        let mut cache_refs: Vec<&mut ModelCache> =
+            active.iter_mut().map(|s| &mut s.cache).collect();
+        let batch_logits = match engine
+            .model
+            .forward_batch_decode(&last_tokens, &mut cache_refs)
+        {
+            Ok(l) => l,
+            Err(e) => {
+                let msg = format!("batched decode error: {e:#}");
+                for seq in active.drain(..) {
+                    let _ = seq.tx.send(WorkerEvent::Error(msg.clone()));
+                }
+                return;
+            }
+        };
+
+        let mut ids = Vec::with_capacity(active.len());
+        for (idx, seq) in active.iter_mut().enumerate() {
+            let row = batch_logits.index((idx as i32, ..));
+            match sample_row(&row, seq.temperature, seq.grammar.as_mut()) {
+                Ok(tok) => ids.push(tok),
+                Err(e) => {
+                    let _ = seq
+                        .tx
+                        .send(WorkerEvent::Error(format!("sampling error: {e:#}")));
+                    ids.push(u32::MAX);
+                }
+            }
+        }
+        ids
+    };
+
+    // Stream deltas and retire any completed / cancelled sequences.
+    let mut finished_indices = Vec::new();
+    for (idx, (&next_id, seq)) in sampled_ids.iter().zip(active.iter_mut()).enumerate() {
+        if next_id == u32::MAX {
+            finished_indices.push((idx, "error"));
+            continue;
+        }
+        seq.generated_ids.push(next_id);
+        let keep = match emit_step(engine, seq, next_id) {
+            Ok(k) => k,
+            Err(e) => {
+                let _ = seq.tx.send(WorkerEvent::Error(format!("decode error: {e:#}")));
+                false
+            }
+        };
+        let hit_stop = seq.stop_ids.contains(&next_id);
+        let reached_max = seq.generated_ids.len() >= seq.max_tokens;
+        if hit_stop {
+            finished_indices.push((idx, "stop"));
+        } else if !keep || seq.cancel.load(Ordering::Relaxed) {
+            finished_indices.push((idx, "cancelled"));
+        } else if reached_max {
+            finished_indices.push((idx, "length"));
         }
     }
-    let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
 
-    if let Some(p) = parser.as_mut() {
+    // If any sequence retired, roll back the 1-step lookahead so caches match exact emitted tokens!
+    if !finished_indices.is_empty() {
+        if let Some(la) = lookahead.take() {
+            la.rollback(active);
+        }
+        for (idx, reason) in finished_indices.into_iter().rev() {
+            let seq = active.remove(idx);
+            if reason != "error" {
+                finalize_seq(engine, radix, disk_store, seq, reason);
+            }
+        }
+    }
+}
+
+fn emit_step_no_grammar(engine: &Engine, seq: &mut ActiveSeq, _token_id: u32) -> Result<bool> {
+    let decoded = if seq.need_raw_decode {
+        engine.decode_raw(&seq.generated_ids)?
+    } else {
+        engine.decode_tokens(&seq.generated_ids)?
+    };
+    let delta = if decoded.len() >= seq.prev_decoded.len()
+        && decoded.is_char_boundary(seq.prev_decoded.len())
+    {
+        decoded[seq.prev_decoded.len()..].to_string()
+    } else {
+        String::new()
+    };
+    seq.prev_decoded = decoded;
+
+    if let Some(parser) = seq.parser.as_mut() {
+        for ev in parser.push(&delta) {
+            if seq.tx.send(WorkerEvent::Parsed(ev)).is_err() {
+                return Ok(false);
+            }
+        }
+    } else if !seq.use_muse_parser && !delta.is_empty() {
+        if seq.tx.send(WorkerEvent::RawText(delta)).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn emit_step(engine: &Engine, seq: &mut ActiveSeq, token_id: u32) -> Result<bool> {
+    let decoded = if seq.need_raw_decode {
+        engine.decode_raw(&seq.generated_ids)?
+    } else {
+        engine.decode_tokens(&seq.generated_ids)?
+    };
+    let delta = if decoded.len() >= seq.prev_decoded.len()
+        && decoded.is_char_boundary(seq.prev_decoded.len())
+    {
+        decoded[seq.prev_decoded.len()..].to_string()
+    } else {
+        String::new()
+    };
+    seq.prev_decoded = decoded;
+
+    if let Some(g) = seq.grammar.as_mut() {
+        let _ = g.on_token(token_id, &delta);
+    }
+
+    if let Some(parser) = seq.parser.as_mut() {
+        for ev in parser.push(&delta) {
+            if seq.tx.send(WorkerEvent::Parsed(ev)).is_err() {
+                return Ok(false);
+            }
+        }
+    } else if !seq.use_muse_parser && !delta.is_empty() {
+        if seq.tx.send(WorkerEvent::RawText(delta)).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn finalize_seq(
+    _engine: &Engine,
+    radix: &mut RadixCache,
+    disk_store: Option<&KvDiskStore>,
+    mut seq: ActiveSeq,
+    finish_reason: &str,
+) {
+    let decode_ms = seq.decode_start.elapsed().as_secs_f64() * 1000.0;
+    if let Some(p) = seq.parser.as_mut() {
         for ev in p.flush() {
-            let _ = tx.send(WorkerEvent::Parsed(ev));
+            let _ = seq.tx.send(WorkerEvent::Parsed(ev));
         }
     }
 
-    let cache_bytes = cache.nbytes();
-    let mut cached_tokens = Vec::with_capacity(prompt_ids.len() + generated_ids.len());
-    cached_tokens.extend_from_slice(prompt_ids);
-    if generated_ids.len() > 1 {
-        cached_tokens.extend_from_slice(&generated_ids[..generated_ids.len() - 1]);
+    let cache_bytes = seq.cache.nbytes();
+    let mut cached_tokens = Vec::with_capacity(seq.prompt_ids.len() + seq.generated_ids.len());
+    cached_tokens.extend_from_slice(&seq.prompt_ids);
+    if seq.generated_ids.len() > 1 {
+        cached_tokens.extend_from_slice(&seq.generated_ids[..seq.generated_ids.len() - 1]);
     }
-    if cached_tokens.len() == cache.offset() as usize {
-        let _ = radix.insert(&cached_tokens, &cache);
-        if let (Some(ds), Some(sid)) = (disk_store, session_key) {
-            if let Err(e) = ds.save(sid, &cached_tokens, &cache) {
+    if cached_tokens.len() == seq.cache.offset() as usize {
+        let _ = radix.insert(&cached_tokens, &seq.cache);
+        if let (Some(ds), Some(sid)) = (disk_store, seq.session_id.as_deref()) {
+            if let Err(e) = ds.save(sid, &cached_tokens, &seq.cache) {
                 tracing::warn!(session_id = sid, error = %e, "failed to persist KV cache to disk");
             }
         }
     }
 
-    let uncached_len = uncached.len().max(1);
-    let prefill_tok_s = if prefill_ms > 0.0 {
-        (uncached_len as f64) / (prefill_ms / 1000.0)
+    let uncached = seq.prompt_ids.len().saturating_sub(seq.cache_hit_tokens).max(1);
+    let prefill_tok_s = if seq.prefill_ms > 0.0 {
+        (uncached as f64) / (seq.prefill_ms / 1000.0)
     } else {
         0.0
     };
-    let decode_tok_s = if generated_ids.len() > 1 && decode_ms > 0.0 {
-        ((generated_ids.len() - 1) as f64) / (decode_ms / 1000.0)
+    let decode_tok_s = if seq.generated_ids.len() > 1 && decode_ms > 0.0 {
+        ((seq.generated_ids.len() - 1) as f64) / (decode_ms / 1000.0)
     } else {
         0.0
     };
-    let (grammar_masked_steps, grammar_avg_mask_us, ff_tokens_skipped) = match grammar {
+    let (grammar_masked_steps, grammar_avg_mask_us, ff_tokens_skipped) = match &seq.grammar {
         Some(g) if g.masked_steps > 0 => (
             g.masked_steps,
             g.total_mask_us as f64 / g.masked_steps as f64,
@@ -582,13 +940,13 @@ fn run_single_job_inner(
         None => (0, 0.0, 0),
     };
 
-    let _ = tx.send(WorkerEvent::Done(GenerateResult {
-        prompt_tokens: prompt_ids.len(),
-        completion_tokens: generated_ids.len(),
-        cache_hit_tokens,
-        generated_ids,
-        text: prev_decoded,
-        prefill_ms,
+    let _ = seq.tx.send(WorkerEvent::Done(GenerateResult {
+        prompt_tokens: seq.prompt_ids.len(),
+        completion_tokens: seq.generated_ids.len(),
+        cache_hit_tokens: seq.cache_hit_tokens,
+        generated_ids: seq.generated_ids,
+        text: seq.prev_decoded,
+        prefill_ms: seq.prefill_ms,
         decode_ms,
         prefill_tok_s,
         decode_tok_s,
@@ -598,7 +956,6 @@ fn run_single_job_inner(
         grammar_avg_mask_us,
         ff_tokens_skipped,
     }));
-    Ok(())
 }
 
 fn sample_row(logits: &Array, temperature: f32, grammar: Option<&mut TwoStageGrammar>) -> Result<u32> {

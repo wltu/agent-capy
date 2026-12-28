@@ -55,8 +55,18 @@ enum Commands {
         mem_cap_gb: f64,
         #[arg(long, default_value_t = 2048)]
         prefill_step_size: usize,
+        #[arg(long, default_value_t = 8)]
+        max_batch_size: usize,
+        #[arg(long, default_value_t = false)]
+        eager_load: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        async_eval: bool,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         ff_tokens: bool,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        batched_sdpa: bool,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        compile_fusion: bool,
     },
 }
 
@@ -205,7 +215,12 @@ async fn main() -> Result<()> {
             kv_disk_budget_gb,
             mem_cap_gb,
             prefill_step_size,
+            max_batch_size,
+            eager_load,
+            async_eval,
             ff_tokens,
+            batched_sdpa,
+            compile_fusion,
         } => {
             run_server(ServeConfig {
                 model_dir: model,
@@ -217,7 +232,12 @@ async fn main() -> Result<()> {
                 kv_disk_budget_gb,
                 mem_cap_gb,
                 prefill_step_size,
+                max_batch_size,
+                eager_load,
+                async_eval,
                 ff_tokens,
+                batched_sdpa,
+                compile_fusion,
             })
             .await?;
         }
