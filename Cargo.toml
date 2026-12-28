@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["evals", "crates/capy-infer"]
+exclude = ["evals", "crates/capy-infer", "crates/capy-vm-agent"]
 
 [workspace.package]
 version = "1.0.0"

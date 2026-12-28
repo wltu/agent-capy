@@ -7,6 +7,7 @@ pub mod cgroup;
 pub mod netns;
 pub mod proxy;
 pub mod seatbelt;
+pub mod vm_protocol;
 pub mod workspace;
 
 #[cfg(target_os = "linux")]
