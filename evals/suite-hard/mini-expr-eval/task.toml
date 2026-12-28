@@ -1,0 +1,13 @@
+name = "mini-expr-eval"
+prompt = "Implement `eval_program(input: &str) -> Result<f64, EvalError>` in `src/lib.rs` supporting: (1) floating-point numbers, `+`, `-`, `*`, `/`, parentheses, unary `-` and `+`, and right-associative exponentiation `^` where unary minus has LOWER precedence than `^` (so `-2^2 == -4`, `(-2)^2 == 4`, `2^3^2 == 512`, `2^-3 == 0.125`); (2) semicolon-separated statements (allowing an optional trailing semicolon) where `let <ident> = <expr>` binds a variable for subsequent statements and the final statement's expression value is returned (variables may be shadowed); (3) clear `EvalError` variants for syntax errors (trailing tokens, unclosed parens, empty input), unknown variable, and division by zero. Run `cargo test`."
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+parallel_check = "cargo test"
+max_turns = 18
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"
