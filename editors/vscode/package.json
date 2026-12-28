@@ -1,0 +1,65 @@
+{
+  "name": "capy-ide",
+  "displayName": "Capy IDE Bridge",
+  "description": "Send highlighted code from VS Code or Cursor directly into a running capy terminal session as context chips.",
+  "version": "0.1.0",
+  "publisher": "capy",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "capy.addSelection",
+        "title": "Capy: Add Selection to Chat"
+      },
+      {
+        "command": "capy.toggleLiveSelection",
+        "title": "Capy: Toggle Live Selection Sync"
+      },
+      {
+        "command": "capy.focusTerminal",
+        "title": "Capy: Focus Capy Terminal"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "capy.addSelection",
+        "key": "ctrl+shift+l",
+        "mac": "cmd+shift+l",
+        "when": "editorTextFocus && editorHasSelection"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "capy.addSelection",
+          "when": "editorHasSelection",
+          "group": "navigation@99"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Capy IDE Bridge",
+      "properties": {
+        "capy.liveSelection": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically show your currently highlighted lines as a live context chip in capy."
+        },
+        "capy.focusTerminalOnPin": {
+          "type": "boolean",
+          "default": true,
+          "description": "Focus the integrated terminal running capy after pressing Cmd+Shift+L."
+        }
+      }
+    }
+  }
+}
