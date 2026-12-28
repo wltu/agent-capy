@@ -24,6 +24,7 @@ capy-codeintel = { path = "crates/capy-codeintel" }
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 notify-debouncer-mini = "0.8"
+lsp-types = "0.97"
 rmcp = { version = "3.17.0", default-features = false }
 anyhow = "1.0.105"
 thiserror = "2.0.24"

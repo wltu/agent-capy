@@ -1,5 +1,6 @@
 pub mod index;
 pub mod lang;
+pub mod lsp;
 pub mod model;
 pub mod repomap;
 pub mod tools;
@@ -7,6 +8,10 @@ pub mod watcher;
 
 pub use index::{CodeIndex, IndexOptions, IndexStats};
 pub use lang::{ExtractedFile, LanguageAdapter, adapter_for};
+pub use lsp::{
+    DiagnosticsWait, LspClient, LspError, LspManager, LspStatusEntry, ServerSpec, ServerState,
+    detect_server_for, format_diagnostics,
+};
 pub use model::{IdentifierRef, Language, LineRange, ParsedFile, Symbol, SymbolKind};
 pub use repomap::{RankedFile, RepoMap, RepoMapOptions, build_repo_map, rank_files};
 pub use tools::{
