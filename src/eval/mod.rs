@@ -192,6 +192,21 @@ pub enum EvalSubcommand {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Verify (or generate with --write) the train/held-out split manifest and content hashes
+    SplitVerify {
+        /// Split manifest path
+        #[arg(long, default_value = "evals/split.toml")]
+        manifest: PathBuf,
+        /// Training suite directory (used when --write is set or checked against manifest)
+        #[arg(long, default_value = "evals/train")]
+        train: PathBuf,
+        /// Held-out suite directory (used when --write is set)
+        #[arg(long, default_value = "evals/held-out")]
+        held_out: PathBuf,
+        /// Generate or refresh the manifest from train/ and held-out/ after checking disjointness
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 fn parse_threshold(raw: &str) -> Result<f64, String> {
@@ -541,6 +556,65 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
                 cwd,
             )
             .await;
+        }
+        Some(EvalSubcommand::SplitVerify {
+            manifest,
+            train,
+            held_out,
+            write,
+        }) => {
+            if write {
+                let train_abs = if train.is_absolute() {
+                    train.clone()
+                } else {
+                    cwd.join(&train)
+                };
+                let held_abs = if held_out.is_absolute() {
+                    held_out.clone()
+                } else {
+                    cwd.join(&held_out)
+                };
+                let generated = capy_eval::split::generate_manifest(
+                    &train_abs,
+                    &held_abs,
+                    &train.to_string_lossy(),
+                    &held_out.to_string_lossy(),
+                )?;
+                let rendered = toml::to_string_pretty(&generated)?;
+                let manifest_abs = if manifest.is_absolute() {
+                    manifest.clone()
+                } else {
+                    cwd.join(&manifest)
+                };
+                if let Some(parent) = manifest_abs.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&manifest_abs, rendered).with_context(|| {
+                    format!("failed to write split manifest {}", manifest_abs.display())
+                })?;
+                println!(
+                    "Wrote split manifest {} ({} train, {} held-out; 0 overlaps).",
+                    manifest.display(),
+                    generated.train.len(),
+                    generated.held_out.len()
+                );
+                return Ok(exit::EXIT_OK);
+            }
+            let manifest_abs = if manifest.is_absolute() {
+                manifest.clone()
+            } else {
+                cwd.join(&manifest)
+            };
+            let verified = capy_eval::split::verify_split(&manifest_abs, cwd, Some(&train))?;
+            println!(
+                "Split verified: {} train, {} held-out (0 overlaps, all hashes match {}).",
+                verified.train_count,
+                verified.held_out_count,
+                manifest.display()
+            );
+            return Ok(exit::EXIT_OK);
         }
         None => {}
     }
