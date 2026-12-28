@@ -389,8 +389,22 @@ fn provider_name_for_cli(provider: Option<CliProvider>) -> &'static str {
     provider_kind_name(provider.map(Into::into).unwrap_or_default())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Dispatch internal single-threaded Linux namespace trampoline BEFORE Tokio spawns threads.
+    #[cfg(feature = "sandbox")]
+    if std::env::args().nth(1).as_deref() == Some(capy_sandbox::netns::TRAMPOLINE_ARG) {
+        let code = capy_sandbox::netns::run_trampoline_from_env();
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime");
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     let args = Args::parse();
     let format = args.output_format;
     let json_output = args.print && format.is_json();

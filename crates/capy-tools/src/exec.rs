@@ -1,5 +1,5 @@
 use super::ToolError;
-use capy_core::sandbox::{Sandbox, SandboxPolicy, SandboxRuntime};
+use capy_core::sandbox::{Sandbox, SandboxExecRequest, SandboxPolicy, SandboxRuntime};
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -54,9 +54,14 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-/// Cloud LLM API keys stripped from tool subprocesses so commands run in
-/// untrusted repositories cannot read credentials exported for `capy`.
-const STRIPPED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"];
+/// Cloud LLM API keys and host agent sockets stripped from tool subprocesses so
+/// commands run in untrusted repositories cannot read credentials exported for `capy`.
+const STRIPPED_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "SSH_AUTH_SOCK",
+];
 
 fn configure_command(command: &mut tokio::process::Command) {
     for var in STRIPPED_ENV_VARS {
@@ -278,6 +283,60 @@ async fn exec_with_sandbox(
         .as_deref()
         .unwrap_or(private_tmp.path());
 
+    let proxy_envs: Vec<(String, String)> = if effective_policy.uses_egress_proxy()
+        && let Some(port) = effective_policy.proxy_localhost_port
+    {
+        capy_core::sandbox::proxy_env_vars(&format!("http://127.0.0.1:{port}"))
+    } else {
+        Vec::new()
+    };
+
+    let mut direct_envs: Vec<(String, String)> = extra_env
+        .iter()
+        .filter(|(k, _)| !STRIPPED_ENV_VARS.iter().any(|s| s.eq_ignore_ascii_case(k)))
+        .cloned()
+        .collect();
+    direct_envs.extend(proxy_envs.iter().cloned());
+
+    // Direct execution path for MicroVMs (`vsock`) and cgroup-managed backends.
+    let direct_req = SandboxExecRequest {
+        program: program.to_string(),
+        args: args.to_vec(),
+        cwd: cwd.map(Path::to_path_buf),
+        timeout,
+        policy: effective_policy.clone(),
+        env_overrides: direct_envs,
+    };
+    if let Some(fut) = sandbox.execute_direct(direct_req) {
+        let raw = fut.await.map_err(|e| ToolError::Execution(e.to_string()))?;
+        drop(private_tmp);
+        if raw.timed_out {
+            return Err(ToolError::Timeout(timeout));
+        }
+        let stdout = cap_bytes_head_tail(&raw.stdout);
+        let stderr = cap_bytes_head_tail(&raw.stderr);
+        let status_display = match (raw.exit_code, raw.signal) {
+            (Some(code), _) => format!("exit status: {code}"),
+            (None, Some(sig)) => format!("terminated by signal {sig}"),
+            (None, None) => "terminated".into(),
+        };
+        let sandbox_note = if raw.exit_code != Some(0)
+            && looks_like_sandbox_denial(&stderr, effective_policy.allow_network)
+        {
+            Some(format_sandbox_note(&effective_policy))
+        } else {
+            None
+        };
+        return Ok(ExecOutput {
+            exit_code: raw.exit_code,
+            signal: raw.signal,
+            status_display,
+            stdout,
+            stderr,
+            sandbox_note,
+        });
+    }
+
     let mut command = sandbox
         .wrap_command(program, args, &effective_policy)
         .map_err(|e| ToolError::Execution(e.to_string()))?;
@@ -287,6 +346,9 @@ async fn exec_with_sandbox(
         .env("TMPDIR", resolved_tmp)
         .env("TMP", resolved_tmp)
         .env("TEMP", resolved_tmp);
+    for (k, v) in &proxy_envs {
+        command.env(k, v);
+    }
 
     // Keep `private_tmp` alive until after the child process exits.
     let result = spawn_and_collect(command, cwd, program, timeout, Some(&effective_policy)).await;
@@ -405,12 +467,20 @@ pub(crate) fn looks_like_sandbox_denial(stderr: &str, allow_network: bool) -> bo
 pub(crate) fn format_sandbox_note(policy: &SandboxPolicy) -> String {
     let net = if policy.allow_network {
         "network allowed for this command"
+    } else if policy.uses_egress_proxy() {
+        "egress allowlist proxy only"
     } else {
         "network off"
     };
     format!(
         "[sandbox note: command ran inside OS sandbox (writes confined to project + private $TMPDIR, .git/.capy read-only, {net})]"
     )
+}
+
+fn cap_bytes_head_tail(bytes: &[u8]) -> String {
+    let mut cap = CapturedOutput::default();
+    cap.push(bytes);
+    cap.into_string()
 }
 
 /// Bounded collector that preserves the first `HEAD_BYTES` and rolling last `TAIL_BYTES`
@@ -822,5 +892,79 @@ mod tests {
         let formatted = denied.format_for_tool();
         assert!(formatted.contains("[sandbox note:"), "{formatted}");
         assert!(formatted.contains("network off"), "{formatted}");
+    }
+
+    #[tokio::test]
+    async fn execute_direct_forwards_filtered_extra_env_and_formats_exit_status() {
+        use capy_core::sandbox::{SandboxExecFuture, SandboxExecOutput};
+        use std::sync::{Arc, Mutex};
+
+        struct CapturingDirectSandbox {
+            captured_env: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        impl Sandbox for CapturingDirectSandbox {
+            fn name(&self) -> &'static str {
+                "direct-test"
+            }
+
+            fn wrap_command(
+                &self,
+                _program: &str,
+                _args: &[String],
+                _policy: &SandboxPolicy,
+            ) -> Result<tokio::process::Command, capy_core::sandbox::SandboxError> {
+                unreachable!("execute_direct should be called")
+            }
+
+            fn execute_direct<'a>(
+                &'a self,
+                req: SandboxExecRequest,
+            ) -> Option<SandboxExecFuture<'a>> {
+                *self.captured_env.lock().unwrap() = req.env_overrides;
+                Some(Box::pin(async {
+                    Ok(SandboxExecOutput {
+                        exit_code: Some(0),
+                        signal: None,
+                        stdout: b"ok\n".to_vec(),
+                        stderr: Vec::new(),
+                        timed_out: false,
+                    })
+                }))
+            }
+        }
+
+        let tree = crate::tests::TempTree::new("exec_direct");
+        let policy = SandboxPolicy::for_project(&tree.root).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sbx = CapturingDirectSandbox {
+            captured_env: Arc::clone(&captured),
+        };
+        let extra = vec![
+            ("CARGO_TARGET_DIR".to_string(), "/tmp/target".to_string()),
+            ("OPENAI_API_KEY".to_string(), "sk-secret".to_string()),
+            ("SSH_AUTH_SOCK".to_string(), "/tmp/agent.sock".to_string()),
+        ];
+
+        let out = exec_in_dir_sandboxed_with_env(
+            &tree.root,
+            "echo",
+            &["hi".into()],
+            &extra,
+            Duration::from_secs(5),
+            &sbx,
+            &policy,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.status_display, "exit status: 0");
+        let env = captured.lock().unwrap();
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "CARGO_TARGET_DIR" && v == "/tmp/target")
+        );
+        assert!(!env.iter().any(|(k, _)| k == "OPENAI_API_KEY"));
+        assert!(!env.iter().any(|(k, _)| k == "SSH_AUTH_SOCK"));
     }
 }

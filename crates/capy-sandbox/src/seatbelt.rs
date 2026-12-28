@@ -120,15 +120,33 @@ impl SeatbeltProfile {
             sbpl.push('\n');
         }
 
-        // 7. Network rules: deny all IP networking (including localhost) when network is off,
-        // while keeping local Unix domain sockets available for macOS system IPC.
+        // 7. Network rules: deny all IP networking (including localhost) AND macOS mDNSResponder
+        // DNS resolution when network is off, while keeping other local Unix domain sockets
+        // available for macOS system IPC.
+        // When an egress allowlist proxy is active, re-allow outbound TCP strictly to the
+        // local proxy port (SBPL last-rule-wins; SBPL syntax requires `"localhost:<port>"`
+        // rather than `"127.0.0.1:<port>"`) while keeping all other IP/UDP/DNS blocked.
         if !policy.allow_network {
             sbpl.push_str(
-                "; Network off (blocks all IP including localhost; Unix sockets allowed)\n",
+                "; Network off (blocks all IP including localhost and host DNS; system IPC allowed)\n",
             );
             sbpl.push_str("(deny network-outbound (remote ip))\n");
             sbpl.push_str("(deny network-inbound (local ip))\n");
             sbpl.push_str("(deny network-bind (local ip))\n");
+            sbpl.push_str(
+                "(deny network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n",
+            );
+            sbpl.push_str("(deny mach-lookup (global-name \"com.apple.dnssd.service\"))\n");
+            if policy.uses_egress_proxy()
+                && let Some(port) = policy.proxy_localhost_port
+            {
+                sbpl.push_str(
+                    "\n; Allow outbound TCP strictly to the local egress allowlist proxy\n",
+                );
+                sbpl.push_str(&format!(
+                    "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+                ));
+            }
         } else {
             sbpl.push_str("; Network explicitly enabled for this command\n");
         }
@@ -372,5 +390,25 @@ mod tests {
         let sbx = SeatbeltSandbox::with_binary(PathBuf::from("/nonexistent/sandbox-exec"));
         let err = sbx.probe().unwrap_err();
         assert!(matches!(err, SandboxError::Unavailable(_)), "{err:?}");
+    }
+
+    #[test]
+    fn seatbelt_proxy_mode_allows_only_configured_localhost_proxy_port() {
+        let dir = TempDir::new().unwrap();
+        let mut policy = SandboxPolicy::for_project(dir.path()).unwrap();
+        policy.allowed_hosts = vec!["crates.io".into()];
+        policy.proxy_localhost_port = Some(43210);
+
+        let profile = SeatbeltProfile::generate(&policy).unwrap();
+        let deny_pos = profile
+            .sbpl
+            .find("(deny network-outbound (remote ip))")
+            .expect("missing base network deny");
+        let proxy_allow = "(allow network-outbound (remote tcp \"localhost:43210\"))";
+        let allow_pos = profile
+            .sbpl
+            .find(proxy_allow)
+            .expect("missing localhost proxy allow rule");
+        assert!(allow_pos > deny_pos);
     }
 }

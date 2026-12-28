@@ -21,6 +21,7 @@ libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
+nix = { version = "0.32", default-features = false, features = ["sched", "resource"] }
 
 [dev-dependencies]
 capy-tools.workspace = true

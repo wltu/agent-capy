@@ -33,7 +33,9 @@ expression: off.sbpl
 (deny file-read* (subpath (param "DENIED_READ_1")))
 (deny file-read* (subpath (param "DENIED_READ_2")))
 
-; Network off (blocks all IP including localhost; Unix sockets allowed)
+; Network off (blocks all IP including localhost and host DNS; system IPC allowed)
 (deny network-outbound (remote ip))
 (deny network-inbound (local ip))
 (deny network-bind (local ip))
+(deny network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+(deny mach-lookup (global-name "com.apple.dnssd.service"))

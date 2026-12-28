@@ -112,7 +112,7 @@ impl LandlockSandbox {
 
     /// Builds the kernel Landlock ruleset completely in the parent process and returns
     /// an `OwnedFd` ready for async-signal-safe `landlock_restrict_self` in `pre_exec`.
-    fn build_ruleset_fd(
+    pub(crate) fn build_ruleset_fd(
         &self,
         program: &str,
         policy: &SandboxPolicy,
