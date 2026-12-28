@@ -6,6 +6,7 @@
 pub mod netns;
 pub mod proxy;
 pub mod seatbelt;
+pub mod workspace;
 
 #[cfg(target_os = "linux")]
 pub mod landlock;

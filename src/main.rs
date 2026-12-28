@@ -1,3 +1,4 @@
+mod apply;
 mod cli;
 mod diagnostics;
 mod ide;
@@ -395,6 +396,19 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some(capy_sandbox::netns::TRAMPOLINE_ARG) {
         let code = capy_sandbox::netns::run_trampoline_from_env();
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
+
+    // Dispatch `capy apply ...` subcommand without clashing with `-p "<PROMPT>"` positional args.
+    if std::env::args().nth(1).as_deref() == Some("apply") {
+        let sub_args = std::env::args_os().skip(1);
+        let apply_args = apply::ApplyArgs::parse_from(sub_args);
+        return match apply::run(apply_args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("Error: {err:#}");
+                ExitCode::from(exit::exit_code_for_error(&err))
+            }
+        };
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
