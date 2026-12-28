@@ -1,0 +1,82 @@
+{"id":"019b2000-0000-7000-8000-000000000020","model":"qwen3:8b","project_root":"/workspace/replay-fixture","ts":"2026-12-28T05:32:51.354916Z","type":"session_started","v":1}
+{"type":"user_message","text":"Create module_01.rs returning 1","ts":"2026-12-28T05:32:51.355078Z"}
+{"type":"session_snapshot","system_prompt":"You are capy in /workspace/replay-fixture.","tool_specs":[{"name":"read_file","description":"Read a file","parameters":{"properties":{"limit":{"description":"Most lines to return. Default: up to the 10 KB cap.","minimum":1,"type":"integer"},"offset":{"description":"First line to read, 1-based. Default 1.","minimum":1,"type":"integer"},"path":{"description":"Path relative to the project root","type":"string"}},"required":["path"],"type":"object"}},{"name":"write_file","description":"Write a file","parameters":{"properties":{"content":{"description":"Full UTF-8 content to write to the file","type":"string"},"path":{"description":"Path relative to the project root","type":"string"}},"required":["path","content"],"type":"object"}},{"name":"edit_file","description":"Edit a file","parameters":{"properties":{"new_string":{"description":"Replacement text","type":"string"},"old_string":{"description":"Exact existing text to replace (must match uniquely; omit read_file line-number prefixes)","type":"string"},"path":{"description":"Path relative to the project root","type":"string"}},"required":["path","old_string","new_string"],"type":"object"}},{"name":"bash","description":"Run shell command","parameters":{"properties":{"command":{"description":"Command to run in the project root","type":"string"}},"required":["command"],"type":"object"}}],"ts":"2026-12-28T05:32:51.35573Z"}
+{"type":"request_sent","step":1,"kind":"main","messages_hash":"1314c675dc65fed8e263cab93a0acecbdf5b19f556d451ef920af4c6a69e36e3","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.356193Z"}
+{"type":"usage","prompt_tokens":135,"completion_tokens":22,"ts":"2026-12-28T05:32:51.35642Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_01","name":"write_file","arguments":"{\"content\":\"pub fn step_01() -> u32 { 1 }\\n\",\"path\":\"module_01.rs\"}"}],"ts":"2026-12-28T05:32:51.356442Z"}
+{"type":"tool_result","call_id":"call_01","content":"wrote module_01.rs (30 bytes, 1 lines)","is_error":false,"ts":"2026-12-28T05:32:51.362169Z"}
+{"type":"request_sent","step":2,"kind":"main","messages_hash":"e7dc34e9e0a2ec4618863bf8813c7dee86e7420cddd34c347f19c7716fb582e3","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.362529Z"}
+{"type":"usage","prompt_tokens":165,"completion_tokens":16,"ts":"2026-12-28T05:32:51.362569Z"}
+{"type":"assistant_message","text":"Added module_01.rs with step_01().","tool_calls":[],"ts":"2026-12-28T05:32:51.362594Z"}
+{"type":"user_message","text":"Create module_02.rs returning 2","ts":"2026-12-28T05:32:51.362661Z"}
+{"type":"request_sent","step":3,"kind":"main","messages_hash":"f224840186b2f5d0a683acad89d8004eb19579555dcd17a9dc9cb11764f2b707","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.363261Z"}
+{"type":"usage","prompt_tokens":150,"completion_tokens":22,"ts":"2026-12-28T05:32:51.363297Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_02","name":"write_file","arguments":"{\"content\":\"pub fn step_02() -> u32 { 2 }\\n\",\"path\":\"module_02.rs\"}"}],"ts":"2026-12-28T05:32:51.363322Z"}
+{"type":"tool_result","call_id":"call_02","content":"wrote module_02.rs (30 bytes, 1 lines)","is_error":false,"ts":"2026-12-28T05:32:51.369171Z"}
+{"type":"request_sent","step":4,"kind":"main","messages_hash":"8e7892d16112e6b233a30b25f5017454b6b43ddb58c468ec16b9128615cc5a5b","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.369596Z"}
+{"type":"usage","prompt_tokens":180,"completion_tokens":16,"ts":"2026-12-28T05:32:51.369638Z"}
+{"type":"assistant_message","text":"Added module_02.rs with step_02().","tool_calls":[],"ts":"2026-12-28T05:32:51.369798Z"}
+{"type":"user_message","text":"Create module_03.rs returning 3","ts":"2026-12-28T05:32:51.369872Z"}
+{"type":"request_sent","step":5,"kind":"main","messages_hash":"6186b23a82462d69189f5ef48f42627e936b8f78b7632fd6751c3ff330b92aae","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.370548Z"}
+{"type":"usage","prompt_tokens":165,"completion_tokens":22,"ts":"2026-12-28T05:32:51.370583Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_03","name":"write_file","arguments":"{\"content\":\"pub fn step_03() -> u32 { 3 }\\n\",\"path\":\"module_03.rs\"}"}],"ts":"2026-12-28T05:32:51.370598Z"}
+{"type":"tool_result","call_id":"call_03","content":"wrote module_03.rs (30 bytes, 1 lines)","is_error":false,"ts":"2026-12-28T05:32:51.376047Z"}
+{"type":"request_sent","step":6,"kind":"main","messages_hash":"c2aed322ea0a97b799db4a4c6f4e51dac05d3ddcb964abee7b0f3087ab6f52a8","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.376519Z"}
+{"type":"usage","prompt_tokens":195,"completion_tokens":16,"ts":"2026-12-28T05:32:51.376549Z"}
+{"type":"assistant_message","text":"Added module_03.rs with step_03().","tool_calls":[],"ts":"2026-12-28T05:32:51.376563Z"}
+{"type":"user_message","text":"Create module_04.rs returning 4","ts":"2026-12-28T05:32:51.376619Z"}
+{"type":"request_sent","step":7,"kind":"main","messages_hash":"522b7a7def3ed44a9dfbaf2abba4652cb1e4b31ac818efcfd8c3316831a45785","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.377339Z"}
+{"type":"usage","prompt_tokens":180,"completion_tokens":22,"ts":"2026-12-28T05:32:51.377364Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_04","name":"write_file","arguments":"{\"content\":\"pub fn step_04() -> u32 { 4 }\\n\",\"path\":\"module_04.rs\"}"}],"ts":"2026-12-28T05:32:51.377377Z"}
+{"type":"tool_result","call_id":"call_04","content":"wrote module_04.rs (30 bytes, 1 lines)","is_error":false,"ts":"2026-12-28T05:32:51.381091Z"}
+{"type":"request_sent","step":8,"kind":"main","messages_hash":"8d8b92011b2ce389e0569f1ff6f6495de49f209cedff5e05313d563111ba76d4","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.381631Z"}
+{"type":"usage","prompt_tokens":210,"completion_tokens":16,"ts":"2026-12-28T05:32:51.381659Z"}
+{"type":"assistant_message","text":"Added module_04.rs with step_04().","tool_calls":[],"ts":"2026-12-28T05:32:51.381672Z"}
+{"type":"user_message","text":"Create module_05.rs returning 5","ts":"2026-12-28T05:32:51.381723Z"}
+{"type":"request_sent","step":9,"kind":"main","messages_hash":"fc952fe45bc1976fbf271692a6ee84fdb8384cbf730932a9f8a8449c00b5cddf","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.382513Z"}
+{"type":"usage","prompt_tokens":195,"completion_tokens":22,"ts":"2026-12-28T05:32:51.382538Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_05","name":"write_file","arguments":"{\"content\":\"pub fn step_05() -> u32 { 5 }\\n\",\"path\":\"module_05.rs\"}"}],"ts":"2026-12-28T05:32:51.382551Z"}
+{"type":"tool_result","call_id":"call_05","content":"wrote module_05.rs (30 bytes, 1 lines)","is_error":false,"ts":"2026-12-28T05:32:51.387071Z"}
+{"type":"request_sent","step":10,"kind":"main","messages_hash":"a2ab06a31e451b2dcac09f037395f04135ff0c80a163aa99c5460e348ba30ffa","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.387625Z"}
+{"type":"usage","prompt_tokens":225,"completion_tokens":16,"ts":"2026-12-28T05:32:51.387652Z"}
+{"type":"assistant_message","text":"Added module_05.rs with step_05().","tool_calls":[],"ts":"2026-12-28T05:32:51.387664Z"}
+{"type":"user_message","text":"Create module_06.rs returning 6","ts":"2026-12-28T05:32:51.38771Z"}
+{"type":"request_sent","step":11,"kind":"main","messages_hash":"200a0585fb1c0bd0c18ab51c18a1bdfc76a3891f55d2fe241fbc952ed7681676","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.388506Z"}
+{"type":"usage","prompt_tokens":210,"completion_tokens":22,"ts":"2026-12-28T05:32:51.38853Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_06","name":"write_file","arguments":"{\"content\":\"pub fn step_06() -> u32 { 6 }\\n\",\"path\":\"module_06.rs\"}"}],"ts":"2026-12-28T05:32:51.388543Z"}
+{"type":"tool_result","call_id":"call_06","content":"wrote module_06.rs (30 bytes, 1 lines)","is_error":false,"ts":"2026-12-28T05:32:51.391943Z"}
+{"type":"request_sent","step":12,"kind":"main","messages_hash":"a9f29b36e719f13a223c7c03539b29f2682da8d772f00bdda20791213bf0617d","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.392552Z"}
+{"type":"usage","prompt_tokens":240,"completion_tokens":16,"ts":"2026-12-28T05:32:51.392577Z"}
+{"type":"assistant_message","text":"Added module_06.rs with step_06().","tool_calls":[],"ts":"2026-12-28T05:32:51.392588Z"}
+{"type":"user_message","text":"Create module_07.rs returning 7","ts":"2026-12-28T05:32:51.392632Z"}
+{"type":"request_sent","step":13,"kind":"main","messages_hash":"d0f4b22f75d9be2aab783424e71e80691ffe18f3aff7c31dc21cd48bb12be778","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.393457Z"}
+{"type":"usage","prompt_tokens":225,"completion_tokens":22,"ts":"2026-12-28T05:32:51.393479Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_07","name":"write_file","arguments":"{\"content\":\"pub fn step_07() -> u32 { 7 }\\n\",\"path\":\"module_07.rs\"}"}],"ts":"2026-12-28T05:32:51.393491Z"}
+{"type":"tool_result","call_id":"call_07","content":"wrote module_07.rs (30 bytes, 1 lines)","is_error":false,"ts":"2026-12-28T05:32:51.39691Z"}
+{"type":"request_sent","step":14,"kind":"main","messages_hash":"7fe09c6a267b74910ced9f8fb7cc2e67d6bbb6d27e39de01184f1ded6e169655","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.397578Z"}
+{"type":"usage","prompt_tokens":255,"completion_tokens":16,"ts":"2026-12-28T05:32:51.397608Z"}
+{"type":"assistant_message","text":"Added module_07.rs with step_07().","tool_calls":[],"ts":"2026-12-28T05:32:51.397621Z"}
+{"type":"user_message","text":"Create module_08.rs returning 8","ts":"2026-12-28T05:32:51.397674Z"}
+{"type":"request_sent","step":15,"kind":"main","messages_hash":"60617c7a64a08e3ff8da0ed973ddbc0d39bd2e01bed28746fbe7fd61b75f9e68","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.39856Z"}
+{"type":"usage","prompt_tokens":240,"completion_tokens":22,"ts":"2026-12-28T05:32:51.398584Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_08","name":"write_file","arguments":"{\"content\":\"pub fn step_08() -> u32 { 8 }\\n\",\"path\":\"module_08.rs\"}"}],"ts":"2026-12-28T05:32:51.398596Z"}
+{"type":"tool_result","call_id":"call_08","content":"wrote module_08.rs (30 bytes, 1 lines)","is_error":false,"ts":"2026-12-28T05:32:51.402965Z"}
+{"type":"request_sent","step":16,"kind":"main","messages_hash":"71f62d1e4b8d078c84f209038445c86f710d603ed48ab4198fa38f3c07859f00","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.403706Z"}
+{"type":"usage","prompt_tokens":270,"completion_tokens":16,"ts":"2026-12-28T05:32:51.403737Z"}
+{"type":"assistant_message","text":"Added module_08.rs with step_08().","tool_calls":[],"ts":"2026-12-28T05:32:51.403751Z"}
+{"type":"user_message","text":"Create module_09.rs returning 9","ts":"2026-12-28T05:32:51.403802Z"}
+{"type":"request_sent","step":17,"kind":"main","messages_hash":"cf4f35fa9819ccdfc43f278428bb7fab8edf36bdf72ca2e989ac90438528617a","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.404759Z"}
+{"type":"usage","prompt_tokens":255,"completion_tokens":22,"ts":"2026-12-28T05:32:51.404792Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_09","name":"write_file","arguments":"{\"content\":\"pub fn step_09() -> u32 { 9 }\\n\",\"path\":\"module_09.rs\"}"}],"ts":"2026-12-28T05:32:51.404806Z"}
+{"type":"tool_result","call_id":"call_09","content":"wrote module_09.rs (30 bytes, 1 lines)","is_error":false,"ts":"2026-12-28T05:32:51.409107Z"}
+{"type":"request_sent","step":18,"kind":"main","messages_hash":"477dd4f6a707ea82f9c0c8594feb26705bc904525935fc35eea7cf25b42a634d","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.409894Z"}
+{"type":"usage","prompt_tokens":285,"completion_tokens":16,"ts":"2026-12-28T05:32:51.409917Z"}
+{"type":"assistant_message","text":"Added module_09.rs with step_09().","tool_calls":[],"ts":"2026-12-28T05:32:51.409933Z"}
+{"type":"user_message","text":"Create module_10.rs returning 10","ts":"2026-12-28T05:32:51.409976Z"}
+{"type":"request_sent","step":19,"kind":"main","messages_hash":"82fe0aef4d9b6cecef4546850768ee802f248fb15d5dd072f277bde0543c82f7","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.41099Z"}
+{"type":"usage","prompt_tokens":270,"completion_tokens":22,"ts":"2026-12-28T05:32:51.411012Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_10","name":"write_file","arguments":"{\"content\":\"pub fn step_10() -> u32 { 10 }\\n\",\"path\":\"module_10.rs\"}"}],"ts":"2026-12-28T05:32:51.411026Z"}
+{"type":"tool_result","call_id":"call_10","content":"wrote module_10.rs (31 bytes, 1 lines)","is_error":false,"ts":"2026-12-28T05:32:51.416887Z"}
+{"type":"request_sent","step":20,"kind":"main","messages_hash":"d60ff73b8c9c5fe222a4b3f0d6e039b99603322e9a2edb5572da68a3850081fd","tools_hash":"8b901dfed6a38167abc840f4f94db8fbd0e6b0580295acb89c7c92cb3ffc2def","temperature":0.0,"ts":"2026-12-28T05:32:51.417754Z"}
+{"type":"usage","prompt_tokens":300,"completion_tokens":16,"ts":"2026-12-28T05:32:51.417784Z"}
+{"type":"assistant_message","text":"Added module_10.rs with step_10().","tool_calls":[],"ts":"2026-12-28T05:32:51.417797Z"}

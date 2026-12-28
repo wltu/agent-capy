@@ -1,0 +1,13 @@
+{"type":"session_started","v":1,"id":"019b1000-0000-7000-8000-000000000001","project_root":"/workspace/demo-repo","model":"qwen3:8b","ts":"2026-12-20T10:00:00Z"}
+{"type":"user_message","text":"Inspect Cargo.toml and summarize the crate name.","ts":"2026-12-20T10:00:01Z"}
+{"type":"usage","prompt_tokens":180,"completion_tokens":24,"ts":"2026-12-20T10:00:02Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_1","name":"read_file","arguments":"{\"path\":\"Cargo.toml\"}"}],"ts":"2026-12-20T10:00:02Z"}
+{"type":"tool_result","call_id":"call_1","content":"1\t[package]\n2\tname = \"demo-repo\"\n3\tversion = \"0.1.0\"\n","is_error":false,"ts":"2026-12-20T10:00:02Z"}
+{"type":"usage","prompt_tokens":240,"completion_tokens":18,"ts":"2026-12-20T10:00:03Z"}
+{"type":"assistant_message","text":"The crate is named `demo-repo` (v0.1.0).","tool_calls":[],"ts":"2026-12-20T10:00:03Z"}
+{"type":"user_message","text":"Check src/lib.rs as well.","ts":"2026-12-20T10:00:10Z"}
+{"type":"usage","prompt_tokens":290,"completion_tokens":22,"ts":"2026-12-20T10:00:11Z"}
+{"type":"assistant_message","text":null,"tool_calls":[{"id":"call_2","name":"read_file","arguments":"{\"path\":\"src/lib.rs\"}"}],"ts":"2026-12-20T10:00:11Z"}
+{"type":"tool_result","call_id":"call_2","content":"1\tpub fn greet() -> &'static str { \"hello\" }\n","is_error":false,"ts":"2026-12-20T10:00:11Z"}
+{"type":"usage","prompt_tokens":340,"completion_tokens":20,"ts":"2026-12-20T10:00:12Z"}
+{"type":"assistant_message","text":"`src/lib.rs` exports a single `greet()` function returning `\"hello\"`.","tool_calls":[],"ts":"2026-12-20T10:00:12Z"}
