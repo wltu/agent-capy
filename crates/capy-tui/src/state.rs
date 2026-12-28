@@ -1254,8 +1254,8 @@ impl AppState {
         let r1 = usize::from(r1).min(max_row);
 
         let mut lines: Vec<String> = Vec::with_capacity(r1 - r0 + 1);
-        for row_idx in r0..=r1 {
-            let row = &self.conv_visible_cells[row_idx];
+        for (offset, row) in self.conv_visible_cells[r0..=r1].iter().enumerate() {
+            let row_idx = r0 + offset;
             if row.is_empty() {
                 lines.push(String::new());
                 continue;
