@@ -1,4 +1,5 @@
 use crate::chat::{ChatMessage, MuseStreamParser, ParsedEvent, TemplateOptions};
+use crate::dflash::{DFlash2DraftModel, DFlashCache};
 use crate::engine::{Engine, GenerateParams, GenerateResult};
 use crate::grammar::{apply_mask_to_logits, sample_masked_logits, TwoStageGrammar};
 use crate::kv_cache::ModelCache;
@@ -52,6 +53,9 @@ pub struct ServeConfig {
     pub batched_sdpa: bool,
     pub compile_fusion: bool,
     pub spec_ngram: usize,
+    pub draft_model_dir: Option<PathBuf>,
+    pub draft_block_size: usize,
+    pub draft_adaptive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +89,10 @@ struct ActiveSeq {
     use_muse_parser: bool,
     need_raw_decode: bool,
     grammar: Option<TwoStageGrammar>,
+    draft_cache: Option<DFlashCache>,
+    draft_pending_hidden: Option<Array>,
+    draft_cur_block: usize,
+    draft_recent: std::collections::VecDeque<(usize, usize)>,
     spec_drafted: usize,
     spec_accepted: usize,
     max_tokens: usize,
@@ -131,6 +139,9 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
     let use_async_eval = cfg.async_eval;
     let use_ff_tokens = cfg.ff_tokens;
     let spec_ngram = cfg.spec_ngram;
+    let draft_model_dir = cfg.draft_model_dir.clone();
+    let draft_block_size = cfg.draft_block_size.max(2);
+    let draft_adaptive = cfg.draft_adaptive;
     crate::model::set_batched_sdpa(cfg.batched_sdpa);
     crate::model::set_compiled_fusion(cfg.compile_fusion);
     let (job_tx, mut job_rx) = mpsc::channel::<InferenceJob>(128);
@@ -158,6 +169,37 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                     "eagerly materialized text weights in Metal memory"
                 );
             }
+            let draft_model = match draft_model_dir {
+                Some(ref dir) => match DFlash2DraftModel::load_dir(dir) {
+                    Ok(dm) => {
+                        if eager_load {
+                            let t_d = Instant::now();
+                            if let Err(err) = dm.eval_weights() {
+                                let _ = ready_tx.send(Err(err));
+                                return;
+                            }
+                            tracing::info!(
+                                layers = dm.config.num_hidden_layers,
+                                block_size = draft_block_size.min(dm.config.block_size),
+                                warmup_s = format_args!("{:.2}", t_d.elapsed().as_secs_f64()),
+                                "loaded and materialized DFlash-2 draft model"
+                            );
+                        } else {
+                            tracing::info!(
+                                layers = dm.config.num_hidden_layers,
+                                block_size = draft_block_size.min(dm.config.block_size),
+                                "loaded DFlash-2 draft model"
+                            );
+                        }
+                        Some(dm)
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                },
+                None => None,
+            };
             let load_s = engine.load_s;
             let mut radix = RadixCache::new(&engine.model.config, kv_budget_bytes);
             let disk_store = kv_disk_dir.and_then(|dir| {
@@ -198,6 +240,9 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                         }
                         match admit_prefill_job(
                             &engine,
+                            draft_model.as_ref(),
+                            draft_block_size,
+                            draft_adaptive,
                             &mut radix,
                             disk_store.as_ref(),
                             default_prefill_step,
@@ -222,6 +267,9 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
 
                 step_active_batch(
                     &engine,
+                    draft_model.as_ref(),
+                    draft_block_size,
+                    draft_adaptive,
                     &mut radix,
                     disk_store.as_ref(),
                     &mut active,
@@ -315,8 +363,12 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admit_prefill_job(
     engine: &Engine,
+    draft_model: Option<&DFlash2DraftModel>,
+    draft_block_size: usize,
+    draft_adaptive: bool,
     radix: &mut RadixCache,
     disk_store: Option<&KvDiskStore>,
     default_prefill_step: usize,
@@ -415,6 +467,10 @@ fn admit_prefill_job(
 
     let uncached = &prompt_ids[cache_hit_tokens..];
     let step_size = gen_params.prefill_step_size.max(1);
+    let draft_keep_start = draft_model
+        .map(|dm| uncached.len().saturating_sub(dm.config.context_window_limit()))
+        .unwrap_or(usize::MAX);
+    let mut draft_captured_chunks: Vec<Array> = Vec::new();
     let t_prefill = Instant::now();
     let mut last_logits: Option<Array> = None;
     let mut pos = 0;
@@ -425,7 +481,25 @@ fn admit_prefill_job(
         let end = (pos + step_size).min(uncached.len());
         let chunk_i32: Vec<i32> = uncached[pos..end].iter().map(|&id| id as i32).collect();
         let x = Array::from_slice(&chunk_i32, &[1, chunk_i32.len() as i32]);
-        let logits = engine.model.forward(&x, &mut cache)?;
+        let logits = if let Some(dm) =
+            draft_model.filter(|_| end > draft_keep_start && grammar.is_none())
+        {
+            let (l, cap) = engine.model.forward_capture_hidden(
+                &x,
+                &mut cache,
+                &dm.config.target_layer_ids,
+            )?;
+            let slice_from = draft_keep_start.saturating_sub(pos) as i32;
+            let cap_keep = if slice_from > 0 {
+                cap.index((.., slice_from.., ..))
+            } else {
+                cap
+            };
+            draft_captured_chunks.push(cap_keep);
+            l
+        } else {
+            engine.model.forward(&x, &mut cache)?
+        };
         if end == uncached.len() {
             last_logits = Some(logits.index((0, (chunk_i32.len() - 1) as i32, ..)));
         } else {
@@ -439,11 +513,28 @@ fn admit_prefill_job(
                     v.eval()?;
                 }
             }
+            if let Some(last_cap) = draft_captured_chunks.last() {
+                last_cap.eval()?;
+            }
         }
         pos = end;
     }
 
     let first_logits = last_logits.expect("uncached slice was non-empty");
+    let (draft_cache, draft_pending_hidden) = match draft_model.filter(|_| grammar.is_none()) {
+        Some(dm) if !draft_captured_chunks.is_empty() => {
+            let mut dc = dm.make_cache();
+            dc.advance_all_offsets((cache_hit_tokens + draft_keep_start) as i32);
+            let pending_h = if draft_captured_chunks.len() == 1 {
+                draft_captured_chunks.pop().unwrap()
+            } else {
+                let refs: Vec<&Array> = draft_captured_chunks.iter().collect();
+                ops::concatenate(&refs, 1)?
+            };
+            (Some(dc), Some(pending_h))
+        }
+        _ => (None, None),
+    };
     // Immediately insert the full prompt KV into RadixCache so concurrent sibling attempts
     // waiting behind us in the batch get a 100% shared prefix hit right away!
     let _ = radix.insert(&prompt_ids, &cache);
@@ -464,6 +555,12 @@ fn admit_prefill_job(
         None
     };
 
+    let initial_block = if draft_adaptive {
+        5.min(draft_block_size).max(2)
+    } else {
+        draft_block_size
+    };
+
     let mut seq = ActiveSeq {
         prompt_ids,
         generated_ids: vec![first_id],
@@ -476,6 +573,10 @@ fn admit_prefill_job(
         use_muse_parser,
         need_raw_decode,
         grammar,
+        draft_cache,
+        draft_pending_hidden,
+        draft_cur_block: initial_block,
+        draft_recent: std::collections::VecDeque::with_capacity(8),
         spec_drafted: 0,
         spec_accepted: 0,
         max_tokens: gen_params.max_tokens.max(1),
@@ -563,6 +664,9 @@ fn read_u32_vec(arr: &Array) -> Result<Vec<u32>> {
 #[allow(clippy::too_many_arguments)]
 fn step_active_batch(
     engine: &Engine,
+    draft_model: Option<&DFlash2DraftModel>,
+    draft_block_size: usize,
+    draft_adaptive: bool,
     radix: &mut RadixCache,
     disk_store: Option<&KvDiskStore>,
     active: &mut Vec<ActiveSeq>,
@@ -593,18 +697,68 @@ fn step_active_batch(
 
     let all_unconstrained = active.iter().all(|s| s.grammar.is_none());
 
-    // Lever 4 (`--spec-ngram <k>`): lossless prompt-lookup speculative decoding for a single
-    // unconstrained stream with exact sliding-window KV rollback.
-    if spec_ngram > 0 && active.len() == 1 && all_unconstrained && lookahead.is_none() {
+    // Lever 4 (`--spec-ngram <k>`) & Lever 5 (`--draft-model <dir>` DFlash-2):
+    // Lossless speculative decoding for single unconstrained stream.
+    // If both are enabled, zero-cost n-gram lookup gets first crack on verbatim repeats, and
+    // DFlash-2 handles every non-matching step (keeping DFlash hidden states synchronized!).
+    if active.len() == 1 && all_unconstrained && lookahead.is_none() {
         let remaining = active[0].max_tokens.saturating_sub(active[0].generated_ids.len());
         if remaining >= 2 {
-            let max_k = spec_ngram.min(remaining - 1);
-            let ngram_draft = propose_ngram(&active[0].prompt_ids, &active[0].generated_ids, max_k);
-            if !ngram_draft.is_empty() {
-                let proposal = DraftProposal {
+            let ngram_draft = if spec_ngram > 0 {
+                let max_k = spec_ngram.min(remaining - 1);
+                propose_ngram(&active[0].prompt_ids, &active[0].generated_ids, max_k)
+            } else {
+                Vec::new()
+            };
+
+            let dflash_active = draft_model.is_some() && active[0].draft_cache.is_some();
+            let mut used_dflash = false;
+            let proposal = if !ngram_draft.is_empty() {
+                DraftProposal {
                     tokens: ngram_draft,
                     stochastic: None,
+                }
+            } else if let Some(dm) = draft_model.filter(|_| dflash_active) {
+                let target_bsz = if draft_adaptive {
+                    active[0].draft_cur_block
+                } else {
+                    draft_block_size
                 };
+                let block_sz = target_bsz
+                    .clamp(2, dm.config.block_size)
+                    .min(remaining + 1);
+                let anchor = *active[0].generated_ids.last().unwrap();
+                let temp = active[0].temperature;
+                let pending_h = active[0].draft_pending_hidden.take();
+                match dm.draft_block(
+                    &engine.model,
+                    anchor,
+                    pending_h.as_ref(),
+                    active[0].draft_cache.as_mut().unwrap(),
+                    block_sz,
+                    temp,
+                ) {
+                    Ok(p) => {
+                        used_dflash = true;
+                        p
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "DFlash-2 draft step failed; disabling DFlash for sequence");
+                        active[0].draft_cache = None;
+                        DraftProposal {
+                            tokens: Vec::new(),
+                            stochastic: None,
+                        }
+                    }
+                }
+            } else {
+                DraftProposal {
+                    tokens: Vec::new(),
+                    stochastic: None,
+                }
+            };
+
+            if !proposal.tokens.is_empty() {
                 let seq = &mut active[0];
                 let k = proposal.tokens.len();
                 let prev_cache = seq.cache.clone();
@@ -614,13 +768,57 @@ fn step_active_batch(
                     x_in.push(tok as i32);
                 }
                 let x = Array::from_slice(&x_in, &[1, x_in.len() as i32]);
-                let verify_res = engine.model.forward(&x, &mut seq.cache).and_then(|logits| {
-                    verify_proposal_logits(&logits, &proposal, seq.temperature)
-                });
+
+                let t_verify = Instant::now();
+                let verify_res = if let Some(dm) = draft_model.filter(|_| seq.draft_cache.is_some()) {
+                    engine
+                        .model
+                        .forward_capture_hidden(&x, &mut seq.cache, &dm.config.target_layer_ids)
+                        .and_then(|(logits, cap)| {
+                            let outcome =
+                                verify_proposal_logits(&logits, &proposal, seq.temperature)?;
+                            Ok((outcome, Some(cap)))
+                        })
+                } else {
+                    engine
+                        .model
+                        .forward(&x, &mut seq.cache)
+                        .and_then(|logits| {
+                            let outcome =
+                                verify_proposal_logits(&logits, &proposal, seq.temperature)?;
+                            Ok((outcome, None))
+                        })
+                };
+                let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
+
                 match verify_res {
-                    Ok(outcome) => {
+                    Ok((outcome, captured_opt)) => {
+                        tracing::debug!(
+                            k,
+                            accepted = outcome.accepted,
+                            verify_ms = format_args!("{verify_ms:.2}"),
+                            "speculative verify step"
+                        );
                         seq.spec_drafted += k;
                         seq.spec_accepted += outcome.accepted;
+                        if used_dflash && draft_adaptive {
+                            if seq.draft_recent.len() >= 6 {
+                                seq.draft_recent.pop_front();
+                            }
+                            seq.draft_recent.push_back((outcome.accepted, k));
+                            if seq.draft_recent.len() >= 2 {
+                                let sum_a: usize = seq.draft_recent.iter().map(|(a, _)| *a).sum();
+                                let sum_d: usize = seq.draft_recent.iter().map(|(_, d)| *d).sum();
+                                let rate = sum_a as f64 / sum_d.max(1) as f64;
+                                if rate >= 0.70 {
+                                    seq.draft_cur_block =
+                                        (seq.draft_cur_block + 2).min(draft_block_size);
+                                } else if rate < 0.45 {
+                                    seq.draft_cur_block =
+                                        seq.draft_cur_block.saturating_sub(1).max(3);
+                                }
+                            }
+                        }
                         let keep_new = (outcome.accepted + 1) as i32;
                         if let Err(e) =
                             seq.cache
@@ -630,6 +828,13 @@ fn step_active_batch(
                             let s = active.remove(0);
                             let _ = s.tx.send(WorkerEvent::Error(msg));
                             return;
+                        }
+                        if let Some(cap) = captured_opt {
+                            let new_h = cap.index((.., ..keep_new, ..));
+                            seq.draft_pending_hidden = match seq.draft_pending_hidden.take() {
+                                Some(prev_h) => ops::concatenate(&[&prev_h, &new_h], 1).ok(),
+                                None => Some(new_h),
+                            };
                         }
                         let mut finish_reason: Option<&str> = None;
                         for tok in outcome.emitted {
@@ -674,6 +879,15 @@ fn step_active_batch(
         }
     }
 
+    // If we fall through to batched decode with >1 active streams, invalidate DFlash draft caches
+    // (batched decode skips hidden-state capture so c4 stays at full 57+ tok/s throughput).
+    if active.len() > 1 {
+        for s in active.iter_mut() {
+            s.draft_cache = None;
+            s.draft_pending_hidden = None;
+        }
+    }
+
     // Fast path: ALL active sequences are unconstrained -> single batched GPU sample + optional 1-step async_eval!
     let sampled_ids: Vec<u32> = if all_unconstrained {
         // 1. Obtain the GPU `[B]` token array for THIS step (either already queued by lookahead or computed now).
@@ -707,6 +921,7 @@ fn step_active_batch(
         //    immediately enqueue NEXT step's GPU graph BEFORE syncing `cur_tokens_gpu` to CPU!
         let can_pipeline = use_async_eval
             && !(spec_ngram > 0 && active.len() == 1)
+            && !(draft_model.is_some() && active.len() == 1 && active[0].draft_cache.is_some())
             && active
                 .iter()
                 .all(|s| s.generated_ids.len() + 1 < s.max_tokens);

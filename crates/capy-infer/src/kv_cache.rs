@@ -1,12 +1,12 @@
 use crate::config::{LayerType, MuseGlimmerConfig};
 use mlx_rs::{
+    Array,
     error::Result,
     fast::ScaledDotProductAttentionMask,
     ops::{
         self,
         indexing::{IndexMutOp, IndexOp},
     },
-    Array,
 };
 
 const KV_STEP: i32 = 256;
@@ -98,7 +98,7 @@ impl FullKvCache {
             let new_v = ops::zeros_dtype(&[b, n_kv_heads, alloc_len, v_head_dim], values.dtype())?;
 
             if let (Some(old_k), Some(old_v)) = (self.keys.take(), self.values.take()) {
-                let (old_k, old_v) = if prev % KV_STEP != 0 {
+                let (old_k, old_v) = if prev < old_k.shape()[2] {
                     (
                         old_k.index((.., .., ..prev, ..)),
                         old_v.index((.., .., ..prev, ..)),
@@ -144,12 +144,6 @@ impl FullKvCache {
         }
     }
 
-    pub fn trim(&mut self, n: i32) -> i32 {
-        let trimmed = n.min(self.offset);
-        self.offset -= trimmed;
-        trimmed
-    }
-
     pub fn can_trim_to(&self, target_len: i32) -> bool {
         target_len >= 0 && target_len <= self.offset
     }
@@ -190,7 +184,10 @@ impl FullKvCache {
 pub struct SlidingKvCache {
     keys: Option<Array>,
     values: Option<Array>,
+    /// Logical RoPE position offset (may exceed `stored` when prefix tokens were skipped via `advance_offset`).
     offset: i32,
+    /// Actual number of valid tokens currently stored in `keys`/`values` (`0..=max_size`).
+    stored: i32,
     max_size: i32,
     idx: i32,
 }
@@ -201,6 +198,7 @@ impl SlidingKvCache {
             keys: None,
             values: None,
             offset: 0,
+            stored: 0,
             max_size: max_size as i32,
             idx: 0,
         }
@@ -210,11 +208,32 @@ impl SlidingKvCache {
         self.offset
     }
 
+    pub fn stored_len(&self) -> i32 {
+        self.stored
+    }
+
+    pub fn advance_offset(&mut self, delta: i32) {
+        self.offset += delta;
+    }
+
+    /// Drops stored KV tensors while keeping the logical RoPE `offset` (used when skipping
+    /// more than `max_size` context tokens so stale pre-gap entries are never concatenated).
+    pub fn reset_storage(&mut self) {
+        self.keys = None;
+        self.values = None;
+        self.stored = 0;
+        self.idx = 0;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_none() || self.stored == 0
+    }
+
     fn temporal_order(&self, v: &Array) -> Result<Array> {
         let cap = v.shape()[2];
         if self.idx == cap {
             Ok(v.clone())
-        } else if self.idx < self.offset {
+        } else if self.idx < self.stored {
             let tail = v.index((.., .., self.idx.., ..));
             let head = v.index((.., .., ..self.idx, ..));
             ops::concatenate(&[&tail, &head], 2)
@@ -250,7 +269,9 @@ impl SlidingKvCache {
             self.values = Some(Self::trim_and_append(trim_size, &v_ord, Some(&values))?);
         }
         self.offset += s;
-        self.idx = self.keys.as_ref().unwrap().shape()[2];
+        let len = self.keys.as_ref().unwrap().shape()[2];
+        self.idx = len;
+        self.stored = len;
         Ok((
             self.keys.as_ref().unwrap().clone(),
             self.values.as_ref().unwrap().clone(),
@@ -263,7 +284,7 @@ impl SlidingKvCache {
         let s = keys.shape()[2];
         let k_head_dim = keys.shape()[3];
         let v_head_dim = values.shape()[3];
-        let prev = self.offset;
+        let prev = self.stored;
 
         let need_grow = match &self.keys {
             None => true,
@@ -271,10 +292,18 @@ impl SlidingKvCache {
         };
 
         if need_grow {
-            let new_size = KV_STEP.min(self.max_size - prev);
+            let new_size = KV_STEP.min(self.max_size - prev).max(s);
             let new_k = ops::zeros_dtype(&[b, n_kv_heads, new_size, k_head_dim], keys.dtype())?;
             let new_v = ops::zeros_dtype(&[b, n_kv_heads, new_size, v_head_dim], values.dtype())?;
             if let (Some(old_k), Some(old_v)) = (self.keys.take(), self.values.take()) {
+                let (old_k, old_v) = if prev < old_k.shape()[2] {
+                    (
+                        old_k.index((.., .., ..prev, ..)),
+                        old_v.index((.., .., ..prev, ..)),
+                    )
+                } else {
+                    (old_k, old_v)
+                };
                 self.keys = Some(ops::concatenate(&[&old_k, &new_k], 2)?);
                 self.values = Some(ops::concatenate(&[&old_v, &new_v], 2)?);
             } else {
@@ -292,6 +321,7 @@ impl SlidingKvCache {
             self.keys = Some(Self::trim_and_append(trim_size, &old_k, None)?);
             self.values = Some(Self::trim_and_append(trim_size, &old_v, None)?);
             self.idx = self.max_size;
+            self.stored = self.max_size;
         }
 
         if self.idx == self.max_size {
@@ -309,6 +339,7 @@ impl SlidingKvCache {
             .unwrap()
             .index_mut((.., .., start..end, ..), &values);
         self.offset += s;
+        self.stored = (self.stored + s).min(self.max_size);
         self.idx += s;
 
         self.keys_and_values()
@@ -325,10 +356,10 @@ impl SlidingKvCache {
     pub fn keys_and_values(&self) -> Result<(Array, Array)> {
         let k = self.keys.as_ref().expect("cache not initialized");
         let v = self.values.as_ref().expect("cache not initialized");
-        if self.offset < k.shape()[2] {
+        if self.stored < k.shape()[2] {
             Ok((
-                k.index((.., .., ..self.offset, ..)),
-                v.index((.., .., ..self.offset, ..)),
+                k.index((.., .., ..self.stored, ..)),
+                v.index((.., .., ..self.stored, ..)),
             ))
         } else {
             Ok((k.clone(), v.clone()))
@@ -337,7 +368,7 @@ impl SlidingKvCache {
 
     pub fn make_mask(&self, n: i32, window_size: i32) -> Result<AttentionMask> {
         if n > 1 {
-            let eff_offset = (self.max_size - 1).min(self.offset);
+            let eff_offset = (self.max_size - 1).min(self.stored);
             if eff_offset + n > window_size {
                 Ok(AttentionMask::Array(create_causal_mask(
                     n,
@@ -356,7 +387,12 @@ impl SlidingKvCache {
         if target_len == self.offset {
             return true;
         }
-        target_len >= 0 && target_len < self.offset && self.offset <= self.max_size
+        let delta = self.offset - target_len;
+        target_len >= 0
+            && delta > 0
+            && delta <= self.stored
+            && self.stored <= self.max_size
+            && self.idx == self.stored
     }
 
     pub fn trim_to(&mut self, target_len: i32) -> bool {
@@ -366,22 +402,24 @@ impl SlidingKvCache {
         if !self.can_trim_to(target_len) {
             return false;
         }
+        let delta = self.offset - target_len;
         self.offset = target_len;
-        self.idx = target_len;
+        self.stored -= delta;
+        self.idx = self.stored;
         true
     }
 
-    /// Return `(K, V)` rearranged in strict temporal order `[1, H, min(offset, max_size), D]`.
+    /// Return `(K, V)` rearranged in strict temporal order `[1, H, min(stored, max_size), D]`.
     pub fn keys_and_values_temporal(&self) -> Result<Option<(Array, Array)>> {
         let (Some(k), Some(v)) = (&self.keys, &self.values) else {
             return Ok(None);
         };
-        if self.offset == 0 {
+        if self.stored == 0 {
             return Ok(None);
         }
         let k_t = self.temporal_order(k)?;
         let v_t = self.temporal_order(v)?;
-        let keep = self.offset.min(self.max_size);
+        let keep = self.stored.min(self.max_size);
         if k_t.shape()[2] > keep {
             let start = k_t.shape()[2] - keep;
             Ok(Some((
@@ -400,6 +438,7 @@ impl SlidingKvCache {
             keys: Some(keys),
             values: Some(values),
             offset,
+            stored: len,
             max_size: max_size as i32,
             idx: len,
         }
@@ -431,20 +470,6 @@ impl LayerCache {
         match self {
             LayerCache::Full(c) => c.update_and_fetch(keys, values),
             LayerCache::Sliding(c) => c.update_and_fetch(keys, values),
-        }
-    }
-
-    pub fn can_trim_to(&self, target_len: i32) -> bool {
-        match self {
-            LayerCache::Full(c) => c.can_trim_to(target_len),
-            LayerCache::Sliding(c) => c.can_trim_to(target_len),
-        }
-    }
-
-    pub fn trim_to(&mut self, target_len: i32) -> bool {
-        match self {
-            LayerCache::Full(c) => c.trim_to(target_len),
-            LayerCache::Sliding(c) => c.trim_to(target_len),
         }
     }
 
@@ -485,17 +510,6 @@ impl ModelCache {
         self.layers.first().map(|c| c.offset()).unwrap_or(0)
     }
 
-    pub fn can_trim_to(&self, target_len: i32) -> bool {
-        self.layers.iter().all(|l| l.can_trim_to(target_len))
-    }
-
-    pub fn trim_to(&mut self, target_len: i32) -> bool {
-        if !self.can_trim_to(target_len) {
-            return false;
-        }
-        self.layers.iter_mut().all(|l| l.trim_to(target_len))
-    }
-
     /// Roll back a speculative verification cache after feeding `verify_len = draft.len() + 1`
     /// tokens onto `prev_cache` when only `keep_new = accepted + 1` tokens should be retained.
     /// Exact across BOTH `FullKvCache` and rotated `SlidingKvCache` (even past `sliding_window`).
@@ -510,14 +524,16 @@ impl ModelCache {
             return Ok(());
         }
         let target_offset = prev_cache.offset() + keep_new;
-        for (layer, mut prev_layer) in self.layers.iter_mut().zip(prev_cache.layers.into_iter()) {
+        for (layer, mut prev_layer) in self.layers.iter_mut().zip(prev_cache.layers) {
             match layer {
                 LayerCache::Full(f) => {
-                    f.trim_to(target_offset);
+                    let ok = f.trim_to(target_offset);
+                    debug_assert!(ok, "FullKvCache::trim_to({target_offset}) failed");
                 }
                 LayerCache::Sliding(s) => {
                     if s.can_trim_to(target_offset) {
-                        s.trim_to(target_offset);
+                        let ok = s.trim_to(target_offset);
+                        debug_assert!(ok, "SlidingKvCache::trim_to({target_offset}) failed");
                     } else {
                         // `verify_len >= 2` used `update_concat`, so `s.keys_and_values()` is
                         // already in temporal order with the `verify_len` newly computed KV
@@ -540,5 +556,52 @@ impl ModelCache {
 
     pub fn nbytes(&self) -> usize {
         self.layers.iter().map(|c| c.nbytes()).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlx_rs::Dtype;
+
+    #[test]
+    fn sliding_cache_advance_offset_handles_single_token_updates_below_and_above_max_size() {
+        for initial_offset in [500i32, 2500i32] {
+            let mut cache = SlidingKvCache::new(2047);
+            cache.advance_offset(initial_offset);
+            assert!(cache.is_empty());
+
+            let k1 = ops::ones_dtype(&[1, 2, 1, 8], Dtype::Float32).unwrap();
+            let v1 = ops::ones_dtype(&[1, 2, 1, 8], Dtype::Float32).unwrap();
+            let (fk, fv) = cache.update_and_fetch(k1, v1).unwrap();
+            fk.eval().unwrap();
+            fv.eval().unwrap();
+            assert_eq!(fk.shape(), &[1, 2, 1, 8]);
+            assert_eq!(cache.offset(), initial_offset + 1);
+            assert_eq!(cache.stored_len(), 1);
+
+            let k2 = ops::ones_dtype(&[1, 2, 3, 8], Dtype::Float32).unwrap();
+            let v2 = ops::ones_dtype(&[1, 2, 3, 8], Dtype::Float32).unwrap();
+            let (fk2, _) = cache.update_and_fetch(k2, v2).unwrap();
+            fk2.eval().unwrap();
+            assert_eq!(fk2.shape(), &[1, 2, 4, 8]);
+            assert_eq!(cache.offset(), initial_offset + 4);
+            assert_eq!(cache.stored_len(), 4);
+        }
+    }
+
+    #[test]
+    fn full_kv_cache_trim_and_regrow_at_step_boundary_drops_dead_slots() {
+        let mut cache = FullKvCache::new();
+        let k = ops::ones_dtype(&[1, 2, 300, 4], Dtype::Float32).unwrap();
+        let v = ops::ones_dtype(&[1, 2, 300, 4], Dtype::Float32).unwrap();
+        let _ = cache.update_and_fetch(k, v).unwrap();
+        assert!(cache.trim_to(256));
+
+        let k2 = ops::ones_dtype(&[1, 2, 300, 4], Dtype::Float32).unwrap();
+        let v2 = ops::ones_dtype(&[1, 2, 300, 4], Dtype::Float32).unwrap();
+        let (fk, _) = cache.update_and_fetch(k2, v2).unwrap();
+        fk.eval().unwrap();
+        assert_eq!(fk.shape(), &[1, 2, 556, 4]);
     }
 }

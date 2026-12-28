@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod config;
+pub mod dflash;
 pub mod engine;
 pub mod grammar;
 pub mod kv_cache;

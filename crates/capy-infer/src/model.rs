@@ -1,15 +1,10 @@
 use crate::config::{LayerType, MuseGlimmerConfig, QuantConfig};
 use crate::kv_cache::{AttentionMask, LayerCache, ModelCache};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use mlx_rs::{
-    fast, nn,
-    ops::{
-        self,
-        indexing::IndexOp,
-        DequantizeOptions, QuantizationMode, QuantizedMatmulOptions,
-    },
+    Array, Dtype, fast, nn,
+    ops::{self, DequantizeOptions, QuantizationMode, QuantizedMatmulOptions, indexing::IndexOp},
     transforms::compile::compile,
-    Array, Dtype,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -28,13 +23,18 @@ pub fn set_batched_sdpa(enabled: bool) {
     USE_BATCHED_SDPA.store(enabled, Ordering::Relaxed);
 }
 
+type CompiledBinaryFn =
+    Box<dyn for<'a> FnMut((&'a Array, &'a Array)) -> mlx_rs::error::Result<Array>>;
+type CompiledTernaryFn =
+    Box<dyn for<'a> FnMut((&'a Array, &'a Array, &'a Array)) -> mlx_rs::error::Result<Array>>;
+
 pub(crate) fn fused_swiglu(g: &Array, u: &Array) -> Result<Array> {
     if !USE_COMPILED_FUSION.load(Ordering::Relaxed) {
         let s = nn::silu(g)?;
         return Ok(s.multiply(u)?);
     }
     thread_local! {
-        static SWIGLU_FN: RefCell<Box<dyn for<'a> FnMut((&'a Array, &'a Array)) -> mlx_rs::error::Result<Array>>> =
+        static SWIGLU_FN: RefCell<CompiledBinaryFn> =
             RefCell::new(Box::new(compile(
                 |(g, u): (&Array, &Array)| nn::silu(g).and_then(|s| s.multiply(u)),
                 true,
@@ -49,7 +49,7 @@ fn fused_sigmoid_gate(attn: &Array, g: &Array) -> Result<Array> {
         return Ok(attn.multiply(&s)?);
     }
     thread_local! {
-        static GATE_FN: RefCell<Box<dyn for<'a> FnMut((&'a Array, &'a Array)) -> mlx_rs::error::Result<Array>>> =
+        static GATE_FN: RefCell<CompiledBinaryFn> =
             RefCell::new(Box::new(compile(
                 |(a, g): (&Array, &Array)| ops::sigmoid(g).and_then(|s| a.multiply(&s)),
                 true,
@@ -64,7 +64,7 @@ fn fused_softcap(logits: &Array, mult: &Array, cap: &Array) -> Result<Array> {
         return Ok(ops::tanh(&scaled.divide(cap)?)?.multiply(cap)?);
     }
     thread_local! {
-        static CAP_FN: RefCell<Box<dyn for<'a> FnMut((&'a Array, &'a Array, &'a Array)) -> mlx_rs::error::Result<Array>>> =
+        static CAP_FN: RefCell<CompiledTernaryFn> =
             RefCell::new(Box::new(compile(
                 |(l, m, c): (&Array, &Array, &Array)| {
                     l.multiply(m)
@@ -234,6 +234,11 @@ impl StandardRmsNorm {
     pub fn forward(&self, x: &Array) -> Result<Array> {
         Ok(fast::rms_norm(x, Some(&self.weight), self.eps)?)
     }
+
+    pub fn eval_weight(&self) -> Result<()> {
+        self.weight.eval()?;
+        Ok(())
+    }
 }
 
 pub struct GlimmerAttention {
@@ -289,8 +294,24 @@ impl GlimmerAttention {
         // RoPE on sliding layers only; global layers have rope_theta == 0 (NoPE).
         if self.rope_theta > 0.0 {
             let offset = cache.offset();
-            q = fast::rope(&q, self.head_dim, false, Some(self.rope_theta), 1.0, offset, None)?;
-            k = fast::rope(&k, self.head_dim, false, Some(self.rope_theta), 1.0, offset, None)?;
+            q = fast::rope(
+                &q,
+                self.head_dim,
+                false,
+                Some(self.rope_theta),
+                1.0,
+                offset,
+                None,
+            )?;
+            k = fast::rope(
+                &k,
+                self.head_dim,
+                false,
+                Some(self.rope_theta),
+                1.0,
+                offset,
+                None,
+            )?;
         }
 
         let (k_all, v_all) = cache.update_and_fetch(k, v)?;
@@ -303,7 +324,9 @@ impl GlimmerAttention {
             mask.as_sdpa_mask(),
             None,
         )?;
-        let attn_out = attn_out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, l, -1])?;
+        let attn_out = attn_out
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, l, -1])?;
 
         // Muse Glimmer sigmoid output gate before o_proj.
         let gate_in = self.gate_proj.forward(x)?;
@@ -315,11 +338,7 @@ impl GlimmerAttention {
     /// `B` active sequences while updating each sequence's independent `LayerCache`.
     /// When `--batched-sdpa` is enabled, runs ONE padded batched SDPA Metal kernel per layer
     /// instead of `B` individual SDPA dispatches.
-    pub fn forward_batch_decode(
-        &self,
-        x: &Array,
-        caches: &mut [&mut LayerCache],
-    ) -> Result<Array> {
+    pub fn forward_batch_decode(&self, x: &Array, caches: &mut [&mut LayerCache]) -> Result<Array> {
         let b = x.shape()[0];
         debug_assert_eq!(x.shape()[1], 1);
         debug_assert_eq!(b as usize, caches.len());
@@ -396,7 +415,7 @@ impl GlimmerAttention {
                 let dtype = ks[0].dtype();
                 let mut k_pad = Vec::with_capacity(ks.len());
                 let mut v_pad = Vec::with_capacity(vs.len());
-                for ((ki, vi), &l) in ks.into_iter().zip(vs.into_iter()).zip(lens.iter()) {
+                for ((ki, vi), &l) in ks.into_iter().zip(vs).zip(lens.iter()) {
                     if l < max_len {
                         let pad = ops::zeros_dtype(
                             &[1, self.n_kv_heads, max_len - l, self.head_dim],
@@ -413,7 +432,8 @@ impl GlimmerAttention {
                 let v_refs: Vec<&Array> = v_pad.iter().collect();
                 let k_batch = ops::concatenate(&k_refs, 0)?;
                 let v_batch = ops::concatenate(&v_refs, 0)?;
-                let rinds = ops::arange::<_, i32>(0, max_len, None)?.reshape(&[1, 1, 1, max_len])?;
+                let rinds =
+                    ops::arange::<_, i32>(0, max_len, None)?.reshape(&[1, 1, 1, max_len])?;
                 let lens_arr = Array::from_slice(&lens, &[b, 1, 1, 1]);
                 let mask = rinds.lt(&lens_arr)?;
                 fast::scaled_dot_product_attention(
@@ -434,12 +454,7 @@ impl GlimmerAttention {
                 let vi = v.index((idx..idx + 1, .., .., ..));
                 let (ki_all, vi_all) = cache.update_and_fetch(ki, vi)?;
                 let out_i = fast::scaled_dot_product_attention(
-                    &qi,
-                    &ki_all,
-                    &vi_all,
-                    self.scale,
-                    None,
-                    None,
+                    &qi, &ki_all, &vi_all, self.scale, None, None,
                 )?;
                 attn_parts.push(out_i);
             }
@@ -450,7 +465,9 @@ impl GlimmerAttention {
                 ops::concatenate(&attn_refs, 0)?
             }
         };
-        let attn_out = attn_out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, 1, -1])?;
+        let attn_out = attn_out
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, 1, -1])?;
 
         let gate_in = self.gate_proj.forward(x)?;
         let gated = fused_sigmoid_gate(&attn_out, &gate_in)?;
@@ -500,11 +517,7 @@ impl DecoderLayer {
         Ok(mid.add(&h)?)
     }
 
-    pub fn forward_batch_decode(
-        &self,
-        x: &Array,
-        caches: &mut [&mut LayerCache],
-    ) -> Result<Array> {
+    pub fn forward_batch_decode(&self, x: &Array, caches: &mut [&mut LayerCache]) -> Result<Array> {
         let h = self.input_layernorm.forward(x)?;
         let h = self.self_attn.forward_batch_decode(&h, caches)?;
         let h = self.post_attention_layernorm.forward(&h)?;
@@ -692,15 +705,24 @@ impl MuseGlimmer {
                 config.rms_norm_eps,
             )?;
             let post_attention_layernorm = CenteredRmsNorm::from_centered_weight(
-                take_tensor(&mut weights, &format!("{p}.post_attention_layernorm.weight"))?,
+                take_tensor(
+                    &mut weights,
+                    &format!("{p}.post_attention_layernorm.weight"),
+                )?,
                 config.post_norm_eps,
             )?;
             let pre_feedforward_layernorm = CenteredRmsNorm::from_centered_weight(
-                take_tensor(&mut weights, &format!("{p}.pre_feedforward_layernorm.weight"))?,
+                take_tensor(
+                    &mut weights,
+                    &format!("{p}.pre_feedforward_layernorm.weight"),
+                )?,
                 config.rms_norm_eps,
             )?;
             let post_feedforward_layernorm = CenteredRmsNorm::from_centered_weight(
-                take_tensor(&mut weights, &format!("{p}.post_feedforward_layernorm.weight"))?,
+                take_tensor(
+                    &mut weights,
+                    &format!("{p}.post_feedforward_layernorm.weight"),
+                )?,
                 config.post_norm_eps,
             )?;
 
@@ -745,6 +767,43 @@ impl MuseGlimmer {
 
     /// Forward pass returning logits of shape `[B, L, vocab_size]`.
     pub fn forward(&self, input_ids: &Array, cache: &mut ModelCache) -> Result<Array> {
+        let (logits, _) = self.forward_inner(input_ids, cache, None)?;
+        Ok(logits)
+    }
+
+    /// Forward pass that ALSO captures and concatenates target hidden states at `capture_layer_ids`
+    /// (for DFlash-2 speculative drafting). Returns `(logits [B, L, V], captured [B, L, K*D])`.
+    pub fn forward_capture_hidden(
+        &self,
+        input_ids: &Array,
+        cache: &mut ModelCache,
+        capture_layer_ids: &[usize],
+    ) -> Result<(Array, Array)> {
+        let (logits, captured) = self.forward_inner(input_ids, cache, Some(capture_layer_ids))?;
+        let refs: Vec<&Array> = captured.iter().collect();
+        let cat = ops::concatenate(&refs, -1)?;
+        Ok((logits, cat))
+    }
+
+    /// Raw token embedding lookup (no scaleless embed_norm) shared with DFlash-2 drafter.
+    pub fn embed_raw(&self, input_ids: &Array) -> Result<Array> {
+        self.embed_tokens.forward(input_ids)
+    }
+
+    /// Raw LM head projection (no output_multiplier or softcapping) shared with DFlash-2 drafter.
+    pub fn lm_head_raw(&self, hidden: &Array) -> Result<Array> {
+        match &self.lm_head {
+            Some(head) => head.forward(hidden),
+            None => self.embed_tokens.as_linear(hidden),
+        }
+    }
+
+    fn forward_inner(
+        &self,
+        input_ids: &Array,
+        cache: &mut ModelCache,
+        capture_layer_ids: Option<&[usize]>,
+    ) -> Result<(Array, Vec<Array>)> {
         let l = input_ids.shape()[1];
         let mut h = self.embed_tokens.forward(input_ids)?;
         // Scaleless RMSNorm on embeddings (exact Muse Glimmer formula).
@@ -755,7 +814,9 @@ impl MuseGlimmer {
         let mut full_mask: Option<AttentionMask> = None;
         for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter()) {
             match (layer.self_attn.layer_type, layer_cache) {
-                (LayerType::SlidingAttention, LayerCache::Sliding(sc)) if sliding_mask.is_none() => {
+                (LayerType::SlidingAttention, LayerCache::Sliding(sc))
+                    if sliding_mask.is_none() =>
+                {
                     sliding_mask = Some(sc.make_mask(l, cache.sliding_window)?);
                 }
                 (LayerType::FullAttention, LayerCache::Full(fc)) if full_mask.is_none() => {
@@ -767,12 +828,20 @@ impl MuseGlimmer {
         let sliding_mask = sliding_mask.unwrap_or(AttentionMask::None);
         let full_mask = full_mask.unwrap_or(AttentionMask::None);
 
-        for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
+        let mut captured = Vec::with_capacity(capture_layer_ids.map(|c| c.len()).unwrap_or(0));
+        for (layer_idx, (layer, layer_cache)) in
+            self.layers.iter().zip(cache.layers.iter_mut()).enumerate()
+        {
             let mask = match layer.self_attn.layer_type {
                 LayerType::SlidingAttention => &sliding_mask,
                 LayerType::FullAttention => &full_mask,
             };
             h = layer.forward(&h, mask, layer_cache)?;
+            if let Some(ids) = capture_layer_ids
+                && ids.contains(&layer_idx)
+            {
+                captured.push(h.clone());
+            }
         }
 
         h = self.norm.forward(&h)?;
@@ -783,8 +852,13 @@ impl MuseGlimmer {
 
         let dtype = logits.dtype();
         let mult = Array::from_f32(self.config.output_multiplier).as_dtype(dtype)?;
-        let cap = Array::from_f32(self.config.final_logit_softcapping).as_dtype(dtype)?;
-        fused_softcap(&logits, &mult, &cap)
+        let capped = if self.config.final_logit_softcapping > 0.0 {
+            let cap = Array::from_f32(self.config.final_logit_softcapping).as_dtype(dtype)?;
+            fused_softcap(&logits, &mult, &cap)?
+        } else {
+            logits.multiply(&mult)?
+        };
+        Ok((capped, captured))
     }
 
     /// Eagerly evaluate all loaded text weight tensors so request #1 avoids lazy mmap page-in latency.
@@ -864,7 +938,10 @@ impl MuseGlimmer {
         caches: &mut [&mut ModelCache],
     ) -> Result<Array> {
         let b = caches.len();
-        anyhow::ensure!(b > 0 && x.shape()[0] as usize == b && x.shape()[1] == 1, "batch shape mismatch");
+        anyhow::ensure!(
+            b > 0 && x.shape()[0] as usize == b && x.shape()[1] == 1,
+            "batch shape mismatch"
+        );
         if b == 1 {
             let logits = self.forward(x, caches[0])?;
             return Ok(logits.reshape(&[1, self.config.vocab_size])?);
@@ -888,8 +965,12 @@ impl MuseGlimmer {
         };
         let dtype = logits.dtype();
         let mult = Array::from_f32(self.config.output_multiplier).as_dtype(dtype)?;
-        let cap = Array::from_f32(self.config.final_logit_softcapping).as_dtype(dtype)?;
-        let capped = fused_softcap(&logits, &mult, &cap)?;
+        let capped = if self.config.final_logit_softcapping > 0.0 {
+            let cap = Array::from_f32(self.config.final_logit_softcapping).as_dtype(dtype)?;
+            fused_softcap(&logits, &mult, &cap)?
+        } else {
+            logits.multiply(&mult)?
+        };
         Ok(capped.reshape(&[b as i32, self.config.vocab_size])?)
     }
 
@@ -905,7 +986,7 @@ impl MuseGlimmer {
         let rand_mat = |rows: i32, cols: i32| -> Result<Array> {
             let scale = 0.02f32;
             let a = mlx_rs::random::normal::<f32>(&[rows, cols], None, None, None)?
-                .multiply(&Array::from_f32(scale))?
+                .multiply(Array::from_f32(scale))?
                 .as_dtype(dtype)?;
             a.eval()?;
             Ok(a)
@@ -1002,7 +1083,9 @@ mod tests {
         // 1. Single-shot prefill on all 12 tokens
         let mut cache_full = model.make_cache();
         let x_all = Array::from_slice(&tokens, &[1, tokens.len() as i32]);
-        let logits_all = model.forward(&x_all, &mut cache_full).expect("full forward");
+        let logits_all = model
+            .forward(&x_all, &mut cache_full)
+            .expect("full forward");
         logits_all.eval().unwrap();
         let last_full = logits_all.index((0, (tokens.len() - 1) as i32, ..));
         let tok_full: u32 = ops::indexing::argmax(&last_full, None).unwrap().item_cast();
@@ -1020,7 +1103,10 @@ mod tests {
         }
         let tok_inc: u32 = ops::indexing::argmax(&last_inc, None).unwrap().item_cast();
 
-        assert_eq!(tok_full, tok_inc, "greedy next token must match full vs incremental");
+        assert_eq!(
+            tok_full, tok_inc,
+            "greedy next token must match full vs incremental"
+        );
         let diff = last_full
             .subtract(&last_inc)
             .unwrap()
@@ -1046,7 +1132,7 @@ mod tests {
         let quantize_mat = |rows: i32, cols: i32| -> (Array, Array, Array) {
             let w = mlx_rs::random::normal::<f32>(&[rows, cols], None, None, None)
                 .unwrap()
-                .multiply(&Array::from_f32(0.02))
+                .multiply(Array::from_f32(0.02))
                 .unwrap()
                 .as_dtype(Dtype::Bfloat16)
                 .unwrap();
@@ -1073,19 +1159,64 @@ mod tests {
         };
 
         let mut weights = HashMap::new();
-        insert_q(&mut weights, "model.embed_tokens", cfg.vocab_size, cfg.hidden_size);
+        insert_q(
+            &mut weights,
+            "model.embed_tokens",
+            cfg.vocab_size,
+            cfg.hidden_size,
+        );
         for i in 0..cfg.num_hidden_layers {
             let p = format!("model.layers.{i}");
             let q_dim = cfg.num_attention_heads * cfg.head_dim;
             let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-            insert_q(&mut weights, &format!("{p}.self_attn.q_proj"), q_dim, cfg.hidden_size);
-            insert_q(&mut weights, &format!("{p}.self_attn.k_proj"), kv_dim, cfg.hidden_size);
-            insert_q(&mut weights, &format!("{p}.self_attn.v_proj"), kv_dim, cfg.hidden_size);
-            insert_q(&mut weights, &format!("{p}.self_attn.o_proj"), cfg.hidden_size, q_dim);
-            insert_q(&mut weights, &format!("{p}.self_attn.gate_proj"), q_dim, cfg.hidden_size);
-            insert_q(&mut weights, &format!("{p}.mlp.gate_proj"), cfg.intermediate_size, cfg.hidden_size);
-            insert_q(&mut weights, &format!("{p}.mlp.up_proj"), cfg.intermediate_size, cfg.hidden_size);
-            insert_q(&mut weights, &format!("{p}.mlp.down_proj"), cfg.hidden_size, cfg.intermediate_size);
+            insert_q(
+                &mut weights,
+                &format!("{p}.self_attn.q_proj"),
+                q_dim,
+                cfg.hidden_size,
+            );
+            insert_q(
+                &mut weights,
+                &format!("{p}.self_attn.k_proj"),
+                kv_dim,
+                cfg.hidden_size,
+            );
+            insert_q(
+                &mut weights,
+                &format!("{p}.self_attn.v_proj"),
+                kv_dim,
+                cfg.hidden_size,
+            );
+            insert_q(
+                &mut weights,
+                &format!("{p}.self_attn.o_proj"),
+                cfg.hidden_size,
+                q_dim,
+            );
+            insert_q(
+                &mut weights,
+                &format!("{p}.self_attn.gate_proj"),
+                q_dim,
+                cfg.hidden_size,
+            );
+            insert_q(
+                &mut weights,
+                &format!("{p}.mlp.gate_proj"),
+                cfg.intermediate_size,
+                cfg.hidden_size,
+            );
+            insert_q(
+                &mut weights,
+                &format!("{p}.mlp.up_proj"),
+                cfg.intermediate_size,
+                cfg.hidden_size,
+            );
+            insert_q(
+                &mut weights,
+                &format!("{p}.mlp.down_proj"),
+                cfg.hidden_size,
+                cfg.intermediate_size,
+            );
             for norm in [
                 "input_layernorm",
                 "post_attention_layernorm",
@@ -1134,7 +1265,9 @@ mod tests {
             let _ = model
                 .forward(&Array::from_slice(p, &[1, p.len() as i32]), &mut c)
                 .unwrap();
-            let l = model.forward(&Array::from_slice(&[st], &[1, 1]), &mut c).unwrap();
+            let l = model
+                .forward(&Array::from_slice(&[st], &[1, 1]), &mut c)
+                .unwrap();
             l.eval().unwrap();
             let row = l.index((0, 0, ..));
             let tok: u32 = ops::indexing::argmax(&row, None).unwrap().item_cast();
@@ -1163,7 +1296,10 @@ mod tests {
         for i in 0..4 {
             let row = batch_logits.index((i as i32, ..));
             let tok: u32 = ops::indexing::argmax(&row, None).unwrap().item_cast();
-            assert_eq!(tok, solo_toks[i], "batched decode token mismatch on seq {i}");
+            assert_eq!(
+                tok, solo_toks[i],
+                "batched decode token mismatch on seq {i}"
+            );
             let diff = row
                 .subtract(&solo_logits[i])
                 .unwrap()
@@ -1183,7 +1319,10 @@ mod tests {
         let prompt: Vec<i32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         let mut cache = model.make_cache();
         let _ = model
-            .forward(&Array::from_slice(&prompt, &[1, prompt.len() as i32]), &mut cache)
+            .forward(
+                &Array::from_slice(&prompt, &[1, prompt.len() as i32]),
+                &mut cache,
+            )
             .unwrap();
         let mut snapshot = cache.clone();
 
@@ -1194,11 +1333,18 @@ mod tests {
         // Now verify `snapshot` still produces the EXACT same next logits as a fresh prefill of `prompt`!
         let mut fresh = model.make_cache();
         let _ = model
-            .forward(&Array::from_slice(&prompt, &[1, prompt.len() as i32]), &mut fresh)
+            .forward(
+                &Array::from_slice(&prompt, &[1, prompt.len() as i32]),
+                &mut fresh,
+            )
             .unwrap();
 
-        let l_snap = model.forward(&Array::from_slice(&[77], &[1, 1]), &mut snapshot).unwrap();
-        let l_fresh = model.forward(&Array::from_slice(&[77], &[1, 1]), &mut fresh).unwrap();
+        let l_snap = model
+            .forward(&Array::from_slice(&[77], &[1, 1]), &mut snapshot)
+            .unwrap();
+        let l_fresh = model
+            .forward(&Array::from_slice(&[77], &[1, 1]), &mut fresh)
+            .unwrap();
         l_snap.eval().unwrap();
         l_fresh.eval().unwrap();
         let diff = l_snap
@@ -1209,11 +1355,25 @@ mod tests {
             .max(None)
             .unwrap()
             .item_exact::<f32>();
-        assert!(diff < 1e-5, "snapshot was mutated by later update! diff={diff}");
+        assert!(
+            diff < 1e-5,
+            "snapshot was mutated by later update! diff={diff}"
+        );
     }
 
     #[test]
     fn batched_sdpa_and_compiled_fusion_match_solo_baseline() {
+        static FLAG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct ResetFlags;
+        impl Drop for ResetFlags {
+            fn drop(&mut self) {
+                set_batched_sdpa(false);
+                set_compiled_fusion(false);
+            }
+        }
+        let _lock = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetFlags;
+
         let model = MuseGlimmer::random_tiny_for_tests(Dtype::Float32).unwrap();
         let prompts: Vec<Vec<i32>> = vec![
             vec![1, 5, 9],
@@ -1230,7 +1390,9 @@ mod tests {
             let _ = model
                 .forward(&Array::from_slice(p, &[1, p.len() as i32]), &mut c)
                 .unwrap();
-            let l = model.forward(&Array::from_slice(&[st], &[1, 1]), &mut c).unwrap();
+            let l = model
+                .forward(&Array::from_slice(&[st], &[1, 1]), &mut c)
+                .unwrap();
             l.eval().unwrap();
             solo_logits.push(l.index((0, 0, ..)));
         }
@@ -1251,13 +1413,10 @@ mod tests {
         let batch_l = model.forward_batch_decode(&step_tokens, &mut refs).unwrap();
         batch_l.eval().unwrap();
 
-        set_batched_sdpa(false);
-        set_compiled_fusion(false);
-
-        for i in 0..3 {
+        for (i, solo) in solo_logits.iter().enumerate().take(3) {
             let row = batch_l.index((i as i32, ..));
             let diff = row
-                .subtract(&solo_logits[i])
+                .subtract(solo)
                 .unwrap()
                 .abs()
                 .unwrap()
@@ -1266,5 +1425,17 @@ mod tests {
                 .item_exact::<f32>();
             assert!(diff < 1e-3, "batched_sdpa+compile seq {i} diff={diff}");
         }
+    }
+
+    #[test]
+    fn disabled_softcapping_produces_finite_logits() {
+        let mut model = MuseGlimmer::random_tiny_for_tests(Dtype::Float32).unwrap();
+        model.config.final_logit_softcapping = 0.0;
+        let mut cache = model.make_cache();
+        let logits = model
+            .forward(&Array::from_slice(&[1i32, 2], &[1, 2]), &mut cache)
+            .unwrap();
+        logits.eval().unwrap();
+        assert!(logits.as_slice::<f32>().iter().all(|v| v.is_finite()));
     }
 }

@@ -69,6 +69,12 @@ enum Commands {
         compile_fusion: bool,
         #[arg(long, default_value_t = 0)]
         spec_ngram: usize,
+        #[arg(long)]
+        draft_model: Option<PathBuf>,
+        #[arg(long, default_value_t = 8)]
+        draft_block_size: usize,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        draft_adaptive: bool,
     },
 }
 
@@ -224,6 +230,9 @@ async fn main() -> Result<()> {
             batched_sdpa,
             compile_fusion,
             spec_ngram,
+            draft_model,
+            draft_block_size,
+            draft_adaptive,
         } => {
             run_server(ServeConfig {
                 model_dir: model,
@@ -242,6 +251,9 @@ async fn main() -> Result<()> {
                 batched_sdpa,
                 compile_fusion,
                 spec_ngram,
+                draft_model_dir: draft_model,
+                draft_block_size,
+                draft_adaptive,
             })
             .await?;
         }
