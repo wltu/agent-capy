@@ -1,0 +1,26 @@
+{
+  "attempts": 4,
+  "warm_turn_ms": 14408.5,
+  "warm_prompt_tokens": 4598,
+  "parallel_wall_s": 29.58,
+  "total_completion_tokens": 512,
+  "aggregate_tok_s": 17.31,
+  "prompt_tokens": [
+    4627,
+    4630,
+    4630,
+    4627
+  ],
+  "cached_tokens": [
+    4612,
+    4599,
+    4612,
+    4612
+  ],
+  "prefill_ms": [
+    null,
+    null,
+    null,
+    null
+  ]
+}

@@ -1,0 +1,200 @@
+{
+  "repo_id": "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+  "shards": [
+    "model-00001-of-00004.safetensors",
+    "model-00002-of-00004.safetensors",
+    "model-00003-of-00004.safetensors",
+    "model-00004-of-00004.safetensors"
+  ],
+  "tensor_count": 2272,
+  "bytes_by_category": {
+    "vision": 3843691520,
+    "embed": 756467712,
+    "lm_head": 756467712,
+    "text_dense": 14157378560,
+    "other": 0
+  },
+  "gb_by_category": {
+    "vision": 3.8437,
+    "embed": 0.7565,
+    "lm_head": 0.7565,
+    "text_dense": 14.1574,
+    "other": 0.0
+  },
+  "gib_by_category": {
+    "vision": 3.5797,
+    "embed": 0.7045,
+    "lm_head": 0.7045,
+    "text_dense": 13.1851,
+    "other": 0.0
+  },
+  "sample_keys": {
+    "vision": [
+      [
+        "vision_tower.layers.0.attn.k_proj.bias",
+        "BF16",
+        [
+          1536
+        ],
+        3072
+      ],
+      [
+        "vision_tower.layers.0.attn.k_proj.weight",
+        "BF16",
+        [
+          1536,
+          1536
+        ],
+        4718592
+      ],
+      [
+        "vision_tower.layers.0.attn.proj.bias",
+        "BF16",
+        [
+          1536
+        ],
+        3072
+      ],
+      [
+        "vision_tower.layers.0.attn.proj.weight",
+        "BF16",
+        [
+          1536,
+          1536
+        ],
+        4718592
+      ],
+      [
+        "vision_tower.layers.0.attn.q_proj.bias",
+        "BF16",
+        [
+          1536
+        ],
+        3072
+      ],
+      [
+        "vision_tower.layers.0.attn.q_proj.weight",
+        "BF16",
+        [
+          1536,
+          1536
+        ],
+        4718592
+      ]
+    ],
+    "embed": [
+      [
+        "language_model.model.embed_tokens.biases",
+        "BF16",
+        [
+          202048,
+          104
+        ],
+        42025984
+      ],
+      [
+        "language_model.model.embed_tokens.scales",
+        "BF16",
+        [
+          202048,
+          104
+        ],
+        42025984
+      ],
+      [
+        "language_model.model.embed_tokens.weight",
+        "U32",
+        [
+          202048,
+          832
+        ],
+        672415744
+      ]
+    ],
+    "lm_head": [
+      [
+        "language_model.lm_head.biases",
+        "BF16",
+        [
+          202048,
+          104
+        ],
+        42025984
+      ],
+      [
+        "language_model.lm_head.scales",
+        "BF16",
+        [
+          202048,
+          104
+        ],
+        42025984
+      ],
+      [
+        "language_model.lm_head.weight",
+        "U32",
+        [
+          202048,
+          832
+        ],
+        672415744
+      ]
+    ],
+    "text_dense": [
+      [
+        "language_model.model.layers.0.input_layernorm.weight",
+        "BF16",
+        [
+          6656
+        ],
+        13312
+      ],
+      [
+        "language_model.model.layers.0.mlp.down_proj.biases",
+        "BF16",
+        [
+          6656,
+          312
+        ],
+        4153344
+      ],
+      [
+        "language_model.model.layers.0.mlp.down_proj.scales",
+        "BF16",
+        [
+          6656,
+          312
+        ],
+        4153344
+      ],
+      [
+        "language_model.model.layers.0.mlp.down_proj.weight",
+        "U32",
+        [
+          6656,
+          2496
+        ],
+        66453504
+      ],
+      [
+        "language_model.model.layers.0.mlp.gate_proj.biases",
+        "BF16",
+        [
+          19968,
+          104
+        ],
+        4153344
+      ],
+      [
+        "language_model.model.layers.0.mlp.gate_proj.scales",
+        "BF16",
+        [
+          19968,
+          104
+        ],
+        4153344
+      ]
+    ],
+    "other": []
+  }
+}

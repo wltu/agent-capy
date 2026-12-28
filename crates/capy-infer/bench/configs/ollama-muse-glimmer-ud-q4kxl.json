@@ -1,0 +1,15 @@
+{
+  "name": "ollama-muse-glimmer-ud-q4kxl",
+  "base_url": "http://127.0.0.1:11434",
+  "model": "muse-glimmer-1.5:ud-q4_k_xl",
+  "health_timeout_s": 120,
+  "concurrency": 4,
+  "prefill_lengths": [4096, 16384],
+  "temperature": 0.6,
+  "memory": {
+    "cap_gib": 42,
+    "probe": ["bash", "bench/mem_macos.sh", "ollama"],
+    "interval_s": 3
+  },
+  "require_ac": true
+}
