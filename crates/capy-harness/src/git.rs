@@ -3,16 +3,14 @@ use crate::features::{FEATURES_REL_PATH, hex_encode, sha256_hex};
 use crate::guard::{PROGRESS_REL_PATH, RUN_STATE_REL_PATH, SPEC_REL_PATH};
 use crate::handoff::HANDOFF_REL_PATH;
 use crate::verify::VERIFY_REL_PATH;
+use capy_tools::git::DEFAULT_GIT_TIMEOUT as GIT_TIMEOUT;
 use capy_tools::{ExecOutput, exec_in_dir};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-
-const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Deterministic digest of a repository's working tree and HEAD state.
 /// Used to detect whether *this* session changed any files even when the repo
@@ -39,25 +37,17 @@ async fn run_git_untruncated(
     root: &Path,
     args: &[&str],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, String), HarnessError> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(root)
-        .args(args)
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+    let out = capy_tools::git::run_git_untruncated(root, args, GIT_TIMEOUT)
         .await
-        .map_err(|_| {
-            HarnessError::Git(format!(
+        .map_err(|e| match e {
+            capy_core::tool::ToolError::Timeout(_) => HarnessError::Git(format!(
                 "git {} timed out after {}s",
                 args.join(" "),
                 GIT_TIMEOUT.as_secs()
-            ))
-        })?
-        .map_err(|e| HarnessError::io(format!("failed to run git {}", args.join(" ")), e))?;
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Ok((output.status, output.stdout, stderr))
+            )),
+            other => HarnessError::from(other),
+        })?;
+    Ok((out.status, out.stdout, out.stderr))
 }
 
 /// Streams a git command's full stdout directly into `hasher` in O(1) memory,
@@ -124,8 +114,9 @@ async fn hash_git_stdout(
 
 /// Returns true if `root` is inside a git working tree.
 pub async fn is_git_repo(root: &Path) -> Result<bool, HarnessError> {
-    let out = run_git(root, &["rev-parse", "--is-inside-work-tree"]).await?;
-    Ok(out.success() && out.stdout.trim() == "true")
+    capy_tools::git::is_git_repo(root)
+        .await
+        .map_err(HarnessError::from)
 }
 
 /// Parsed entry from `git status --porcelain=v1`.
@@ -192,6 +183,7 @@ pub async fn committable_status_short(root: &Path) -> Result<String, HarnessErro
     let exclude_sprints = ":(exclude).capy/sprints";
     let exclude_run = format!(":(exclude){RUN_STATE_REL_PATH}");
     let exclude_reports = ":(exclude).capy/reports";
+    let exclude_checkpoints = ":(exclude).capy/checkpoints";
     let out = run_git(
         root,
         &[
@@ -203,6 +195,7 @@ pub async fn committable_status_short(root: &Path) -> Result<String, HarnessErro
             exclude_sprints,
             &exclude_run,
             exclude_reports,
+            exclude_checkpoints,
         ],
     )
     .await?;
@@ -331,6 +324,7 @@ pub async fn diff_stat_since(
 
 const SPRINTS_REL_DIR: &str = ".capy/sprints";
 const REPORTS_REL_DIR: &str = ".capy/reports";
+const CHECKPOINTS_REL_DIR: &str = ".capy/checkpoints";
 const MAX_UNTRACKED_DIFF_FILE_BYTES: u64 = 512 * 1024;
 const MAX_UNIFIED_DIFF_BYTES: usize = 2 * 1024 * 1024;
 
@@ -345,6 +339,8 @@ fn is_excluded_path(rel: &str, exclude_all_capy: bool) -> bool {
             || norm.starts_with(".capy/sprints/")
             || norm == REPORTS_REL_DIR
             || norm.starts_with(".capy/reports/")
+            || norm == CHECKPOINTS_REL_DIR
+            || norm.starts_with(".capy/checkpoints/")
     }
 }
 
@@ -385,6 +381,7 @@ async fn working_tree_fingerprint_inner(
     let exclude_sprints = format!(":(exclude){SPRINTS_REL_DIR}");
     let exclude_run = format!(":(exclude){RUN_STATE_REL_PATH}");
     let exclude_reports = format!(":(exclude){REPORTS_REL_DIR}");
+    let exclude_checkpoints = format!(":(exclude){CHECKPOINTS_REL_DIR}");
     let exclude_capy = ":(exclude).capy";
 
     let status_args: Vec<&str> = if exclude_all_capy {
@@ -409,6 +406,7 @@ async fn working_tree_fingerprint_inner(
             &exclude_sprints,
             &exclude_run,
             &exclude_reports,
+            &exclude_checkpoints,
         ]
     };
     let diff_args: Vec<&str> = if exclude_all_capy {
@@ -422,6 +420,7 @@ async fn working_tree_fingerprint_inner(
             &exclude_sprints,
             &exclude_run,
             &exclude_reports,
+            &exclude_checkpoints,
         ]
     };
     let cached_args: Vec<&str> = if exclude_all_capy {
@@ -436,6 +435,7 @@ async fn working_tree_fingerprint_inner(
             &exclude_sprints,
             &exclude_run,
             &exclude_reports,
+            &exclude_checkpoints,
         ]
     };
 
@@ -625,6 +625,7 @@ pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessErr
         SPRINTS_REL_DIR,
         RUN_STATE_REL_PATH,
         REPORTS_REL_DIR,
+        CHECKPOINTS_REL_DIR,
     ];
     let has_head = head_commit(root).await?.is_some();
     if has_head {
