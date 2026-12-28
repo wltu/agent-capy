@@ -117,6 +117,40 @@ pub fn provider_kind_name(kind: config::ProviderKind) -> &'static str {
     }
 }
 
+pub fn apply_tuning_overlay(
+    overlay: &capy_eval::overlay::TuningOverlay,
+    source_path: Option<&std::path::Path>,
+    prompts: &mut capy_core::prompts::Prompts,
+    app_config: &mut config::AppConfig,
+) -> anyhow::Result<()> {
+    overlay
+        .validate()
+        .map_err(|e| exit::UsageError::new(e.to_string()))?;
+    if let Some(sys) = &overlay.system_prompt_addendum {
+        prompts.append_system(sys);
+    }
+    if let Some(cmp) = &overlay.compact_prompt_addendum {
+        prompts.append_compact(cmp);
+    }
+    for (name, tool_ov) in &overlay.tools {
+        if let Some(add) = &tool_ov.addendum {
+            prompts.append_tool(name, add)?;
+        } else if let Some(rep) = &tool_ov.replace {
+            prompts.replace_tool(name, rep)?;
+        }
+    }
+    if let Some(pct) = overlay.compact_threshold_pct {
+        app_config.compact_threshold_pct = pct;
+    }
+    if let Some(pct) = overlay.reset_threshold_pct {
+        app_config.overlay_reset_threshold_pct = Some(pct);
+    }
+    if let Some(path) = source_path {
+        prompts.record_override(path.to_path_buf());
+    }
+    Ok(())
+}
+
 pub fn build_provider(
     app_config: &config::AppConfig,
     dry_run: bool,
@@ -233,5 +267,58 @@ fn build_provider_from_parts(
             )
             .into())
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use capy_eval::overlay::TuningOverlay;
+    use std::path::Path;
+
+    #[test]
+    fn apply_tuning_overlay_updates_prompts_and_thresholds_without_touching_policy_or_sandbox() {
+        let raw = r#"
+system_prompt_addendum = "Verify edge cases carefully before finishing."
+compact_prompt_addendum = "Keep failing test names verbatim."
+compact_threshold_pct = 72
+reset_threshold_pct = 54
+
+[tools.edit_file]
+addendum = "Always include 2 context lines around old_string."
+
+[tools.run]
+replace = "Execute command directly (timeout {timeout}s, cap {limit_kb} KB)."
+"#;
+        let ov = TuningOverlay::parse_toml(raw).unwrap();
+        let mut prompts = capy_core::prompts::Prompts::builtin();
+        let mut app_cfg = config::AppConfig::default();
+        let orig_perms = app_cfg.permissions.clone();
+        let orig_sandbox = app_cfg.sandbox.clone();
+        let orig_sys = prompts.system("/repo");
+
+        apply_tuning_overlay(&ov, Some(Path::new("ov.toml")), &mut prompts, &mut app_cfg).unwrap();
+
+        // System prompt is appended, preserving core safety/tool instructions
+        let new_sys = prompts.system("/repo");
+        assert!(new_sys.starts_with(&orig_sys));
+        assert!(new_sys.contains("Verify edge cases carefully"));
+        assert!(
+            prompts
+                .compact()
+                .contains("Keep failing test names verbatim.")
+        );
+        assert!(prompts.tool("edit_file", 30).contains("2 context lines"));
+        assert_eq!(
+            prompts.tool("run", 45),
+            format!(
+                "Execute command directly (timeout 45s, cap {} KB).",
+                capy_core::tool::limits::READ_LIMIT / 1000
+            )
+        );
+        assert_eq!(app_cfg.compact_threshold_pct, 72);
+        assert_eq!(app_cfg.resolve_profile("qwen3:8b").reset_threshold_pct, 54);
+        assert_eq!(app_cfg.permissions, orig_perms);
+        assert_eq!(app_cfg.sandbox, orig_sandbox);
     }
 }

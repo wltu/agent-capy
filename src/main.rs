@@ -12,7 +12,8 @@ mod time_travel;
 mod tui;
 
 pub(crate) use agent_capy::{
-    CliCodeIntelMode, CliContextStrategy, CliProvider, build_provider, build_provider_for_role,
+    CliCodeIntelMode, CliContextStrategy, CliProvider, apply_tuning_overlay, build_provider,
+    build_provider_for_role,
     exit, headless, parse_temperature, provider_kind_name,
 };
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
@@ -145,6 +146,10 @@ struct Args {
     /// Path to a user config TOML file (replaces ~/.config/capy/config.toml)
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Path to a TuningOverlay TOML file (prompt addenda, tool descriptions, context thresholds)
+    #[arg(long, value_name = "PATH")]
+    overlay: Option<PathBuf>,
 
     /// Disable the OS sandbox (Seatbelt / Landlock) and run commands without kernel isolation
     #[arg(long)]
@@ -1140,8 +1145,20 @@ async fn build_runtime(
         );
     }
 
+    let loaded_overlay = match &args.overlay {
+        Some(path) => Some((
+            path.clone(),
+            capy_eval::overlay::TuningOverlay::load(path)
+                .map_err(|e| exit::UsageError::new(e.to_string()))?,
+        )),
+        None => None,
+    };
+
     let timeout_secs = app_config.timeout_secs;
-    let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+    let mut loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+    if let Some((path, ov)) = &loaded_overlay {
+        apply_tuning_overlay(ov, Some(path), &mut loaded_prompts, &mut app_config)?;
+    }
     for path in loaded_prompts.overrides() {
         emit_notice(
             &mut startup_notices,
@@ -1773,6 +1790,7 @@ async fn run_cli(
                     timeout: args.timeout,
                     show_reasoning: args.show_reasoning,
                     config: args.config.clone(),
+                    overlay: args.overlay.clone(),
                     allow_writes: args.allow_writes,
                     temperature: args.temperature,
                     no_planner,
@@ -1800,7 +1818,13 @@ async fn run_cli(
                     *fallback_model = m.to_string();
                 }
                 app_config.validate()?;
-                let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+                let mut loaded_prompts =
+                    prompts::Prompts::load(config::user_config_dir().as_deref())?;
+                if let Some(path) = &args.overlay {
+                    let ov = capy_eval::overlay::TuningOverlay::load(path)
+                        .map_err(|e| exit::UsageError::new(e.to_string()))?;
+                    apply_tuning_overlay(&ov, Some(path), &mut loaded_prompts, &mut app_config)?;
+                }
                 let ((gen_provider, gen_role), eval_role_pair) =
                     project::build_feature_roles(&app_config)?;
                 return project::run_project_session(
@@ -1865,6 +1889,9 @@ async fn run_cli(
                 }
                 if run_args.isolation.is_none() {
                     run_args.isolation = args.isolation;
+                }
+                if run_args.overlay.is_none() {
+                    run_args.overlay = args.overlay.clone();
                 }
                 return run::run_long(run_args, &cwd_path).await;
             }

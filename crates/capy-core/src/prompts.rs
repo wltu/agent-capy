@@ -179,6 +179,52 @@ impl Prompts {
     pub fn overrides(&self) -> &[PathBuf] {
         &self.overrides
     }
+
+    pub fn append_system(&mut self, addendum: &str) {
+        let trimmed = addendum.trim();
+        if !trimmed.is_empty() {
+            self.system.push_str("\n\n");
+            self.system.push_str(trimmed);
+        }
+    }
+
+    pub fn append_compact(&mut self, addendum: &str) {
+        let trimmed = addendum.trim();
+        if !trimmed.is_empty() {
+            self.compact.push_str("\n\n");
+            self.compact.push_str(trimmed);
+        }
+    }
+
+    pub fn append_tool(&mut self, name: &str, addendum: &str) -> Result<(), ConfigError> {
+        let entry = self.tools.get_mut(name).ok_or_else(|| {
+            ConfigError::Invalid(format!("unknown tool `{name}` in prompt overlay"))
+        })?;
+        let trimmed = addendum.trim();
+        if !trimmed.is_empty() {
+            entry.push('\n');
+            entry.push_str(trimmed);
+        }
+        Ok(())
+    }
+
+    pub fn replace_tool(&mut self, name: &str, replacement: &str) -> Result<(), ConfigError> {
+        let entry = self.tools.get_mut(name).ok_or_else(|| {
+            ConfigError::Invalid(format!("unknown tool `{name}` in prompt overlay"))
+        })?;
+        let trimmed = replacement.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "tool `{name}` replacement must not be empty"
+            )));
+        }
+        *entry = trimmed.to_string();
+        Ok(())
+    }
+
+    pub fn record_override(&mut self, path: PathBuf) {
+        self.overrides.push(path);
+    }
 }
 
 fn load_one(

@@ -99,6 +99,10 @@ pub struct EvalArgs {
     #[arg(long)]
     pub config: Option<PathBuf>,
 
+    /// Path to a TuningOverlay TOML file forwarded to every eval trial
+    #[arg(long, value_name = "PATH")]
+    pub overlay: Option<PathBuf>,
+
     /// Context strategy override for project-memory eval fixtures: compact or reset
     #[arg(long, value_enum)]
     pub context_strategy: Option<CliContextStrategy>,
@@ -366,6 +370,8 @@ pub struct EvalHeader {
     pub codeintel_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub k_values: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -691,6 +697,20 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         );
     }
 
+    let resolved_overlay = match &args.overlay {
+        Some(p) => {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                cwd.join(p)
+            };
+            capy_eval::overlay::TuningOverlay::load(&abs)
+                .map_err(|e| UsageError::new(e.to_string()))?;
+            Some(abs.canonicalize().unwrap_or(abs))
+        }
+        None => None,
+    };
+
     let strategy_label = args.context_strategy.map(|s| match s {
         CliContextStrategy::Compact => "compact".to_string(),
         CliContextStrategy::Reset => "reset".to_string(),
@@ -723,6 +743,7 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
             .then_some(args.attempts),
         codeintel_mode: codeintel_label,
         k_values: k_values.clone(),
+        overlay: args.overlay.as_ref().map(|p| p.display().to_string()),
     };
 
     let out_file = File::create(&out_path)
@@ -751,6 +772,7 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         codeintel_mode: args.codeintel,
         verify_checks: args.verify_checks,
         transcripts_dir: transcripts_dir.as_deref(),
+        overlay_path: resolved_overlay.as_deref(),
     };
     let total_trials = tasks.len() * (args.runs as usize);
     let mut trial_idx = 0usize;
@@ -1221,6 +1243,7 @@ struct TrialRunner<'a> {
     codeintel_mode: Option<CliCodeIntelMode>,
     verify_checks: bool,
     transcripts_dir: Option<&'a Path>,
+    overlay_path: Option<&'a Path>,
 }
 
 impl<'a> TrialRunner<'a> {
@@ -1333,6 +1356,9 @@ impl<'a> TrialRunner<'a> {
         }
         if task.manifest.allow_writes {
             cmd.arg("--allow-writes");
+        }
+        if let Some(ov_path) = self.overlay_path {
+            cmd.arg("--overlay").arg(ov_path);
         }
         if use_parallel {
             cmd.arg("--attempts").arg(self.attempts.to_string());
@@ -2787,6 +2813,7 @@ mod tests {
             codeintel_mode: None,
             verify_checks: false,
             transcripts_dir: None,
+            overlay_path: None,
         };
 
         let dir = TempDir::new().unwrap();
@@ -2869,6 +2896,7 @@ mod tests {
             codeintel_mode: Some(CliCodeIntelMode::Treesitter),
             verify_checks: false,
             transcripts_dir: None,
+            overlay_path: None,
         };
         let dir = TempDir::new().unwrap();
         let cfg_path = dir.path().join("trial.toml");
@@ -2950,6 +2978,7 @@ mod tests {
             codeintel_mode: None,
             verify_checks: false,
             transcripts_dir: None,
+            overlay_path: None,
         };
         let dir = TempDir::new().unwrap();
         let cfg_path = dir.path().join("trial.toml");
@@ -3209,6 +3238,7 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
             attempts: None,
             codeintel_mode: None,
             k_values: ks,
+            overlay: None,
         };
         let report = format_run_report(&header, &summary, Path::new("evals/results/run.jsonl"));
         assert!(report.contains("pass@1=70.0%"), "{report}");

@@ -1246,6 +1246,7 @@ pub struct AppConfig {
     pub sandbox: SandboxConfig,
     pub codeintel: CodeIntelConfig,
     pub cli_context_window: Option<u32>,
+    pub overlay_reset_threshold_pct: Option<u8>,
 }
 
 impl Default for AppConfig {
@@ -1277,6 +1278,7 @@ impl Default for AppConfig {
             sandbox: SandboxConfig::default(),
             codeintel: CodeIntelConfig::default(),
             cli_context_window: None,
+            overlay_reset_threshold_pct: None,
         }
     }
 }
@@ -1480,8 +1482,9 @@ impl AppConfig {
             strategy = cli_strategy;
         }
 
-        let reset_threshold_pct = profile
-            .and_then(|p| p.reset_threshold_pct)
+        let reset_threshold_pct = self
+            .overlay_reset_threshold_pct
+            .or_else(|| profile.and_then(|p| p.reset_threshold_pct))
             .unwrap_or(DEFAULT_RESET_THRESHOLD_PCT);
         let reset_max_turns = profile.and_then(|p| p.reset_max_turns);
         let unit_size = profile.and_then(|p| p.unit_size).unwrap_or(default_unit);

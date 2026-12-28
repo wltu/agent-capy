@@ -757,6 +757,7 @@ mod tests {
             attempts: None,
             codeintel_mode: None,
             k_values: Vec::new(),
+            overlay: None,
         }
     }
 
