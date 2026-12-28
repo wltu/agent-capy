@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run version tag (e.g. v1.0.0); builds artifacts without publishing a release"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            PKG_VER=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
+            TAG="v${PKG_VER}"
+          fi
+          VERSION="${TAG#v}"
+          CARGO_VER=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          VSCODE_VER=$(awk -F'"' '/"version":/ { print $4; exit }' editors/vscode/package.json)
+          if [[ "$CARGO_VER" != "$VERSION" ]]; then
+            echo "::error::Tag ${TAG} does not match Cargo.toml version ${CARGO_VER}"
+            exit 1
+          fi
+          if [[ "$VSCODE_VER" != "$VERSION" ]]; then
+            echo "::error::Tag ${TAG} does not match editors/vscode/package.json version ${VSCODE_VER}"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} --bins
+      - name: Package tarball and checksum
+        shell: bash
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          STAGE="agent-capy-${TAG}-${TARGET}"
+          mkdir -p "dist/${STAGE}"
+          cp "target/${TARGET}/release/capy" "dist/${STAGE}/capy"
+          cp "target/${TARGET}/release/capy-eval" "dist/${STAGE}/capy-eval"
+          cp README.md LICENSE "dist/${STAGE}/"
+          chmod +x "dist/${STAGE}/capy" "dist/${STAGE}/capy-eval"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/agent-capy-*.tar.gz
+            dist/agent-capy-*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Assemble SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd artifacts
+          cat *.sha256 | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [[ -s release-notes.md ]]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          EXTRA_ARGS=()
+          if [[ "$TAG" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          if [[ "${{ steps.notes.outputs.has_notes }}" == "true" ]]; then
+            gh release create "$TAG" artifacts/*.tar.gz artifacts/SHA256SUMS.txt \
+              --title "agent-capy ${TAG}" \
+              --notes-file release-notes.md \
+              "${EXTRA_ARGS[@]}"
+          else
+            gh release create "$TAG" artifacts/*.tar.gz artifacts/SHA256SUMS.txt \
+              --title "agent-capy ${TAG}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
