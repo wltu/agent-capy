@@ -569,6 +569,10 @@ fn render_model_switcher(
         ),
         (Some(capy_core::config::ProviderKind::OpenAi), "OpenAI"),
         (Some(capy_core::config::ProviderKind::Gemini), "Gemini"),
+        (
+            Some(capy_core::config::ProviderKind::CapyInfer),
+            "capy-infer",
+        ),
         (None, "All"),
     ];
     let mut tab_spans = Vec::new();

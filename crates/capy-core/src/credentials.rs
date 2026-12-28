@@ -34,7 +34,7 @@ impl fmt::Debug for Credentials {
 impl Credentials {
     pub fn get(&self, kind: ProviderKind) -> Option<&str> {
         let raw = match kind {
-            ProviderKind::Ollama => None,
+            ProviderKind::Ollama | ProviderKind::CapyInfer => None,
             ProviderKind::Anthropic => self.anthropic.as_deref(),
             ProviderKind::OpenAi => self.openai.as_deref(),
             ProviderKind::Gemini => self.gemini.as_deref(),
@@ -52,7 +52,7 @@ impl Credentials {
             }
         });
         match kind {
-            ProviderKind::Ollama => {}
+            ProviderKind::Ollama | ProviderKind::CapyInfer => {}
             ProviderKind::Anthropic => self.anthropic = cleaned,
             ProviderKind::OpenAi => self.openai = cleaned,
             ProviderKind::Gemini => self.gemini = cleaned,
@@ -87,7 +87,7 @@ impl KeyStatus {
 
 pub fn env_var_for(kind: ProviderKind) -> Option<&'static str> {
     match kind {
-        ProviderKind::Ollama => None,
+        ProviderKind::Ollama | ProviderKind::CapyInfer => None,
         ProviderKind::Anthropic => Some("ANTHROPIC_API_KEY"),
         ProviderKind::OpenAi => Some("OPENAI_API_KEY"),
         ProviderKind::Gemini => Some("GEMINI_API_KEY"),

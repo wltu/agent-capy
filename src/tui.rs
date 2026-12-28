@@ -502,7 +502,7 @@ pub async fn run_repl_tui(
                     // Probe all configured providers concurrently in tracked background tasks.
                     for kind in config::ProviderKind::ALL {
                         let ep = app_config.resolved_endpoint_for(kind).to_string();
-                        let has_auth = kind == config::ProviderKind::Ollama
+                        let has_auth = kind.is_local()
                             || capy_core::credentials::resolve_api_key(kind).is_some();
                         if !has_auth {
                             continue;

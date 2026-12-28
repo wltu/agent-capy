@@ -573,7 +573,7 @@ pub struct ModelSwitchEntry {
 #[derive(Debug, Clone)]
 pub struct ModelSwitchModalState {
     pub snapshot: ModelSwitchSnapshot,
-    pub discovered: [Vec<SetupDiscoveredModel>; 4],
+    pub discovered: [Vec<SetupDiscoveredModel>; 5],
     pub provider_filter: Option<ProviderKind>,
     pub filter: String,
     pub selected: usize,
@@ -599,6 +599,7 @@ impl ModelSwitchModalState {
             ProviderKind::Anthropic => 1,
             ProviderKind::OpenAi => 2,
             ProviderKind::Gemini => 3,
+            ProviderKind::CapyInfer => 4,
         }
     }
 
@@ -608,6 +609,7 @@ impl ModelSwitchModalState {
             Some(ProviderKind::Anthropic),
             Some(ProviderKind::OpenAi),
             Some(ProviderKind::Gemini),
+            Some(ProviderKind::CapyInfer),
             None,
         ];
         let idx = seq

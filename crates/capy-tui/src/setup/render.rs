@@ -304,9 +304,9 @@ fn build_display_rows(setup: &SetupState) -> Vec<(String, String, Option<String>
             .clone()
             .or_else(|| setup.config.model.clone())
             .unwrap_or_else(|| "<select model>".into());
-        let third_row = if kind == ProviderKind::Ollama {
+        let third_row = if kind.is_local() {
             (
-                "Ollama Endpoint".into(),
+                format!("{} Endpoint", kind.display_name()),
                 setup.config.resolved_endpoint_for(kind).to_string(),
                 Some("Enter to edit".into()),
             )
@@ -325,7 +325,10 @@ fn build_display_rows(setup: &SetupState) -> Vec<(String, String, Option<String>
             (
                 "Default Provider".into(),
                 kind.display_name().into(),
-                Some("Enter to view all 4 providers & status".into()),
+                Some(format!(
+                    "Enter to view all {} providers & status",
+                    ProviderKind::ALL.len()
+                )),
             ),
             ("Default Model".into(), model, live_hint),
             third_row,
@@ -350,7 +353,10 @@ fn build_display_rows(setup: &SetupState) -> Vec<(String, String, Option<String>
             let mut rows = vec![(
                 "Active Default Provider".into(),
                 setup.config.provider.display_name().into(),
-                Some("Enter to choose from all 4 providers".into()),
+                Some(format!(
+                    "Enter to choose from all {} providers",
+                    ProviderKind::ALL.len()
+                )),
             )];
             for kind in ProviderKind::ALL {
                 let badge = if kind == setup.config.provider {
@@ -1048,7 +1054,7 @@ fn render_provider_modal(
             Some("Enter to set".into()),
         ),
     ];
-    if kind != ProviderKind::Ollama {
+    if !kind.is_local() {
         let hint = setup.api_key_hint(kind);
         let key_val = if let Some(saved) = setup.credentials.get(kind) {
             mask_secret(saved)
@@ -1073,8 +1079,10 @@ fn render_provider_modal(
             "Tip: Exporting `export {var}=\"...\"` in ~/.zshrc is safest; keys entered here are masked and written only to 0600 credentials.toml (never config.toml)."
         )
     } else {
-        "Tip: Ollama runs locally — press f to discover installed models or t to test connectivity."
-            .into()
+        format!(
+            "Tip: {} runs locally — press f to discover installed models or t to test connectivity.",
+            kind.display_name()
+        )
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(

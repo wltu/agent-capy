@@ -453,7 +453,7 @@ fn multiline_notices_render_separate_lines_and_new_modals_honor_ascii_and_small_
             active_provider: ProviderKind::OpenAi,
             active_model: "gpt-4o".into(),
             catalog: ModelCatalog::bundled(),
-            configured_models: [None, None, Some("gpt-4o".into()), None],
+            configured_models: [None, None, Some("gpt-4o".into()), None, None],
         },
     )));
     let out = render_to_string(&mut state, 80, 24);
@@ -466,7 +466,7 @@ fn multiline_notices_render_separate_lines_and_new_modals_honor_ascii_and_small_
         credentials_path: "~/.config/capy/credentials.toml".into(),
         config: AppConfig::default(),
         credentials: Credentials::default(),
-        env_keys: [false; 4],
+        env_keys: [false; 5],
         catalog: ModelCatalog::bundled(),
         sandbox_backend: "macOS Seatbelt".into(),
     })));

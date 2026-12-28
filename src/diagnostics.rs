@@ -27,6 +27,7 @@ pub fn parse_model_spec(raw: &str) -> (Option<ProviderKind>, String) {
             "anthropic" | "claude" => Some(ProviderKind::Anthropic),
             "openai" => Some(ProviderKind::OpenAi),
             "gemini" | "google" => Some(ProviderKind::Gemini),
+            "capy-infer" | "capy_infer" => Some(ProviderKind::CapyInfer),
             _ => None,
         };
         if let Some(kind) = parsed
@@ -197,6 +198,28 @@ pub async fn run_doctor_report(
             sanitize_terminal_text(ollama_ep)
         ),
     ];
+
+    if cfg!(feature = "capy-infer")
+        || app_config.provider == ProviderKind::CapyInfer
+        || app_config.providers.capy_infer.endpoint.is_some()
+    {
+        let ci_ep = app_config.resolved_endpoint_for(ProviderKind::CapyInfer);
+        let ci_check = match discovery::test_provider_connection(
+            ProviderKind::CapyInfer,
+            ci_ep,
+            None,
+            &catalog,
+        )
+        .await
+        {
+            Ok(msg) => format!("OK ({})", sanitize_terminal_text(&msg)),
+            Err(err) => format!("unreachable ({})", sanitize_terminal_text(&err)),
+        };
+        lines.push(format!(
+            "  capy-infer ({}): {ci_check}",
+            sanitize_terminal_text(ci_ep)
+        ));
+    }
 
     for kind in [
         ProviderKind::Anthropic,
@@ -516,6 +539,7 @@ pub fn build_model_switch_snapshot(
         app_config.providers.anthropic.model.clone(),
         app_config.providers.openai.model.clone(),
         app_config.providers.gemini.model.clone(),
+        app_config.providers.capy_infer.model.clone(),
     ];
     ModelSwitchSnapshot {
         active_provider: app_config.provider,

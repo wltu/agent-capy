@@ -340,9 +340,13 @@ fn apply_provider_settings(
 ) {
     let empty = upd.model.is_none() && upd.endpoint.is_none() && upd.max_tokens.is_none();
     let p_key = kind.as_str();
+    let alias_key = (kind == ProviderKind::CapyInfer).then_some("capy_infer");
     if empty {
         if let Some(providers) = get_table_mut_promoting_inline(root, "providers") {
             providers.remove(p_key);
+            if let Some(alias) = alias_key {
+                providers.remove(alias);
+            }
             if providers.is_empty() {
                 root.remove("providers");
             }
@@ -351,7 +355,18 @@ fn apply_provider_settings(
     }
 
     let providers = ensure_implicit_parent_table(root, "providers");
-    let tbl = ensure_table(providers, p_key);
+    let target_key = if let Some(alias) = alias_key
+        && providers.contains_key(alias)
+        && !providers.contains_key(p_key)
+    {
+        alias
+    } else {
+        if let Some(alias) = alias_key {
+            providers.remove(alias);
+        }
+        p_key
+    };
+    let tbl = ensure_table(providers, target_key);
     if force_active || upd.model != base.model {
         set_or_remove_opt_str(tbl, "model", upd.model.as_deref());
     }
@@ -842,5 +857,36 @@ permissions = { deny_bash = ["rm -rf"], deny_paths = [".env"] }
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "save_atomic must preserve 0600 permissions");
         }
+    }
+
+    #[test]
+    fn save_user_config_updates_and_clears_underscore_capy_infer_table_without_duplicate() {
+        let raw = r#"
+provider = "capy-infer"
+[providers.capy_infer]
+model = "muse-v1"
+endpoint = "/tmp/old.sock"
+"#;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, raw).unwrap();
+
+        let baseline = load_from(Some(&path), None).unwrap().config;
+        let mut updated = baseline.clone();
+        updated.providers.capy_infer.model = Some("muse-v2".into());
+        let (_, saved) = save_user_config(Some(&path), &baseline, &updated).unwrap();
+        assert_eq!(saved.providers.capy_infer.model.as_deref(), Some("muse-v2"));
+        assert_eq!(
+            saved.providers.capy_infer.endpoint.as_deref(),
+            Some("/tmp/old.sock")
+        );
+
+        let mut cleared = saved.clone();
+        cleared.provider = ProviderKind::Ollama;
+        cleared.providers.ollama.model = Some("qwen3:8b".into());
+        cleared.providers.capy_infer = ProviderSettings::default();
+        let (_, saved2) = save_user_config(Some(&path), &saved, &cleared).unwrap();
+        assert_eq!(saved2.providers.capy_infer.model, None);
+        assert_eq!(saved2.providers.capy_infer.endpoint, None);
     }
 }

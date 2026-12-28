@@ -108,6 +108,17 @@ pub async fn discover_models(
 ) -> Result<Vec<DiscoveredModel>, String> {
     let mut models = match kind {
         ProviderKind::Ollama => discover_ollama_models(endpoint).await?,
+        ProviderKind::CapyInfer => {
+            #[cfg(feature = "capy-infer")]
+            {
+                discover_capy_infer_models(endpoint).await?
+            }
+            #[cfg(not(feature = "capy-infer"))]
+            {
+                let _ = endpoint;
+                return Err("binary was built without the `capy-infer` feature".into());
+            }
+        }
         ProviderKind::Anthropic => {
             #[cfg(feature = "anthropic")]
             {
@@ -183,6 +194,49 @@ pub async fn test_provider_connection(
     let count = models.len();
     let word = if count == 1 { "model" } else { "models" };
     Ok(format!("connected — {count} {word} available"))
+}
+
+#[cfg(feature = "capy-infer")]
+async fn discover_capy_infer_models(endpoint: &str) -> Result<Vec<DiscoveredModel>, String> {
+    let trimmed = endpoint.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Err(
+            "capy-infer provider connects over a Unix socket path (e.g. /tmp/capy-infer.sock); \
+             to use capy-infer's HTTP server, select the `openai` provider instead"
+                .into(),
+        );
+    }
+
+    let stripped = trimmed.strip_prefix("unix://").unwrap_or(trimmed).trim();
+    let sock = if stripped.is_empty() {
+        crate::capy_infer::DEFAULT_SOCKET_PATH
+    } else {
+        stripped
+    };
+    #[cfg(unix)]
+    {
+        tokio::time::timeout(
+            DISCOVERY_CONNECT_TIMEOUT,
+            tokio::net::UnixStream::connect(sock),
+        )
+        .await
+        .map_err(|_| format!("capy-infer socket timed out at {sock}"))?
+        .map_err(|e| {
+            format!("capy-infer socket unreachable at {sock}: {e} (is `capy-infer serve` running?)")
+        })?;
+        Ok(vec![DiscoveredModel {
+            id: "muse-glimmer-1.5-4bit".to_string(),
+            name: "muse-glimmer-1.5-4bit (local MLX)".to_string(),
+            context_window: Some(32_768),
+            price: None,
+        }])
+    }
+    #[cfg(not(unix))]
+    {
+        Err(format!(
+            "capy-infer Unix socket `{sock}` is only supported on Unix/macOS"
+        ))
+    }
 }
 
 async fn discover_ollama_models(endpoint: &str) -> Result<Vec<DiscoveredModel>, String> {
@@ -696,5 +750,32 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "gemini-2.5-pro");
         assert_eq!(models[0].context_window, Some(1_048_576));
+    }
+
+    #[cfg(feature = "capy-infer")]
+    #[tokio::test]
+    async fn capy_infer_discovery_rejects_http_urls_and_connects_uds() {
+        let catalog = ModelCatalog::bundled();
+        let err = discover_models(
+            ProviderKind::CapyInfer,
+            "http://127.0.0.1:8080/v1",
+            None,
+            &catalog,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Unix socket"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("discover.sock");
+            let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let ep = format!("unix://{}", sock.display());
+            let models = discover_models(ProviderKind::CapyInfer, &ep, None, &catalog)
+                .await
+                .unwrap();
+            assert_eq!(models.len(), 1);
+        }
     }
 }

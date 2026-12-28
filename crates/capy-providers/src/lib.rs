@@ -1,5 +1,7 @@
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
+#[cfg(feature = "capy-infer")]
+pub mod capy_infer;
 pub mod discovery;
 #[cfg(feature = "gemini")]
 pub mod gemini;
@@ -49,7 +51,11 @@ pub(crate) async fn read_error_snippet(mut response: reqwest::Response) -> Strin
     snippet(&String::from_utf8_lossy(&buf))
 }
 
-#[cfg(any(feature = "anthropic", feature = "gemini"))]
+#[cfg(any(
+    feature = "anthropic",
+    feature = "gemini",
+    all(feature = "capy-infer", unix)
+))]
 pub(crate) async fn emit_sink(
     sink: &Option<tokio::sync::mpsc::Sender<capy_core::provider::StreamEvent>>,
     event: capy_core::provider::StreamEvent,

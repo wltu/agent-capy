@@ -5,6 +5,8 @@ pub mod headless;
 use capy_core::{config, context, provider};
 #[cfg(feature = "anthropic")]
 use capy_providers::anthropic;
+#[cfg(feature = "capy-infer")]
+use capy_providers::capy_infer;
 #[cfg(feature = "gemini")]
 use capy_providers::gemini;
 use capy_providers::ollama;
@@ -33,6 +35,8 @@ pub enum CliProvider {
     #[value(name = "openai")]
     OpenAi,
     Gemini,
+    #[value(name = "capy-infer")]
+    CapyInfer,
 }
 
 impl From<CliProvider> for config::ProviderKind {
@@ -42,6 +46,7 @@ impl From<CliProvider> for config::ProviderKind {
             CliProvider::Anthropic => Self::Anthropic,
             CliProvider::OpenAi => Self::OpenAi,
             CliProvider::Gemini => Self::Gemini,
+            CliProvider::CapyInfer => Self::CapyInfer,
         }
     }
 }
@@ -53,6 +58,7 @@ impl From<config::ProviderKind> for CliProvider {
             config::ProviderKind::Anthropic => Self::Anthropic,
             config::ProviderKind::OpenAi => Self::OpenAi,
             config::ProviderKind::Gemini => Self::Gemini,
+            config::ProviderKind::CapyInfer => Self::CapyInfer,
         }
     }
 }
@@ -75,6 +81,7 @@ pub fn provider_kind_name(kind: config::ProviderKind) -> &'static str {
         config::ProviderKind::Anthropic => "anthropic",
         config::ProviderKind::OpenAi => "openai",
         config::ProviderKind::Gemini => "gemini",
+        config::ProviderKind::CapyInfer => "capy-infer",
     }
 }
 
@@ -176,6 +183,21 @@ fn build_provider_from_parts(
             Err(exit::UsageError::new(
                 "this capy binary was built without the `gemini` feature; \
                  rebuild with `--features gemini`",
+            )
+            .into())
+        }
+        #[cfg(feature = "capy-infer")]
+        config::ProviderKind::CapyInfer => Ok(Box::new(capy_infer::CapyInferProvider::new(
+            endpoint,
+            model,
+            Some(max_tokens),
+        ))),
+        #[cfg(not(feature = "capy-infer"))]
+        config::ProviderKind::CapyInfer => {
+            let _ = (endpoint, model, max_tokens, dry_run);
+            Err(exit::UsageError::new(
+                "this capy binary was built without the `capy-infer` feature; \
+                 rebuild with `--features capy-infer`",
             )
             .into())
         }

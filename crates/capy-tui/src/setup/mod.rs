@@ -32,8 +32,8 @@ pub struct SetupSnapshot {
     pub config: AppConfig,
     pub credentials: Credentials,
     /// Which providers currently have an API key exported via environment variable,
-    /// indexed by `ProviderKind::ALL` order `[Ollama, Anthropic, OpenAi, Gemini]`.
-    pub env_keys: [bool; 4],
+    /// indexed by `ProviderKind::ALL` order `[Ollama, Anthropic, OpenAi, Gemini, CapyInfer]`.
+    pub env_keys: [bool; 5],
     pub catalog: ModelCatalog,
     pub sandbox_backend: String,
 }
@@ -327,7 +327,7 @@ pub struct SetupState {
     pub credentials_path: String,
     pub config: AppConfig,
     pub credentials: Credentials,
-    pub env_keys: [bool; 4],
+    pub env_keys: [bool; 5],
     pub catalog: ModelCatalog,
     pub sandbox_backend: String,
 
@@ -337,8 +337,8 @@ pub struct SetupState {
     pub dirty: bool,
     pub saving: bool,
 
-    pub discovered: [Vec<SetupDiscoveredModel>; 4],
-    pub provider_status: [Option<String>; 4],
+    pub discovered: [Vec<SetupDiscoveredModel>; 5],
+    pub provider_status: [Option<String>; 5],
     pub status_message: Option<String>,
     pub error_message: Option<String>,
 
@@ -425,7 +425,7 @@ impl SetupState {
             None => "model: unset".into(),
         };
         let state_part = match kind {
-            ProviderKind::Ollama => self.provider_status[provider_index(kind)]
+            k if k.is_local() => self.provider_status[provider_index(kind)]
                 .clone()
                 .unwrap_or_else(|| "local (no key needed)".into()),
             _ => match self.key_status_for(kind) {
@@ -519,9 +519,9 @@ impl SetupState {
             return 5;
         }
         match self.tab {
-            // Row 0: Active Default Provider (opens 4-provider picker)
-            // Rows 1..=4: Ollama, Anthropic, OpenAI, Gemini (opens per-provider popout menu)
-            SetupTab::Providers => 5,
+            // Row 0: Active Default Provider (opens provider picker)
+            // Rows 1..=N: All providers (opens per-provider popout menu)
+            SetupTab::Providers => 1 + ProviderKind::ALL.len(),
             // Row 0: Catalog refresh · existing pricing rules · [ + Add Pricing Rule ]
             SetupTab::Pricing => 2 + self.config.pricing.len(),
             SetupTab::General => 10,
@@ -1096,7 +1096,7 @@ impl SetupState {
         if self.quick_mode {
             return self.config.provider;
         }
-        if self.tab == SetupTab::Providers && self.row >= 1 && self.row <= 4 {
+        if self.tab == SetupTab::Providers && self.row >= 1 && self.row <= ProviderKind::ALL.len() {
             return ProviderKind::ALL[self.row - 1];
         }
         self.config.provider
@@ -1137,7 +1137,7 @@ impl SetupState {
     fn handle_provider_modal_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
         let mut modal = self.provider_modal.take()?;
         let kind = modal.provider;
-        let max_row = if kind == ProviderKind::Ollama { 4 } else { 5 };
+        let max_row = if kind.is_local() { 4 } else { 5 };
 
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('s' | 'S'))
@@ -1217,13 +1217,11 @@ impl SetupState {
                         );
                         None
                     }
-                    3 if kind != ProviderKind::Ollama => {
+                    3 if !kind.is_local() => {
                         self.open_api_key_editor(kind);
                         None
                     }
-                    row if (kind == ProviderKind::Ollama && row == 3)
-                        || (kind != ProviderKind::Ollama && row == 4) =>
-                    {
+                    row if (kind.is_local() && row == 3) || (!kind.is_local() && row == 4) => {
                         self.config.provider = kind;
                         self.dirty = true;
                         self.status_message =
@@ -1552,11 +1550,11 @@ impl SetupState {
                 None
             }
             2 => {
-                if kind == ProviderKind::Ollama {
+                if kind.is_local() {
                     let current = self.config.resolved_endpoint_for(kind).to_string();
                     self.open_text_editor(
-                        "Ollama Endpoint",
-                        "Base URL for Ollama OpenAI-compatible API (default: http://localhost:11434/v1)",
+                        format!("{} Endpoint", kind.display_name()),
+                        format!("Leave empty for default ({})", kind.default_endpoint()),
                         current,
                         false,
                         EditTarget::ProviderEndpoint(kind),
@@ -1583,7 +1581,7 @@ impl SetupState {
                 self.open_provider_picker();
                 None
             }
-            1..=4 => {
+            1..=5 => {
                 let kind = ProviderKind::ALL[self.row - 1];
                 Some(self.open_provider_modal(kind))
             }
@@ -2264,6 +2262,7 @@ fn cycle_opt_provider(cur: Option<ProviderKind>) -> Option<ProviderKind> {
         Some(ProviderKind::Anthropic),
         Some(ProviderKind::OpenAi),
         Some(ProviderKind::Gemini),
+        Some(ProviderKind::CapyInfer),
     ];
     let idx = seq.iter().position(|&p| p == cur).unwrap_or(0);
     seq[(idx + 1) % seq.len()]
@@ -2391,7 +2390,7 @@ mod tests {
             credentials_path: "~/.config/capy/credentials.toml".into(),
             config: AppConfig::default(),
             credentials: Credentials::default(),
-            env_keys: [false; 4],
+            env_keys: [false; 5],
             catalog: ModelCatalog::bundled(),
             sandbox_backend: "macOS Seatbelt".into(),
         }
@@ -2662,5 +2661,28 @@ mod tests {
         let (second, _) =
             setup.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(second.is_none());
+    }
+
+    #[test]
+    fn providers_tab_reaches_capy_infer_and_role_cycler_includes_it() {
+        let mut setup = SetupState::from_snapshot(sample_snapshot(false));
+        assert_eq!(setup.row_count(), 1 + ProviderKind::ALL.len());
+        // Navigate down to row 5 (CapyInfer) and open its provider modal.
+        for _ in 0..5 {
+            setup.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(setup.row, 5);
+        setup.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            setup.provider_modal.as_ref().map(|m| m.provider),
+            Some(ProviderKind::CapyInfer)
+        );
+
+        // `cycle_opt_provider` cycles through CapyInfer cleanly.
+        assert_eq!(
+            cycle_opt_provider(Some(ProviderKind::Gemini)),
+            Some(ProviderKind::CapyInfer)
+        );
+        assert_eq!(cycle_opt_provider(Some(ProviderKind::CapyInfer)), None);
     }
 }

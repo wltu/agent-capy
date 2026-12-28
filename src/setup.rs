@@ -29,7 +29,7 @@ pub fn spawn_daily_catalog_refresh() {
 
 /// Checks which provider API key environment variables are currently set.
 #[cfg(feature = "tui")]
-pub fn probe_env_keys() -> [bool; 4] {
+pub fn probe_env_keys() -> [bool; 5] {
     let has = |kind: ProviderKind| -> bool {
         env_var_for(kind)
             .and_then(|var| std::env::var(var).ok())
@@ -40,6 +40,7 @@ pub fn probe_env_keys() -> [bool; 4] {
         has(ProviderKind::Anthropic),
         has(ProviderKind::OpenAi),
         has(ProviderKind::Gemini),
+        false,
     ]
 }
 
@@ -266,7 +267,7 @@ pub async fn run_plain_terminal_setup(
         eprintln!("  [{}] {marker} {}", idx + 1, kind.display_name());
     }
     eprint!(
-        "Provider [1-4, Enter keeps {}]: ",
+        "Provider [1-5, Enter keeps {}]: ",
         updated.provider.as_str()
     );
     let _ = io::stderr().flush();
@@ -281,6 +282,7 @@ pub async fn run_plain_terminal_setup(
             "2" | "anthropic" => ProviderKind::Anthropic,
             "3" | "openai" => ProviderKind::OpenAi,
             "4" | "gemini" => ProviderKind::Gemini,
+            "5" | "capy-infer" | "capy_infer" => ProviderKind::CapyInfer,
             other => {
                 eprintln!("Unknown provider `{other}`; setup cancelled.");
                 return Ok(false);
@@ -290,8 +292,11 @@ pub async fn run_plain_terminal_setup(
 
     let kind = updated.provider;
     let mut endpoint = updated.resolved_endpoint_for(kind).to_string();
-    if kind == ProviderKind::Ollama {
-        eprint!("Ollama endpoint [Enter keeps {endpoint}]: ");
+    if kind.is_local() {
+        eprint!(
+            "{} endpoint [Enter keeps {endpoint}]: ",
+            kind.display_name()
+        );
         let _ = io::stderr().flush();
         line.clear();
         if io::stdin().read_line(&mut line)? == 0 {
@@ -299,7 +304,7 @@ pub async fn run_plain_terminal_setup(
         }
         if !line.trim().is_empty() {
             endpoint = line.trim().to_string();
-            updated.providers.ollama.endpoint = Some(endpoint.clone());
+            updated.providers.get_mut(kind).endpoint = Some(endpoint.clone());
         }
     } else {
         let status = credentials::api_key_status(kind);
