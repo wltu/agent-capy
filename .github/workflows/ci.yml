@@ -50,11 +50,21 @@ jobs:
       - run: cargo clippy --no-default-features --features openai,anthropic,gemini --all-targets -- -D warnings
       - run: cargo test --no-default-features --features openai,anthropic,gemini
 
+  hostile-escape:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - env:
+          CAPY_REQUIRE_LIVE_SANDBOX: "1"
+        run: cargo test -p capy-sandbox --test hostile_escape -- --nocapture
+
   test:
-    needs: [matrix]
+    needs: [matrix, hostile-escape]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Verify matrix succeeded
-        if: needs.matrix.result != 'success'
+        if: needs.matrix.result != 'success' || needs.hostile-escape.result != 'success'
         run: exit 1
