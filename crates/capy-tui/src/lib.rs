@@ -1,8 +1,10 @@
 //! Capybara terminal UI (`ratatui`) for interactive `capy` sessions and live
 //! `capy run` dashboards.
 
+pub mod clipboard;
 pub mod commands;
 pub mod event_loop;
+pub mod markdown;
 pub mod mascot;
 pub mod protocol;
 pub mod setup;
