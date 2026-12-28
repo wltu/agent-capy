@@ -69,8 +69,10 @@ pub struct RunArgs {
     pub max_cost_usd: Option<f64>,
     /// Explicitly permit attended runs longer than 1h (up to 4h max)
     pub allow_long_run: bool,
-    /// Refused until Real isolation (#5) exists
-    pub unattended: bool,
+    /// Unattended multi-hour mode (requires verified MicroVM or full Linux isolation + explicit budget)
+    pub yolo: bool,
+    /// Isolation tier override: auto, sandbox, cow, or microvm
+    pub isolation: Option<config::IsolationMode>,
     /// Send desktop notification on run completion
     pub notify: bool,
     /// Allow write_file and edit_file without prompting (deny rules still win)
@@ -115,13 +117,16 @@ pub struct RunArgs {
     pub headless: bool,
 }
 
-/// Shared shutdown handles for background MCP and code intelligence services started during `/run`.
+/// Shared shutdown handles for background MCP, code intelligence, and isolated workspace handoff during `/run`.
 #[derive(Clone, Default)]
 pub struct RunResourceSlots {
     #[cfg(feature = "mcp")]
     pub mcp: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
     #[cfg(feature = "codeintel")]
     pub codeintel: Arc<tokio::sync::Mutex<Option<Arc<capy_codeintel::CodeIntel>>>>,
+    #[cfg(feature = "sandbox")]
+    pub isolated_workspace:
+        Arc<tokio::sync::Mutex<Option<(capy_sandbox::workspace::IsolatedWorkspace, String)>>>,
 }
 
 impl RunResourceSlots {
@@ -135,6 +140,38 @@ impl RunResourceSlots {
             ci.shutdown().await;
         }
     }
+
+    /// Saves any still-pending isolated workspace handoff (e.g. after TUI `ForceStop` or `Quit`)
+    /// so non-empty diffs are never silently deleted when a `/run` future is aborted.
+    #[cfg(feature = "sandbox")]
+    pub async fn save_pending_isolated_workspace(
+        &self,
+    ) -> Option<Result<Option<capy_sandbox::workspace::SavedWorkspaceManifest>, String>> {
+        let (ws, label) = self.isolated_workspace.lock().await.take()?;
+        Some(save_or_cleanup_isolated_workspace_async(ws, label).await)
+    }
+}
+
+#[cfg(feature = "sandbox")]
+async fn save_or_cleanup_isolated_workspace_async(
+    mut ws: capy_sandbox::workspace::IsolatedWorkspace,
+    label: String,
+) -> Result<Option<capy_sandbox::workspace::SavedWorkspaceManifest>, String> {
+    tokio::task::spawn_blocking(move || match ws.diff() {
+        Ok(diff) if diff.is_empty() => {
+            ws.cleanup();
+            Ok(None)
+        }
+        Ok(_) => ws
+            .save_handoff(&label)
+            .map(Some)
+            .map_err(|e| format!("failed to save isolated workspace handoff: {e:#}")),
+        Err(e) => Err(format!(
+            "failed to compute diff for isolated workspace: {e:#}"
+        )),
+    })
+    .await
+    .map_err(|e| format!("isolated workspace handoff task failed: {e}"))?
 }
 
 /// Fills unset fields of `RunArgs` from the active interactive session configuration.
@@ -171,6 +208,9 @@ pub fn apply_session_defaults_to_run_args(
     }
     run_args.allow_writes |= allow_writes;
     run_args.no_sandbox |= !app_config.sandbox.enabled;
+    if run_args.isolation.is_none() {
+        run_args.isolation = Some(app_config.sandbox.isolation_mode);
+    }
 }
 
 /// Parses slash-command arguments for `/run ...` (in TUI, `--no-tui` REPL, and `-p "/run ..."`).
@@ -221,7 +261,11 @@ pub fn parse_run_slash_args(raw: &str, config_path: Option<PathBuf>) -> Result<R
             "--no-evaluator" => args.no_evaluator = crate::parse_bool_flag(flag, inline_val)?,
             "--no-contracts" => args.no_contracts = crate::parse_bool_flag(flag, inline_val)?,
             "--no-sandbox" => args.no_sandbox = crate::parse_bool_flag(flag, inline_val)?,
-            "--unattended" => args.unattended = crate::parse_bool_flag(flag, inline_val)?,
+            "--yolo" => args.yolo = crate::parse_bool_flag(flag, inline_val)?,
+            "--isolation" => {
+                let v = next_val(&mut i, "--isolation")?;
+                args.isolation = Some(v.parse::<config::IsolationMode>()?);
+            }
             "--max-duration" => {
                 let v = next_val(&mut i, "--max-duration")?;
                 args.max_duration = Some(parse_duration_human(v).map_err(|e| e.to_string())?);
@@ -318,6 +362,12 @@ struct PreparedRunContext {
     app_config: config::AppConfig,
     model_catalog: ModelCatalog,
     sandbox: Arc<capy_core::sandbox::SandboxRuntime>,
+    host_root: PathBuf,
+    effective_cwd: PathBuf,
+    #[cfg(feature = "sandbox")]
+    isolated_workspace: Option<capy_sandbox::workspace::IsolatedWorkspace>,
+    effective_allow_writes: bool,
+    effective_trust: bool,
     #[cfg(feature = "tui")]
     will_plan: bool,
     resumed_state: Option<RunState>,
@@ -376,25 +426,40 @@ async fn prepare_run_context(
         roles,
         v2,
         run: Some(run_overrides),
-        sandbox: args.no_sandbox.then_some(config::PartialSandboxConfig {
-            enabled: Some(false),
-            ..config::PartialSandboxConfig::default()
-        }),
+        sandbox: (args.no_sandbox || args.isolation.is_some()).then_some(
+            config::PartialSandboxConfig {
+                enabled: args.no_sandbox.then_some(false),
+                isolation_mode: args.isolation,
+                ..config::PartialSandboxConfig::default()
+            },
+        ),
         codeintel: args.codeintel.map(CliCodeIntelMode::to_partial_config),
         ..config::PartialConfig::default()
     });
     app_config.validate()?;
 
-    // Autonomous `/run` fails closed if the OS sandbox cannot initialize unless
-    // `--no-sandbox` or `[sandbox] enabled = false` is explicitly set.
-    let sandbox = crate::init_sandbox_runtime(
-        cwd,
-        &app_config,
-        None,
-        args.no_sandbox,
-        true,
-        sandbox_verbosity,
-    )?;
+    let requested_mode = args.isolation.unwrap_or(app_config.sandbox.isolation_mode);
+    let sandbox_enabled = app_config.sandbox.enabled && !args.no_sandbox;
+
+    if !sandbox_enabled
+        && matches!(
+            args.isolation,
+            Some(config::IsolationMode::Cow | config::IsolationMode::MicroVm)
+        )
+    {
+        return Err(exit::UsageError::new(
+            "cannot combine `--no-sandbox` (or `[sandbox] enabled = false`) with `--isolation cow|microvm`",
+        )
+        .into());
+    }
+
+    #[cfg(not(feature = "microvm"))]
+    if requested_mode == config::IsolationMode::MicroVm && sandbox_enabled {
+        return Err(exit::UsageError::new(
+            "`--isolation microvm` requires building capy with `--features microvm`",
+        )
+        .into());
+    }
 
     let model_catalog = ModelCatalog::load_best();
     let max_duration = args
@@ -430,10 +495,21 @@ async fn prepare_run_context(
         }
     }
 
+    let has_explicit_budget =
+        args.max_duration.is_some() || args.max_tokens.is_some() || args.max_cost_usd.is_some();
+
+    // Fail fast on invalid budget, duration, pricing, or goal/resume preconditions BEFORE cloning
+    // a CoW workspace or booting a microVM.
+    let precheck_caps = capy_core::sandbox::IsolationCapabilities {
+        microvm: true,
+        ..capy_core::sandbox::IsolationCapabilities::default()
+    };
     validate_run_safety(
         max_duration,
         args.allow_long_run,
-        args.unattended,
+        args.yolo,
+        has_explicit_budget,
+        &precheck_caps,
         max_cost_usd,
         &unpriced_models,
     )?;
@@ -457,13 +533,15 @@ async fn prepare_run_context(
             )
             .into());
         }
-        let dirty = git::committable_status_short(cwd).await?;
-        if !dirty.trim().is_empty() {
-            return Err(exit::UsageError::new(
-                "working tree has uncommitted changes; commit or stash them before starting \
-                 /run (stalled features roll back with `git reset --hard`)",
-            )
-            .into());
+        if cwd.join(".git").exists() {
+            let dirty = git::committable_status_short(cwd).await?;
+            if !dirty.trim().is_empty() {
+                return Err(exit::UsageError::new(
+                    "working tree has uncommitted changes; commit or stash them before starting \
+                     /run (stalled features roll back with `git reset --hard`)",
+                )
+                .into());
+            }
         }
     }
 
@@ -478,6 +556,121 @@ async fn prepare_run_context(
     } else {
         None
     };
+
+    // Explicit `--isolation sandbox` must not be silently upgraded to CoW when `--yolo` is passed.
+    let wants_isolated_workspace = matches!(
+        requested_mode,
+        config::IsolationMode::Cow | config::IsolationMode::MicroVm
+    ) || (args.yolo
+        && requested_mode == config::IsolationMode::Auto);
+
+    #[cfg(feature = "sandbox")]
+    let isolated_workspace = if wants_isolated_workspace && sandbox_enabled {
+        Some(capy_sandbox::workspace::IsolatedWorkspace::prepare(cwd)?)
+    } else {
+        None
+    };
+
+    #[cfg(feature = "sandbox")]
+    let effective_cwd = isolated_workspace
+        .as_ref()
+        .map(|ws| ws.workspace_path().to_path_buf())
+        .unwrap_or_else(|| cwd.to_path_buf());
+    #[cfg(not(feature = "sandbox"))]
+    let effective_cwd = {
+        let _ = wants_isolated_workspace;
+        cwd.to_path_buf()
+    };
+
+    // Autonomous `/run` fails closed if the OS sandbox cannot initialize unless
+    // `--no-sandbox` or `[sandbox] enabled = false` is explicitly set.
+    #[cfg_attr(not(feature = "sandbox"), allow(unused_mut))]
+    let mut sandbox = crate::init_sandbox_runtime(
+        &effective_cwd,
+        &app_config,
+        None,
+        args.no_sandbox,
+        true,
+        sandbox_verbosity,
+    )?;
+
+    #[cfg(feature = "sandbox")]
+    if isolated_workspace.is_some() {
+        let mut caps = sandbox.capabilities().clone();
+        caps.cow_workspace = true;
+        sandbox = Arc::new((*sandbox).clone().with_capabilities(caps));
+    }
+
+    // Boot a hardware-virtualized MicroVM when `--isolation microvm` is requested (or when
+    // `--yolo` runs in `auto` mode on macOS, where native OS lacks Linux cgroups v2).
+    let wants_microvm = requested_mode == config::IsolationMode::MicroVm
+        || (args.yolo
+            && requested_mode == config::IsolationMode::Auto
+            && !sandbox.capabilities().supports_yolo());
+    if wants_microvm && sandbox_enabled {
+        #[cfg(feature = "microvm")]
+        {
+            let vm =
+                capy_sandbox::microvm::boot_native_microvm(&app_config.sandbox, &effective_cwd)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed to start microVM isolation: {e}"))?;
+            let policy = capy_core::sandbox::SandboxPolicy::from_config(
+                &effective_cwd,
+                &app_config.sandbox,
+                None,
+            )?;
+            let vm_caps = capy_core::sandbox::IsolationCapabilities {
+                filesystem_sandbox: true,
+                egress_enforced: !app_config.sandbox.network,
+                cow_workspace: true,
+                resource_limits_enforced: true,
+                microvm: true,
+            };
+            let vm_status = capy_core::sandbox::SandboxStatus::Active {
+                backend: capy_core::sandbox::Sandbox::name(&vm),
+                detail: if app_config.sandbox.allowed_hosts.is_empty() {
+                    "zero-NIC offline microVM".into()
+                } else {
+                    "zero-NIC microVM + vsock egress proxy".into()
+                },
+                warnings: Vec::new(),
+            };
+            sandbox = Arc::new(
+                capy_core::sandbox::SandboxRuntime::new(
+                    Arc::new(vm),
+                    policy,
+                    app_config.sandbox.allow_network_for.clone(),
+                    vm_status,
+                )
+                .with_capabilities(vm_caps),
+            );
+        }
+    }
+
+    // Verify full runtime isolation capabilities (critical for `--yolo`).
+    validate_run_safety(
+        max_duration,
+        args.allow_long_run,
+        args.yolo,
+        has_explicit_budget,
+        sandbox.capabilities(),
+        max_cost_usd,
+        &unpriced_models,
+    )?;
+
+    if !args.resume && !cwd.join(".git").exists() {
+        let dirty = git::committable_status_short(cwd).await?;
+        if !dirty.trim().is_empty() {
+            return Err(exit::UsageError::new(
+                "working tree has uncommitted changes; commit or stash them before starting \
+                 /run (stalled features roll back with `git reset --hard`)",
+            )
+            .into());
+        }
+    }
+
+    let effective_allow_writes = args.allow_writes || args.yolo;
+    let effective_trust = args.trust || args.yolo;
 
     let ((gen_provider, gen_role), evaluator) = project::build_feature_roles(&app_config)?;
     let user_config_dir = config::user_config_dir();
@@ -506,7 +699,7 @@ async fn prepare_run_context(
         timeout: args.timeout,
         show_reasoning: args.show_reasoning,
         config: args.config.clone(),
-        allow_writes: args.allow_writes,
+        allow_writes: effective_allow_writes,
         temperature: args.temperature,
         no_planner: args.no_planner,
         no_sandbox: args.no_sandbox,
@@ -517,6 +710,12 @@ async fn prepare_run_context(
         app_config,
         model_catalog,
         sandbox,
+        host_root: cwd.to_path_buf(),
+        effective_cwd,
+        #[cfg(feature = "sandbox")]
+        isolated_workspace,
+        effective_allow_writes,
+        effective_trust,
         #[cfg(feature = "tui")]
         will_plan,
         resumed_state,
@@ -559,6 +758,12 @@ pub async fn run_long_in_tui(
         app_config,
         model_catalog,
         mut sandbox,
+        host_root,
+        effective_cwd,
+        #[cfg(feature = "sandbox")]
+        isolated_workspace,
+        effective_allow_writes,
+        effective_trust,
         will_plan,
         mut resumed_state,
         gen_provider,
@@ -570,6 +775,15 @@ pub async fn run_long_in_tui(
         live_budget,
         init_template,
     } = prepare_run_context(&args, cwd, SandboxVerbosity::Silent).await?;
+
+    #[cfg(feature = "sandbox")]
+    if let Some(ws) = isolated_workspace {
+        let label = resumed_state
+            .as_ref()
+            .map(|s| s.run_id.clone())
+            .unwrap_or_else(|| "interrupted".into());
+        *slots.isolated_workspace.lock().await = Some((ws, label));
+    }
 
     let bridge = project::TuiProjectBridge {
         agent_tx: agent_tx.clone(),
@@ -606,9 +820,12 @@ pub async fn run_long_in_tui(
             no_planner: init_template.no_planner,
             no_sandbox: init_template.no_sandbox,
             codeintel: init_template.codeintel,
-            auto_approve: false,
+            auto_approve: args.yolo,
+            sandbox_override: Some(Arc::clone(&sandbox)),
+            fail_closed_sandbox: true,
         };
-        match project::run_init_with_bridge(init_args, cwd, Some(bridge.clone())).await? {
+        match project::run_init_with_bridge(init_args, &effective_cwd, Some(bridge.clone())).await?
+        {
             project::InitOutcome::Approved {
                 model,
                 prompt_tokens,
@@ -625,7 +842,7 @@ pub async fn run_long_in_tui(
                     prompt_tokens,
                     completion_tokens,
                 });
-                let verify_path = cwd.join(capy_harness::verify::VERIFY_REL_PATH);
+                let verify_path = effective_cwd.join(capy_harness::verify::VERIFY_REL_PATH);
                 if let Ok(verify) = capy_harness::verify::load_verify_config(&verify_path)
                     && let Ok(updated) =
                         sandbox.with_language(&app_config.sandbox, Some(&verify.language))
@@ -647,8 +864,8 @@ pub async fn run_long_in_tui(
         }
     }
 
-    if cwd.join(FEATURES_REL_PATH).is_file()
-        && !project::ensure_project_trust_via_tui(cwd, args.trust, &bridge).await?
+    if effective_cwd.join(FEATURES_REL_PATH).is_file()
+        && !project::ensure_project_trust_via_tui(&effective_cwd, effective_trust, &bridge).await?
     {
         bridge
             .notice("project verification commands were not trusted — /run cancelled")
@@ -670,7 +887,8 @@ pub async fn run_long_in_tui(
         .await;
 
     let executor = ProjectRunExecutor::new(ProjectRunExecutorSpec {
-        project_root: cwd.to_path_buf(),
+        host_root,
+        project_root: effective_cwd.clone(),
         app_config: app_config.clone(),
         model_catalog,
         loaded_prompts,
@@ -678,9 +896,10 @@ pub async fn run_long_in_tui(
         gen_provider,
         gen_role,
         evaluator,
-        allow_writes: args.allow_writes,
+        allow_writes: effective_allow_writes,
         trust: true,
-        headless: false,
+        headless: args.yolo,
+        yolo: args.yolo,
         temperature: args.temperature,
         init_template,
         stop_signal: Arc::clone(&stop_signal),
@@ -693,8 +912,14 @@ pub async fn run_long_in_tui(
     })?;
 
     let (ev_tx, mut ev_rx) = mpsc::channel(128);
-    let controller = RunController::new(cwd, budgets, executor, ev_tx, Arc::clone(&stop_signal))
-        .with_live_budget(live_budget);
+    let controller = RunController::new(
+        &effective_cwd,
+        budgets,
+        executor,
+        ev_tx,
+        Arc::clone(&stop_signal),
+    )
+    .with_live_budget(live_budget);
 
     let fwd_driver = driver_tx.clone();
     let fwd_task = tokio::spawn(async move {
@@ -722,6 +947,30 @@ pub async fn run_long_in_tui(
     let _ = fwd_task.await;
 
     slots.shutdown_all().await;
+
+    let run_id_label = run_res
+        .as_ref()
+        .map(|(st, _)| st.run_id.clone())
+        .unwrap_or_else(|_| "error".into());
+    #[cfg(feature = "sandbox")]
+    if let Some((ws, _)) = slots.isolated_workspace.lock().await.take() {
+        match save_or_cleanup_isolated_workspace_async(ws, run_id_label).await {
+            Ok(Some(manifest)) => {
+                let _ = driver_tx
+                    .send(capy_tui::DriverEvent::Notice(format!(
+                        "isolated workspace saved ({}): run `capy apply {}` (or `capy apply --diff {}`) to review/apply",
+                        capy_core::text::sanitize_terminal_text(&manifest.summary),
+                        capy_core::text::sanitize_terminal_text(&manifest.id),
+                        capy_core::text::sanitize_terminal_text(&manifest.id),
+                    )))
+                    .await;
+            }
+            Ok(None) => {}
+            Err(err_msg) => {
+                let _ = driver_tx.send(capy_tui::DriverEvent::Error(err_msg)).await;
+            }
+        }
+    }
 
     let (final_state, report_path) = run_res?;
     let summary = format_run_summary(&final_state, report_path.as_deref());
@@ -751,6 +1000,12 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         app_config,
         model_catalog,
         sandbox,
+        host_root,
+        effective_cwd,
+        #[cfg(feature = "sandbox")]
+        isolated_workspace,
+        effective_allow_writes,
+        effective_trust,
         #[cfg(feature = "tui")]
             will_plan: _,
         resumed_state,
@@ -768,7 +1023,8 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
     let slots = RunResourceSlots::default();
 
     let executor = ProjectRunExecutor::new(ProjectRunExecutorSpec {
-        project_root: cwd.to_path_buf(),
+        host_root,
+        project_root: effective_cwd.clone(),
         app_config: app_config.clone(),
         model_catalog,
         loaded_prompts,
@@ -776,9 +1032,10 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         gen_provider,
         gen_role,
         evaluator,
-        allow_writes: args.allow_writes,
-        trust: args.trust,
-        headless: args.headless,
+        allow_writes: effective_allow_writes,
+        trust: effective_trust,
+        headless: args.headless || args.yolo,
+        yolo: args.yolo,
         temperature: args.temperature,
         init_template,
         stop_signal: Arc::clone(&stop_signal),
@@ -792,10 +1049,16 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
     })?;
 
     let (ev_tx, ev_rx) = mpsc::channel(128);
-    let controller = RunController::new(cwd, budgets, executor, ev_tx, Arc::clone(&stop_signal))
-        .with_live_budget(live_budget);
+    let controller = RunController::new(
+        &effective_cwd,
+        budgets,
+        executor,
+        ev_tx,
+        Arc::clone(&stop_signal),
+    )
+    .with_live_budget(live_budget);
 
-    let (final_state, report_path) = run_plain_controller(
+    let run_res = run_plain_controller(
         controller,
         PlainRunParams {
             resumed_state,
@@ -807,7 +1070,36 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         stop_signal,
         &slots,
     )
-    .await?;
+    .await;
+
+    let (final_state, report_path) = match run_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            #[cfg(feature = "sandbox")]
+            if let Some(ws) = isolated_workspace {
+                match save_or_cleanup_isolated_workspace_async(ws, "error".into()).await {
+                    Ok(Some(manifest)) => {
+                        eprintln!(
+                            "isolated workspace saved after error ({}):\n  review: capy apply --diff {}\n  apply:  capy apply {}",
+                            capy_core::text::sanitize_terminal_text(&manifest.summary),
+                            capy_core::text::sanitize_terminal_text(&manifest.id),
+                            capy_core::text::sanitize_terminal_text(&manifest.id),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(save_err) => {
+                        eprintln!("warning: {save_err}");
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    #[cfg(feature = "sandbox")]
+    if let Some(ws) = isolated_workspace {
+        handle_isolated_workspace_handoff(ws, &final_state.run_id, args.headless || args.yolo)?;
+    }
 
     let notify_enabled = args.notify || app_config.run.notify;
     notify_run_finished(
@@ -827,6 +1119,105 @@ fn exit_code_for_stop(reason: Option<&StopReason>) -> u8 {
         Some(StopReason::AllFeaturesPassed) => exit::EXIT_OK,
         Some(StopReason::UserCancelled | StopReason::PlanAborted) => exit::EXIT_CANCELLED,
         _ => exit::EXIT_ERROR,
+    }
+}
+
+#[cfg(feature = "sandbox")]
+fn handle_isolated_workspace_handoff(
+    mut ws: capy_sandbox::workspace::IsolatedWorkspace,
+    run_id: &str,
+    non_interactive: bool,
+) -> anyhow::Result<()> {
+    let diff = ws.diff()?;
+    if diff.is_empty() {
+        eprintln!("{DIM}isolated workspace: no file changes to apply.{RESET}");
+        ws.cleanup();
+        return Ok(());
+    }
+
+    if non_interactive || !io::stdin().is_terminal() {
+        let manifest = ws.save_handoff(run_id)?;
+        let safe_summary = capy_core::text::sanitize_terminal_text(&manifest.summary);
+        let safe_id = capy_core::text::sanitize_terminal_text(&manifest.id);
+        eprintln!(
+            "isolated workspace saved ({safe_summary}):\n  patch: {}\n  review: capy apply --diff {safe_id}\n  apply:  capy apply {safe_id}",
+            capy_core::text::sanitize_terminal_text(&manifest.patch_path.display().to_string()),
+        );
+        return Ok(());
+    }
+
+    eprintln!(
+        "isolated workspace summary: {}",
+        capy_core::text::sanitize_terminal_text(&diff.summary_line())
+    );
+    loop {
+        eprint!("Apply changes to real checkout? [a]pply / [d]iff / [k]eep / [r]eject: ");
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 {
+            let manifest = ws.save_handoff(run_id)?;
+            eprintln!(
+                "saved isolated workspace for later: `capy apply {}`",
+                capy_core::text::sanitize_terminal_text(&manifest.id)
+            );
+            return Ok(());
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "a" | "apply" => {
+                match ws.apply_to_original(&capy_sandbox::workspace::ApplyOptions::default()) {
+                    Ok(report) => {
+                        eprintln!(
+                            "Applied {} file(s) updated, {} deleted to {}.",
+                            report.applied_files,
+                            report.deleted_files,
+                            ws.original_root().display()
+                        );
+                        if !report.skipped_capy.is_empty() {
+                            eprintln!(
+                                "{DIM}Skipped {} runtime .capy/ file(s) (review with `capy apply --diff`).{RESET}",
+                                report.skipped_capy.len()
+                            );
+                        }
+                        ws.cleanup();
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "Apply refused/failed: {err:#}\nChoose [d]iff, [k]eep (to save for manual `capy apply`), or [r]eject."
+                        );
+                    }
+                }
+            }
+            "d" | "diff" => {
+                if io::stdout().is_terminal() {
+                    print!(
+                        "{}",
+                        capy_core::text::sanitize_terminal_text(&diff.unified_diff)
+                    );
+                } else {
+                    print!("{}", diff.unified_diff);
+                }
+            }
+            "k" | "keep" => {
+                let manifest = ws.save_handoff(run_id)?;
+                eprintln!(
+                    "Kept isolated workspace `{}` (apply later with `capy apply {}`).",
+                    capy_core::text::sanitize_terminal_text(
+                        &manifest.workspace_path.display().to_string()
+                    ),
+                    capy_core::text::sanitize_terminal_text(&manifest.id)
+                );
+                return Ok(());
+            }
+            "r" | "reject" => {
+                ws.cleanup();
+                eprintln!("Discarded isolated workspace; real checkout untouched.");
+                return Ok(());
+            }
+            _ => {
+                eprintln!("Enter a, d, k, or r.");
+            }
+        }
     }
 }
 
@@ -935,6 +1326,7 @@ struct InitTemplate {
 }
 
 struct ProjectRunExecutorSpec {
+    host_root: PathBuf,
     project_root: PathBuf,
     app_config: config::AppConfig,
     model_catalog: ModelCatalog,
@@ -946,6 +1338,7 @@ struct ProjectRunExecutorSpec {
     allow_writes: bool,
     trust: bool,
     headless: bool,
+    yolo: bool,
     temperature: Option<f32>,
     init_template: InitTemplate,
     stop_signal: Arc<RunStopSignal>,
@@ -972,6 +1365,7 @@ struct SubAgentRunParams<'a> {
 }
 
 struct ProjectRunExecutor {
+    host_root: PathBuf,
     project_root: PathBuf,
     app_config: config::AppConfig,
     model_catalog: ModelCatalog,
@@ -983,6 +1377,7 @@ struct ProjectRunExecutor {
     allow_writes: bool,
     trust: bool,
     headless: bool,
+    yolo: bool,
     temperature: Option<f32>,
     init_template: InitTemplate,
     stop_signal: Arc<RunStopSignal>,
@@ -1010,12 +1405,14 @@ struct ProjectRunExecutor {
 
 impl ProjectRunExecutor {
     fn new(spec: ProjectRunExecutorSpec) -> Result<Self, capy_harness::HarnessError> {
+        let host_root = spec.host_root.canonicalize().unwrap_or(spec.host_root);
         let canonical = spec
             .project_root
             .canonicalize()
             .unwrap_or(spec.project_root);
         let guard = Arc::new(Mutex::new(ProtectedFiles::snapshot(&canonical)?));
         Ok(Self {
+            host_root,
             project_root: canonical,
             app_config: spec.app_config,
             model_catalog: spec.model_catalog,
@@ -1027,6 +1424,7 @@ impl ProjectRunExecutor {
             allow_writes: spec.allow_writes,
             trust: spec.trust,
             headless: spec.headless,
+            yolo: spec.yolo,
             temperature: spec.temperature,
             init_template: spec.init_template,
             stop_signal: spec.stop_signal,
@@ -1080,12 +1478,13 @@ impl ProjectRunExecutor {
         });
         #[cfg(feature = "codeintel")]
         if self.app_config.codeintel.enabled {
-            match capy_codeintel::CodeIntel::start(
-                &self.project_root,
-                path_guard.clone(),
-                self.app_config.codeintel.clone(),
-            )
-            .await
+            let mut ci_cfg = self.app_config.codeintel.clone();
+            // Do not spawn unsandboxed host LSP subprocesses inside unattended `--yolo` runs.
+            if self.yolo {
+                ci_cfg.lsp = false;
+            }
+            match capy_codeintel::CodeIntel::start(&self.project_root, path_guard.clone(), ci_cfg)
+                .await
             {
                 Ok(ci) => {
                     crate::attach_codeintel_to_registry(
@@ -1112,7 +1511,18 @@ impl ProjectRunExecutor {
             }
         }
         #[cfg(feature = "mcp")]
-        {
+        if self.yolo {
+            if !self.app_config.mcp_servers.is_empty() {
+                let msg = "notice: host MCP servers are disabled during `--yolo` isolated runs";
+                #[cfg(feature = "tui")]
+                if let Some(tx) = &self.tui_driver_tx {
+                    let _ = tx.send(capy_tui::DriverEvent::Notice(msg.into())).await;
+                }
+                if !self.quiet_stdio {
+                    eprintln!("{DIM}{msg}{RESET}");
+                }
+            }
+        } else {
             let guard = Arc::clone(&self.protected_guard);
             let (manager, mcp_notices) = crate::connect_mcp_tools(
                 &self.app_config,
@@ -1268,7 +1678,7 @@ impl ProjectRunExecutor {
             events,
         } = params;
         let mut writer = session::SessionWriter::create_with_chain(
-            &self.project_root,
+            &self.host_root,
             provider.model(),
             self.active_chain_id
                 .as_ref()
@@ -1472,6 +1882,8 @@ impl RunExecutor for ProjectRunExecutor {
                 no_sandbox: self.init_template.no_sandbox,
                 codeintel: self.init_template.codeintel,
                 auto_approve: self.headless && self.trust,
+                sandbox_override: Some(Arc::clone(&self.sandbox)),
+                fail_closed_sandbox: true,
             };
             match project::run_init_with_outcome(init_args, &self.project_root).await {
                 Ok(project::InitOutcome::Approved {
@@ -1892,6 +2304,7 @@ impl RunExecutor for ProjectRunExecutor {
                 let mut policy = policy::Policy::from_config(&gen_perms)
                     .with_headless(self.is_policy_headless())
                     .with_allow_writes(self.allow_writes)
+                    .with_sandboxed_worktree(self.yolo)
                     .with_override("features", policy::Decision::Allow)
                     .with_override("handoff", policy::Decision::Allow)
                     .with_override("submit_report", policy::Decision::Allow);
@@ -2697,5 +3110,34 @@ mod tests {
 
         let err = parse_run_slash_args("--trust=maybe", None).unwrap_err();
         assert!(err.contains("expected `true` or `false`"), "{err}");
+
+        let yolo = parse_run_slash_args(
+            "--yolo --isolation microvm --max-duration 8h overnight refactor",
+            None,
+        )
+        .unwrap();
+        assert!(yolo.yolo);
+        assert_eq!(yolo.isolation, Some(config::IsolationMode::MicroVm));
+        assert_eq!(yolo.max_duration, Some(Duration::from_secs(8 * 3600)));
+        assert_eq!(yolo.goal.as_deref(), Some("overnight refactor"));
+
+        assert!(parse_run_slash_args("--unattended", None).is_err());
+    }
+
+    #[test]
+    fn apply_session_defaults_preserves_and_propagates_isolation_mode() {
+        let mut cfg = config::AppConfig::default();
+        cfg.sandbox.isolation_mode = config::IsolationMode::MicroVm;
+
+        let mut unset = RunArgs::default();
+        apply_session_defaults_to_run_args(&mut unset, &cfg, false, None, None);
+        assert_eq!(unset.isolation, Some(config::IsolationMode::MicroVm));
+
+        let mut explicit = RunArgs {
+            isolation: Some(config::IsolationMode::Cow),
+            ..RunArgs::default()
+        };
+        apply_session_defaults_to_run_args(&mut explicit, &cfg, false, None, None);
+        assert_eq!(explicit.isolation, Some(config::IsolationMode::Cow));
     }
 }

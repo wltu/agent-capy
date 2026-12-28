@@ -1388,6 +1388,7 @@ pub async fn run_repl_tui(
                         no_sandbox: !app_config.sandbox.enabled,
                         codeintel: None,
                         auto_approve: false,
+                        ..project::InitArgs::default()
                     };
                     let cancel_notify = Arc::new(Notify::new());
                     let bridge = project::TuiProjectBridge {
@@ -1613,6 +1614,33 @@ pub async fn run_repl_tui(
                         }
                     };
                     run_slots.shutdown_all().await;
+                    #[cfg(feature = "sandbox")]
+                    if let Some(handoff_result) = run_slots.save_pending_isolated_workspace().await
+                    {
+                        match handoff_result {
+                            Ok(Some(manifest)) => {
+                                let msg = format!(
+                                    "isolated workspace saved ({}): run `capy apply {}` (or `capy apply --diff {}`) to review/apply",
+                                    capy_core::text::sanitize_terminal_text(&manifest.summary),
+                                    capy_core::text::sanitize_terminal_text(&manifest.id),
+                                    capy_core::text::sanitize_terminal_text(&manifest.id),
+                                );
+                                if quit_requested {
+                                    eprintln!("{msg}");
+                                } else {
+                                    let _ = driver_tx.send(DriverEvent::Notice(msg)).await;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err_msg) => {
+                                if quit_requested {
+                                    eprintln!("warning: {err_msg}");
+                                } else {
+                                    let _ = driver_tx.send(DriverEvent::Error(err_msg)).await;
+                                }
+                            }
+                        }
+                    }
                     match run_res {
                         Ok(code) if code == exit::EXIT_CANCELLED => {
                             let _ = driver_tx

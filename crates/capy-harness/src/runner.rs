@@ -308,35 +308,55 @@ pub enum RunEvent {
     },
 }
 
-/// Validates attended-run duration caps, unattended refusal, and priced USD cap checks.
+/// Maximum wall-clock duration allowed for `--yolo` unattended runs (24 hours).
+pub const MAX_YOLO_RUN_DURATION_SECS: u64 = 24 * 60 * 60;
+
+/// Validates attended-run duration caps, `--yolo` isolation & budget gates, and priced USD cap checks.
 pub fn validate_run_safety(
     max_duration: Duration,
     allow_long_run: bool,
-    unattended: bool,
+    yolo: bool,
+    has_explicit_budget: bool,
+    capabilities: &capy_core::sandbox::IsolationCapabilities,
     max_cost_usd: Option<f64>,
     unpriced_models: &[String],
 ) -> Result<(), HarnessError> {
-    if unattended {
-        return Err(HarnessError::Validation(
-            "unattended overnight runs (`--unattended`) are refused until Real isolation (#5) exists"
-                .into(),
-        ));
-    }
     if max_duration.is_zero() {
         return Err(HarnessError::Validation(
             "`--max-duration` must be greater than 0".into(),
         ));
     }
     let secs = max_duration.as_secs();
-    if secs > MAX_ATTENDED_RUN_DURATION_SECS {
-        return Err(HarnessError::Validation(format!(
-            "`--max-duration` ({secs}s) exceeds the 4h attended ceiling; overnight runs (>4h) are refused until Real isolation (#5) exists"
-        )));
-    }
-    if secs > DEFAULT_RUN_MAX_DURATION_SECS && !allow_long_run {
-        return Err(HarnessError::Validation(format!(
-            "`--max-duration` ({secs}s) exceeds the 1h default; pass `--allow-long-run` explicitly for attended runs up to 4h"
-        )));
+    if yolo {
+        if !capabilities.supports_yolo() {
+            let missing = capabilities.missing_for_yolo().join(", ");
+            return Err(HarnessError::Validation(format!(
+                "`--yolo` refused: verified strong isolation is not active (missing: {missing}); \
+                 pass `--isolation microvm` (requires `--features microvm` + guest image) or run on Linux with CoW + NetNS + cgroups v2"
+            )));
+        }
+        if !has_explicit_budget {
+            return Err(HarnessError::Validation(
+                "`--yolo` requires at least one explicit budget cap (`--max-duration`, `--max-tokens`, or `--max-cost-usd`)"
+                    .into(),
+            ));
+        }
+        if secs > MAX_YOLO_RUN_DURATION_SECS {
+            return Err(HarnessError::Validation(format!(
+                "`--max-duration` ({secs}s) exceeds the 24h `--yolo` ceiling"
+            )));
+        }
+    } else {
+        if secs > MAX_ATTENDED_RUN_DURATION_SECS {
+            return Err(HarnessError::Validation(format!(
+                "`--max-duration` ({secs}s) exceeds the 4h attended ceiling; pass `--yolo` with verified isolation (`--isolation microvm` or full Linux stack) for overnight runs up to 24h"
+            )));
+        }
+        if secs > DEFAULT_RUN_MAX_DURATION_SECS && !allow_long_run {
+            return Err(HarnessError::Validation(format!(
+                "`--max-duration` ({secs}s) exceeds the 1h default; pass `--allow-long-run` explicitly for attended runs up to 4h"
+            )));
+        }
     }
     if let Some(cost) = max_cost_usd {
         if !cost.is_finite() || cost <= 0.0 {
@@ -2312,32 +2332,174 @@ mod tests {
     }
 
     #[test]
-    fn safety_validator_enforces_duration_unattended_and_pricing() {
-        assert!(validate_run_safety(Duration::from_secs(3600), false, false, None, &[]).is_ok());
+    fn safety_validator_enforces_duration_yolo_isolation_and_pricing() {
+        use capy_core::sandbox::IsolationCapabilities;
+
+        let none = IsolationCapabilities::default();
+        let macos_cow = IsolationCapabilities {
+            filesystem_sandbox: true,
+            egress_enforced: true,
+            cow_workspace: true,
+            resource_limits_enforced: false,
+            microvm: false,
+        };
+        let linux_full = IsolationCapabilities {
+            resource_limits_enforced: true,
+            ..macos_cow.clone()
+        };
+        let microvm = IsolationCapabilities {
+            microvm: true,
+            ..IsolationCapabilities::default()
+        };
+
+        // Attended runs: 1h default, up to 4h with --allow-long-run.
         assert!(
-            validate_run_safety(Duration::from_secs(3601), false, false, None, &[])
-                .unwrap_err()
-                .to_string()
-                .contains("--allow-long-run")
+            validate_run_safety(
+                Duration::from_secs(3600),
+                false,
+                false,
+                false,
+                &none,
+                None,
+                &[]
+            )
+            .is_ok()
         );
-        assert!(validate_run_safety(Duration::from_secs(7200), true, false, None, &[]).is_ok());
         assert!(
-            validate_run_safety(Duration::from_secs(14401), true, false, None, &[])
-                .unwrap_err()
-                .to_string()
-                .contains("Real isolation (#5)")
+            validate_run_safety(
+                Duration::from_secs(3601),
+                false,
+                false,
+                false,
+                &none,
+                None,
+                &[]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("--allow-long-run")
         );
         assert!(
-            validate_run_safety(Duration::from_secs(600), false, true, None, &[])
-                .unwrap_err()
-                .to_string()
-                .contains("Real isolation (#5)")
+            validate_run_safety(
+                Duration::from_secs(7200),
+                true,
+                false,
+                false,
+                &none,
+                None,
+                &[]
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_run_safety(
+                Duration::from_secs(14401),
+                true,
+                false,
+                false,
+                &none,
+                None,
+                &[]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("--yolo")
+        );
+
+        // --yolo refused on degraded isolation or native macOS without MicroVM.
+        assert!(
+            validate_run_safety(
+                Duration::from_secs(600),
+                false,
+                true,
+                true,
+                &none,
+                None,
+                &[]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("verified strong isolation")
         );
         assert!(
             validate_run_safety(
                 Duration::from_secs(600),
                 false,
+                true,
+                true,
+                &macos_cow,
+                None,
+                &[]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("cgroups v2 or MicroVM")
+        );
+
+        // --yolo requires at least one explicit budget flag.
+        assert!(
+            validate_run_safety(
+                Duration::from_secs(3600),
                 false,
+                true,
+                false,
+                &microvm,
+                None,
+                &[]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("explicit budget")
+        );
+
+        // --yolo succeeds up to 24h with verified MicroVM or full Linux stack + explicit budget.
+        assert!(
+            validate_run_safety(
+                Duration::from_secs(8 * 3600),
+                false,
+                true,
+                true,
+                &linux_full,
+                None,
+                &[]
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_run_safety(
+                Duration::from_secs(MAX_YOLO_RUN_DURATION_SECS),
+                false,
+                true,
+                true,
+                &microvm,
+                None,
+                &[]
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_run_safety(
+                Duration::from_secs(MAX_YOLO_RUN_DURATION_SECS + 1),
+                false,
+                true,
+                true,
+                &microvm,
+                None,
+                &[]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("24h")
+        );
+
+        // Pricing validation still enforced.
+        assert!(
+            validate_run_safety(
+                Duration::from_secs(600),
+                false,
+                false,
+                false,
+                &none,
                 Some(1.0),
                 &["qwen3:27b".into()]
             )
@@ -2346,7 +2508,16 @@ mod tests {
             .contains("[pricing]")
         );
         assert!(
-            validate_run_safety(Duration::from_secs(600), false, false, Some(1.0), &[]).is_ok()
+            validate_run_safety(
+                Duration::from_secs(600),
+                false,
+                false,
+                false,
+                &none,
+                Some(1.0),
+                &[]
+            )
+            .is_ok()
         );
     }
 

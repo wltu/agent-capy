@@ -159,13 +159,54 @@ fn sse_tool_calls(calls: &[(&str, &str, &str)]) -> String {
 }
 
 #[tokio::test]
-async fn capy_run_safety_caps_refuse_unattended_long_and_unpriced_cost() {
+async fn capy_run_safety_caps_refuse_yolo_without_isolation_long_and_unpriced_cost() {
     let env = TestEnv::new();
 
-    for (args, expected_substr) in [
+    #[cfg_attr(feature = "microvm", allow(unused_mut))]
+    let mut cases = vec![
         (
-            vec!["-p", "--model", "qwen3:8b", "/run --unattended build cli"],
-            "Real isolation (#5)",
+            vec![
+                "-p",
+                "--no-sandbox",
+                "--model",
+                "qwen3:8b",
+                "/run --yolo --max-duration 2h build cli",
+            ],
+            "verified strong isolation",
+        ),
+        (
+            vec!["-p", "--model", "qwen3:8b", "/run --yolo build cli"],
+            "explicit budget",
+        ),
+        (
+            vec![
+                "-p",
+                "--model",
+                "qwen3:8b",
+                "/run --yolo --max-duration 25h build cli",
+            ],
+            "24h",
+        ),
+        (
+            vec![
+                "-p",
+                "--no-sandbox",
+                "--model",
+                "qwen3:8b",
+                "/run --isolation cow build cli",
+            ],
+            "cannot combine `--no-sandbox`",
+        ),
+        (
+            vec![
+                "-p",
+                "--isolation",
+                "microvm",
+                "--model",
+                "qwen3:8b",
+                "explain this repo",
+            ],
+            "/run",
         ),
         (
             vec![
@@ -183,7 +224,7 @@ async fn capy_run_safety_caps_refuse_unattended_long_and_unpriced_cost() {
                 "qwen3:8b",
                 "/run --max-duration 5h --allow-long-run build cli",
             ],
-            "Real isolation (#5)",
+            "--yolo",
         ),
         (
             vec![
@@ -194,7 +235,32 @@ async fn capy_run_safety_caps_refuse_unattended_long_and_unpriced_cost() {
             ],
             "[pricing]",
         ),
-    ] {
+    ];
+
+    // On macOS without microVM feature/image, native Seatbelt + CoW lacks Linux cgroups v2 and must refuse --yolo.
+    #[cfg(all(target_os = "macos", not(feature = "microvm")))]
+    cases.push((
+        vec![
+            "-p",
+            "--model",
+            "qwen3:8b",
+            "/run --yolo --max-duration 2h build cli",
+        ],
+        "verified strong isolation",
+    ));
+
+    #[cfg(not(feature = "microvm"))]
+    cases.push((
+        vec![
+            "-p",
+            "--model",
+            "qwen3:8b",
+            "/run --isolation microvm build cli",
+        ],
+        "--features microvm",
+    ));
+
+    for (args, expected_substr) in cases {
         let out = env.capy().args(&args).output().await.unwrap();
         assert_eq!(out.status.code(), Some(2), "args={args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);

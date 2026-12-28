@@ -150,6 +150,10 @@ struct Args {
     #[arg(long, value_enum)]
     codeintel: Option<CliCodeIntelMode>,
 
+    /// Isolation tier override: auto, sandbox, cow, or microvm
+    #[arg(long)]
+    isolation: Option<config::IsolationMode>,
+
     /// Load project AGENTS.md into the system prompt (pass --load-agents-md=false to skip) [default: true]
     #[arg(long, action = clap::ArgAction::Set)]
     load_agents_md: Option<bool>,
@@ -238,10 +242,13 @@ fn cli_overrides(args: &Args) -> config::PartialConfig {
         compact_threshold_pct: None,
         context_strategy: None,
         permissions: None,
-        sandbox: args.no_sandbox.then_some(config::PartialSandboxConfig {
-            enabled: Some(false),
-            ..config::PartialSandboxConfig::default()
-        }),
+        sandbox: (args.no_sandbox || args.isolation.is_some()).then_some(
+            config::PartialSandboxConfig {
+                enabled: args.no_sandbox.then_some(false),
+                isolation_mode: args.isolation,
+                ..config::PartialSandboxConfig::default()
+            },
+        ),
         codeintel: args.codeintel.map(CliCodeIntelMode::to_partial_config),
     }
 }
@@ -391,15 +398,17 @@ fn provider_name_for_cli(provider: Option<CliProvider>) -> &'static str {
 }
 
 fn main() -> ExitCode {
+    let first_arg = std::env::args_os().nth(1);
+
     // Dispatch internal single-threaded Linux namespace trampoline BEFORE Tokio spawns threads.
     #[cfg(feature = "sandbox")]
-    if std::env::args().nth(1).as_deref() == Some(capy_sandbox::netns::TRAMPOLINE_ARG) {
+    if first_arg.as_deref() == Some(std::ffi::OsStr::new(capy_sandbox::netns::TRAMPOLINE_ARG)) {
         let code = capy_sandbox::netns::run_trampoline_from_env();
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
 
     // Dispatch `capy apply ...` subcommand without clashing with `-p "<PROMPT>"` positional args.
-    if std::env::args().nth(1).as_deref() == Some("apply") {
+    if first_arg.as_deref() == Some(std::ffi::OsStr::new("apply")) {
         let sub_args = std::env::args_os().skip(1);
         let apply_args = apply::ApplyArgs::parse_from(sub_args);
         return match apply::run(apply_args) {
@@ -1080,6 +1089,32 @@ async fn build_runtime(
         app_config.validate()?;
     }
 
+    let explicit_strong_isolation = matches!(
+        args.isolation,
+        Some(config::IsolationMode::Cow | config::IsolationMode::MicroVm)
+    );
+    let configured_strong_isolation = matches!(
+        app_config.sandbox.isolation_mode,
+        config::IsolationMode::Cow | config::IsolationMode::MicroVm
+    );
+    if explicit_strong_isolation || (args.print && configured_strong_isolation) {
+        return Err(exit::UsageError::new(
+            "`--isolation cow|microvm` is currently supported for `/run` sessions \
+             (e.g. `capy -p \"/run --isolation microvm ...\"`); use `--isolation sandbox` \
+             or `--isolation auto` for interactive or single-turn sessions",
+        )
+        .into());
+    }
+    if configured_strong_isolation {
+        emit_warning(
+            &mut startup_notices,
+            format!(
+                "[sandbox] isolation_mode = \"{}\" applies to `/run` sessions; standard interactive turns use the OS sandbox",
+                app_config.sandbox.isolation_mode
+            ),
+        );
+    }
+
     if loaded.project_file.is_some() {
         emit_notice(&mut startup_notices, "config: .capy/config.toml".into());
     }
@@ -1656,6 +1691,7 @@ async fn run_cli(
                     no_sandbox: args.no_sandbox,
                     codeintel: args.codeintel,
                     auto_approve: true,
+                    ..project::InitArgs::default()
                 };
                 return project::run_init(init_args, &cwd_path).await;
             }
@@ -1738,6 +1774,9 @@ async fn run_cli(
                 run_args.no_sandbox |= args.no_sandbox;
                 if run_args.codeintel.is_none() {
                     run_args.codeintel = args.codeintel;
+                }
+                if run_args.isolation.is_none() {
+                    run_args.isolation = args.isolation;
                 }
                 return run::run_long(run_args, &cwd_path).await;
             }
