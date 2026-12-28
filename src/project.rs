@@ -1,8 +1,8 @@
 use crate::cli::{self, DIM, RESET};
 use crate::{
-    CliProvider, SandboxVerbosity, build_context_manager, build_context_manager_for_profile,
-    build_provider, build_provider_for_role, emit_json_result, exit, headless,
-    load_agents_with_notice, register_builtin_tools, repl,
+    BuiltinToolsConfig, CliCodeIntelMode, CliProvider, SandboxVerbosity, build_context_manager,
+    build_context_manager_for_profile, build_provider, build_provider_for_role, emit_json_result,
+    exit, headless, load_agents_with_notice, register_builtin_tools, repl,
 };
 use capy_core::{agent, catalog, config, context, message, policy, prompts, session, tool};
 use capy_harness::features::{FEATURES_REL_PATH, FeatureId};
@@ -70,6 +70,8 @@ pub struct InitArgs {
     pub no_planner: bool,
     /// Disable the OS sandbox (Seatbelt / Landlock)
     pub no_sandbox: bool,
+    /// Optional code intelligence mode override (`--codeintel off|treesitter|full`)
+    pub codeintel: Option<CliCodeIntelMode>,
     /// Automatically approve the generated plan and deny Ask tools (used by headless `-p --trust "/plan"`)
     pub auto_approve: bool,
 }
@@ -381,6 +383,7 @@ async fn run_init_impl(
             enabled: Some(false),
             ..config::PartialSandboxConfig::default()
         }),
+        codeintel: args.codeintel.map(CliCodeIntelMode::to_partial_config),
         ..config::PartialConfig::default()
     });
     app_config.validate()?;
@@ -428,6 +431,22 @@ async fn run_init_impl(
     #[cfg(not(feature = "tui"))]
     let _ = agents_warning;
 
+    // Lightweight tree-sitter code intelligence for `/plan` (no background watcher or LSP).
+    #[cfg(feature = "codeintel")]
+    let codeintel = if app_config.codeintel.enabled {
+        let mut ci_cfg = app_config.codeintel.clone();
+        ci_cfg.lsp = false;
+        capy_codeintel::CodeIntel::start_with_options(cwd, path_guard.clone(), ci_cfg, false)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    #[cfg(feature = "codeintel")]
+    let repo_map_text = crate::render_clamped_repo_map(codeintel.as_deref(), &app_config);
+    #[cfg(not(feature = "codeintel"))]
+    let repo_map_text: Option<String> = None;
+
     let (provider, registry, mut policy, mut messages, mut context, agent_config, price, tool_name) =
         if use_planner {
             let (planner_provider, planner_role) =
@@ -448,7 +467,8 @@ async fn run_init_impl(
                 ))
                 .await;
             }
-            let registry = registry_for_role(RoleRegistrySpec {
+            #[cfg_attr(not(feature = "codeintel"), allow(unused_mut))]
+            let mut registry = registry_for_role(RoleRegistrySpec {
                 role: Role::Planner,
                 path_guard: &path_guard,
                 prompts: &loaded_prompts,
@@ -461,9 +481,14 @@ async fn run_init_impl(
                 )],
                 sandbox: Some(Arc::clone(&sandbox)),
             });
-            let base_system = loaded_prompts.system_with_agents(
+            #[cfg(feature = "codeintel")]
+            if let Some(ref ci) = codeintel {
+                ci.register_tools(&mut registry, &loaded_prompts, app_config.timeout_secs);
+            }
+            let base_system = loaded_prompts.system_with_context(
                 &cwd.display().to_string(),
                 loaded_agents.as_ref().map(|a| a.text.as_str()),
+                repo_map_text.as_deref(),
             );
             let system_prompt =
                 compose_role_system_prompt(&base_system, Role::Planner, user_cfg_dir.as_deref());
@@ -503,15 +528,27 @@ async fn run_init_impl(
                 "write_plan",
             )
         } else {
+            #[cfg(feature = "codeintel")]
+            let post_edit = codeintel.as_ref().map(|ci| ci.post_edit_hook());
+            #[cfg(not(feature = "codeintel"))]
+            let post_edit = None;
             let mut registry = tool::Registry::new();
             register_builtin_tools(
                 &mut registry,
-                &path_guard,
-                &loaded_prompts,
-                app_config.timeout_secs,
-                Arc::clone(&sandbox),
+                BuiltinToolsConfig {
+                    guard: &path_guard,
+                    prompts: &loaded_prompts,
+                    timeout_secs: app_config.timeout_secs,
+                    sandbox: Arc::clone(&sandbox),
+                    extra_env: &[],
+                    post_edit,
+                },
                 |t| GuardedTool::wrap(t, Arc::clone(&protected_guard)),
             );
+            #[cfg(feature = "codeintel")]
+            if let Some(ref ci) = codeintel {
+                ci.register_tools(&mut registry, &loaded_prompts, app_config.timeout_secs);
+            }
             registry.register(ProposeInitTool::boxed(
                 Arc::clone(&draft_slot),
                 Arc::clone(&stop_flag),
@@ -534,9 +571,10 @@ async fn run_init_impl(
                 temperature: args.temperature,
             };
 
-            let system_prompt = loaded_prompts.system_with_agents(
+            let system_prompt = loaded_prompts.system_with_context(
                 &cwd.display().to_string(),
                 loaded_agents.as_ref().map(|a| a.text.as_str()),
+                repo_map_text.as_deref(),
             );
             let messages = vec![
                 message::Message::System(system_prompt),
@@ -1030,6 +1068,8 @@ struct ChainState {
     registry: Option<tool::Registry>,
     #[cfg(feature = "mcp")]
     mcp_manager: Option<capy_mcp::McpManager>,
+    #[cfg(feature = "codeintel")]
+    codeintel: Option<Arc<capy_codeintel::CodeIntel>>,
 }
 
 struct AttemptResult {
@@ -1067,7 +1107,7 @@ impl ChainState {
         )?
         .with_write_denies(&protected_write_deny_patterns())?;
 
-        #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
+        #[cfg_attr(not(any(feature = "mcp", feature = "codeintel")), allow(unused_mut))]
         let mut registry = registry_for_role(RoleRegistrySpec {
             role: Role::Generator,
             path_guard: &path_guard,
@@ -1078,6 +1118,34 @@ impl ChainState {
             extra_tools: Vec::new(),
             sandbox: Some(Arc::clone(&env.sandbox)),
         });
+
+        #[cfg(feature = "codeintel")]
+        if env.app_config.codeintel.enabled {
+            match capy_codeintel::CodeIntel::start(
+                project_root,
+                path_guard.clone(),
+                env.app_config.codeintel.clone(),
+            )
+            .await
+            {
+                Ok(ci) => {
+                    crate::attach_codeintel_to_registry(
+                        &ci,
+                        &mut registry,
+                        &path_guard,
+                        env.loaded_prompts,
+                        env.app_config.timeout_secs,
+                        true,
+                    );
+                    self.codeintel = Some(ci);
+                }
+                Err(err) => {
+                    if !env.quiet_warnings {
+                        eprintln!("{DIM}warning: code intelligence unavailable: {err}{RESET}");
+                    }
+                }
+            }
+        }
 
         #[cfg(feature = "mcp")]
         {
@@ -1345,9 +1413,14 @@ async fn negotiate_sprint_contract(
     }
     #[cfg(not(feature = "tui"))]
     let _ = agents_warning;
-    let base_system = env.loaded_prompts.system_with_agents(
+    #[cfg(feature = "codeintel")]
+    let repo_map_text = crate::render_clamped_repo_map(state.codeintel.as_deref(), env.app_config);
+    #[cfg(not(feature = "codeintel"))]
+    let repo_map_text: Option<String> = None;
+    let base_system = env.loaded_prompts.system_with_context(
         &ctx.project_root.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
+        repo_map_text.as_deref(),
     );
     let gen_sys = compose_role_system_prompt(
         &base_system,
@@ -1376,7 +1449,8 @@ async fn negotiate_sprint_contract(
         .await?;
         let draft_slot: Arc<Mutex<Option<SprintContract>>> = Arc::new(Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let gen_reg = registry_for_role(RoleRegistrySpec {
+        #[cfg_attr(not(feature = "codeintel"), allow(unused_mut))]
+        let mut gen_reg = registry_for_role(RoleRegistrySpec {
             role: Role::Planner, // read-only search + propose_contract only during contract phase
             path_guard: &path_guard,
             prompts: env.loaded_prompts,
@@ -1396,6 +1470,14 @@ async fn negotiate_sprint_contract(
             ],
             sandbox: Some(Arc::clone(&env.sandbox)),
         });
+        #[cfg(feature = "codeintel")]
+        if let Some(ref ci) = state.codeintel {
+            ci.register_tools(
+                &mut gen_reg,
+                env.loaded_prompts,
+                env.app_config.timeout_secs,
+            );
+        }
         let mut gen_session = session::SessionWriter::create_with_chain(
             &ctx.project_root,
             env.provider.model(),
@@ -1493,7 +1575,8 @@ async fn negotiate_sprint_contract(
         .await?;
         let review_slot: Arc<Mutex<Option<ContractReview>>> = Arc::new(Mutex::new(None));
         let eval_stop = Arc::new(AtomicBool::new(false));
-        let eval_reg = registry_for_role(RoleRegistrySpec {
+        #[cfg_attr(not(feature = "codeintel"), allow(unused_mut))]
+        let mut eval_reg = registry_for_role(RoleRegistrySpec {
             role: Role::Planner, // read-only search + review_contract only during contract review
             path_guard: &path_guard,
             prompts: env.loaded_prompts,
@@ -1512,6 +1595,14 @@ async fn negotiate_sprint_contract(
             ],
             sandbox: Some(Arc::clone(&env.sandbox)),
         });
+        #[cfg(feature = "codeintel")]
+        if let Some(ref ci) = state.codeintel {
+            ci.register_tools(
+                &mut eval_reg,
+                env.loaded_prompts,
+                env.app_config.timeout_secs,
+            );
+        }
         let mut eval_session = session::SessionWriter::create_with_chain(
             &ctx.project_root,
             eval_provider.model(),
@@ -1722,9 +1813,14 @@ async fn run_evaluator_grade(
     }
     #[cfg(not(feature = "tui"))]
     let _ = agents_warning;
-    let base_system = env.loaded_prompts.system_with_agents(
+    #[cfg(feature = "codeintel")]
+    let repo_map_text = crate::render_clamped_repo_map(state.codeintel.as_deref(), env.app_config);
+    #[cfg(not(feature = "codeintel"))]
+    let repo_map_text: Option<String> = None;
+    let base_system = env.loaded_prompts.system_with_context(
         &ctx.project_root.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
+        repo_map_text.as_deref(),
     );
     let eval_sys = compose_role_system_prompt(
         &base_system,
@@ -1735,7 +1831,8 @@ async fn run_evaluator_grade(
     let cmd_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let verdict_slot: Arc<Mutex<Option<SprintVerdict>>> = Arc::new(Mutex::new(None));
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let eval_reg = registry_for_role(RoleRegistrySpec {
+    #[cfg_attr(not(feature = "codeintel"), allow(unused_mut))]
+    let mut eval_reg = registry_for_role(RoleRegistrySpec {
         role: Role::Evaluator,
         path_guard: &path_guard,
         prompts: env.loaded_prompts,
@@ -1759,6 +1856,14 @@ async fn run_evaluator_grade(
         ],
         sandbox: Some(Arc::clone(&env.sandbox)),
     });
+    #[cfg(feature = "codeintel")]
+    if let Some(ref ci) = state.codeintel {
+        ci.register_tools(
+            &mut eval_reg,
+            env.loaded_prompts,
+            env.app_config.timeout_secs,
+        );
+    }
 
     let mut eval_session = session::SessionWriter::create_with_chain(
         &ctx.project_root,
@@ -2012,9 +2117,14 @@ async fn run_chain_attempt(
     }
     #[cfg(not(feature = "tui"))]
     let _ = agents_warning;
-    let base_system = env.loaded_prompts.system_with_agents(
+    #[cfg(feature = "codeintel")]
+    let repo_map_text = crate::render_clamped_repo_map(state.codeintel.as_deref(), env.app_config);
+    #[cfg(not(feature = "codeintel"))]
+    let repo_map_text: Option<String> = None;
+    let base_system = env.loaded_prompts.system_with_context(
         &ctx.project_root.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
+        repo_map_text.as_deref(),
     );
     let system_prompt = compose_role_system_prompt(
         &base_system,
@@ -2505,6 +2615,8 @@ async fn run_project_session_impl(
         registry: None,
         #[cfg(feature = "mcp")]
         mcp_manager: None,
+        #[cfg(feature = "codeintel")]
+        codeintel: None,
     };
     state.collector.set_role_metadata(
         Some(env.evaluator.is_some()),
@@ -2950,6 +3062,10 @@ async fn run_project_session_impl(
     #[cfg(feature = "mcp")]
     if let Some(manager) = state.mcp_manager {
         manager.shutdown_all().await;
+    }
+    #[cfg(feature = "codeintel")]
+    if let Some(ci) = state.codeintel {
+        ci.shutdown().await;
     }
 
     // Preserve collected headless turn/usage metrics if a sub-agent stage errored

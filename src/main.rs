@@ -536,70 +536,118 @@ pub(crate) fn init_sandbox_runtime(
     }
 }
 
-pub(crate) fn register_builtin_tools(
-    registry: &mut tool::Registry,
-    guard: &tools::PathGuard,
-    loaded_prompts: &prompts::Prompts,
-    timeout_secs: u64,
-    sandbox: std::sync::Arc<capy_core::sandbox::SandboxRuntime>,
-    wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
-) {
-    register_builtin_tools_with_env(
-        registry,
-        guard,
-        loaded_prompts,
-        timeout_secs,
-        sandbox,
-        &[],
-        wrap_cmd,
-    );
+pub(crate) struct BuiltinToolsConfig<'a> {
+    pub guard: &'a tools::PathGuard,
+    pub prompts: &'a prompts::Prompts,
+    pub timeout_secs: u64,
+    pub sandbox: std::sync::Arc<capy_core::sandbox::SandboxRuntime>,
+    pub extra_env: &'a [(String, String)],
+    pub post_edit: Option<Arc<dyn tool::PostEditHook>>,
 }
 
-pub(crate) fn register_builtin_tools_with_env(
+pub(crate) fn register_builtin_tools(
+    registry: &mut tool::Registry,
+    cfg: BuiltinToolsConfig<'_>,
+    wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
+) {
+    let timeout = Duration::from_secs(cfg.timeout_secs);
+    let root = cfg.guard.root().to_path_buf();
+    registry.replace(tools::ReadFileTool::boxed_with_description(
+        cfg.guard.clone(),
+        cfg.prompts.tool("read_file", cfg.timeout_secs),
+    ));
+    registry.replace(wrap_cmd(tools::RunTool::boxed_in_dir_sandboxed_with_env(
+        root.clone(),
+        timeout,
+        cfg.prompts.tool("run", cfg.timeout_secs),
+        std::sync::Arc::clone(&cfg.sandbox),
+        cfg.extra_env.to_vec(),
+    )));
+    registry.replace(wrap_cmd(tools::BashTool::boxed_in_dir_sandboxed_with_env(
+        root,
+        timeout,
+        cfg.prompts.tool("bash", cfg.timeout_secs),
+        cfg.sandbox,
+        cfg.extra_env.to_vec(),
+    )));
+    registry.replace(tools::GlobTool::boxed_with_description(
+        cfg.guard.clone(),
+        cfg.prompts.tool("glob", cfg.timeout_secs),
+    ));
+    registry.replace(tools::GrepTool::boxed_with_description(
+        cfg.guard.clone(),
+        cfg.prompts.tool("grep", cfg.timeout_secs),
+    ));
+    registry.replace(tools::WriteFileTool::boxed_with_description_and_hook(
+        cfg.guard.clone(),
+        cfg.prompts.tool("write_file", cfg.timeout_secs),
+        cfg.post_edit.clone(),
+    ));
+    registry.replace(tools::EditFileTool::boxed_with_description_and_hook(
+        cfg.guard.clone(),
+        cfg.prompts.tool("edit_file", cfg.timeout_secs),
+        cfg.post_edit,
+    ));
+}
+
+#[cfg(feature = "codeintel")]
+pub(crate) fn effective_repo_map_budget(app_config: &config::AppConfig) -> u32 {
+    let catalog = capy_core::catalog::ModelCatalog::load_best();
+    let (context_window, reserve_output_tokens) = match app_config
+        .resolved_model()
+        .map(|m| app_config.resolve_profile_with_catalog(app_config.provider, m, None, &catalog))
+    {
+        Some(p) => (p.context_window, p.reserve_output_tokens),
+        None => (
+            app_config.context_window,
+            app_config.effective_reserve_output_tokens(),
+        ),
+    };
+    let usable = context_window.saturating_sub(reserve_output_tokens);
+    app_config.codeintel.repo_map_tokens.min(usable / 4)
+}
+
+#[cfg(feature = "codeintel")]
+pub(crate) fn render_clamped_repo_map(
+    codeintel: Option<&capy_codeintel::CodeIntel>,
+    app_config: &config::AppConfig,
+) -> Option<String> {
+    let budget = effective_repo_map_budget(app_config);
+    codeintel
+        .and_then(|ci| ci.render_repo_map_with_budget(&[], budget))
+        .map(|m| m.content)
+}
+
+#[cfg(feature = "codeintel")]
+pub(crate) fn attach_codeintel_to_registry(
+    ci: &Arc<capy_codeintel::CodeIntel>,
     registry: &mut tool::Registry,
     guard: &tools::PathGuard,
     loaded_prompts: &prompts::Prompts,
     timeout_secs: u64,
-    sandbox: std::sync::Arc<capy_core::sandbox::SandboxRuntime>,
-    extra_env: &[(String, String)],
-    wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
+    with_write_hooks: bool,
 ) {
-    let timeout = Duration::from_secs(timeout_secs);
-    let root = guard.root().to_path_buf();
-    registry.register(tools::ReadFileTool::boxed_with_description(
-        guard.clone(),
-        loaded_prompts.tool("read_file", timeout_secs),
-    ));
-    registry.register(wrap_cmd(tools::RunTool::boxed_in_dir_sandboxed_with_env(
-        root.clone(),
-        timeout,
-        loaded_prompts.tool("run", timeout_secs),
-        std::sync::Arc::clone(&sandbox),
-        extra_env.to_vec(),
-    )));
-    registry.register(wrap_cmd(tools::BashTool::boxed_in_dir_sandboxed_with_env(
-        root,
-        timeout,
-        loaded_prompts.tool("bash", timeout_secs),
-        sandbox,
-        extra_env.to_vec(),
-    )));
-    registry.register(tools::GlobTool::boxed_with_description(
-        guard.clone(),
-        loaded_prompts.tool("glob", timeout_secs),
-    ));
-    registry.register(tools::GrepTool::boxed_with_description(
-        guard.clone(),
-        loaded_prompts.tool("grep", timeout_secs),
-    ));
-    registry.register(tools::WriteFileTool::boxed_with_description(
-        guard.clone(),
-        loaded_prompts.tool("write_file", timeout_secs),
-    ));
-    registry.register(tools::EditFileTool::boxed_with_description(
-        guard.clone(),
-        loaded_prompts.tool("edit_file", timeout_secs),
-    ));
+    ci.register_tools(registry, loaded_prompts, timeout_secs);
+    if with_write_hooks {
+        let hook = Some(ci.post_edit_hook());
+        registry.replace(tools::WriteFileTool::boxed_with_description_and_hook(
+            guard.clone(),
+            loaded_prompts.tool("write_file", timeout_secs),
+            hook.clone(),
+        ));
+        registry.replace(tools::EditFileTool::boxed_with_description_and_hook(
+            guard.clone(),
+            loaded_prompts.tool("edit_file", timeout_secs),
+            hook,
+        ));
+    }
+}
+
+#[cfg(feature = "codeintel")]
+pub(crate) fn remove_codeintel_tools(registry: &mut tool::Registry) {
+    for name in ["outline", "find_definition", "find_references"] {
+        registry.remove(name);
+    }
 }
 
 pub(crate) fn load_agents_with_notice(
@@ -961,6 +1009,8 @@ struct AppRuntime {
     initial_setup: Option<Box<capy_tui::SetupSnapshot>>,
     #[cfg(feature = "mcp")]
     mcp_manager: Option<capy_mcp::McpManager>,
+    #[cfg(feature = "codeintel")]
+    codeintel: Option<Arc<capy_codeintel::CodeIntel>>,
 }
 
 async fn build_runtime(
@@ -1059,15 +1109,67 @@ async fn build_runtime(
     }
 
     let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
+
+    #[cfg(not(feature = "codeintel"))]
+    if matches!(
+        args.codeintel,
+        Some(CliCodeIntelMode::Treesitter | CliCodeIntelMode::Full)
+    ) {
+        emit_warning(
+            &mut startup_notices,
+            "--codeintel requested, but this binary was built without `--features codeintel`"
+                .into(),
+        );
+    }
+
+    #[cfg(feature = "codeintel")]
+    let codeintel = if app_config.codeintel.enabled && !(args.print && args.attempts > 1) {
+        let mut ci_cfg = app_config.codeintel.clone();
+        let watch = !args.dry_run;
+        if args.dry_run {
+            ci_cfg.lsp = false;
+        }
+        match capy_codeintel::CodeIntel::start_with_options(&cwd_path, guard.clone(), ci_cfg, watch)
+            .await
+        {
+            Ok(ci) => {
+                emit_notice(&mut startup_notices, ci.startup_summary());
+                Some(ci)
+            }
+            Err(err) => {
+                emit_warning(
+                    &mut startup_notices,
+                    format!("code intelligence unavailable: {err}"),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(feature = "codeintel")]
+    let post_edit_hook = codeintel.as_ref().map(|ci| ci.post_edit_hook());
+    #[cfg(not(feature = "codeintel"))]
+    let post_edit_hook: Option<Arc<dyn tool::PostEditHook>> = None;
+
     let mut registry = tool::Registry::new();
     register_builtin_tools(
         &mut registry,
-        &guard,
-        &loaded_prompts,
-        timeout_secs,
-        sandbox,
+        BuiltinToolsConfig {
+            guard: &guard,
+            prompts: &loaded_prompts,
+            timeout_secs,
+            sandbox,
+            extra_env: &[],
+            post_edit: post_edit_hook,
+        },
         |t| t,
     );
+    #[cfg(feature = "codeintel")]
+    if let Some(ref ci) = codeintel {
+        ci.register_tools(&mut registry, &loaded_prompts, timeout_secs);
+    }
     let (loaded_agents, agents_warning) =
         load_agents_with_notice(&app_config, &guard, quiet_warnings);
     if collect_notices && let Some(warn) = agents_warning {
@@ -1143,9 +1245,15 @@ async fn build_runtime(
             ),
         );
     }
-    let system_prompt = loaded_prompts.system_with_agents(
+    #[cfg(feature = "codeintel")]
+    let repo_map_text = render_clamped_repo_map(codeintel.as_deref(), &app_config);
+    #[cfg(not(feature = "codeintel"))]
+    let repo_map_text: Option<String> = None;
+
+    let system_prompt = loaded_prompts.system_with_context(
         &cwd_path.display().to_string(),
         loaded_agents.as_ref().map(|a| a.text.as_str()),
+        repo_map_text.as_deref(),
     );
 
     if let Some(ref loaded_session) = resumed {
@@ -1220,6 +1328,8 @@ async fn build_runtime(
         initial_setup,
         #[cfg(feature = "mcp")]
         mcp_manager,
+        #[cfg(feature = "codeintel")]
+        codeintel,
     })
 }
 
@@ -1516,6 +1626,7 @@ async fn run_cli(
                     temperature: args.temperature,
                     no_planner,
                     no_sandbox: args.no_sandbox,
+                    codeintel: args.codeintel,
                     auto_approve: true,
                 };
                 return project::run_init(init_args, &cwd_path).await;
@@ -1597,6 +1708,9 @@ async fn run_cli(
                 run_args.allow_writes |= args.allow_writes;
                 run_args.trust |= args.trust;
                 run_args.no_sandbox |= args.no_sandbox;
+                if run_args.codeintel.is_none() {
+                    run_args.codeintel = args.codeintel;
+                }
                 return run::run_long(run_args, &cwd_path).await;
             }
         }
@@ -1660,6 +1774,8 @@ async fn run_cli(
 
     #[cfg(feature = "mcp")]
     let mcp_manager = app.mcp_manager.take();
+    #[cfg(feature = "codeintel")]
+    let codeintel = app.codeintel.clone();
 
     // Run inside an async block so `?` never bypasses `mcp_manager.shutdown_all()`.
     let run_result: anyhow::Result<u8> = async {
@@ -1770,6 +1886,8 @@ async fn run_cli(
                             initial_setup: app.initial_setup.take(),
                             sandbox_backend: app.sandbox_backend,
                             cli_no_sandbox: args.no_sandbox,
+                            #[cfg(feature = "codeintel")]
+                            codeintel: app.codeintel.clone(),
                         },
                     )
                     .await
@@ -1790,6 +1908,8 @@ async fn run_cli(
                         sandbox_backend: app.sandbox_backend,
                         price: app.price,
                         cli_no_sandbox: args.no_sandbox,
+                        #[cfg(feature = "codeintel")]
+                        codeintel: app.codeintel.clone(),
                     },
                     &app.cwd_path,
                     state,
@@ -1804,6 +1924,10 @@ async fn run_cli(
     #[cfg(feature = "mcp")]
     if let Some(manager) = mcp_manager {
         manager.shutdown_all().await;
+    }
+    #[cfg(feature = "codeintel")]
+    if let Some(ci) = codeintel {
+        ci.shutdown().await;
     }
 
     run_result

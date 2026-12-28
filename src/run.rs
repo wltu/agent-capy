@@ -1,7 +1,7 @@
 use crate::cli::{self, DIM, RESET};
 use crate::{
-    CliContextStrategy, CliProvider, SandboxVerbosity, build_context_manager_for_profile, exit,
-    project, repl,
+    CliCodeIntelMode, CliContextStrategy, CliProvider, SandboxVerbosity,
+    build_context_manager_for_profile, exit, project, repl,
 };
 use capy_core::catalog::ModelCatalog;
 use capy_core::config::{self, RoleKind, format_usd, parse_duration_human};
@@ -109,8 +109,32 @@ pub struct RunArgs {
     pub temperature: Option<f32>,
     /// Disable the OS sandbox (Seatbelt / Landlock)
     pub no_sandbox: bool,
+    /// Optional code intelligence mode override (`--codeintel off|treesitter|full`)
+    pub codeintel: Option<CliCodeIntelMode>,
     /// Headless (`-p`) execution: never prompt on stdin or enter raw terminal mode
     pub headless: bool,
+}
+
+/// Shared shutdown handles for background MCP and code intelligence services started during `/run`.
+#[derive(Clone, Default)]
+pub struct RunResourceSlots {
+    #[cfg(feature = "mcp")]
+    pub mcp: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
+    #[cfg(feature = "codeintel")]
+    pub codeintel: Arc<tokio::sync::Mutex<Option<Arc<capy_codeintel::CodeIntel>>>>,
+}
+
+impl RunResourceSlots {
+    pub async fn shutdown_all(&self) {
+        #[cfg(feature = "mcp")]
+        if let Some(manager) = self.mcp.lock().await.take() {
+            manager.shutdown_all().await;
+        }
+        #[cfg(feature = "codeintel")]
+        if let Some(ci) = self.codeintel.lock().await.take() {
+            ci.shutdown().await;
+        }
+    }
 }
 
 /// Fills unset fields of `RunArgs` from the active interactive session configuration.
@@ -257,6 +281,19 @@ pub fn parse_run_slash_args(raw: &str, config_path: Option<PathBuf>) -> Result<R
                     .map_err(|_| format!("invalid --max-resets value: {v}"))?;
                 args.max_resets = Some(n);
             }
+            "--codeintel" => {
+                let v = next_val(&mut i, "--codeintel")?;
+                args.codeintel = Some(match v {
+                    "off" => CliCodeIntelMode::Off,
+                    "treesitter" => CliCodeIntelMode::Treesitter,
+                    "full" => CliCodeIntelMode::Full,
+                    other => {
+                        return Err(format!(
+                            "invalid --codeintel `{other}` (expected off, treesitter, or full)"
+                        ));
+                    }
+                });
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown /run option: {other}"));
             }
@@ -343,6 +380,7 @@ async fn prepare_run_context(
             enabled: Some(false),
             ..config::PartialSandboxConfig::default()
         }),
+        codeintel: args.codeintel.map(CliCodeIntelMode::to_partial_config),
         ..config::PartialConfig::default()
     });
     app_config.validate()?;
@@ -472,6 +510,7 @@ async fn prepare_run_context(
         temperature: args.temperature,
         no_planner: args.no_planner,
         no_sandbox: args.no_sandbox,
+        codeintel: args.codeintel,
     };
 
     Ok(PreparedRunContext {
@@ -514,7 +553,7 @@ pub async fn run_long_in_tui(
     driver_tx: mpsc::Sender<capy_tui::DriverEvent>,
     stop_signal: Arc<RunStopSignal>,
     cancel_plan: Arc<tokio::sync::Notify>,
-    #[cfg(feature = "mcp")] mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
+    slots: RunResourceSlots,
 ) -> anyhow::Result<u8> {
     let PreparedRunContext {
         app_config,
@@ -566,6 +605,7 @@ pub async fn run_long_in_tui(
             temperature: init_template.temperature,
             no_planner: init_template.no_planner,
             no_sandbox: init_template.no_sandbox,
+            codeintel: init_template.codeintel,
             auto_approve: false,
         };
         match project::run_init_with_bridge(init_args, cwd, Some(bridge.clone())).await? {
@@ -649,8 +689,7 @@ pub async fn run_long_in_tui(
         quiet_stdio: true,
         tui_agent_tx: Some(agent_tx),
         tui_driver_tx: Some(driver_tx.clone()),
-        #[cfg(feature = "mcp")]
-        mcp_slot: Arc::clone(&mcp_slot),
+        slots: slots.clone(),
     })?;
 
     let (ev_tx, mut ev_rx) = mpsc::channel(128);
@@ -682,10 +721,7 @@ pub async fn run_long_in_tui(
     // `controller` was consumed by `run_new`/`resume`, closing `ev_tx` so `fwd_task` drains cleanly.
     let _ = fwd_task.await;
 
-    #[cfg(feature = "mcp")]
-    if let Some(manager) = mcp_slot.lock().await.take() {
-        manager.shutdown_all().await;
-    }
+    slots.shutdown_all().await;
 
     let (final_state, report_path) = run_res?;
     let summary = format_run_summary(&final_state, report_path.as_deref());
@@ -729,10 +765,7 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
     } = prepare_run_context(&args, cwd, verbosity).await?;
 
     let stop_signal = RunStopSignal::new();
-
-    #[cfg(feature = "mcp")]
-    let mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
+    let slots = RunResourceSlots::default();
 
     let executor = ProjectRunExecutor::new(ProjectRunExecutorSpec {
         project_root: cwd.to_path_buf(),
@@ -755,8 +788,7 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         tui_agent_tx: None,
         #[cfg(feature = "tui")]
         tui_driver_tx: None,
-        #[cfg(feature = "mcp")]
-        mcp_slot: Arc::clone(&mcp_slot),
+        slots: slots.clone(),
     })?;
 
     let (ev_tx, ev_rx) = mpsc::channel(128);
@@ -773,8 +805,7 @@ pub async fn run_long(args: RunArgs, cwd: &Path) -> anyhow::Result<u8> {
         },
         ev_rx,
         stop_signal,
-        #[cfg(feature = "mcp")]
-        &mcp_slot,
+        &slots,
     )
     .await?;
 
@@ -811,7 +842,7 @@ async fn run_plain_controller(
     params: PlainRunParams,
     ev_rx: mpsc::Receiver<RunEvent>,
     stop_signal: Arc<RunStopSignal>,
-    #[cfg(feature = "mcp")] mcp_slot: &tokio::sync::Mutex<Option<capy_mcp::McpManager>>,
+    slots: &RunResourceSlots,
 ) -> anyhow::Result<(RunState, Option<PathBuf>)> {
     let signal_guard = spawn_signal_watcher(stop_signal);
     let render_task = tokio::spawn(cli::render_run_events(ev_rx));
@@ -823,10 +854,7 @@ async fn run_plain_controller(
     };
 
     signal_guard.abort();
-    #[cfg(feature = "mcp")]
-    if let Some(manager) = mcp_slot.lock().await.take() {
-        manager.shutdown_all().await;
-    }
+    slots.shutdown_all().await;
 
     let out = run_res?;
     let _ = render_task.await;
@@ -903,6 +931,7 @@ struct InitTemplate {
     temperature: Option<f32>,
     no_planner: bool,
     no_sandbox: bool,
+    codeintel: Option<CliCodeIntelMode>,
 }
 
 struct ProjectRunExecutorSpec {
@@ -926,8 +955,7 @@ struct ProjectRunExecutorSpec {
     tui_agent_tx: Option<mpsc::Sender<agent::AgentEvent>>,
     #[cfg(feature = "tui")]
     tui_driver_tx: Option<mpsc::Sender<capy_tui::DriverEvent>>,
-    #[cfg(feature = "mcp")]
-    mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
+    slots: RunResourceSlots,
 }
 
 struct SubAgentRunParams<'a> {
@@ -966,8 +994,10 @@ struct ProjectRunExecutor {
     tui_driver_tx: Option<mpsc::Sender<capy_tui::DriverEvent>>,
     protected_guard: Arc<Mutex<ProtectedFiles>>,
     generator_registry: Option<tool::Registry>,
-    #[cfg(feature = "mcp")]
-    mcp_slot: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
+    #[cfg_attr(not(any(feature = "mcp", feature = "codeintel")), allow(dead_code))]
+    slots: RunResourceSlots,
+    #[cfg(feature = "codeintel")]
+    codeintel: Option<Arc<capy_codeintel::CodeIntel>>,
     #[cfg(not(feature = "mcp"))]
     mcp_warned: bool,
     active_ctx: Option<StartupContext>,
@@ -1008,8 +1038,9 @@ impl ProjectRunExecutor {
             tui_driver_tx: spec.tui_driver_tx,
             protected_guard: guard,
             generator_registry: None,
-            #[cfg(feature = "mcp")]
-            mcp_slot: spec.mcp_slot,
+            slots: spec.slots,
+            #[cfg(feature = "codeintel")]
+            codeintel: None,
             #[cfg(not(feature = "mcp"))]
             mcp_warned: false,
             active_ctx: None,
@@ -1036,7 +1067,7 @@ impl ProjectRunExecutor {
         if self.generator_registry.is_some() {
             return Ok(());
         }
-        #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
+        #[cfg_attr(not(any(feature = "mcp", feature = "codeintel")), allow(unused_mut))]
         let mut registry = registry_for_role(RoleRegistrySpec {
             role: Role::Generator,
             path_guard,
@@ -1047,6 +1078,39 @@ impl ProjectRunExecutor {
             extra_tools: Vec::new(),
             sandbox: Some(Arc::clone(&self.sandbox)),
         });
+        #[cfg(feature = "codeintel")]
+        if self.app_config.codeintel.enabled {
+            match capy_codeintel::CodeIntel::start(
+                &self.project_root,
+                path_guard.clone(),
+                self.app_config.codeintel.clone(),
+            )
+            .await
+            {
+                Ok(ci) => {
+                    crate::attach_codeintel_to_registry(
+                        &ci,
+                        &mut registry,
+                        path_guard,
+                        &self.loaded_prompts,
+                        self.app_config.timeout_secs,
+                        true,
+                    );
+                    *self.slots.codeintel.lock().await = Some(Arc::clone(&ci));
+                    self.codeintel = Some(ci);
+                }
+                Err(err) => {
+                    let msg = format!("warning: code intelligence unavailable: {err}");
+                    #[cfg(feature = "tui")]
+                    if let Some(tx) = &self.tui_driver_tx {
+                        let _ = tx.send(capy_tui::DriverEvent::Notice(msg.clone())).await;
+                    }
+                    if !self.quiet_stdio {
+                        eprintln!("{DIM}{msg}{RESET}");
+                    }
+                }
+            }
+        }
         #[cfg(feature = "mcp")]
         {
             let guard = Arc::clone(&self.protected_guard);
@@ -1067,7 +1131,7 @@ impl ProjectRunExecutor {
             #[cfg(not(feature = "tui"))]
             let _ = mcp_notices;
             if let Some(m) = manager {
-                *self.mcp_slot.lock().await = Some(m);
+                *self.slots.mcp.lock().await = Some(m);
             }
         }
         #[cfg(not(feature = "mcp"))]
@@ -1175,9 +1239,15 @@ impl ProjectRunExecutor {
         }
         #[cfg(not(feature = "tui"))]
         let _ = warning;
-        self.loaded_prompts.system_with_agents(
+        #[cfg(feature = "codeintel")]
+        let repo_map_text =
+            crate::render_clamped_repo_map(self.codeintel.as_deref(), &self.app_config);
+        #[cfg(not(feature = "codeintel"))]
+        let repo_map_text: Option<String> = None;
+        self.loaded_prompts.system_with_context(
             &self.project_root.display().to_string(),
             loaded_agents.as_ref().map(|a| a.text.as_str()),
+            repo_map_text.as_deref(),
         )
     }
 
@@ -1400,6 +1470,7 @@ impl RunExecutor for ProjectRunExecutor {
                 temperature: self.init_template.temperature,
                 no_planner: self.init_template.no_planner,
                 no_sandbox: self.init_template.no_sandbox,
+                codeintel: self.init_template.codeintel,
                 auto_approve: self.headless && self.trust,
             };
             match project::run_init_with_outcome(init_args, &self.project_root).await {
@@ -1504,7 +1575,8 @@ impl RunExecutor for ProjectRunExecutor {
             for round in 1..=max_rounds {
                 let draft_slot: Arc<Mutex<Option<SprintContract>>> = Arc::new(Mutex::new(None));
                 let gen_stop = Arc::new(AtomicBool::new(false));
-                let gen_reg = registry_for_role(RoleRegistrySpec {
+                #[cfg_attr(not(feature = "codeintel"), allow(unused_mut))]
+                let mut gen_reg = registry_for_role(RoleRegistrySpec {
                     role: Role::Planner,
                     path_guard: &path_guard,
                     prompts: &self.loaded_prompts,
@@ -1524,6 +1596,14 @@ impl RunExecutor for ProjectRunExecutor {
                     ],
                     sandbox: Some(Arc::clone(&self.sandbox)),
                 });
+                #[cfg(feature = "codeintel")]
+                if let Some(ref ci) = self.codeintel {
+                    ci.register_tools(
+                        &mut gen_reg,
+                        &self.loaded_prompts,
+                        self.app_config.timeout_secs,
+                    );
+                }
                 let mut gen_policy = policy::Policy::from_config(&self.app_config.permissions)
                     .with_headless(self.is_policy_headless())
                     .with_override("propose_contract", policy::Decision::Allow);
@@ -1576,7 +1656,8 @@ impl RunExecutor for ProjectRunExecutor {
                 let (eval_provider, eval_role) = self.evaluator.as_ref().expect("evaluator set");
                 let review_slot: Arc<Mutex<Option<ContractReview>>> = Arc::new(Mutex::new(None));
                 let eval_stop = Arc::new(AtomicBool::new(false));
-                let eval_reg = registry_for_role(RoleRegistrySpec {
+                #[cfg_attr(not(feature = "codeintel"), allow(unused_mut))]
+                let mut eval_reg = registry_for_role(RoleRegistrySpec {
                     role: Role::Planner,
                     path_guard: &path_guard,
                     prompts: &self.loaded_prompts,
@@ -1595,6 +1676,14 @@ impl RunExecutor for ProjectRunExecutor {
                     ],
                     sandbox: Some(Arc::clone(&self.sandbox)),
                 });
+                #[cfg(feature = "codeintel")]
+                if let Some(ref ci) = self.codeintel {
+                    ci.register_tools(
+                        &mut eval_reg,
+                        &self.loaded_prompts,
+                        self.app_config.timeout_secs,
+                    );
+                }
                 let mut eval_policy = policy::Policy::from_config(&self.app_config.permissions)
                     .with_headless(self.is_policy_headless())
                     .with_override("review_contract", policy::Decision::Allow);
@@ -2065,7 +2154,8 @@ impl RunExecutor for ProjectRunExecutor {
             let verdict_slot: Arc<Mutex<Option<SprintVerdict>>> = Arc::new(Mutex::new(None));
             let stop_flag = Arc::new(AtomicBool::new(false));
 
-            let eval_reg = registry_for_role(RoleRegistrySpec {
+            #[cfg_attr(not(feature = "codeintel"), allow(unused_mut))]
+            let mut eval_reg = registry_for_role(RoleRegistrySpec {
                 role: Role::Evaluator,
                 path_guard: &path_guard,
                 prompts: &self.loaded_prompts,
@@ -2089,6 +2179,14 @@ impl RunExecutor for ProjectRunExecutor {
                 ],
                 sandbox: Some(Arc::clone(&self.sandbox)),
             });
+            #[cfg(feature = "codeintel")]
+            if let Some(ref ci) = self.codeintel {
+                ci.register_tools(
+                    &mut eval_reg,
+                    &self.loaded_prompts,
+                    self.app_config.timeout_secs,
+                );
+            }
             let mut eval_policy = build_evaluator_policy(
                 &self.app_config.permissions,
                 &ctx.verify,

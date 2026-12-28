@@ -1,3 +1,4 @@
+pub mod engine;
 pub mod index;
 pub mod lang;
 pub mod lsp;
@@ -6,6 +7,7 @@ pub mod repomap;
 pub mod tools;
 pub mod watcher;
 
+pub use engine::CodeIntel;
 pub use index::{CodeIndex, IndexOptions, IndexStats};
 pub use lang::{ExtractedFile, LanguageAdapter, adapter_for};
 pub use lsp::{

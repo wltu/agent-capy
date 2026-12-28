@@ -728,9 +728,13 @@ macro_rules! make_err {
             "expected >= 400 symbols in agent-capy, got {}",
             index.total_symbols()
         );
+        #[cfg(not(debug_assertions))]
+        const BUDGET_MS: u64 = 200;
+        #[cfg(debug_assertions)]
+        const BUDGET_MS: u64 = 500;
         assert!(
-            index.stats().build_duration_ms < 200,
-            "indexing agent-capy took {}ms (budget < 200ms)",
+            index.stats().build_duration_ms < BUDGET_MS,
+            "indexing agent-capy took {}ms (budget < {BUDGET_MS}ms)",
             index.stats().build_duration_ms
         );
 

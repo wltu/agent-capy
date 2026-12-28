@@ -178,6 +178,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         needs_args: false,
     },
     SlashCommandSpec {
+        name: "/codeintel",
+        aliases: &[],
+        usage: "/codeintel [map]",
+        description: "Show tree-sitter index & LSP server status, or print the ranked repo map",
+        needs_args: false,
+    },
+    SlashCommandSpec {
         name: "/permissions",
         aliases: &[],
         usage: "/permissions",
