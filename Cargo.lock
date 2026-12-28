@@ -333,6 +333,7 @@ dependencies = [
 name = "capy-eval"
 version = "1.0.0"
 dependencies = [
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "thiserror 2.0.24",

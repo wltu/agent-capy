@@ -158,6 +158,9 @@ pub enum EvalSubcommand {
         baseline: PathBuf,
         /// Current eval JSONL file
         current: PathBuf,
+        /// Primary metric for the paired verdict (pass@1, pass@k, pass@<N>, all@k, all@<N>)
+        #[arg(long, default_value = "pass@1", value_parser = capy_eval::compare_stats::CompareMetric::parse)]
+        metric: capy_eval::compare_stats::CompareMetric,
     },
 }
 
@@ -429,10 +432,15 @@ pub enum EvalRecord {
 }
 
 pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
-    if let Some(EvalSubcommand::Compare { baseline, current }) = args.subcommand {
+    if let Some(EvalSubcommand::Compare {
+        baseline,
+        current,
+        metric,
+    }) = args.subcommand
+    {
         let base_run = compare::load_eval_run(&baseline)?;
         let curr_run = compare::load_eval_run(&current)?;
-        let cmp = compare::compare_runs(&base_run, &curr_run);
+        let cmp = compare::compare_runs_with_metric(&base_run, &curr_run, metric);
         print!("{}", compare::format_comparison(&cmp));
         println!(
             "\n3a. Go/no-go row:\n{}",
