@@ -1738,7 +1738,16 @@ impl TrialRunner {
                 res.reorientation_tokens,
                 res.early_wrap_ups,
             ),
-            None => (0, 0, 0, None, 0, 0, 0, 0),
+            None => (
+                metrics.streamed_turns,
+                metrics.streamed_prompt_tokens,
+                metrics.streamed_completion_tokens,
+                metrics.streamed_cost_usd,
+                0,
+                0,
+                0,
+                0,
+            ),
         };
 
         let mut features_passed = None;
@@ -2303,6 +2312,10 @@ pub struct StreamMetrics {
     pub edit_failures: u32,
     pub same_file_edit_failures: u32,
     pub policy_denials: u32,
+    pub streamed_turns: u32,
+    pub streamed_prompt_tokens: u64,
+    pub streamed_completion_tokens: u64,
+    pub streamed_cost_usd: Option<f64>,
     pub final_result: Option<JsonResult>,
 }
 
@@ -2332,6 +2345,10 @@ fn looks_like_policy_denial(content: &str) -> bool {
         || low.contains("not allowed by policy")
         || low.contains("permission denied")
         || low.contains("declined by user")
+        || low.contains("requires interactive approval")
+        || low.contains("denied by configuration")
+        || low.contains("matches deny_run")
+        || low.contains("matches deny_bash")
         || low.contains("sandbox")
 }
 
@@ -2413,9 +2430,25 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
                 }
                 metrics.final_result = Some(*res);
             }
+            StreamJsonEvent::Usage {
+                prompt_tokens,
+                completion_tokens,
+                cost_usd,
+                ..
+            } => {
+                metrics.streamed_turns = metrics.streamed_turns.saturating_add(1);
+                metrics.streamed_prompt_tokens = metrics
+                    .streamed_prompt_tokens
+                    .saturating_add(u64::from(prompt_tokens));
+                metrics.streamed_completion_tokens = metrics
+                    .streamed_completion_tokens
+                    .saturating_add(u64::from(completion_tokens));
+                if let Some(c) = cost_usd {
+                    *metrics.streamed_cost_usd.get_or_insert(0.0) += c;
+                }
+            }
             StreamJsonEvent::SessionStart { .. }
             | StreamJsonEvent::ReasoningDelta { .. }
-            | StreamJsonEvent::Usage { .. }
             | StreamJsonEvent::ContextWarning { .. }
             | StreamJsonEvent::Compacted { .. }
             | StreamJsonEvent::ResetRequested { .. }
@@ -3433,6 +3466,43 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
         let excerpt = summarize_transcript_excerpt(&ndjson, 500);
         assert!(excerpt.contains("err:edit_file"), "{excerpt}");
         assert!(excerpt.contains("err:write_file"), "{excerpt}");
+    }
+
+    #[test]
+    fn stream_metrics_tracks_usage_and_turns_without_final_result() {
+        let events = [
+            StreamJsonEvent::Usage {
+                prompt_tokens: 1200,
+                completion_tokens: 250,
+                cost_usd: Some(0.001),
+                decode_tok_s: Some(12.5),
+            },
+            StreamJsonEvent::ToolResult {
+                id: "b1".into(),
+                name: "bash".into(),
+                content: "headless mode: `bash` requires interactive approval".into(),
+                is_error: true,
+                malformed_kind: None,
+            },
+            StreamJsonEvent::Usage {
+                prompt_tokens: 1800,
+                completion_tokens: 400,
+                cost_usd: Some(0.002),
+                decode_tok_s: Some(11.0),
+            },
+        ];
+        let ndjson = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let m = parse_stream_json_metrics(&ndjson);
+        assert!(m.final_result.is_none());
+        assert_eq!(m.streamed_turns, 2);
+        assert_eq!(m.streamed_prompt_tokens, 3000);
+        assert_eq!(m.streamed_completion_tokens, 650);
+        assert!((m.streamed_cost_usd.unwrap() - 0.003).abs() < 1e-9);
+        assert_eq!(m.policy_denials, 1);
     }
 
     #[test]
