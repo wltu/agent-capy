@@ -265,11 +265,27 @@ impl WorktreePool {
             path.as_os_str(),
             OsStr::new(&self.base.commit_sha),
         ];
-        let out = run_git_env_os(&self.base.repo_root, &args, &[]).await?;
-        if !out.status.success() {
+        // Concurrent `git worktree add` calls on a fresh repo can transiently race when
+        // creating `.git/worktrees/` or taking git metadata locks; retry briefly on failure.
+        let mut last_stderr = String::new();
+        let mut added = false;
+        for retry in 0..3u64 {
+            if retry > 0 {
+                if path.exists() {
+                    let _ = fs::remove_dir_all(&path);
+                }
+                tokio::time::sleep(Duration::from_millis(25 * retry)).await;
+            }
+            let out = run_git_env_os(&self.base.repo_root, &args, &[]).await?;
+            if out.status.success() {
+                added = true;
+                break;
+            }
+            last_stderr = out.stderr;
+        }
+        if !added {
             return Err(HarnessError::Git(format!(
-                "git worktree add failed for attempt {attempt_id}: {}",
-                out.stderr
+                "git worktree add failed for attempt {attempt_id}: {last_stderr}"
             )));
         }
 
@@ -332,10 +348,14 @@ impl WorktreeGuard {
             Ok(out) => !out.status.success(),
             Err(_) => true,
         };
-        if remove_failed && self.path.exists() {
-            let _ = fs::remove_dir_all(&self.path);
+        // Avoid running `git worktree prune` when `worktree remove` succeeded: a concurrent
+        // `git worktree prune` can race with a sibling attempt's in-flight `git worktree add`.
+        if remove_failed {
+            if self.path.exists() {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+            let _ = run_git_env(&self.repo_root, &["worktree", "prune"], &[]).await;
         }
-        let _ = run_git_env(&self.repo_root, &["worktree", "prune"], &[]).await;
         let _ = fs::remove_dir(&self.run_dir);
         Ok(())
     }

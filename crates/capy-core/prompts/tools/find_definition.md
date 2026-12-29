@@ -1,0 +1,1 @@
+Find where a symbol (function, method, struct, enum, trait, class, constant, or type) is defined in the project, returning ranked locations with line ranges and signature snippets. Optionally narrow by `kind` (e.g. `fn`, `struct`, `trait`, `method`) or `path` (file or directory). Uses the active language server when ready and falls back to the tree-sitter syntax index.

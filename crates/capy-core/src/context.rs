@@ -567,7 +567,7 @@ pub fn apply_compaction_to_messages(messages: &mut Vec<Message>, kept_tail: usiz
     messages.splice(replace_start..tail_start, replacement);
 }
 
-fn estimate_str_tokens(s: &str) -> u32 {
+pub fn estimate_str_tokens(s: &str) -> u32 {
     s.len().div_ceil(4).min(u32::MAX as usize) as u32
 }
 

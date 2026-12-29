@@ -45,6 +45,8 @@ jobs:
       - run: cargo test --no-default-features --features sandbox
       - run: cargo clippy --no-default-features --features tui --all-targets -- -D warnings
       - run: cargo test --no-default-features --features tui
+      - run: cargo clippy --no-default-features --features codeintel --all-targets -- -D warnings
+      - run: cargo test --no-default-features --features codeintel
       - run: cargo clippy --no-default-features --features openai,anthropic,gemini --all-targets -- -D warnings
       - run: cargo test --no-default-features --features openai,anthropic,gemini
 

@@ -1,11 +1,15 @@
 use super::file_ops::{read_existing_utf8, unified_diff, write_atomic};
 use super::{PathGuard, Tool, ToolError, ToolFuture, Typed, TypedTool, truncate_line};
+use capy_core::tool::PostEditHook;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use similar::TextDiff;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 pub struct EditFileTool {
     guard: PathGuard,
+    post_edit: Option<Arc<dyn PostEditHook>>,
 }
 
 impl EditFileTool {
@@ -21,7 +25,19 @@ impl EditFileTool {
         guard: PathGuard,
         description: impl Into<String>,
     ) -> Box<dyn Tool> {
-        Box::new(Typed::new("edit_file", description, EditFileTool { guard }))
+        Self::boxed_with_description_and_hook(guard, description, None)
+    }
+
+    pub fn boxed_with_description_and_hook(
+        guard: PathGuard,
+        description: impl Into<String>,
+        post_edit: Option<Arc<dyn PostEditHook>>,
+    ) -> Box<dyn Tool> {
+        Box::new(Typed::new(
+            "edit_file",
+            description,
+            EditFileTool { guard, post_edit },
+        ))
     }
 }
 
@@ -30,11 +46,25 @@ impl TypedTool for EditFileTool {
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
         let guard = self.guard.clone();
+        let post_edit = self.post_edit.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                edit_file_in(&guard, &input.path, &input.old_string, &input.new_string)
+            let outcome = tokio::task::spawn_blocking(move || {
+                edit_file_outcome(&guard, &input.path, &input.old_string, &input.new_string)
             })
-            .await?
+            .await??;
+            let mut summary = outcome.summary;
+            if let Some(hook) = post_edit
+                && let Some(note) = hook
+                    .on_file_written(outcome.abs_path, outcome.rel_display, outcome.updated)
+                    .await
+                && !note.trim().is_empty()
+            {
+                summary.push('\n');
+                summary.push_str(note.trim_end());
+                let total = summary.len() as u64;
+                summary = capy_core::tool::truncate(summary, total);
+            }
+            Ok(summary)
         })
     }
 
@@ -258,23 +288,46 @@ fn preview_edit_in(
     Ok(unified_diff(&rel, &original, &plan.updated, false))
 }
 
-fn edit_file_in(
+struct EditOutcome {
+    summary: String,
+    abs_path: PathBuf,
+    rel_display: String,
+    updated: String,
+}
+
+fn edit_file_outcome(
     guard: &PathGuard,
     path: &str,
     old_string: &str,
     new_string: &str,
-) -> Result<String, ToolError> {
+) -> Result<EditOutcome, ToolError> {
     let (target, rel, original) = read_target_for_edit(guard, path)?;
     let plan = plan_edit(&rel, &original, old_string, new_string)?;
     write_atomic(&target, plan.updated.as_bytes())?;
-    Ok(format!(
+    let summary = format!(
         "edited {rel} (replaced line{})",
         if plan.start_line == plan.end_line {
             format!(" {}", plan.start_line)
         } else {
             format!("s {}-{}", plan.start_line, plan.end_line)
         }
-    ))
+    );
+    Ok(EditOutcome {
+        summary,
+        abs_path: target,
+        rel_display: rel,
+        updated: plan.updated,
+    })
+}
+
+#[cfg(test)]
+fn edit_file_in(
+    guard: &PathGuard,
+    path: &str,
+    old_string: &str,
+    new_string: &str,
+) -> Result<String, ToolError> {
+    edit_file_outcome(guard, path, old_string, new_string).map(|o| o.summary)
 }
 
 #[cfg(test)]
@@ -535,5 +588,58 @@ mod tests {
             "hello\n"
         );
         assert!(!tree.root.join("missing.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn post_edit_hook_fires_only_on_successful_edit_and_caps_output() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHook {
+            calls: AtomicUsize,
+            note: Option<String>,
+        }
+        impl PostEditHook for CountingHook {
+            fn on_file_written(
+                &self,
+                _abs_path: PathBuf,
+                _rel_display: String,
+                _new_content: String,
+            ) -> capy_core::tool::PostEditFuture<'_> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let note = self.note.clone();
+                Box::pin(async move { note })
+            }
+        }
+
+        let tree = TempTree::new("edit_hook");
+        tree.write("a.txt", "hello world\n");
+        let guard = PathGuard::default_for(&tree.root).unwrap();
+        let hook = Arc::new(CountingHook {
+            calls: AtomicUsize::new(0),
+            note: Some(format!(
+                "diag: {}",
+                "x".repeat(capy_core::tool::limits::READ_LIMIT + 500)
+            )),
+        });
+        let tool = EditFileTool::boxed_with_description_and_hook(guard, "edit", Some(hook.clone()));
+
+        // preview() and failed edits must NOT invoke the hook.
+        tool.preview(&json!({ "path": "a.txt", "old_string": "hello", "new_string": "hi" }))
+            .unwrap();
+        assert!(
+            tool.run(json!({ "path": "a.txt", "old_string": "nope", "new_string": "hi" }))
+                .await
+                .is_err()
+        );
+        assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+
+        // Successful edit fires the hook once and caps output at READ_LIMIT + marker.
+        let out = tool
+            .run(json!({ "path": "a.txt", "old_string": "hello", "new_string": "hi" }))
+            .await
+            .unwrap();
+        assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
+        assert!(out.contains("diag: "));
+        assert!(out.contains("truncated"));
     }
 }

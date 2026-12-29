@@ -3,9 +3,10 @@
 
 use crate::cli::{DIM, RED, RESET};
 use crate::{
-    SandboxVerbosity, build_context_manager, build_provider, build_provider_for_role, diagnostics,
-    exit, headless, init_sandbox_runtime, load_agents_with_notice, parse_bool_flag,
-    provider_kind_name, register_builtin_tools_with_env, time_travel,
+    BuiltinToolsConfig, SandboxVerbosity, build_context_manager, build_provider,
+    build_provider_for_role, diagnostics, exit, headless, init_sandbox_runtime,
+    load_agents_with_notice, parse_bool_flag, provider_kind_name, register_builtin_tools,
+    time_travel,
 };
 use capy_core::catalog::ModelCatalog;
 use capy_core::config::{AppConfig, ModelPrice, RoleKind};
@@ -616,22 +617,59 @@ impl AttemptEnvFactory for CliAttemptFactory {
             let extra_env = build_env.env_pairs_for(sandbox_enforcing);
             let guard =
                 PathGuard::with_extra_denies(&worktree_path, &app_config.permissions.deny_paths)?;
+
+            #[cfg(feature = "codeintel")]
+            let codeintel = if app_config.codeintel.enabled {
+                let mut ci_cfg = app_config.codeintel.clone();
+                // Per-worktree attempts stay lightweight (tree-sitter index + synchronous
+                // post-edit refresh) without spawning N parallel language servers or watchers.
+                ci_cfg.lsp = false;
+                capy_codeintel::CodeIntel::start_with_options(
+                    &worktree_path,
+                    guard.clone(),
+                    ci_cfg,
+                    false,
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
+            #[cfg(feature = "codeintel")]
+            let post_edit = codeintel.as_ref().map(|ci| ci.post_edit_hook());
+            #[cfg(not(feature = "codeintel"))]
+            let post_edit = None;
+
             let mut registry = Registry::new();
-            register_builtin_tools_with_env(
+            register_builtin_tools(
                 &mut registry,
-                &guard,
-                &loaded_prompts,
-                app_config.timeout_secs,
-                Arc::clone(&sandbox),
-                &extra_env,
+                BuiltinToolsConfig {
+                    guard: &guard,
+                    prompts: &loaded_prompts,
+                    timeout_secs: app_config.timeout_secs,
+                    sandbox: Arc::clone(&sandbox),
+                    extra_env: &extra_env,
+                    post_edit,
+                },
                 |t| t,
             );
+            #[cfg(feature = "codeintel")]
+            if let Some(ref ci) = codeintel {
+                ci.register_tools(&mut registry, &loaded_prompts, app_config.timeout_secs);
+            }
 
             let (loaded_agents, _) = load_agents_with_notice(&app_config, &guard, quiet_warnings);
+            #[cfg(feature = "codeintel")]
+            let repo_map_text = crate::render_clamped_repo_map(codeintel.as_deref(), &app_config);
+            #[cfg(not(feature = "codeintel"))]
+            let repo_map_text: Option<String> = None;
             // Use uniform relative "." instead of the random per-attempt temp worktree path so
-            // all attempts share an identical system prompt + AGENTS.md + task prefix for KV caching.
-            let system_prompt = loaded_prompts
-                .system_with_agents(".", loaded_agents.as_ref().map(|a| a.text.as_str()));
+            // all attempts share an identical system prompt + AGENTS.md + repo map prefix for KV caching.
+            let system_prompt = loaded_prompts.system_with_context(
+                ".",
+                loaded_agents.as_ref().map(|a| a.text.as_str()),
+                repo_map_text.as_deref(),
+            );
 
             let policy = Policy::from_config(&app_config.permissions)
                 .with_headless(true)

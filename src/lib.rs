@@ -14,6 +14,38 @@ use capy_providers::ollama;
 use capy_providers::openai;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliCodeIntelMode {
+    Off,
+    Treesitter,
+    Full,
+}
+
+impl CliCodeIntelMode {
+    pub fn to_partial_config(self) -> config::PartialCodeIntelConfig {
+        match self {
+            Self::Off => config::PartialCodeIntelConfig {
+                enabled: Some(false),
+                repo_map: Some(false),
+                lsp: Some(false),
+                ..config::PartialCodeIntelConfig::default()
+            },
+            Self::Treesitter => config::PartialCodeIntelConfig {
+                enabled: Some(true),
+                repo_map: Some(true),
+                lsp: Some(false),
+                ..config::PartialCodeIntelConfig::default()
+            },
+            Self::Full => config::PartialCodeIntelConfig {
+                enabled: Some(true),
+                repo_map: Some(true),
+                lsp: Some(true),
+                ..config::PartialCodeIntelConfig::default()
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum CliContextStrategy {
     Compact,
     Reset,

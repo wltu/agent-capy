@@ -46,6 +46,8 @@ pub struct EvalComparison {
     pub current_malformed_rate: f64,
     pub baseline_strategy: Option<String>,
     pub current_strategy: Option<String>,
+    pub baseline_codeintel_mode: Option<String>,
+    pub current_codeintel_mode: Option<String>,
     pub baseline_resets: u64,
     pub current_resets: u64,
     pub baseline_reorient_pct: f64,
@@ -257,6 +259,8 @@ pub fn compare_runs(baseline: &LoadedEvalRun, current: &LoadedEvalRun) -> EvalCo
         current_malformed_rate: curr_mal,
         baseline_strategy: baseline.header.context_strategy.clone(),
         current_strategy: current.header.context_strategy.clone(),
+        baseline_codeintel_mode: baseline.header.codeintel_mode.clone(),
+        current_codeintel_mode: current.header.codeintel_mode.clone(),
         baseline_resets: baseline.summary.total_resets,
         current_resets: current.summary.total_resets,
         baseline_reorient_pct: baseline.summary.avg_reorientation_pct,
@@ -285,6 +289,13 @@ pub fn format_comparison(cmp: &EvalComparison) -> String {
         out.push_str(&format!(
             "Note: baseline={} (runs={}) vs current={} (runs={})\n",
             cmp.baseline_model, cmp.baseline_runs, cmp.current_model, cmp.current_runs
+        ));
+    }
+    if cmp.baseline_codeintel_mode.is_some() || cmp.current_codeintel_mode.is_some() {
+        out.push_str(&format!(
+            "CodeIntel: {} -> {}\n",
+            cmp.baseline_codeintel_mode.as_deref().unwrap_or("default"),
+            cmp.current_codeintel_mode.as_deref().unwrap_or("default"),
         ));
     }
     out.push('\n');
@@ -459,6 +470,7 @@ mod tests {
             use_sprint_contracts: None,
             evaluator_model: None,
             attempts: None,
+            codeintel_mode: None,
         }
     }
 

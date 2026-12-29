@@ -20,6 +20,14 @@ capy-providers = { path = "crates/capy-providers" }
 capy-mcp = { path = "crates/capy-mcp" }
 capy-sandbox = { path = "crates/capy-sandbox" }
 capy-tui = { path = "crates/capy-tui" }
+capy-codeintel = { path = "crates/capy-codeintel" }
+tree-sitter = "0.26"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-typescript = "0.23"
+notify-debouncer-mini = "0.8"
+lsp-types = "0.97"
 rmcp = { version = "3.17.0", default-features = false }
 anyhow = "1.0.105"
 thiserror = "2.0.24"
@@ -65,7 +73,7 @@ readme = "README.md"
 default-run = "capy"
 
 [features]
-default = ["openai", "anthropic", "gemini", "capy-infer", "mcp", "sandbox", "tui"]
+default = ["openai", "anthropic", "gemini", "capy-infer", "mcp", "sandbox", "tui", "codeintel"]
 openai = ["capy-providers/openai"]
 anthropic = ["capy-providers/anthropic"]
 gemini = ["capy-providers/gemini"]
@@ -73,6 +81,7 @@ capy-infer = ["capy-providers/capy-infer"]
 mcp = ["dep:capy-mcp"]
 sandbox = ["dep:capy-sandbox"]
 tui = ["dep:capy-tui"]
+codeintel = ["dep:capy-codeintel"]
 
 [dependencies]
 capy-core.workspace = true
@@ -83,6 +92,7 @@ capy-providers = { workspace = true, default-features = false }
 capy-mcp = { workspace = true, optional = true }
 capy-sandbox = { workspace = true, optional = true }
 capy-tui = { workspace = true, optional = true }
+capy-codeintel = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 regex.workspace = true
@@ -112,6 +122,21 @@ path = "src/main.rs"
 [[bin]]
 name = "capy-eval"
 path = "src/bin/capy_eval.rs"
+
+[profile.dev.package.tree-sitter]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-rust]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-python]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-go]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-typescript]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

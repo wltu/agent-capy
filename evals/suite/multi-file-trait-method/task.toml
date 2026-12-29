@@ -1,0 +1,12 @@
+name = "multi-file-trait-method"
+prompt = "Add a required method `fn priority(&self) -> u8` to the `Handler` trait in `src/traits.rs` and implement it across every handler in `src/handlers/` (`auth.rs` returns 10, `metrics.rs` returns 5, `logging.rs` returns 1, `fallback.rs` returns 0). Update `Router::dispatch_order` in `src/router.rs` so it sorts handler names by descending `priority()` (breaking ties alphabetically by `name()`). Run `cargo test` to verify."
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 15
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

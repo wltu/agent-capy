@@ -41,6 +41,8 @@ pub struct ReplTuiOptions {
     pub initial_setup: Option<Box<SetupSnapshot>>,
     pub sandbox_backend: String,
     pub cli_no_sandbox: bool,
+    #[cfg(feature = "codeintel")]
+    pub codeintel: Option<Arc<capy_codeintel::CodeIntel>>,
 }
 
 fn context_meter(state: &repl::ReplState, specs: &[ToolSpec]) -> ContextMeter {
@@ -302,6 +304,8 @@ pub async fn run_repl_tui(
     let mut sandbox_backend = opts.sandbox_backend.clone();
     let allow_writes = opts.allow_writes;
     let cli_no_sandbox = opts.cli_no_sandbox;
+    #[cfg(feature = "codeintel")]
+    let mut codeintel = opts.codeintel;
     let loaded_prompts = opts.loaded_prompts;
     let mut registry = opts.registry;
     let cwd_buf = cwd.to_path_buf();
@@ -1269,6 +1273,15 @@ pub async fn run_repl_tui(
                     let report = diagnostics::format_sandbox_report(&app_config, &sandbox_backend);
                     let _ = driver_tx.send(DriverEvent::Notice(report)).await;
                 }
+                UiCommand::CodeIntelCommand(args) => {
+                    let report = repl::format_codeintel_command(
+                        #[cfg(feature = "codeintel")]
+                        codeintel.as_ref(),
+                        &args,
+                    )
+                    .await;
+                    let _ = driver_tx.send(DriverEvent::Notice(report)).await;
+                }
                 UiCommand::ShowPermissions => {
                     let report = diagnostics::format_permissions_report(&state.policy);
                     let _ = driver_tx.send(DriverEvent::Notice(report)).await;
@@ -1373,6 +1386,7 @@ pub async fn run_repl_tui(
                         temperature: cli_temperature,
                         no_planner: !app_config.v2.use_planner,
                         no_sandbox: !app_config.sandbox.enabled,
+                        codeintel: None,
                         auto_approve: false,
                     };
                     let cancel_notify = Arc::new(Notify::new());
@@ -1561,10 +1575,7 @@ pub async fn run_repl_tui(
 
                     let stop_signal = capy_harness::runner::RunStopSignal::new();
                     let cancel_plan = Arc::new(Notify::new());
-                    #[cfg(feature = "mcp")]
-                    let mcp_slot: Arc<
-                        tokio::sync::Mutex<Option<capy_mcp::McpManager>>,
-                    > = Arc::new(tokio::sync::Mutex::new(None));
+                    let run_slots = run::RunResourceSlots::default();
                     let run_res = {
                         let mut fut = std::pin::pin!(run::run_long_in_tui(
                             run_args,
@@ -1573,8 +1584,7 @@ pub async fn run_repl_tui(
                             driver_tx.clone(),
                             Arc::clone(&stop_signal),
                             Arc::clone(&cancel_plan),
-                            #[cfg(feature = "mcp")]
-                            Arc::clone(&mcp_slot),
+                            run_slots.clone(),
                         ));
                         loop {
                             tokio::select! {
@@ -1602,10 +1612,7 @@ pub async fn run_repl_tui(
                             }
                         }
                     };
-                    #[cfg(feature = "mcp")]
-                    if let Some(manager) = mcp_slot.lock().await.take() {
-                        manager.shutdown_all().await;
-                    }
+                    run_slots.shutdown_all().await;
                     match run_res {
                         Ok(code) if code == exit::EXIT_CANCELLED => {
                             let _ = driver_tx
@@ -1757,12 +1764,50 @@ pub async fn run_repl_tui(
                                     let agents_changed =
                                         effective.load_agents_md != app_config.load_agents_md;
 
+                                    #[cfg(feature = "codeintel")]
+                                    {
+                                        let ci_needs_rebuild = effective.permissions.deny_paths
+                                            != app_config.permissions.deny_paths
+                                            || effective.codeintel != app_config.codeintel;
+                                        if ci_needs_rebuild {
+                                            if let Some(old_ci) = codeintel.take() {
+                                                old_ci.shutdown().await;
+                                            }
+                                            crate::remove_codeintel_tools(&mut registry);
+                                            if effective.codeintel.enabled
+                                                && let Ok(new_ci) =
+                                                    capy_codeintel::CodeIntel::start(
+                                                        cwd,
+                                                        new_guard.clone(),
+                                                        effective.codeintel.clone(),
+                                                    )
+                                                    .await
+                                            {
+                                                new_ci.register_tools(
+                                                    &mut registry,
+                                                    &loaded_prompts,
+                                                    effective.timeout_secs,
+                                                );
+                                                codeintel = Some(new_ci);
+                                            }
+                                        }
+                                    }
+
+                                    #[cfg(feature = "codeintel")]
+                                    let post_edit =
+                                        codeintel.as_ref().map(|ci| ci.post_edit_hook());
+                                    #[cfg(not(feature = "codeintel"))]
+                                    let post_edit = None;
                                     crate::register_builtin_tools(
                                         &mut registry,
-                                        &new_guard,
-                                        &loaded_prompts,
-                                        effective.timeout_secs,
-                                        new_sandbox,
+                                        crate::BuiltinToolsConfig {
+                                            guard: &new_guard,
+                                            prompts: &loaded_prompts,
+                                            timeout_secs: effective.timeout_secs,
+                                            sandbox: new_sandbox,
+                                            extra_env: &[],
+                                            post_edit,
+                                        },
                                         |t| t,
                                     );
                                     if let Some(ref bridge) = ide_bridge {
@@ -2010,6 +2055,10 @@ pub async fn run_repl_tui(
             }
         }
         bg_tasks.abort_all();
+        #[cfg(feature = "codeintel")]
+        if let Some(ci) = codeintel.take() {
+            ci.shutdown().await;
+        }
         drop(agent_tx);
         drop(driver_tx);
         (state, price)

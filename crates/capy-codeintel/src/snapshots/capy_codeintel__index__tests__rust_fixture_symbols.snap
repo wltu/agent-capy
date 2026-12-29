@@ -1,0 +1,210 @@
+---
+source: crates/capy-codeintel/src/index.rs
+expression: "&parsed.symbols"
+---
+[
+  {
+    "name": "config",
+    "kind": "module",
+    "line_range": {
+      "start": 1,
+      "end": 1
+    },
+    "name_line": 1,
+    "name_col_utf16": 8,
+    "signature": "pub mod config"
+  },
+  {
+    "name": "DEFAULT_PORT",
+    "kind": "const",
+    "line_range": {
+      "start": 3,
+      "end": 3
+    },
+    "name_line": 3,
+    "name_col_utf16": 10,
+    "signature": "pub const DEFAULT_PORT: u16"
+  },
+  {
+    "name": "APP_NAME",
+    "kind": "static",
+    "line_range": {
+      "start": 4,
+      "end": 4
+    },
+    "name_line": 4,
+    "name_col_utf16": 11,
+    "signature": "pub static APP_NAME: &str"
+  },
+  {
+    "name": "BoxFuture",
+    "kind": "type_alias",
+    "line_range": {
+      "start": 5,
+      "end": 5
+    },
+    "name_line": 5,
+    "name_col_utf16": 9,
+    "signature": "pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>"
+  },
+  {
+    "name": "Service",
+    "kind": "trait",
+    "line_range": {
+      "start": 7,
+      "end": 12
+    },
+    "name_line": 7,
+    "name_col_utf16": 10,
+    "signature": "pub trait Service"
+  },
+  {
+    "name": "name",
+    "kind": "method",
+    "line_range": {
+      "start": 8,
+      "end": 8
+    },
+    "name_line": 8,
+    "name_col_utf16": 7,
+    "signature": "fn name(&self) -> &str",
+    "parent": "Service"
+  },
+  {
+    "name": "start",
+    "kind": "method",
+    "line_range": {
+      "start": 9,
+      "end": 11
+    },
+    "name_line": 9,
+    "name_col_utf16": 7,
+    "signature": "fn start(&mut self) -> Result<(), Error>",
+    "parent": "Service"
+  },
+  {
+    "name": "Server",
+    "kind": "struct",
+    "line_range": {
+      "start": 15,
+      "end": 17
+    },
+    "name_line": 15,
+    "name_col_utf16": 11,
+    "signature": "pub struct Server<T>"
+  },
+  {
+    "name": "Wrapper",
+    "kind": "struct",
+    "line_range": {
+      "start": 19,
+      "end": 19
+    },
+    "name_line": 19,
+    "name_col_utf16": 11,
+    "signature": "pub struct Wrapper(pub usize)"
+  },
+  {
+    "name": "Error",
+    "kind": "enum",
+    "line_range": {
+      "start": 21,
+      "end": 24
+    },
+    "name_line": 21,
+    "name_col_utf16": 9,
+    "signature": "pub enum Error"
+  },
+  {
+    "name": "Server<T>",
+    "kind": "impl",
+    "line_range": {
+      "start": 26,
+      "end": 39
+    },
+    "name_line": 26,
+    "name_col_utf16": 8,
+    "signature": "impl<T> Server<T>"
+  },
+  {
+    "name": "new",
+    "kind": "method",
+    "line_range": {
+      "start": 27,
+      "end": 29
+    },
+    "name_line": 27,
+    "name_col_utf16": 11,
+    "signature": "pub fn new(inner: T) -> Self",
+    "parent": "Server<T>"
+  },
+  {
+    "name": "run",
+    "kind": "method",
+    "line_range": {
+      "start": 31,
+      "end": 38
+    },
+    "name_line": 31,
+    "name_col_utf16": 17,
+    "signature": "pub async fn run(&mut self, port: u16) -> Result<(), Error>",
+    "parent": "Server<T>"
+  },
+  {
+    "name": "Service for Server<T>",
+    "kind": "impl",
+    "line_range": {
+      "start": 41,
+      "end": 45
+    },
+    "name_line": 41,
+    "name_col_utf16": 20,
+    "signature": "impl<T> Service for Server<T>"
+  },
+  {
+    "name": "name",
+    "kind": "method",
+    "line_range": {
+      "start": 42,
+      "end": 44
+    },
+    "name_line": 42,
+    "name_col_utf16": 7,
+    "signature": "fn name(&self) -> &str",
+    "parent": "Service for Server<T>"
+  },
+  {
+    "name": "helpers",
+    "kind": "module",
+    "line_range": {
+      "start": 47,
+      "end": 51
+    },
+    "name_line": 47,
+    "name_col_utf16": 8,
+    "signature": "pub mod helpers"
+  },
+  {
+    "name": "greet",
+    "kind": "function",
+    "line_range": {
+      "start": 48,
+      "end": 50
+    },
+    "name_line": 48,
+    "name_col_utf16": 11,
+    "signature": "pub fn greet(who: &str) -> String",
+    "parent": "helpers"
+  },
+  {
+    "name": "make_err",
+    "kind": "macro",
+    "line_range": {
+      "start": 53,
+      "end": 57
+    },
+    "name_line": 53,
+    "name_col_utf16": 13,
+    "signature": "macro_rules! make_err"
+  }
+]

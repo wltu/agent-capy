@@ -92,6 +92,7 @@ enum ReplInput<'a> {
     Doctor,
     Mcp,
     Sandbox,
+    CodeIntel(&'a str),
     Permissions,
     Ide(&'a str),
     Reasoning,
@@ -132,6 +133,7 @@ fn classify_input(line: &str) -> ReplInput<'_> {
         "/doctor" => ReplInput::Doctor,
         "/mcp" => ReplInput::Mcp,
         "/sandbox" => ReplInput::Sandbox,
+        "/codeintel" => ReplInput::CodeIntel(rest),
         "/permissions" => ReplInput::Permissions,
         "/ide" => ReplInput::Ide(rest),
         "/reasoning" => ReplInput::Reasoning,
@@ -141,6 +143,42 @@ fn classify_input(line: &str) -> ReplInput<'_> {
         "/run" => ReplInput::Run(rest),
         "/parallel" => ReplInput::Parallel(rest),
         _ => ReplInput::Task(trimmed),
+    }
+}
+
+pub(crate) async fn format_codeintel_command(
+    #[cfg(feature = "codeintel")] codeintel: Option<&std::sync::Arc<capy_codeintel::CodeIntel>>,
+    raw_args: &str,
+) -> String {
+    #[cfg(not(feature = "codeintel"))]
+    {
+        let _ = raw_args;
+        "Code intelligence is disabled in this build (rebuild with `--features codeintel`).".into()
+    }
+    #[cfg(feature = "codeintel")]
+    {
+        let Some(ci) = codeintel else {
+            return "Code intelligence is disabled (enable `[codeintel] enabled = true` or omit `--codeintel off`)."
+                .into();
+        };
+        let sub = raw_args.trim();
+        match sub {
+            "" | "status" => ci.format_status(),
+            "map" => match ci.render_repo_map_async(Vec::new()).await {
+                Some(map) => format!(
+                    "Repo map ({} / {} files, ~{} / {} tokens):\n\n{}",
+                    map.files_included,
+                    map.files_total,
+                    map.estimated_tokens,
+                    ci.config().repo_map_tokens,
+                    map.content
+                ),
+                None => "Repo map is empty or disabled (`[codeintel] repo_map = false`).".into(),
+            },
+            other => format!(
+                "unknown /codeintel subcommand `{other}` (expected empty, `status`, or `map`)"
+            ),
+        }
     }
 }
 
@@ -239,11 +277,13 @@ pub struct ReplRuntime {
     pub sandbox_backend: String,
     pub price: Option<ModelPrice>,
     pub cli_no_sandbox: bool,
+    #[cfg(feature = "codeintel")]
+    pub codeintel: Option<std::sync::Arc<capy_codeintel::CodeIntel>>,
 }
 
 pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyhow::Result<()> {
     let prompt = CapyPrompt::from_cwd(cwd);
-    let specs = env.registry.specs();
+    let mut specs = env.registry.specs();
     let mut show_reasoning = env.app_config.show_reasoning;
     time_travel::spawn_startup_checkpoint_gc(cwd.to_path_buf(), env.app_config.checkpoints);
     let mut last_parallel: Option<crate::parallel::LastParallelRun> = None;
@@ -296,7 +336,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                 }
                 ReplInput::Help(_) => {
                     eprintln!(
-                        "{DIM}Commands: /setup  /plan <goal> [--force]  /features  /feature [id]  /run [goal|resume]  /model [provider:model] [--global]  /sessions [chain <id>]  /rename <name>  /resume <name-or-id>  /continue  /undo [n] [--steps]  /redo  /fork [session] --at <step>  /replay [session] [--strict]  /checkpoints [list|gc]  /new  /compact  /usage  /config  /doctor  /mcp  /sandbox  /permissions  /reasoning  /exit{RESET}"
+                        "{DIM}Commands: /setup  /plan <goal> [--force]  /features  /feature [id]  /run [goal|resume]  /model [provider:model] [--global]  /sessions [chain <id>]  /rename <name>  /resume <name-or-id>  /continue  /undo [n] [--steps]  /redo  /fork [session] --at <step>  /replay [session] [--strict]  /checkpoints [list|gc]  /new  /compact  /usage  /config  /doctor  /mcp  /sandbox  /codeintel [status|map]  /permissions  /reasoning  /exit{RESET}"
                     );
                 }
                 ReplInput::Reasoning => {
@@ -359,14 +399,52 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                                         .status()
                                         .startup_line()
                                         .unwrap_or_else(|| "disabled".into());
+                                    #[cfg(feature = "codeintel")]
+                                    {
+                                        let ci_needs_rebuild = effective.permissions.deny_paths
+                                            != env.app_config.permissions.deny_paths
+                                            || effective.codeintel != env.app_config.codeintel;
+                                        if ci_needs_rebuild {
+                                            if let Some(old_ci) = env.codeintel.take() {
+                                                old_ci.shutdown().await;
+                                            }
+                                            crate::remove_codeintel_tools(&mut env.registry);
+                                            if effective.codeintel.enabled
+                                                && let Ok(new_ci) =
+                                                    capy_codeintel::CodeIntel::start(
+                                                        cwd,
+                                                        guard.clone(),
+                                                        effective.codeintel.clone(),
+                                                    )
+                                                    .await
+                                            {
+                                                new_ci.register_tools(
+                                                    &mut env.registry,
+                                                    &env.loaded_prompts,
+                                                    effective.timeout_secs,
+                                                );
+                                                env.codeintel = Some(new_ci);
+                                            }
+                                        }
+                                    }
+                                    #[cfg(feature = "codeintel")]
+                                    let post_edit =
+                                        env.codeintel.as_ref().map(|ci| ci.post_edit_hook());
+                                    #[cfg(not(feature = "codeintel"))]
+                                    let post_edit = None;
                                     crate::register_builtin_tools(
                                         &mut env.registry,
-                                        &guard,
-                                        &env.loaded_prompts,
-                                        effective.timeout_secs,
-                                        sandbox,
+                                        crate::BuiltinToolsConfig {
+                                            guard: &guard,
+                                            prompts: &env.loaded_prompts,
+                                            timeout_secs: effective.timeout_secs,
+                                            sandbox,
+                                            extra_env: &[],
+                                            post_edit,
+                                        },
                                         |t| t,
                                     );
+                                    specs = env.registry.specs();
                                     eprintln!(
                                         "{DIM}→ applied live: {} @ {}{RESET}",
                                         sanitize_terminal_text(new_provider.model()),
@@ -891,6 +969,15 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                         diagnostics::format_sandbox_report(&env.app_config, &env.sandbox_backend)
                     );
                 }
+                ReplInput::CodeIntel(args) => {
+                    let report = format_codeintel_command(
+                        #[cfg(feature = "codeintel")]
+                        env.codeintel.as_ref(),
+                        args,
+                    )
+                    .await;
+                    eprintln!("{DIM}{}{RESET}", sanitize_terminal_text(&report));
+                }
                 ReplInput::Permissions => {
                     eprintln!(
                         "{DIM}{}{RESET}",
@@ -932,6 +1019,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                         temperature: env.agent_config.temperature,
                         no_planner: !env.app_config.v2.use_planner,
                         no_sandbox: !env.app_config.sandbox.enabled,
+                        codeintel: None,
                         auto_approve: false,
                     };
                     if let Err(err) = project::run_init(init_args, cwd).await {
@@ -1135,6 +1223,10 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
             Err(e) => return Err(e.into()),
         }
     }
+    #[cfg(feature = "codeintel")]
+    if let Some(ci) = env.codeintel.take() {
+        ci.shutdown().await;
+    }
     if let Some(session) = state.session.as_ref()
         && session.usage().model_calls > 0
     {
@@ -1226,6 +1318,11 @@ mod tests {
         assert_eq!(classify_input("/doctor"), ReplInput::Doctor);
         assert_eq!(classify_input("/mcp"), ReplInput::Mcp);
         assert_eq!(classify_input("/sandbox"), ReplInput::Sandbox);
+        assert_eq!(classify_input("/codeintel"), ReplInput::CodeIntel(""));
+        assert_eq!(
+            classify_input("/codeintel map"),
+            ReplInput::CodeIntel("map")
+        );
         assert_eq!(classify_input("/permissions"), ReplInput::Permissions);
         assert_eq!(classify_input("/reasoning"), ReplInput::Reasoning);
         assert_eq!(

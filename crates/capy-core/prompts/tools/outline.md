@@ -1,0 +1,1 @@
+Show the structural symbol outline (types, traits, impls, functions, methods, constants) and 1-based line ranges for a source file in the project. Prefer this before `read_file` on large files so you can jump straight to the relevant line range. Output stops at {limit_kb} KB.

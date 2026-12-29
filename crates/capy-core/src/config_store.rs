@@ -889,4 +889,29 @@ endpoint = "/tmp/old.sock"
         assert_eq!(saved2.providers.capy_infer.model, None);
         assert_eq!(saved2.providers.capy_infer.endpoint, None);
     }
+
+    #[test]
+    fn save_user_config_preserves_codeintel_section_untouched() {
+        let raw = r#"
+provider = "ollama"
+[providers.ollama]
+model = "qwen3:8b"
+
+[codeintel]
+enabled = true
+lsp = false
+repo_map_tokens = 2048
+"#;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, raw).unwrap();
+
+        let baseline = load_from(Some(&path), None).unwrap().config;
+        let mut updated = baseline.clone();
+        updated.providers.ollama.model = Some("qwen3:14b".into());
+        let (_, saved) = save_user_config(Some(&path), &baseline, &updated).unwrap();
+        assert!(saved.codeintel.enabled);
+        assert!(!saved.codeintel.lsp);
+        assert_eq!(saved.codeintel.repo_map_tokens, 2048);
+    }
 }

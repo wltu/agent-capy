@@ -2,7 +2,7 @@ pub mod compare;
 
 use crate::exit::{self, UsageError};
 use crate::headless::{JsonResult, StreamJsonEvent};
-use crate::{CliContextStrategy, CliProvider, parse_temperature};
+use crate::{CliCodeIntelMode, CliContextStrategy, CliProvider, parse_temperature};
 use anyhow::{Context, Result, bail};
 use capy_core::agent::MalformedKind;
 use capy_core::config::{self, AppConfig, ModelPrice, PartialConfig, ProviderKind};
@@ -140,6 +140,10 @@ pub struct EvalArgs {
     /// Share Cargo `CARGO_TARGET_DIR` across worktrees when `--attempts > 1`
     #[arg(long)]
     pub shared_target: bool,
+
+    /// Code intelligence ablation mode: off, treesitter (repo map + AST tools), or full (+ LSP)
+    #[arg(long, value_enum)]
+    pub codeintel: Option<CliCodeIntelMode>,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -302,6 +306,8 @@ pub struct EvalHeader {
     pub evaluator_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codeintel_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -477,6 +483,11 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         CliContextStrategy::Compact => "compact".to_string(),
         CliContextStrategy::Reset => "reset".to_string(),
     });
+    let codeintel_label = args.codeintel.map(|m| match m {
+        CliCodeIntelMode::Off => "off".to_string(),
+        CliCodeIntelMode::Treesitter => "treesitter".to_string(),
+        CliCodeIntelMode::Full => "full".to_string(),
+    });
     let eval_role_model = app_config
         .v2
         .use_evaluator
@@ -498,6 +509,7 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         evaluator_model: eval_role_model,
         attempts: (args.attempts > 1 && tasks.iter().any(|t| t.mode == TaskMode::Single))
             .then_some(args.attempts),
+        codeintel_mode: codeintel_label,
     };
 
     let out_file = File::create(&out_path)
@@ -522,6 +534,7 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         diversity: args.diversity,
         wait_all: args.wait_all,
         shared_target: args.shared_target,
+        codeintel_mode: args.codeintel,
     };
     let total_trials = tasks.len() * (args.runs as usize);
     let mut trial_idx = 0usize;
@@ -820,6 +833,7 @@ struct TrialConfigFile<'a> {
     pricing: &'a BTreeMap<String, ModelPrice>,
     permissions: TrialPermissions<'a>,
     v2: TrialV2Config,
+    codeintel: &'a capy_core::config::CodeIntelConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     roles: Option<TrialRolesConfig<'a>>,
 }
@@ -845,6 +859,7 @@ struct TrialRunner<'a> {
     diversity: capy_harness::parallel::DiversityMode,
     wait_all: bool,
     shared_target: bool,
+    codeintel_mode: Option<CliCodeIntelMode>,
 }
 
 impl<'a> TrialRunner<'a> {
@@ -905,6 +920,7 @@ impl<'a> TrialRunner<'a> {
                 use_evaluator: self.app_config.v2.use_evaluator,
                 use_sprint_contracts: self.app_config.v2.use_sprint_contracts,
             },
+            codeintel: &self.app_config.codeintel,
             roles,
         }
     }
@@ -945,6 +961,14 @@ impl<'a> TrialRunner<'a> {
             .or(task.manifest.context_window)
         {
             cmd.arg("--context-window").arg(win.to_string());
+        }
+        if let Some(mode) = self.codeintel_mode {
+            let label = match mode {
+                CliCodeIntelMode::Off => "off",
+                CliCodeIntelMode::Treesitter => "treesitter",
+                CliCodeIntelMode::Full => "full",
+            };
+            cmd.arg("--codeintel").arg(label);
         }
         if task.manifest.allow_writes {
             cmd.arg("--allow-writes");
@@ -1617,7 +1641,7 @@ pub fn snapshot_dir(root: &Path) -> Result<BTreeMap<PathBuf, SnapshotEntry>> {
             let ty = entry.file_type()?;
             let rel = path.strip_prefix(base)?.to_path_buf();
             if ty.is_dir() {
-                if entry.file_name() == ".git" {
+                if entry.file_name() == ".git" || entry.file_name() == "target" {
                     continue;
                 }
                 out.insert(rel, SnapshotEntry::Dir);
@@ -1646,7 +1670,7 @@ fn faked_call_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?s)(<tool_call>|"tool_calls"\s*:|\b(?:read_file|write_file|edit_file|glob|grep|run|bash)\s*\(\s*[\{"'])"#,
+            r#"(?s)(<tool_call>|"tool_calls"\s*:|\b(?:read_file|write_file|edit_file|glob|grep|run|bash|outline|find_definition|find_references)\s*\(\s*[\{"'])"#,
         )
         .expect("valid faked_call regex")
     })
@@ -1857,8 +1881,13 @@ pub fn format_run_report(header: &EvalHeader, summary: &EvalSummary, out_path: &
         .as_deref()
         .map(|s| format!(", strategy={s}"))
         .unwrap_or_default();
+    let codeintel_suffix = header
+        .codeintel_mode
+        .as_deref()
+        .map(|s| format!(", codeintel={s}"))
+        .unwrap_or_default();
     out.push_str(&format!(
-        "\nEval summary: {}/{} (runs={}, temp={}, response_format={}{strategy_suffix})\n\n",
+        "\nEval summary: {}/{} (runs={}, temp={}, response_format={}{strategy_suffix}{codeintel_suffix})\n\n",
         header.provider,
         header.model,
         header.runs_per_task,
@@ -2138,6 +2167,7 @@ mod tests {
             diversity: capy_harness::parallel::DiversityMode::Both,
             wait_all: false,
             shared_target: false,
+            codeintel_mode: None,
         };
 
         let dir = TempDir::new().unwrap();
@@ -2217,6 +2247,7 @@ mod tests {
             diversity: capy_harness::parallel::DiversityMode::Both,
             wait_all: false,
             shared_target: false,
+            codeintel_mode: Some(CliCodeIntelMode::Treesitter),
         };
         let dir = TempDir::new().unwrap();
         let cfg_path = dir.path().join("trial.toml");
@@ -2240,6 +2271,10 @@ mod tests {
         assert!(args.contains(&"/feature".to_string()), "{args:?}");
         assert!(
             args.windows(2).any(|w| w == ["--context-window", "16384"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--codeintel", "treesitter"]),
             "{args:?}"
         );
     }
@@ -2291,6 +2326,7 @@ mod tests {
             diversity: capy_harness::parallel::DiversityMode::Both,
             wait_all: false,
             shared_target: false,
+            codeintel_mode: None,
         };
         let dir = TempDir::new().unwrap();
         let cfg_path = dir.path().join("trial.toml");

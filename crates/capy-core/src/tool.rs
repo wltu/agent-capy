@@ -242,6 +242,21 @@ pub fn sanitize_object_schema(schema: &mut Value) {
 
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
 
+pub type PostEditFuture<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
+
+/// Optional post-edit hook invoked after `write_file` or `edit_file` atomically writes a file.
+///
+/// Implementations (such as `capy-codeintel`) synchronously refresh the syntax index and may
+/// return concise diagnostics (e.g. from an active LSP server) appended to the tool result.
+pub trait PostEditHook: Send + Sync {
+    fn on_file_written<'a>(
+        &'a self,
+        abs_path: PathBuf,
+        rel_display: String,
+        content: String,
+    ) -> PostEditFuture<'a>;
+}
+
 #[derive(Default)]
 pub struct Registry {
     tools: Vec<Box<dyn Tool>>,
@@ -271,6 +286,11 @@ impl Registry {
         } else {
             self.tools.push(tool);
         }
+    }
+
+    /// Removes a tool by name if registered.
+    pub fn remove(&mut self, name: &str) {
+        self.tools.retain(|t| t.name() != name);
     }
 
     /// The tool whose spec has this name, or None.
