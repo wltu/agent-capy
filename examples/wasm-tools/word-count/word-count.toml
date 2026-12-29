@@ -1,0 +1,6 @@
+read_paths = ["src"]
+write_paths = []
+allow_network = false
+max_memory_mb = 64
+timeout_secs = 15
+is_read_only = true
