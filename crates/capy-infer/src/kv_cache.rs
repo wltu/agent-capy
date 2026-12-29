@@ -488,6 +488,15 @@ pub struct ModelCache {
     pub sliding_window: i32,
 }
 
+/// Lightweight rollback snapshot for 1-step `async_eval` lookahead that avoids cloning
+/// `FullKvCache` layers (up to 32K tokens) and non-wrapped `SlidingKvCache` layers so MLX
+/// can donate KV buffers in place instead of Copy-on-Write copying all 52 layers per token.
+#[derive(Debug, Clone)]
+pub struct LookaheadSnapshot {
+    prev_offset: i32,
+    full_sliding_layers: Vec<(usize, SlidingKvCache)>,
+}
+
 impl ModelCache {
     pub fn for_config(cfg: &MuseGlimmerConfig) -> Self {
         let layers = cfg
@@ -510,21 +519,68 @@ impl ModelCache {
         self.layers.first().map(|c| c.offset()).unwrap_or(0)
     }
 
-    /// Roll back a speculative verification cache after feeding `verify_len = draft.len() + 1`
-    /// tokens onto `prev_cache` when only `keep_new = accepted + 1` tokens should be retained.
-    /// Exact across BOTH `FullKvCache` and rotated `SlidingKvCache` (even past `sliding_window`).
-    pub fn rollback_speculative(
+    /// Capture the minimal state needed to roll back a single 1-token decode step.
+    /// `FullKvCache` and non-full `SlidingKvCache` layers roll back via O(1) `trim_to`
+    /// without holding any extra MLX `Array` handles (preventing COW copies on `index_mut`).
+    pub fn capture_lookahead_snapshot(&self) -> LookaheadSnapshot {
+        let prev_offset = self.offset();
+        let mut full_sliding_layers = Vec::new();
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if let LayerCache::Sliding(s) = layer
+                && s.stored >= s.max_size
+            {
+                full_sliding_layers.push((idx, s.clone()));
+            }
+        }
+        LookaheadSnapshot {
+            prev_offset,
+            full_sliding_layers,
+        }
+    }
+
+    /// Restore cache state captured by [`Self::capture_lookahead_snapshot`].
+    pub fn restore_lookahead_snapshot(&mut self, snap: LookaheadSnapshot) {
+        let mut snap_iter = snap.full_sliding_layers.into_iter().peekable();
+        for (idx, layer) in self.layers.iter_mut().enumerate() {
+            if snap_iter.peek().is_some_and(|(si, _)| *si == idx) {
+                let (_, saved) = snap_iter.next().unwrap();
+                *layer = LayerCache::Sliding(saved);
+                continue;
+            }
+            match layer {
+                LayerCache::Full(f) => {
+                    let ok = f.trim_to(snap.prev_offset);
+                    debug_assert!(ok, "FullKvCache::trim_to({}) failed", snap.prev_offset);
+                }
+                LayerCache::Sliding(s) => {
+                    let ok = s.trim_to(snap.prev_offset);
+                    debug_assert!(ok, "SlidingKvCache::trim_to({}) failed", snap.prev_offset);
+                }
+            }
+        }
+    }
+
+    /// Roll back a multi-token (`verify_len >= 2`) speculative verification cache in place
+    /// to retain `keep_new` accepted tokens (`1 <= keep_new <= verify_len`) WITHOUT cloning
+    /// `prev_cache` before the forward pass and WITHOUT a second `update_concat` copy.
+    ///
+    /// Exact across BOTH `FullKvCache` and `SlidingKvCache` (even past `sliding_window`):
+    /// because `update_concat` trims `cur_len - max_size + 1` tokens, the trailing `max_size - 1`
+    /// pre-verify tokens plus all `verify_len` newly computed tokens are already contiguous in
+    /// temporal order inside `s.keys`, so any `keep_new >= 1` window of length `<= max_size`
+    /// is an O(1) view slice `(end - keep)..end`.
+    pub fn rollback_speculative_in_place(
         &mut self,
-        prev_cache: ModelCache,
+        prev_offset: i32,
         verify_len: i32,
         keep_new: i32,
     ) -> Result<()> {
-        debug_assert!(keep_new >= 1 && keep_new <= verify_len);
+        debug_assert!(verify_len >= 1 && keep_new >= 1 && keep_new <= verify_len);
         if keep_new == verify_len {
             return Ok(());
         }
-        let target_offset = prev_cache.offset() + keep_new;
-        for (layer, mut prev_layer) in self.layers.iter_mut().zip(prev_cache.layers) {
+        let target_offset = prev_offset + keep_new;
+        for layer in &mut self.layers {
             match layer {
                 LayerCache::Full(f) => {
                     let ok = f.trim_to(target_offset);
@@ -535,23 +591,41 @@ impl ModelCache {
                         let ok = s.trim_to(target_offset);
                         debug_assert!(ok, "SlidingKvCache::trim_to({target_offset}) failed");
                     } else {
-                        // `verify_len >= 2` used `update_concat`, so `s.keys_and_values()` is
-                        // already in temporal order with the `verify_len` newly computed KV
-                        // entries at its tail. Slice the `keep_new` accepted entries and apply
-                        // them directly onto `prev_layer` with zero recomputation.
-                        let (vk, vv) = s.keys_and_values()?;
-                        let total_len = vk.shape()[2];
-                        let start = total_len - verify_len;
-                        let end = start + keep_new;
-                        let k_acc = vk.index((.., .., start..end, ..));
-                        let v_acc = vv.index((.., .., start..end, ..));
-                        prev_layer.update_and_fetch(k_acc, v_acc)?;
-                        *layer = prev_layer;
+                        // `verify_len >= 2` ran `update_concat`, so `s.keys` & `s.values` are
+                        // already temporally ordered with `verify_len` new entries at the tail.
+                        let k = s.keys.as_ref().expect("sliding cache initialized");
+                        let v = s.values.as_ref().expect("sliding cache initialized");
+                        let cur_len = k.shape()[2];
+                        let end = (cur_len - verify_len) + keep_new;
+                        let keep = end.min(s.max_size);
+                        let start = end - keep;
+                        debug_assert!(start >= 0 && end <= cur_len);
+                        let k_trimmed = k.index((.., .., start..end, ..));
+                        let v_trimmed = v.index((.., .., start..end, ..));
+                        s.keys = Some(k_trimmed);
+                        s.values = Some(v_trimmed);
+                        s.offset = target_offset;
+                        s.stored = keep;
+                        s.idx = keep;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Roll back a speculative verification cache after feeding `verify_len = draft.len() + 1`
+    /// tokens onto `prev_cache` when only `keep_new = accepted + 1` tokens should be retained.
+    /// Exact across BOTH `FullKvCache` and rotated `SlidingKvCache` (even past `sliding_window`).
+    pub fn rollback_speculative(
+        &mut self,
+        prev_cache: ModelCache,
+        verify_len: i32,
+        keep_new: i32,
+    ) -> Result<()> {
+        let prev_offset = prev_cache.offset();
+        drop(prev_cache);
+        self.rollback_speculative_in_place(prev_offset, verify_len, keep_new)
     }
 
     pub fn nbytes(&self) -> usize {

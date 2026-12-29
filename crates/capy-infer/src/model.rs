@@ -338,7 +338,12 @@ impl GlimmerAttention {
     /// `B` active sequences while updating each sequence's independent `LayerCache`.
     /// When `--batched-sdpa` is enabled, runs ONE padded batched SDPA Metal kernel per layer
     /// instead of `B` individual SDPA dispatches.
-    pub fn forward_batch_decode(&self, x: &Array, caches: &mut [&mut LayerCache]) -> Result<Array> {
+    pub fn forward_batch_decode(
+        &self,
+        x: &Array,
+        caches: &mut [&mut LayerCache],
+        shared_offsets: Option<&Array>,
+    ) -> Result<Array> {
         let b = x.shape()[0];
         debug_assert_eq!(x.shape()[1], 1);
         debug_assert_eq!(b as usize, caches.len());
@@ -366,15 +371,22 @@ impl GlimmerAttention {
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
 
         if self.rope_theta > 0.0 {
-            let offsets: Vec<i32> = caches.iter().map(|c| c.offset()).collect();
-            let off_arr = Array::from_slice(&offsets, &[b]);
+            let owned_off;
+            let off_arr = match shared_offsets {
+                Some(a) => a,
+                None => {
+                    let offsets: Vec<i32> = caches.iter().map(|c| c.offset()).collect();
+                    owned_off = Array::from_slice(&offsets, &[b]);
+                    &owned_off
+                }
+            };
             q = fast::rope_dynamic(
                 &q,
                 self.head_dim,
                 false,
                 Some(self.rope_theta),
                 1.0,
-                &off_arr,
+                off_arr,
                 None,
             )?;
             k = fast::rope_dynamic(
@@ -383,7 +395,7 @@ impl GlimmerAttention {
                 false,
                 Some(self.rope_theta),
                 1.0,
-                &off_arr,
+                off_arr,
                 None,
             )?;
         }
@@ -517,9 +529,16 @@ impl DecoderLayer {
         Ok(mid.add(&h)?)
     }
 
-    pub fn forward_batch_decode(&self, x: &Array, caches: &mut [&mut LayerCache]) -> Result<Array> {
+    pub fn forward_batch_decode(
+        &self,
+        x: &Array,
+        caches: &mut [&mut LayerCache],
+        shared_offsets: Option<&Array>,
+    ) -> Result<Array> {
         let h = self.input_layernorm.forward(x)?;
-        let h = self.self_attn.forward_batch_decode(&h, caches)?;
+        let h = self
+            .self_attn
+            .forward_batch_decode(&h, caches, shared_offsets)?;
         let h = self.post_attention_layernorm.forward(&h)?;
         let mid = x.add(&h)?;
 
@@ -861,9 +880,15 @@ impl MuseGlimmer {
         Ok((capped, captured))
     }
 
-    /// Eagerly evaluate all loaded text weight tensors so request #1 avoids lazy mmap page-in latency.
+    /// Eagerly evaluate all loaded text weight tensors in one batched Metal submission
+    /// so request #1 avoids lazy mmap page-in latency without ~1,250 sequential sync stalls.
     pub fn eval_weights(&self) -> Result<()> {
-        let eval_lin = |l: &LinearLayer| -> Result<()> {
+        let mut to_eval: Vec<&Array> = Vec::with_capacity(self.layers.len() * 28 + 8);
+        let mut push_lin = |l: &'static ()| {
+            let _ = l;
+        };
+        let _ = &mut push_lin;
+        fn collect_lin<'a>(out: &mut Vec<&'a Array>, l: &'a LinearLayer) {
             match l {
                 LinearLayer::Quantized {
                     weight,
@@ -871,16 +896,15 @@ impl MuseGlimmer {
                     biases,
                     ..
                 } => {
-                    weight.eval()?;
-                    scales.eval()?;
+                    out.push(weight);
+                    out.push(scales);
                     if let Some(b) = biases {
-                        b.eval()?;
+                        out.push(b);
                     }
                 }
-                LinearLayer::Dense { weight } => weight.eval()?,
+                LinearLayer::Dense { weight } => out.push(weight),
             }
-            Ok(())
-        };
+        }
         match &self.embed_tokens {
             EmbeddingLayer::Quantized {
                 weight,
@@ -888,32 +912,33 @@ impl MuseGlimmer {
                 biases,
                 ..
             } => {
-                weight.eval()?;
-                scales.eval()?;
+                to_eval.push(weight);
+                to_eval.push(scales);
                 if let Some(b) = biases {
-                    b.eval()?;
+                    to_eval.push(b);
                 }
             }
-            EmbeddingLayer::Dense { weight } => weight.eval()?,
+            EmbeddingLayer::Dense { weight } => to_eval.push(weight),
         }
         for layer in &self.layers {
-            eval_lin(&layer.self_attn.q_proj)?;
-            eval_lin(&layer.self_attn.k_proj)?;
-            eval_lin(&layer.self_attn.v_proj)?;
-            eval_lin(&layer.self_attn.o_proj)?;
-            eval_lin(&layer.self_attn.gate_proj)?;
-            eval_lin(&layer.mlp.gate_proj)?;
-            eval_lin(&layer.mlp.up_proj)?;
-            eval_lin(&layer.mlp.down_proj)?;
-            layer.input_layernorm.gain.eval()?;
-            layer.post_attention_layernorm.gain.eval()?;
-            layer.pre_feedforward_layernorm.gain.eval()?;
-            layer.post_feedforward_layernorm.gain.eval()?;
+            collect_lin(&mut to_eval, &layer.self_attn.q_proj);
+            collect_lin(&mut to_eval, &layer.self_attn.k_proj);
+            collect_lin(&mut to_eval, &layer.self_attn.v_proj);
+            collect_lin(&mut to_eval, &layer.self_attn.o_proj);
+            collect_lin(&mut to_eval, &layer.self_attn.gate_proj);
+            collect_lin(&mut to_eval, &layer.mlp.gate_proj);
+            collect_lin(&mut to_eval, &layer.mlp.up_proj);
+            collect_lin(&mut to_eval, &layer.mlp.down_proj);
+            to_eval.push(&layer.input_layernorm.gain);
+            to_eval.push(&layer.post_attention_layernorm.gain);
+            to_eval.push(&layer.pre_feedforward_layernorm.gain);
+            to_eval.push(&layer.post_feedforward_layernorm.gain);
         }
-        self.norm.weight.eval()?;
+        to_eval.push(&self.norm.weight);
         if let Some(head) = &self.lm_head {
-            eval_lin(head)?;
+            collect_lin(&mut to_eval, head);
         }
+        mlx_rs::transforms::eval(to_eval)?;
         Ok(())
     }
 
@@ -950,12 +975,16 @@ impl MuseGlimmer {
         let mut h = self.embed_tokens.forward(x)?;
         h = fast::rms_norm(&h, None, self.config.rms_norm_eps)?;
 
+        // Compute the batched RoPE offsets array ONCE per decode step instead of 39x across layers.
+        let offsets: Vec<i32> = caches.iter().map(|c| c.offset()).collect();
+        let shared_offsets = Array::from_slice(&offsets, &[b as i32]);
+
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let mut layer_caches: Vec<&mut LayerCache> = caches
                 .iter_mut()
                 .map(|c| &mut c.layers[layer_idx])
                 .collect();
-            h = layer.forward_batch_decode(&h, &mut layer_caches)?;
+            h = layer.forward_batch_decode(&h, &mut layer_caches, Some(&shared_offsets))?;
         }
 
         h = self.norm.forward(&h)?;

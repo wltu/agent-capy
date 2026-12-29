@@ -241,7 +241,12 @@ pub fn verify_proposal_logits(
     let p_refs: Vec<&Array> = p_parts.iter().collect();
     let p_draft_gpu = ops::concatenate(&p_refs, 0)?;
     let uniforms_gpu = mlx_rs::random::uniform::<_, f32>(0.0, 1.0, &[(k + 1) as i32], None)?;
-    mlx_rs::transforms::eval([&p_draft_gpu, &uniforms_gpu])?;
+    // Eagerly evaluate the all-accepted bonus token inside the same GPU sync so full-block
+    // acceptance avoids a separate Sync #3 round-trip.
+    let bonus_row = scaled.index((k as i32, ..));
+    let bonus_arr =
+        mlx_rs::random::categorical(&bonus_row, None, None, None)?.as_dtype(Dtype::Uint32)?;
+    mlx_rs::transforms::eval([&p_draft_gpu, &uniforms_gpu, &bonus_arr])?;
     let p_draft = p_draft_gpu.as_slice::<f32>();
     let u_vals = uniforms_gpu.as_slice::<f32>();
 
@@ -260,14 +265,13 @@ pub fn verify_proposal_logits(
     emitted.extend_from_slice(&draft[..accepted]);
 
     if accepted == k {
-        let bonus_row = scaled.index((k as i32, ..));
-        let bonus_arr =
-            mlx_rs::random::categorical(&bonus_row, None, None, None)?.as_dtype(Dtype::Uint32)?;
-        bonus_arr.eval()?;
         emitted.push(bonus_arr.item_cast());
     } else {
-        // Sample from exact residual `max(0, p_a(x) - q_a(x))` without cloning the full 202K vocab
-        // slice: `q_a` is supported on only the top-K candidates (~16 entries).
+        // Sample from exact residual `max(0, p_a(x) - q_a(x))` without cloning the 202K vocab
+        // slice: since `sum(p_a) == 1.0` and `q_a` is supported on only the top-K (~16) candidates,
+        // `total = 1.0 - sum_{i in supp(q_a)} min(p_a(i), q_a(i))` is O(K) (~16 flops), eliminating
+        // the entire first 202K CPU pass! Splitting the single scan at the ~16 override indices
+        // removes all branches from the inner loop so LLVM auto-vectorizes it with NEON SIMD.
         let p_row_gpu = probs.index((accepted as i32, ..)).reshape(&[-1])?;
         p_row_gpu.eval()?;
         let p_slice = p_row_gpu.as_slice::<f32>();
@@ -281,7 +285,6 @@ pub fn verify_proposal_logits(
             })
             .collect();
         q_sparse.sort_unstable_by_key(|&(idx, _)| idx);
-        // Merge duplicate candidate IDs if any.
         let mut overrides: Vec<(usize, f32)> = Vec::with_capacity(q_sparse.len());
         for (idx, q_val) in q_sparse {
             if let Some(last) = overrides.last_mut().filter(|l| l.0 == idx) {
@@ -291,39 +294,64 @@ pub fn verify_proposal_logits(
             }
         }
 
-        let mut total = 0.0f64;
-        let mut o_idx = 0usize;
-        for (idx, &p_val) in p_slice.iter().enumerate() {
-            let r = if o_idx < overrides.len() && overrides[o_idx].0 == idx {
-                let q_val = overrides[o_idx].1;
-                o_idx += 1;
-                (p_val - q_val).max(0.0)
-            } else {
-                p_val.max(0.0)
-            };
-            total += r as f64;
+        let mut overlap = 0.0f64;
+        for &(idx, q_val) in &overrides {
+            overlap += p_slice[idx].max(0.0).min(q_val) as f64;
         }
+        let total = (1.0 - overlap).max(0.0);
 
         let next_tok = if total > 1e-12 {
             let target = (u_vals[k] as f64) * total;
             let mut acc_mass = 0.0f64;
             let mut picked: Option<u32> = None;
             let mut last_nonzero: Option<u32> = None;
-            let mut o_idx = 0usize;
-            for (idx, &p_val) in p_slice.iter().enumerate() {
-                let r = if o_idx < overrides.len() && overrides[o_idx].0 == idx {
-                    let q_val = overrides[o_idx].1;
-                    o_idx += 1;
-                    (p_val - q_val).max(0.0)
-                } else {
-                    p_val.max(0.0)
-                };
+            let mut cursor = 0usize;
+
+            for &(o_idx, q_val) in &overrides {
+                if cursor < o_idx {
+                    let seg = &p_slice[cursor..o_idx];
+                    let seg_sum: f64 = seg.iter().map(|&v| v as f64).sum();
+                    if acc_mass + seg_sum >= target {
+                        for (off, &p_val) in seg.iter().enumerate() {
+                            if p_val > 0.0 {
+                                last_nonzero = Some((cursor + off) as u32);
+                                acc_mass += p_val as f64;
+                                if acc_mass >= target {
+                                    picked = Some((cursor + off) as u32);
+                                    break;
+                                }
+                            }
+                        }
+                        if picked.is_some() {
+                            break;
+                        }
+                    } else {
+                        acc_mass += seg_sum;
+                        if seg_sum > 0.0 {
+                            last_nonzero = Some((o_idx - 1) as u32);
+                        }
+                    }
+                }
+                let r = (p_slice[o_idx] - q_val).max(0.0);
                 if r > 0.0 {
-                    last_nonzero = Some(idx as u32);
+                    last_nonzero = Some(o_idx as u32);
                     acc_mass += r as f64;
                     if acc_mass >= target {
-                        picked = Some(idx as u32);
+                        picked = Some(o_idx as u32);
                         break;
+                    }
+                }
+                cursor = o_idx + 1;
+            }
+            if picked.is_none() && cursor < p_slice.len() {
+                for (off, &p_val) in p_slice[cursor..].iter().enumerate() {
+                    if p_val > 0.0 {
+                        last_nonzero = Some((cursor + off) as u32);
+                        acc_mass += p_val as f64;
+                        if acc_mass >= target {
+                            picked = Some((cursor + off) as u32);
+                            break;
+                        }
                     }
                 }
             }
