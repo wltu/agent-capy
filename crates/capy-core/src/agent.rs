@@ -402,8 +402,10 @@ async fn flush_pending_checkpoint<'h>(
     hook: Option<&mut (dyn CheckpointHook + 'h)>,
     session: Option<&mut session::SessionWriter>,
 ) {
-    if let Some((step, external_tools)) = progress.pending_checkpoint.take()
-        && let Some(hook) = hook
+    let Some((step, external_tools)) = progress.pending_checkpoint.clone() else {
+        return;
+    };
+    if let Some(hook) = hook
         && let Some(writer) = session
     {
         let sid = writer.id().to_string();
@@ -411,6 +413,9 @@ async fn flush_pending_checkpoint<'h>(
             writer.append_or_warn(&cp);
         }
     }
+    // Clear only after completion so a mid-flight cancellation preserves the pending checkpoint
+    // for `run_cancellable_with_hooks`'s post-select flush.
+    progress.pending_checkpoint = None;
 }
 
 #[cfg(test)]
@@ -702,6 +707,9 @@ async fn run_inner(
         context,
     } = state;
     let specs = registry.specs_for_policy(policy);
+    let cached_tools_hash = session
+        .as_deref()
+        .map(|_| session::hash_tool_specs(&specs));
     if let Some(writer) = session.as_deref_mut() {
         let system_prompt = match history.first() {
             Some(Message::System(s)) => s.as_str(),
@@ -1028,33 +1036,48 @@ async fn run_inner(
             seed: None,
             session_id: session_id.as_deref(),
         };
-        let step = if let Some(writer) = session.as_deref_mut() {
-            let step = writer.current_step().saturating_add(1);
-            let req_json = writer.record_full_requests().then(|| {
-                serde_json::json!({
-                    "messages": &*history,
-                    "tools": &specs,
-                    "temperature": *temperature,
-                    "reasoning_effort": serde_json::Value::Null,
-                })
-            });
-            writer.append_or_warn(&SessionEvent::RequestSent {
-                step,
-                kind: session::RequestKind::Main,
-                messages_hash: session::hash_messages(history),
-                tools_hash: session::hash_tool_specs(&specs),
-                temperature: *temperature,
-                reasoning_effort: None,
-                request_json: req_json,
-                ts: session::utc_now_rfc3339(),
-            });
-            step
-        } else {
-            turn
+        let step = session
+            .as_deref()
+            .map_or(turn, |w| w.current_step().saturating_add(1));
+
+        // Overlap the previous step's post-mutation checkpoint + RequestSent hashing/logging
+        // concurrently with the next LLM stream so checkpointing adds zero inter-turn latency
+        // while preserving exact JSONL ordering (Checkpoint(step-1) before RequestSent(step)).
+        let log_and_checkpoint = async {
+            flush_pending_checkpoint(
+                progress,
+                hooks.checkpoint_hook.as_deref_mut(),
+                session.as_deref_mut(),
+            )
+            .await;
+            if let Some(writer) = session.as_deref_mut() {
+                let req_json = writer.record_full_requests().then(|| {
+                    serde_json::json!({
+                        "messages": &*history,
+                        "tools": &specs,
+                        "temperature": *temperature,
+                        "reasoning_effort": serde_json::Value::Null,
+                    })
+                });
+                writer.append_or_warn(&SessionEvent::RequestSent {
+                    step,
+                    kind: session::RequestKind::Main,
+                    messages_hash: session::hash_messages(history),
+                    tools_hash: cached_tools_hash
+                        .clone()
+                        .unwrap_or_else(|| session::hash_tool_specs(&specs)),
+                    temperature: *temperature,
+                    reasoning_effort: None,
+                    request_json: req_json,
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
         };
-        let (reply_res, receiver_closed) = tokio::join!(
+
+        let (reply_res, receiver_closed, ()) = tokio::join!(
             provider.chat_stream(history, &specs, options, Some(stx)),
             forward_stream(srx, &events),
+            log_and_checkpoint,
         );
         if receiver_closed {
             return TurnOutcome::Completed(Ok(()));
@@ -1510,12 +1533,16 @@ async fn run_inner(
 
             call_idx += 1;
         }
-        flush_pending_checkpoint(
-            progress,
-            hooks.checkpoint_hook.as_deref_mut(),
-            session.as_deref_mut(),
-        )
-        .await;
+        // On the final turn of `max_turns` (where the loop will exit instead of calling
+        // `chat_stream` again), flush any pending checkpoint before returning `MaxTurns`.
+        if turn == *max_turns {
+            flush_pending_checkpoint(
+                progress,
+                hooks.checkpoint_hook.as_deref_mut(),
+                session.as_deref_mut(),
+            )
+            .await;
+        }
     }
     TurnOutcome::Completed(Err(AgentError::MaxTurns(*max_turns)))
 }
