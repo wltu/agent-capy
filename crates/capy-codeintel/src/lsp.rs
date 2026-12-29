@@ -961,6 +961,26 @@ impl LspManager {
         severity_filter: DiagnosticSeverityFilter,
         max_diagnostics: usize,
     ) -> Arc<Self> {
+        let resolved: Vec<(Language, Option<ServerSpec>)> = languages
+            .into_iter()
+            .map(|lang| (lang, detect_server_for(lang)))
+            .collect();
+        Self::start_background_resolved(
+            root,
+            resolved,
+            timeout_ms,
+            severity_filter,
+            max_diagnostics,
+        )
+    }
+
+    fn start_background_resolved(
+        root: impl AsRef<Path>,
+        resolved: Vec<(Language, Option<ServerSpec>)>,
+        timeout_ms: u64,
+        severity_filter: DiagnosticSeverityFilter,
+        max_diagnostics: usize,
+    ) -> Arc<Self> {
         let root = root
             .as_ref()
             .canonicalize()
@@ -978,8 +998,11 @@ impl LspManager {
             max_diagnostics,
         });
 
-        for lang in languages {
-            if let Some(spec) = detect_server_for(lang) {
+        // Deduplicate shared LSP binaries across languages (e.g. `typescript-language-server`
+        // for TS+JS, `clangd` for C+C++) so a single process serves the whole workspace.
+        let mut grouped: Vec<(ServerSpec, Vec<Language>)> = Vec::new();
+        for (lang, maybe_spec) in resolved {
+            if let Some(spec) = maybe_spec {
                 let prog = spec.program.clone();
                 clients.lock().unwrap().insert(
                     lang,
@@ -987,48 +1010,16 @@ impl LspManager {
                         program: prog.clone(),
                     },
                 );
-                let clients_bg = Arc::clone(&clients);
-                let shutting_bg = Arc::clone(&shutting_down);
-                let root_bg = root.clone();
-                let handle = tokio::spawn(async move {
-                    match LspClient::start(&root_bg, spec).await {
-                        Ok(client) => {
-                            if shutting_bg.load(Ordering::SeqCst) {
-                                client.shutdown().await;
-                                return;
-                            }
-                            tracing::debug!(
-                                target: "capy_codeintel::lsp",
-                                %lang,
-                                server = %prog,
-                                "LSP server ready"
-                            );
-                            clients_bg
-                                .lock()
-                                .unwrap()
-                                .insert(lang, LspSlot::Ready(client));
-                        }
-                        Err(err) => {
-                            if shutting_bg.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            tracing::debug!(
-                                target: "capy_codeintel::lsp",
-                                %lang,
-                                server = %prog,
-                                %err,
-                                "LSP server failed to start; falling back to tree-sitter"
-                            );
-                            clients_bg.lock().unwrap().insert(
-                                lang,
-                                LspSlot::Unavailable {
-                                    reason: format!("{prog}: {err}"),
-                                },
-                            );
-                        }
+                if let Some((_, langs)) = grouped
+                    .iter_mut()
+                    .find(|(s, _)| s.program == spec.program && s.args == spec.args)
+                {
+                    if !langs.contains(&lang) {
+                        langs.push(lang);
                     }
-                });
-                start_tasks.lock().unwrap().push(handle);
+                } else {
+                    grouped.push((spec, vec![lang]));
+                }
             } else {
                 clients.lock().unwrap().insert(
                     lang,
@@ -1037,6 +1028,55 @@ impl LspManager {
                     },
                 );
             }
+        }
+
+        for (spec, langs) in grouped {
+            let prog = spec.program.clone();
+            let clients_bg = Arc::clone(&clients);
+            let shutting_bg = Arc::clone(&shutting_down);
+            let root_bg = root.clone();
+            let handle = tokio::spawn(async move {
+                match LspClient::start(&root_bg, spec).await {
+                    Ok(client) => {
+                        if shutting_bg.load(Ordering::SeqCst) {
+                            client.shutdown().await;
+                            return;
+                        }
+                        tracing::debug!(
+                            target: "capy_codeintel::lsp",
+                            languages = ?langs,
+                            server = %prog,
+                            "LSP server ready"
+                        );
+                        let mut guard = clients_bg.lock().unwrap();
+                        for lang in langs {
+                            guard.insert(lang, LspSlot::Ready(Arc::clone(&client)));
+                        }
+                    }
+                    Err(err) => {
+                        if shutting_bg.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        tracing::debug!(
+                            target: "capy_codeintel::lsp",
+                            languages = ?langs,
+                            server = %prog,
+                            %err,
+                            "LSP server failed to start; falling back to tree-sitter"
+                        );
+                        let mut guard = clients_bg.lock().unwrap();
+                        for lang in langs {
+                            guard.insert(
+                                lang,
+                                LspSlot::Unavailable {
+                                    reason: format!("{prog}: {err}"),
+                                },
+                            );
+                        }
+                    }
+                }
+            });
+            start_tasks.lock().unwrap().push(handle);
         }
 
         manager
@@ -1136,12 +1176,14 @@ impl LspManager {
         }
         let ready_clients: Vec<Arc<LspClient>> = {
             let mut guard = self.clients.lock().unwrap();
-            let mut out = Vec::new();
+            let mut out: Vec<Arc<LspClient>> = Vec::new();
             for slot in guard.values_mut() {
                 match slot {
                     LspSlot::Ready(c) => {
                         let prog = c.spec().program.clone();
-                        out.push(Arc::clone(c));
+                        if !out.iter().any(|existing| Arc::ptr_eq(existing, c)) {
+                            out.push(Arc::clone(c));
+                        }
                         *slot = LspSlot::Stopped { program: prog };
                     }
                     LspSlot::Starting { program } => {
@@ -1168,9 +1210,14 @@ impl Drop for LspManager {
             }
         }
         if let Ok(guard) = self.clients.lock() {
+            let mut seen: Vec<*const LspClient> = Vec::new();
             for slot in guard.values() {
                 if let LspSlot::Ready(c) = slot {
-                    c.terminate_now();
+                    let ptr = Arc::as_ptr(c);
+                    if !seen.contains(&ptr) {
+                        seen.push(ptr);
+                        c.terminate_now();
+                    }
                 }
             }
         }
@@ -1777,6 +1824,118 @@ while True:
             assert!(
                 !alive,
                 "expected LSP child pid {pid} to be terminated on drop"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_lsp_server_deduplicates_startup_and_shutdown_across_languages() {
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("mock_shared_lsp.py");
+        let pid_log = dir.path().join("pids.log");
+        let ts_file = dir.path().join("src/app.ts");
+        let js_file = dir.path().join("src/widget.jsx");
+        fs::create_dir_all(ts_file.parent().unwrap()).unwrap();
+        // Append each spawned process PID to `pids.log` so duplicate spawns are caught.
+        let shared_script = MOCK_LSP_PY.replace(
+            "open(sys.argv[1], \"w\").write(str(os.getpid()))",
+            "open(sys.argv[1], \"a\").write(f\"{os.getpid()}\\n\")",
+        );
+        fs::write(&script, shared_script).unwrap();
+        fs::write(&ts_file, "export const x: number = 1;\n").unwrap();
+        fs::write(&js_file, "export function Widget() { return <div/>; }\n").unwrap();
+
+        let shared_args = vec![
+            "-u".into(),
+            script.to_string_lossy().into_owned(),
+            pid_log.to_string_lossy().into_owned(),
+        ];
+        let ts_spec = ServerSpec {
+            language: Language::TypeScript,
+            program: "python3".into(),
+            args: shared_args.clone(),
+            language_id: "typescript",
+        };
+        let js_spec = ServerSpec {
+            language: Language::JavaScript,
+            program: "python3".into(),
+            args: shared_args,
+            language_id: "javascript",
+        };
+
+        let mgr = LspManager::start_background_resolved(
+            dir.path(),
+            vec![
+                (Language::TypeScript, Some(ts_spec)),
+                (Language::JavaScript, Some(js_spec)),
+            ],
+            1500,
+            DiagnosticSeverityFilter::ErrorsOnly,
+            10,
+        );
+
+        // Wait until both languages transition to Ready.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let statuses = mgr.statuses();
+            if statuses.len() == 2 && statuses.iter().all(|s| s.state.starts_with("ready (")) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shared LSP did not become ready: {statuses:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Only ONE child process was spawned and both slots share the same Arc<LspClient>.
+        let pids: Vec<i32> = fs::read_to_string(&pid_log)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert_eq!(
+            pids.len(),
+            1,
+            "expected 1 shared server process, got {pids:?}"
+        );
+        {
+            let guard = mgr.clients.lock().unwrap();
+            let LspSlot::Ready(ts_client) = guard.get(&Language::TypeScript).unwrap() else {
+                panic!("expected Ready slot for TypeScript");
+            };
+            let LspSlot::Ready(js_client) = guard.get(&Language::JavaScript).unwrap() else {
+                panic!("expected Ready slot for JavaScript");
+            };
+            assert!(
+                Arc::ptr_eq(ts_client, js_client),
+                "expected TS and JS to share one LspClient instance"
+            );
+        }
+
+        // Post-edit diagnostics work for both TS and JSX through the single shared client.
+        let js_diag = mgr
+            .post_edit_diagnostics(&js_file, "src/widget.jsx", "BROKEN_TYPE\n")
+            .await
+            .expect("expected JSX diagnostics from shared server");
+        assert!(js_diag.contains("error[E0308]"), "{js_diag}");
+
+        // shutdown_all cleanly stops both slots and terminates the single server process.
+        mgr.shutdown_all().await;
+        let stopped = mgr.statuses();
+        assert!(
+            stopped.iter().all(|s| s.state.starts_with("stopped (")),
+            "expected all slots stopped: {stopped:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        #[cfg(unix)]
+        {
+            let alive = unsafe { libc::kill(pids[0], 0) == 0 };
+            assert!(
+                !alive,
+                "expected shared LSP child pid {} to be terminated on shutdown_all",
+                pids[0]
             );
         }
     }
