@@ -274,7 +274,7 @@ Every tool call passes through a single `Policy` choke point before execution; u
 ## Known limits
 
 - **Platforms:** Supports macOS and Linux (Windows is not yet supported).
-- `/run` defaults to 1 hour attended (up to 4h with `--allow-long-run`); unattended overnight runs (`--unattended`) remain refused until container/VM isolation is added.
+- `/run` defaults to 1 hour attended (up to 4h with `--allow-long-run`); unattended multi-hour runs (`--yolo`, up to 24h) require verified isolation (`--isolation microvm` or full Linux CoW + NetNS + `cgroups v2`) plus an explicit budget flag, and changes return via `capy apply` after human review. See [docs/threat-model.md](docs/threat-model.md).
 - Commands and MCP tool calls time out after 30 seconds by default (commands are killed along with their Unix process group via `libc::kill`, configurable via `timeout_secs` or `--timeout`), and commands have no stdin.
 - Command output keeps a 4 KB head + 6 KB tail per stream (`read_file` uses line-numbered paging; MCP tool results are capped at `READ_LIMIT`).
 - Session `a` (always) approvals apply only to the current process (they are not persisted across `--continue` / `--resume`).

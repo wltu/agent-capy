@@ -4,13 +4,34 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+microvm = []
+
 [dependencies]
+bytes.workspace = true
 capy-core.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+time.workspace = true
 tokio.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
-libc.workspace = true
+nix = { version = "0.32", default-features = false, features = ["sched", "resource"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.15"
 
 [dev-dependencies]
 capy-tools.workspace = true

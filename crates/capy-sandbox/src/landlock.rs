@@ -112,7 +112,7 @@ impl LandlockSandbox {
 
     /// Builds the kernel Landlock ruleset completely in the parent process and returns
     /// an `OwnedFd` ready for async-signal-safe `landlock_restrict_self` in `pre_exec`.
-    fn build_ruleset_fd(
+    pub(crate) fn build_ruleset_fd(
         &self,
         program: &str,
         policy: &SandboxPolicy,
@@ -437,6 +437,7 @@ impl Sandbox for LandlockSandbox {
         let ruleset_fd = self.build_ruleset_fd(program, policy)?;
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(args);
+        crate::cgroup::attach_posix_rlimits(&mut cmd, &policy.resource_limits);
 
         // SAFETY: The closure runs in the child after fork() and before exec() in a
         // multi-threaded Tokio process. It performs ONLY async-signal-safe raw syscalls

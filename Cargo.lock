@@ -364,14 +364,25 @@ dependencies = [
 name = "capy-sandbox"
 version = "1.0.0"
 dependencies = [
+ "bytes",
  "capy-core",
  "capy-tools",
+ "cc",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "insta",
  "landlock",
  "libc",
+ "nix 0.32.0",
+ "serde",
  "serde_json",
+ "similar 3.3.0",
  "tempfile",
+ "time",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

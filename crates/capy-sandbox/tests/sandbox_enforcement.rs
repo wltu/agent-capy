@@ -371,6 +371,7 @@ async fn network_off_blocks_tcp_and_allow_network_for_enables_run_only() {
         allow_network_for: vec![vec!["python3".into(), "-c".into()]],
         extra_writable_paths: vec![],
         extra_readable_paths: vec![],
+        ..SandboxConfig::default()
     };
     let Some(rt) = native_runtime(project.path(), &cfg, Some("python")) else {
         return;
@@ -589,4 +590,102 @@ async fn seatbelt_handles_paths_with_spaces_quotes_and_parens() {
     .unwrap();
     assert!(out.success(), "weird path failed: {out:?}");
     assert!(weird.join("hello.txt").is_file());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_forces_traffic_through_egress_proxy_and_blocks_direct_bypass() {
+    use capy_sandbox::proxy::{EgressProxy, EgressProxyConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let project = TempDir::new().unwrap();
+
+    // 1. Mock upstream HTTP server that the proxy allows for `allowed.example`.
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = upstream.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nvia-proxy")
+                .await;
+        }
+    });
+
+    // 2. Unrelated local listener representing a direct-connect bypass target.
+    let direct_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_port = direct_target.local_addr().unwrap().port();
+
+    let proxy_cfg = EgressProxyConfig::new(vec!["allowed.example".into()], vec![80, 443])
+        .with_audit_log_path(None)
+        .with_test_upstream("allowed.example", upstream_addr);
+    let proxy = EgressProxy::start_tcp(proxy_cfg).await.unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+
+    let cfg = SandboxConfig {
+        allowed_hosts: vec!["allowed.example".into()],
+        allowed_ports: vec![80, 443],
+        ..SandboxConfig::default()
+    };
+    let Some(rt) = native_runtime(project.path(), &cfg, Some("python")) else {
+        return;
+    };
+    let policy = rt.base_policy().with_proxy_localhost_port(Some(proxy_port));
+
+    // A) Direct TCP bypass ignoring HTTP_PROXY must fail at the kernel Seatbelt boundary!
+    let bypass_script = format!(
+        "import socket, sys\ns = socket.socket()\ns.settimeout(2)\ns.connect(('127.0.0.1', {direct_port}))\nprint('BYPASSED')\n"
+    );
+    let bypass_out = exec_in_dir_sandboxed(
+        project.path(),
+        "python3",
+        &["-c".into(), bypass_script],
+        CMD_TIMEOUT,
+        rt.sandbox(),
+        &policy,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !bypass_out.success(),
+        "direct TCP bypass must fail under Seatbelt proxy-only mode: {bypass_out:?}"
+    );
+    assert!(!bypass_out.stdout.contains("BYPASSED"));
+
+    // B) Request through injected HTTP_PROXY to allowlisted host succeeds!
+    let ok_script = "import os, urllib.request\nassert os.environ.get('HTTP_PROXY')\nprint(urllib.request.urlopen('http://allowed.example/test', timeout=3).read().decode())\n";
+    let ok_out = exec_in_dir_sandboxed(
+        project.path(),
+        "python3",
+        &["-c".into(), ok_script.into()],
+        CMD_TIMEOUT,
+        rt.sandbox(),
+        &policy,
+    )
+    .await
+    .unwrap();
+    assert!(
+        ok_out.success(),
+        "allowlisted request through Seatbelt proxy failed: {ok_out:?}"
+    );
+    assert_eq!(ok_out.stdout.trim(), "via-proxy");
+
+    // C) Request through HTTP_PROXY to unallowlisted host is rejected with 403!
+    let denied_script = "import urllib.request, urllib.error\ntry:\n    urllib.request.urlopen('http://evil.example/steal', timeout=3)\n    raise SystemExit(0)\nexcept urllib.error.HTTPError as e:\n    print(e.code)\n    raise SystemExit(0 if e.code == 403 else 2)\n";
+    let denied_out = exec_in_dir_sandboxed(
+        project.path(),
+        "python3",
+        &["-c".into(), denied_script.into()],
+        CMD_TIMEOUT,
+        rt.sandbox(),
+        &policy,
+    )
+    .await
+    .unwrap();
+    assert!(
+        denied_out.success() && denied_out.stdout.trim() == "403",
+        "expected 403 from proxy for evil.example: {denied_out:?}"
+    );
 }

@@ -74,6 +74,10 @@ pub struct InitArgs {
     pub codeintel: Option<CliCodeIntelMode>,
     /// Automatically approve the generated plan and deny Ask tools (used by headless `-p --trust "/plan"`)
     pub auto_approve: bool,
+    /// Optional pre-initialized sandbox runtime (e.g. a booted MicroVM or CoW-scoped runtime from `/run`)
+    pub sandbox_override: Option<Arc<capy_core::sandbox::SandboxRuntime>>,
+    /// Fail closed if the OS sandbox cannot initialize (used by `/run` planning)
+    pub fail_closed_sandbox: bool,
 }
 
 pub type FeatureRoles = (
@@ -395,20 +399,27 @@ async fn run_init_impl(
     } else {
         SandboxVerbosity::Normal
     };
-    let sandbox = crate::init_sandbox_runtime(
-        cwd,
-        &app_config,
-        None,
-        args.no_sandbox,
-        false,
-        sandbox_verbosity,
-    )?;
+    let reused_sandbox = args.sandbox_override.is_some();
+    let sandbox = if let Some(existing) = args.sandbox_override {
+        existing
+    } else {
+        crate::init_sandbox_runtime(
+            cwd,
+            &app_config,
+            None,
+            args.no_sandbox,
+            args.fail_closed_sandbox,
+            sandbox_verbosity,
+        )?
+    };
     #[cfg(feature = "tui")]
-    if let Some(ref b) = tui_bridge {
+    if !reused_sandbox && let Some(ref b) = tui_bridge {
         for w in sandbox.status().warnings() {
             b.notice(format!("warning: {w}")).await;
         }
     }
+    #[cfg(not(feature = "tui"))]
+    let _ = reused_sandbox;
 
     let model_catalog = catalog::ModelCatalog::load_best();
     let user_cfg_dir = config::user_config_dir();

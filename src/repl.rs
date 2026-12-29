@@ -1021,6 +1021,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                         no_sandbox: !env.app_config.sandbox.enabled,
                         codeintel: None,
                         auto_approve: false,
+                        ..project::InitArgs::default()
                     };
                     if let Err(err) = project::run_init(init_args, cwd).await {
                         eprintln!("{RED}/plan error: {err:#}{RESET}");
