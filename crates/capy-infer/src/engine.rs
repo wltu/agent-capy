@@ -1,5 +1,5 @@
 use crate::chat::ChatTemplate;
-use crate::grammar::{GrammarFactory, TwoStageGrammar, apply_mask_to_logits, sample_masked_logits};
+use crate::grammar::{GrammarFactory, TwoStageGrammar};
 use crate::model::MuseGlimmer;
 use anyhow::{Context, Result};
 use mlx_rs::{
@@ -317,13 +317,23 @@ pub(crate) fn sample_with_optional_grammar(
     grammar: Option<&mut TwoStageGrammar>,
 ) -> Result<u32> {
     if let Some(g) = grammar
-        && let Some(mask) = g.compute_mask()?
+        && g.is_active()
     {
+        // Kick off Metal GPU forward evaluation BEFORE CPU `llguidance` mask computation so
+        // mask construction overlaps 100% with the Metal GPU pass instead of idling the GPU.
         let logits_f32 = logits.as_dtype(Dtype::Float32)?;
-        logits_f32.eval()?;
-        let mut host = logits_f32.as_slice::<f32>().to_vec();
-        apply_mask_to_logits(&mut host, &mask);
-        return sample_masked_logits(&host, temperature);
+        let _ = mlx_rs::transforms::async_eval([&logits_f32]);
+        if let Some(mask) = g.compute_mask()? {
+            logits_f32.eval()?;
+            return crate::grammar::sample_with_bitmask(
+                logits_f32.as_slice::<f32>(),
+                &mask,
+                temperature,
+            );
+        }
+        let next_arr = sample_token(&logits_f32, temperature)?;
+        next_arr.eval()?;
+        return Ok(next_arr.item_cast());
     }
     let next_arr = sample_token(logits, temperature)?;
     next_arr.eval()?;

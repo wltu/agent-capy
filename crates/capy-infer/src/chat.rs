@@ -180,7 +180,7 @@ impl ChatTemplate {
         }
 
         let mut rendered = tmpl
-            .render(json_to_mj(&JsonValue::Object(ctx)))
+            .render(json_to_mj_owned(JsonValue::Object(ctx)))
             .context("rendering chat template")?;
 
         // When enable_thinking == Some(false), prefill an empty reasoning skip straight to ` to=user<|message|>`
@@ -193,10 +193,10 @@ impl ChatTemplate {
     }
 }
 
-fn json_to_mj(v: &JsonValue) -> Value {
+fn json_to_mj_owned(v: JsonValue) -> Value {
     match v {
         JsonValue::Null => Value::from(()),
-        JsonValue::Bool(b) => Value::from(*b),
+        JsonValue::Bool(b) => Value::from(b),
         JsonValue::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Value::from(i)
@@ -206,12 +206,12 @@ fn json_to_mj(v: &JsonValue) -> Value {
                 Value::from(n.as_f64().unwrap_or(0.0))
             }
         }
-        JsonValue::String(s) => Value::from(s.as_str()),
-        JsonValue::Array(arr) => Value::from(arr.iter().map(json_to_mj).collect::<Vec<_>>()),
+        JsonValue::String(s) => Value::from(s),
+        JsonValue::Array(arr) => Value::from(arr.into_iter().map(json_to_mj_owned).collect::<Vec<_>>()),
         JsonValue::Object(map) => {
             let mut m = std::collections::BTreeMap::new();
             for (k, v) in map {
-                m.insert(k.clone(), json_to_mj(v));
+                m.insert(k, json_to_mj_owned(v));
             }
             Value::from(m)
         }
@@ -282,6 +282,7 @@ pub struct MuseStreamParser {
     call_counter: usize,
     param_types: ToolParamTypes,
     tool_from_normal: bool,
+    tool_scan_from: usize,
 }
 
 impl MuseStreamParser {
@@ -300,6 +301,7 @@ impl MuseStreamParser {
             call_counter: 0,
             param_types: extract_tool_param_types(tools),
             tool_from_normal: false,
+            tool_scan_from: 0,
         }
     }
 
@@ -427,12 +429,24 @@ impl MuseStreamParser {
                     break;
                 }
                 ParserState::Tool => {
-                    let end_pos = self.buf.find("</atem:function_calls>");
-                    let stop = find_any_stop(&self.buf);
+                    // Only scan newly appended bytes (with a 24-byte overlap for the 22-byte
+                    // `</atem:function_calls>` closing tag) so large tool payloads are O(T)
+                    // instead of O(T^2) per token.
+                    let mut scan_start = self
+                        .tool_scan_from
+                        .min(self.buf.len())
+                        .saturating_sub(24);
+                    while scan_start > 0 && !self.buf.is_char_boundary(scan_start) {
+                        scan_start -= 1;
+                    }
+                    let tail = &self.buf[scan_start..];
+                    let end_pos = tail.find("</atem:function_calls>").map(|p| scan_start + p);
+                    let stop = find_any_stop(tail).map(|(p, l)| (scan_start + p, l));
                     match (end_pos, stop) {
                         (Some(ep), Some((sp, sl))) if sp < ep => {
                             let raw = self.buf[..sp].to_string();
                             self.buf.drain(..sp + sl);
+                            self.tool_scan_from = 0;
                             self.emit_parsed_tool_block(&raw, &mut events);
                             self.tool_from_normal = false;
                             self.state = ParserState::Header;
@@ -442,6 +456,7 @@ impl MuseStreamParser {
                             let end_idx = ep + "</atem:function_calls>".len();
                             let raw = self.buf[..end_idx].to_string();
                             self.buf.drain(..end_idx);
+                            self.tool_scan_from = 0;
                             self.emit_parsed_tool_block(&raw, &mut events);
                             if self.tool_from_normal {
                                 self.tool_from_normal = false;
@@ -459,12 +474,16 @@ impl MuseStreamParser {
                         (None, Some((sp, sl))) => {
                             let raw = self.buf[..sp].to_string();
                             self.buf.drain(..sp + sl);
+                            self.tool_scan_from = 0;
                             self.emit_parsed_tool_block(&raw, &mut events);
                             self.tool_from_normal = false;
                             self.state = ParserState::Header;
                             continue;
                         }
-                        (None, None) => break,
+                        (None, None) => {
+                            self.tool_scan_from = self.buf.len();
+                            break;
+                        }
                     }
                 }
             }

@@ -379,6 +379,29 @@ impl TwoStageGrammar {
         }))
     }
 
+    /// Deep-clone the compiled matcher templates into a fresh per-request state,
+    /// avoiding repeated Lark / JSON-Schema compilation across turns with identical tools.
+    pub fn clone_fresh(&self, prefilled_user_channel: bool) -> Self {
+        let tool_template = self.tool_template.as_ref().map(|m| m.deep_clone());
+        let json_schema_template = self.json_schema_template.as_ref().map(|m| m.deep_clone());
+        let active = if prefilled_user_channel {
+            json_schema_template.as_ref().map(|m| m.deep_clone())
+        } else {
+            None
+        };
+        Self {
+            tok_env: self.tok_env.clone(),
+            tool_template,
+            json_schema_template,
+            active,
+            trigger_buf: String::new(),
+            in_reasoning: false,
+            masked_steps: 0,
+            total_mask_us: 0,
+            ff_tokens_skipped: 0,
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.active.is_some()
     }
@@ -577,56 +600,178 @@ pub fn apply_mask_to_logits(logits: &mut [f32], mask: &SimpleVob) {
     }
 }
 
-/// Sample from a masked `f32` logit slice (greedy argmax when `temperature <= 0.0` or non-finite,
-/// else numerically-stable softmax sampling). Returns an error if no finite allowed logit exists.
-pub fn sample_masked_logits(logits: &[f32], temperature: f32) -> Result<u32> {
-    if !temperature.is_finite() || temperature <= 0.0 {
-        let mut best_idx: Option<usize> = None;
-        let mut best_val = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            if v.is_finite() && (best_idx.is_none() || v > best_val) {
-                best_val = v;
-                best_idx = Some(i);
+#[inline]
+fn next_uniform_f64() -> f64 {
+    use std::cell::Cell;
+    thread_local! {
+        static RNG_STATE: Cell<u64> = Cell::new({
+            let u = uuid::Uuid::now_v7().as_u128();
+            let s = (u as u64) ^ ((u >> 64) as u64).rotate_left(17);
+            if s == 0 { 0x9e37_79b9_7f4a_7c15 } else { s }
+        });
+    }
+    RNG_STATE.with(|cell| {
+        // SplitMix64 step (~1 ns, zero OS syscalls).
+        let mut z = cell.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+        cell.set(z);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        // 53-bit uniform in [0, 1)
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    })
+}
+
+/// Fused zero-copy bitmask sampling directly over an MLX unified-memory `f32` logit slice.
+/// Avoids copying the 808 KB logit buffer, skips disallowed bitmask words in 32-token strides,
+/// and computes `exp()` only for allowed tokens within `18.0` of the scaled max (`exp(-18) < 1.5e-8`).
+pub fn sample_with_bitmask(logits: &[f32], mask: &SimpleVob, temperature: f32) -> Result<u32> {
+    let n = logits.len();
+    let words = mask.as_slice();
+    let greedy = !temperature.is_finite() || temperature <= 0.0;
+
+    let mut best_idx: Option<usize> = None;
+    let mut max_v = f32::NEG_INFINITY;
+
+    for (word_idx, &word) in words.iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let base = word_idx * 32;
+        if base >= n {
+            break;
+        }
+        let end = (base + 32).min(n);
+        if word == u32::MAX {
+            let chunk = &logits[base..end];
+            for (off, &v) in chunk.iter().enumerate() {
+                if v.is_finite() && (best_idx.is_none() || v > max_v) {
+                    max_v = v;
+                    best_idx = Some(base + off);
+                }
+            }
+        } else {
+            let mut bits = word;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let idx = base + tz;
+                if idx >= end {
+                    break;
+                }
+                let v = logits[idx];
+                if v.is_finite() && (best_idx.is_none() || v > max_v) {
+                    max_v = v;
+                    best_idx = Some(idx);
+                }
+                bits &= bits - 1;
             }
         }
-        return best_idx
-            .map(|i| i as u32)
-            .ok_or_else(|| anyhow::anyhow!("grammar mask left no finite allowed logits"));
+    }
+
+    let Some(argmax_idx) = best_idx else {
+        anyhow::bail!("grammar mask left no finite allowed logits");
+    };
+    if greedy {
+        return Ok(argmax_idx as u32);
     }
 
     let inv_t = 1.0 / temperature;
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in logits {
-        if v.is_finite() && v > max_v {
-            max_v = v;
-        }
-    }
-    if !max_v.is_finite() {
-        anyhow::bail!("grammar mask left no finite allowed logits");
-    }
-
+    // Cutoff where `exp(-18.0) < 1.53e-8`: avoids ~400K `exp()` calls over near-zero tail tokens.
+    let min_v = max_v - 18.0 * temperature;
+    let mut candidates: Vec<(u32, f64)> = Vec::with_capacity(64);
     let mut sum = 0.0f64;
-    let mut last_finite = 0usize;
-    for (i, &v) in logits.iter().enumerate() {
-        if v.is_finite() {
-            last_finite = i;
-            sum += (((v - max_v) * inv_t) as f64).exp();
+
+    for (word_idx, &word) in words.iter().enumerate() {
+        if word == 0 {
+            continue;
         }
-    }
-    if !sum.is_finite() || sum <= 0.0 {
-        return Ok(last_finite as u32);
-    }
-    let u = (uuid::Uuid::now_v7().as_u128() % 1_000_000) as f64 / 1_000_000.0;
-    let mut target = u * sum;
-    for (i, &v) in logits.iter().enumerate() {
-        if v.is_finite() {
-            target -= (((v - max_v) * inv_t) as f64).exp();
-            if target <= 0.0 {
-                return Ok(i as u32);
+        let base = word_idx * 32;
+        if base >= n {
+            break;
+        }
+        let end = (base + 32).min(n);
+        if word == u32::MAX {
+            let chunk = &logits[base..end];
+            for (off, &v) in chunk.iter().enumerate() {
+                if v >= min_v && v.is_finite() {
+                    let p = (((v - max_v) * inv_t) as f64).exp();
+                    sum += p;
+                    candidates.push(((base + off) as u32, p));
+                }
+            }
+        } else {
+            let mut bits = word;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let idx = base + tz;
+                if idx >= end {
+                    break;
+                }
+                let v = logits[idx];
+                if v >= min_v && v.is_finite() {
+                    let p = (((v - max_v) * inv_t) as f64).exp();
+                    sum += p;
+                    candidates.push((idx as u32, p));
+                }
+                bits &= bits - 1;
             }
         }
     }
-    Ok(last_finite as u32)
+
+    if !sum.is_finite() || sum <= 0.0 || candidates.is_empty() {
+        return Ok(argmax_idx as u32);
+    }
+    let mut target = next_uniform_f64() * sum;
+    for &(tok, p) in &candidates {
+        target -= p;
+        if target <= 0.0 {
+            return Ok(tok);
+        }
+    }
+    Ok(candidates.last().map(|&(t, _)| t).unwrap_or(argmax_idx as u32))
+}
+
+/// Sample from a masked `f32` logit slice (greedy argmax when `temperature <= 0.0` or non-finite,
+/// else numerically-stable softmax sampling). Returns an error if no finite allowed logit exists.
+pub fn sample_masked_logits(logits: &[f32], temperature: f32) -> Result<u32> {
+    let greedy = !temperature.is_finite() || temperature <= 0.0;
+    let mut best_idx: Option<usize> = None;
+    let mut max_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_finite() && (best_idx.is_none() || v > max_v) {
+            max_v = v;
+            best_idx = Some(i);
+        }
+    }
+    let Some(argmax_idx) = best_idx else {
+        anyhow::bail!("grammar mask left no finite allowed logits");
+    };
+    if greedy {
+        return Ok(argmax_idx as u32);
+    }
+
+    let inv_t = 1.0 / temperature;
+    let min_v = max_v - 18.0 * temperature;
+    let mut candidates: Vec<(u32, f64)> = Vec::with_capacity(64);
+    let mut sum = 0.0f64;
+    for (i, &v) in logits.iter().enumerate() {
+        if v >= min_v && v.is_finite() {
+            let p = (((v - max_v) * inv_t) as f64).exp();
+            sum += p;
+            candidates.push((i as u32, p));
+        }
+    }
+    if !sum.is_finite() || sum <= 0.0 || candidates.is_empty() {
+        return Ok(argmax_idx as u32);
+    }
+    let mut target = next_uniform_f64() * sum;
+    for &(tok, p) in &candidates {
+        target -= p;
+        if target <= 0.0 {
+            return Ok(tok);
+        }
+    }
+    Ok(candidates.last().map(|&(t, _)| t).unwrap_or(argmax_idx as u32))
 }
 
 #[cfg(test)]
