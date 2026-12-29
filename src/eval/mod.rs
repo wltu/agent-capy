@@ -1683,13 +1683,27 @@ impl TrialRunner {
         if failure_reason.is_none()
             && let Some(check_argv) = &task.manifest.check_command
         {
-            let first = run_check_command(work_dir.path(), check_argv).await?;
+            let first = run_check_command(
+                work_dir.path(),
+                check_argv,
+                &cfg_home,
+                &data_home,
+                self.app_config.sandbox.enabled,
+            )
+            .await?;
             if let Some(msg) = first.failure_msg {
                 failure_reason = Some(msg);
             }
             check_stderr_tail = first.stderr_tail;
             if self.verify_checks {
-                let second = run_check_command(work_dir.path(), check_argv).await?;
+                let second = run_check_command(
+                    work_dir.path(),
+                    check_argv,
+                    &cfg_home,
+                    &data_home,
+                    self.app_config.sandbox.enabled,
+                )
+                .await?;
                 if first.passed != second.passed {
                     check_flaky = true;
                 }
@@ -1963,7 +1977,13 @@ struct CheckCommandOutcome {
     stderr_tail: Option<String>,
 }
 
-async fn run_check_command(work_dir: &Path, argv: &[String]) -> Result<CheckCommandOutcome> {
+async fn run_check_command(
+    work_dir: &Path,
+    argv: &[String],
+    cfg_home: &Path,
+    data_home: &Path,
+    sandbox_enabled: bool,
+) -> Result<CheckCommandOutcome> {
     let Some((prog, rest)) = argv.split_first() else {
         return Ok(CheckCommandOutcome {
             passed: false,
@@ -1971,72 +1991,110 @@ async fn run_check_command(work_dir: &Path, argv: &[String]) -> Result<CheckComm
             stderr_tail: None,
         });
     };
-    let mut cmd = Command::new(prog);
-    cmd.kill_on_drop(true)
-        .args(rest)
-        .current_dir(work_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to run check command `{prog}`"))?;
-    let child_pid = child.id();
+    let timeout = Duration::from_secs(CHECK_CMD_TIMEOUT_SECS);
+    let extra_env = vec![
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            cfg_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_DATA_HOME".to_string(),
+            data_home.to_string_lossy().into_owned(),
+        ),
+    ];
 
-    let out_pipe = child.stdout.take().expect("piped");
-    let err_pipe = child.stderr.take().expect("piped");
-    let mut out_task = tokio::spawn(read_pipe_bounded(out_pipe, MAX_EVAL_PIPE_BYTES));
-    let mut err_task = tokio::spawn(read_pipe_bounded(err_pipe, MAX_EVAL_PIPE_BYTES));
-
-    match tokio::time::timeout(Duration::from_secs(CHECK_CMD_TIMEOUT_SECS), child.wait()).await {
-        Ok(Ok(status)) if status.success() => {
-            let _ = finish_pipe_task(&mut out_task).await;
-            let _ = finish_pipe_task(&mut err_task).await;
-            Ok(CheckCommandOutcome {
-                passed: true,
-                failure_msg: None,
-                stderr_tail: None,
-            })
-        }
-        Ok(Ok(status)) => {
-            let stdout =
-                String::from_utf8_lossy(&finish_pipe_task(&mut out_task).await).into_owned();
-            let stderr =
-                String::from_utf8_lossy(&finish_pipe_task(&mut err_task).await).into_owned();
-            let snippet = first_useful_line(&stderr)
-                .or_else(|| first_useful_line(&stdout))
-                .unwrap_or("check command failed");
-            let combined = if stderr.trim().is_empty() {
-                stdout.clone()
-            } else if stdout.trim().is_empty() {
-                stderr.clone()
+    // Run untrusted model-authored code inside the trial workspace with all cloud API keys
+    // and SSH_AUTH_SOCK stripped, process-group cleanup on timeout/cancellation, and OS
+    // sandboxing (network off, writes confined to `work_dir` + trial XDG dirs) when enabled.
+    let exec_res = {
+        #[cfg(feature = "sandbox")]
+        {
+            if sandbox_enabled {
+                let resolved_lang = match capy_harness::verify::detect_language(work_dir) {
+                    capy_harness::verify::Detection::Detected(lang, _) => {
+                        Some(lang.as_str().to_string())
+                    }
+                    capy_harness::verify::Detection::Ambiguous(_)
+                    | capy_harness::verify::Detection::Unknown => None,
+                };
+                let check_sandbox_cfg = capy_core::config::SandboxConfig {
+                    enabled: true,
+                    network: false,
+                    allowed_hosts: Vec::new(),
+                    allow_network_for: Vec::new(),
+                    extra_writable_paths: vec![
+                        cfg_home.to_string_lossy().into_owned(),
+                        data_home.to_string_lossy().into_owned(),
+                    ],
+                    ..capy_core::config::SandboxConfig::default()
+                };
+                match capy_sandbox::init_sandbox(
+                    work_dir,
+                    &check_sandbox_cfg,
+                    resolved_lang.as_deref(),
+                    None,
+                ) {
+                    Ok(rt) => {
+                        let policy = rt.policy_for_command(prog, rest, false);
+                        capy_tools::exec_in_dir_sandboxed_with_env(
+                            work_dir,
+                            prog,
+                            rest,
+                            &extra_env,
+                            timeout,
+                            rt.sandbox(),
+                            &policy,
+                        )
+                        .await
+                    }
+                    Err(_) => {
+                        capy_tools::exec_in_dir_with_env(work_dir, prog, rest, &extra_env, timeout)
+                            .await
+                    }
+                }
             } else {
-                format!("{stderr}\n{stdout}")
+                capy_tools::exec_in_dir_with_env(work_dir, prog, rest, &extra_env, timeout).await
+            }
+        }
+        #[cfg(not(feature = "sandbox"))]
+        {
+            let _ = sandbox_enabled;
+            capy_tools::exec_in_dir_with_env(work_dir, prog, rest, &extra_env, timeout).await
+        }
+    };
+
+    match exec_res {
+        Ok(out) if out.success() => Ok(CheckCommandOutcome {
+            passed: true,
+            failure_msg: None,
+            stderr_tail: None,
+        }),
+        Ok(out) => {
+            let snippet = first_useful_line(&out.stderr)
+                .or_else(|| first_useful_line(&out.stdout))
+                .unwrap_or("check command failed");
+            let combined = if out.stderr.trim().is_empty() {
+                out.stdout.clone()
+            } else if out.stdout.trim().is_empty() {
+                out.stderr.clone()
+            } else {
+                format!("{}\n{}", out.stderr, out.stdout)
             };
             let tail = tail_chars(&combined, 1_500);
             Ok(CheckCommandOutcome {
                 passed: false,
-                failure_msg: Some(format!("check exited {:?}: {snippet}", status.code())),
+                failure_msg: Some(format!("check exited {:?}: {snippet}", out.exit_code)),
                 stderr_tail: (!tail.is_empty()).then_some(tail),
             })
         }
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => {
-            kill_process_group(child_pid);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            out_task.abort();
-            err_task.abort();
-            Ok(CheckCommandOutcome {
-                passed: false,
-                failure_msg: Some(format!(
-                    "check command timed out after {CHECK_CMD_TIMEOUT_SECS}s"
-                )),
-                stderr_tail: None,
-            })
-        }
+        Err(capy_core::tool::ToolError::Timeout(_)) => Ok(CheckCommandOutcome {
+            passed: false,
+            failure_msg: Some(format!(
+                "check command timed out after {CHECK_CMD_TIMEOUT_SECS}s"
+            )),
+            stderr_tail: None,
+        }),
+        Err(e) => Err(anyhow::anyhow!("failed to run check command `{prog}`: {e}")),
     }
 }
 

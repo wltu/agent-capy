@@ -200,7 +200,7 @@ pub fn apply_session_defaults_to_run_args(
         run_args.timeout = Some(app_config.timeout_secs);
     }
     if run_args.context_window.is_none() {
-        run_args.context_window = Some(app_config.context_window);
+        run_args.context_window = app_config.cli_context_window;
     }
     if run_args.show_reasoning.is_none() {
         run_args.show_reasoning = show_reasoning.or(Some(app_config.show_reasoning));
@@ -451,6 +451,18 @@ async fn prepare_run_context(
     {
         return Err(exit::UsageError::new(
             "cannot combine `--no-sandbox` (or `[sandbox] enabled = false`) with `--isolation cow|microvm`",
+        )
+        .into());
+    }
+
+    #[cfg(not(feature = "sandbox"))]
+    if matches!(
+        requested_mode,
+        config::IsolationMode::Cow | config::IsolationMode::MicroVm
+    ) && sandbox_enabled
+    {
+        return Err(exit::UsageError::new(
+            "`--isolation cow|microvm` requires building capy with `--features sandbox`",
         )
         .into());
     }
@@ -3143,6 +3155,16 @@ mod tests {
         let mut unset = RunArgs::default();
         apply_session_defaults_to_run_args(&mut unset, &cfg, false, None, None);
         assert_eq!(unset.isolation, Some(config::IsolationMode::MicroVm));
+        assert_eq!(
+            unset.context_window, None,
+            "unset CLI context window must not clobber catalog/profile windows to 32k"
+        );
+
+        let mut cli_override_cfg = cfg.clone();
+        cli_override_cfg.cli_context_window = Some(128_000);
+        let mut with_cli = RunArgs::default();
+        apply_session_defaults_to_run_args(&mut with_cli, &cli_override_cfg, false, None, None);
+        assert_eq!(with_cli.context_window, Some(128_000));
 
         let mut explicit = RunArgs {
             isolation: Some(config::IsolationMode::Cow),
