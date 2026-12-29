@@ -686,10 +686,10 @@ impl LspClient {
                     return Ok(DiagnosticsWait::Received(stored.diagnostics));
                 }
                 // If an empty diagnostic notification arrives (e.g. rust-analyzer flushing prior
-                // state right before flycheck finishes), wait up to 300ms (bounded by deadline)
-                // for any follow-up notification for THIS document.
-                let grace_deadline = deadline.min(Instant::now() + Duration::from_millis(300));
-                let empty_seq = stored.seq;
+                // state on `didChange`/`didSave` right before flycheck finishes), wait up to 500ms
+                // (bounded by deadline) for any follow-up non-empty notification for THIS document.
+                let grace_deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+                let mut empty_seq = stored.seq;
                 loop {
                     if matches!(self.state(), ServerState::Stopped) {
                         return Err(LspError::Closed);
@@ -701,7 +701,11 @@ impl LspClient {
                         && latest.seq > empty_seq
                         && latest.version.is_none_or(|v| v >= expected_version)
                     {
-                        return Ok(DiagnosticsWait::Received(latest.diagnostics));
+                        if !latest.diagnostics.is_empty() {
+                            return Ok(DiagnosticsWait::Received(latest.diagnostics));
+                        }
+                        // Another empty flush arrived before flycheck; keep waiting until grace_deadline.
+                        empty_seq = latest.seq;
                     }
                     let rem = grace_deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() || tokio::time::timeout(rem, &mut grace_wait).await.is_err() {
