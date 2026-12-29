@@ -491,22 +491,47 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
     }
 
     if let Some(sock_path) = cfg.socket_path.clone() {
-        if sock_path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to remove or bind symlink Unix socket {}",
+                    sock_path.display()
+                );
+            }
             let _ = std::fs::remove_file(&sock_path);
         }
-        if let Some(parent) = sock_path.parent() {
+        if let Some(parent) = sock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if parent != std::path::Path::new("/tmp") && parent != std::env::temp_dir() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let listener = UnixListener::bind(&sock_path)
             .with_context(|| format!("binding Unix socket {}", sock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 0600 on Unix socket {}", sock_path.display()))?;
+        }
         tracing::info!(socket = %sock_path.display(), "listening on Unix domain socket (NDJSON)");
         let uds_state = state.clone();
+        let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UDS_CLIENTS));
         handles.push(tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let st = uds_state.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(e) = handle_uds_client(stream, st).await {
                                 tracing::debug!(error = %e, "UDS client closed");
                             }
@@ -2303,11 +2328,62 @@ struct UdsUsage {
     completion_tokens: usize,
 }
 
+const MAX_CONCURRENT_UDS_CLIENTS: usize = 64;
+const MAX_UDS_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const UDS_REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn read_uds_request_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<Option<String>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut raw = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = tokio::time::timeout(timeout, limited.read_until(b'\n', &mut raw))
+        .await
+        .map_err(|_| anyhow::anyhow!("UDS request read timed out"))??;
+    if n == 0 {
+        return Ok(None);
+    }
+    if raw.len() > max_bytes {
+        anyhow::bail!("UDS request line exceeds maximum allowed size ({max_bytes} bytes)");
+    }
+    if raw.ends_with(b"\n") {
+        raw.pop();
+    }
+    if raw.ends_with(b"\r") {
+        raw.pop();
+    }
+    let line = String::from_utf8(raw).context("UDS request line is not valid UTF-8")?;
+    Ok(Some(line))
+}
+
 async fn handle_uds_client(stream: tokio::net::UnixStream, state: AppState) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
-    let Some(line) = lines.next_line().await? else {
-        return Ok(());
+    let mut buf_reader = BufReader::new(reader);
+    let line = match read_uds_request_line_bounded(
+        &mut buf_reader,
+        MAX_UDS_REQUEST_BYTES,
+        UDS_REQUEST_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            let _ = write_ndjson(
+                &mut writer,
+                &UdsEvent::Error {
+                    message: e.to_string(),
+                },
+            )
+            .await;
+            return Ok(());
+        }
     };
     let req: UdsRequest = match serde_json::from_str(&line) {
         Ok(r) => r,
@@ -2375,16 +2451,17 @@ async fn handle_uds_client(stream: tokio::net::UnixStream, state: AppState) -> R
     }
 
     let mut emitted_tools = false;
+    let mut discard = [0u8; 64];
     loop {
         let ev = tokio::select! {
             biased;
-            read_res = lines.next_line() => {
+            read_res = buf_reader.read(&mut discard) => {
                 match read_res {
-                    Ok(None) | Err(_) => {
+                    Ok(0) | Err(_) => {
                         cancel.store(true, Ordering::Relaxed);
                         break;
                     }
-                    Ok(Some(_)) => continue,
+                    Ok(_) => continue,
                 }
             }
             maybe_ev = rx.recv() => match maybe_ev {
@@ -2532,5 +2609,24 @@ mod tests {
         let sampled = sample_batch_with_temps(&sub, &[0.0, 0.0])?;
         assert_eq!(read_u32_vec(&sampled)?, vec![1, 3]);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_uds_request_line_bounded_rejects_oversized_and_reads_valid() {
+        let ok_data = b"{\"messages\":[]}\n";
+        let mut cur = BufReader::new(&ok_data[..]);
+        let line = read_uds_request_line_bounded(&mut cur, 64, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, "{\"messages\":[]}");
+
+        let huge = vec![b'a'; 128];
+        let mut cur_huge = BufReader::new(&huge[..]);
+        let err =
+            read_uds_request_line_bounded(&mut cur_huge, 64, std::time::Duration::from_secs(1))
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"), "{err}");
     }
 }

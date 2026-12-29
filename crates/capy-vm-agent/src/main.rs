@@ -439,6 +439,10 @@ fn apply_sync_push(workspace: &Path, files: &[FileDelta]) -> Result<(), String> 
     Ok(())
 }
 
+/// Margin subtracted from `since_mtime_nanos` to absorb Linux ext4 `CLOCK_REALTIME_COARSE`
+/// lag relative to `SystemTime::now()` (`CLOCK_REALTIME`).
+const COARSE_MTIME_MARGIN_NANOS: u64 = 50_000_000;
+
 fn collect_sync_pull(
     workspace: &Path,
     since_mtime_nanos: u64,
@@ -447,10 +451,13 @@ fn collect_sync_pull(
     let mut out = Vec::new();
     let mut existing = BTreeSet::new();
     let mut total_bytes = 0usize;
+    let known_set: BTreeSet<&str> = known_files.iter().map(String::as_str).collect();
+    let cutoff_nanos = since_mtime_nanos.saturating_sub(COARSE_MTIME_MARGIN_NANOS);
     walk_modified(
         workspace,
         workspace,
-        since_mtime_nanos,
+        cutoff_nanos,
+        &known_set,
         &mut existing,
         &mut total_bytes,
         &mut out,
@@ -471,11 +478,14 @@ fn collect_sync_pull(
 fn walk_modified(
     base: &Path,
     dir: &Path,
-    since_mtime_nanos: u64,
+    cutoff_nanos: u64,
+    known_set: &BTreeSet<&str>,
     existing: &mut BTreeSet<String>,
     total_bytes: &mut usize,
     out: &mut Vec<FileDelta>,
 ) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
     let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -496,7 +506,15 @@ fn walk_modified(
             continue;
         }
         if meta.is_dir() {
-            walk_modified(base, &path, since_mtime_nanos, existing, total_bytes, out)?;
+            walk_modified(
+                base,
+                &path,
+                cutoff_nanos,
+                known_set,
+                existing,
+                total_bytes,
+                out,
+            )?;
         } else if meta.is_file() {
             if !is_safe_sync_rel_path(&rel_str) {
                 continue;
@@ -511,10 +529,23 @@ fn walk_modified(
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
                 .unwrap_or(0);
-            if mtime >= since_mtime_nanos {
+            let ctime = u64::try_from(meta.ctime())
+                .ok()
+                .and_then(|s| s.checked_mul(1_000_000_000))
+                .and_then(|ns| {
+                    u64::try_from(meta.ctime_nsec())
+                        .ok()
+                        .and_then(|sub| ns.checked_add(sub))
+                })
+                .unwrap_or(0);
+            let is_new = !known_set.contains(rel_str.as_str());
+            if is_new || mtime.max(ctime) >= cutoff_nanos {
                 let bytes = fs::read(&path).map_err(|e| e.to_string())?;
                 if total_bytes.saturating_add(bytes.len()) > MAX_SYNC_TOTAL_BYTES {
-                    continue;
+                    return Err(format!(
+                        "sync pull exceeded {} MiB transfer limit at `{rel_str}`",
+                        MAX_SYNC_TOTAL_BYTES / (1024 * 1024)
+                    ));
                 }
                 *total_bytes += bytes.len();
                 out.push(FileDelta {
@@ -853,5 +884,35 @@ mod linux_guest {
             }
         }
         unsafe { libc::close(fd) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_sync_pull_captures_new_files_with_old_mtime_and_coarse_tick_lag() {
+        let dir = std::env::temp_dir().join(format!("capy-vm-sync-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let new_file = dir.join("unpacked.txt");
+        fs::write(&new_file, b"from-tar\n").unwrap();
+        // Even if `since_mtime_nanos` is far in the future (simulating `tar -xf` / `cp -p`
+        // preserving an old mtime), a brand-new file absent from `known_files` must be synced.
+        let future_ns = now_nanos().saturating_add(10_000_000_000);
+        let deltas = collect_sync_pull(&dir, future_ns, &[]).unwrap();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].rel_path, "unpacked.txt");
+        assert_eq!(deltas[0].content.as_deref(), Some(&b"from-tar\n"[..]));
+
+        // A known file whose mtime/ctime lags `since_mtime_nanos` by 10ms (ext4 coarse tick)
+        // is still captured within COARSE_MTIME_MARGIN_NANOS.
+        let slight_future = now_nanos().saturating_add(10_000_000);
+        let deltas2 = collect_sync_pull(&dir, slight_future, &["unpacked.txt".into()]).unwrap();
+        assert_eq!(deltas2.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
