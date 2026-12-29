@@ -1220,7 +1220,9 @@ async fn build_runtime(
     #[cfg(feature = "codeintel")]
     let codeintel = if app_config.codeintel.enabled && !(args.print && args.attempts > 1) {
         let mut ci_cfg = app_config.codeintel.clone();
-        let watch = !args.dry_run;
+        // One-shot headless `-p` / `--dry-run` invocations refresh edited files explicitly
+        // via the post-edit hook and do not need an OS filesystem watcher thread.
+        let watch = !args.print && !args.dry_run;
         if args.dry_run {
             ci_cfg.lsp = false;
         }

@@ -27,9 +27,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 const STRIPPED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"];
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-const EXIT_FLUSH_GRACE: Duration = Duration::from_millis(150);
+const NAV_REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(150);
+const EXIT_FLUSH_GRACE: Duration = Duration::from_millis(40);
+const CLEAN_DIAGNOSTICS_GRACE: Duration = Duration::from_millis(40);
 const MAX_RPC_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RPC_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_RPC_HEADERS: usize = 64;
@@ -733,9 +734,9 @@ impl LspClient {
                     return Ok(DiagnosticsWait::Received(stored.diagnostics));
                 }
                 // If an empty diagnostic notification arrives (e.g. rust-analyzer flushing prior
-                // state on `didChange`/`didSave` right before flycheck finishes), wait up to 500ms
+                // state on `didChange`/`didSave` right before flycheck finishes), wait briefly
                 // (bounded by deadline) for any follow-up non-empty notification for THIS document.
-                let grace_deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+                let grace_deadline = deadline.min(Instant::now() + CLEAN_DIAGNOSTICS_GRACE);
                 let mut empty_seq = stored.seq;
                 loop {
                     if matches!(self.state(), ServerState::Stopped) {
@@ -812,7 +813,7 @@ impl LspClient {
             .request(
                 "textDocument/definition",
                 serde_json::to_value(params)?,
-                REQUEST_TIMEOUT,
+                NAV_REQUEST_TIMEOUT,
             )
             .await?;
         if val.is_null() {
@@ -878,7 +879,7 @@ impl LspClient {
             .request(
                 "textDocument/references",
                 serde_json::to_value(params)?,
-                REQUEST_TIMEOUT,
+                NAV_REQUEST_TIMEOUT,
             )
             .await?;
         if val.is_null() {
@@ -1201,9 +1202,13 @@ impl LspManager {
             }
             out
         };
+        let mut set = tokio::task::JoinSet::new();
         for c in ready_clients {
-            c.shutdown().await;
+            set.spawn(async move {
+                c.shutdown().await;
+            });
         }
+        while set.join_next().await.is_some() {}
     }
 }
 
