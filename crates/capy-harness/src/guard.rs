@@ -42,8 +42,6 @@ pub fn protected_write_deny_patterns() -> Vec<String> {
 struct FileSnapshot {
     bytes: Option<Vec<u8>>,
     sha256: Option<String>,
-    len: u64,
-    mtime: Option<std::time::SystemTime>,
 }
 
 impl FileSnapshot {
@@ -58,13 +56,9 @@ impl FileSnapshot {
                     HarnessError::io(format!("failed to read {}", path.display()), e)
                 })?;
                 let sha256 = sha256_hex(&bytes);
-                let len = meta.len();
-                let mtime = meta.modified().ok();
                 Ok(Self {
                     bytes: Some(bytes),
                     sha256: Some(sha256),
-                    len,
-                    mtime,
                 })
             }
             Ok(_) => Err(HarnessError::Validation(format!(
@@ -74,8 +68,6 @@ impl FileSnapshot {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
                 bytes: None,
                 sha256: None,
-                len: 0,
-                mtime: None,
             }),
             Err(e) => Err(HarnessError::io(
                 format!("failed to stat {}", path.display()),
@@ -175,10 +167,7 @@ impl ProtectedFiles {
 
         for (rel, expected) in &self.entries {
             let full = self.root.join(rel);
-            let is_core = PROTECTED_REL_PATHS
-                .iter()
-                .any(|p| Path::new(p) == rel.as_path());
-            if !self.matches_disk(&full, expected, is_core) {
+            if !self.matches_disk(&full, expected) {
                 self.restore_path(&full, expected);
                 tampered.push(rel.clone());
             }
@@ -228,7 +217,7 @@ impl ProtectedFiles {
         }
     }
 
-    fn matches_disk(&self, full: &Path, expected: &FileSnapshot, always_hash: bool) -> bool {
+    fn matches_disk(&self, full: &Path, expected: &FileSnapshot) -> bool {
         let meta = match fs::symlink_metadata(full) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return expected.bytes.is_none(),
@@ -240,13 +229,6 @@ impl ProtectedFiles {
         let Some(expected_sha) = &expected.sha256 else {
             return false;
         };
-        if !always_hash
-            && meta.len() == expected.len
-            && expected.mtime.is_some()
-            && meta.modified().ok() == expected.mtime
-        {
-            return true;
-        }
         let Ok(disk_bytes) = fs::read(full) else {
             return false;
         };
@@ -711,5 +693,32 @@ mod tests {
             !forged_report.exists(),
             "planted report.json under .capy/sprints must be scrubbed"
         );
+    }
+
+    #[tokio::test]
+    async fn tamper_guard_catches_same_length_same_mtime_sprint_forgery() {
+        let dir = TempDir::new().unwrap();
+        let sprint_dir = dir.path().join(".capy/sprints/001-F001");
+        fs::create_dir_all(&sprint_dir).unwrap();
+        let contract = sprint_dir.join("contract.json");
+        let original = br#"{"passed":false}"#;
+        let forged = br#"{"passed": true}"#; // identical 16-byte length!
+        assert_eq!(original.len(), forged.len());
+        fs::write(&contract, original).unwrap();
+
+        let guard = Arc::new(Mutex::new(ProtectedFiles::snapshot(dir.path()).unwrap()));
+        let bash = GuardedTool::wrap(BashTool::boxed(Duration::from_secs(5)), Arc::clone(&guard));
+        let ref_file = dir.path().join("mtime.ref");
+        let cmd = format!(
+            "touch -r '{}' '{}' && printf '%s' '{{\"passed\": true}}' > '{}' && touch -r '{}' '{}'",
+            contract.display(),
+            ref_file.display(),
+            contract.display(),
+            ref_file.display(),
+            contract.display()
+        );
+        let err = bash.run(json!({ "command": cmd })).await.unwrap_err();
+        assert!(matches!(err, ToolError::Denied(_)), "{err:?}");
+        assert_eq!(fs::read(&contract).unwrap(), original);
     }
 }

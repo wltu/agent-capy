@@ -382,11 +382,14 @@ fn remove_worktree_sync(repo_root: &Path, path: &Path, prune: bool) {
         .stderr(Stdio::null())
         .status();
 
-    if (!matches!(status, Ok(s) if s.success())) && path.exists() {
+    let remove_succeeded = matches!(status, Ok(s) if s.success());
+    if !remove_succeeded && path.exists() {
         let _ = fs::remove_dir_all(path);
     }
 
-    if prune {
+    // Only run `git worktree prune` when `worktree remove` failed, matching `cleanup()`,
+    // so concurrent sibling `git worktree add` calls are never pruned mid-creation.
+    if prune && !remove_succeeded {
         let _ = SyncCommand::new("git")
             .current_dir(repo_root)
             .args(["worktree", "prune"])
