@@ -1490,6 +1490,28 @@ pub(crate) fn open_session_writer(
         .with_record_full_requests(record_full_requests))
 }
 
+fn build_headless_policy(app: &AppRuntime, allow_writes: bool) -> policy::Policy {
+    #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
+    let mut policy = policy::Policy::from_config(&app.app_config.permissions)
+        .with_headless(true)
+        .with_allow_writes(allow_writes);
+    #[cfg(feature = "wasm")]
+    if let Some(ref wasm_mgr) = app.wasm_manager {
+        for full_name in wasm_mgr.cli_trusted_loaded_tools() {
+            if !app
+                .app_config
+                .permissions
+                .deny_tools
+                .iter()
+                .any(|d| d == &full_name)
+            {
+                policy = policy.with_override(full_name, policy::Decision::Allow);
+            }
+        }
+    }
+    policy
+}
+
 async fn run_headless(
     app: &mut AppRuntime,
     task: String,
@@ -1513,24 +1535,7 @@ async fn run_headless(
         ts: session::utc_now_rfc3339(),
     });
 
-    #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
-    let mut policy = policy::Policy::from_config(&app.app_config.permissions)
-        .with_headless(true)
-        .with_allow_writes(allow_writes);
-    #[cfg(feature = "wasm")]
-    if let Some(ref wasm_mgr) = app.wasm_manager {
-        for full_name in wasm_mgr.cli_trusted_loaded_tools() {
-            if !app
-                .app_config
-                .permissions
-                .deny_tools
-                .iter()
-                .any(|d| d == &full_name)
-            {
-                policy = policy.with_override(full_name, policy::Decision::Allow);
-            }
-        }
-    }
+    let mut policy = build_headless_policy(app, allow_writes);
     let rt = agent::Runtime {
         provider: active_provider,
         config: &app.agent_config,
@@ -1975,7 +1980,8 @@ async fn run_cli(
                             active_provider.endpoint_display()
                         );
                     }
-                    let specs = app.registry.specs();
+                    let policy = build_headless_policy(&app, args.allow_writes);
+                    let specs = app.registry.specs_for_policy(&policy);
                     let payload = active_provider.dry_run_request(&app.messages, &specs);
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                     Ok(exit::EXIT_OK)

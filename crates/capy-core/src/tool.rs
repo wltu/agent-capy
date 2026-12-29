@@ -306,6 +306,15 @@ impl Registry {
         self.tools.iter().map(|t| t.spec()).collect()
     }
 
+    /// Specs for tools not statically denied by `policy`, in registration order.
+    pub fn specs_for_policy(&self, policy: &crate::policy::Policy) -> Vec<ToolSpec> {
+        self.tools
+            .iter()
+            .filter(|t| !policy.is_tool_statically_denied(t.as_ref()))
+            .map(|t| t.spec())
+            .collect()
+    }
+
     /// Tool names, for the "unknown tool" error.
     pub fn names(&self) -> Vec<String> {
         self.tools.iter().map(|t| t.name().into()).collect()

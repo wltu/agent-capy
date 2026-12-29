@@ -701,7 +701,7 @@ async fn run_inner(
         session,
         context,
     } = state;
-    let specs = registry.specs();
+    let specs = registry.specs_for_policy(policy);
     if let Some(writer) = session.as_deref_mut() {
         let system_prompt = match history.first() {
             Some(Message::System(s)) => s.as_str(),

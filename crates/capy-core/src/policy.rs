@@ -126,6 +126,47 @@ impl Policy {
         self.decide(name, input)
     }
 
+    /// Returns `true` when `tool` can never be allowed under the current policy
+    /// (e.g., listed in `deny_tools`, overridden to `Deny`, or requiring interactive
+    /// approval in headless mode with no matching allow rule).
+    ///
+    /// Used by the agent loop to omit permanently unavailable tools from the schema
+    /// sent to the model so it does not waste turns calling tools that always fail.
+    /// The tool stays registered in `Registry` so any hallucinated call still hits
+    /// `decide_tool()` and returns a structured policy denial.
+    pub fn is_tool_statically_denied(&self, tool: &dyn crate::tool::Tool) -> bool {
+        let name = tool.name();
+        if let Some(decision) = self.overrides.get(name) {
+            return matches!(decision, Decision::Deny(_));
+        }
+        if self.rules.deny_tools.iter().any(|t| t == name) {
+            return true;
+        }
+        if name.starts_with("wasm__") && tool.is_read_only() {
+            return false;
+        }
+        if !self.headless {
+            return false;
+        }
+        match name {
+            "read_file" | "glob" | "grep" | "outline" | "find_definition" | "find_references" => {
+                false
+            }
+            "write_file" | "edit_file" => !(self.allow_writes || self.sandboxed_worktree),
+            "run" => {
+                !self.sandboxed_worktree
+                    && self.session_run.is_empty()
+                    && self.rules.allow_run.is_empty()
+            }
+            "bash" => {
+                !self.sandboxed_worktree
+                    && self.session_bash.is_empty()
+                    && self.rules.allow_bash.is_empty()
+            }
+            _ => true,
+        }
+    }
+
     pub fn decide(&self, tool: &str, input: &Value) -> Decision {
         if let Some(decision) = self.overrides.get(tool) {
             return decision.clone();
@@ -675,5 +716,102 @@ mod tests {
             headless.decide_tool(&rw_wasm, &json!({})),
             Decision::Deny(msg) if msg.contains("headless mode")
         ));
+    }
+
+    #[test]
+    fn statically_denied_tools_are_detected_for_headless_and_deny_rules() {
+        struct StubTool {
+            name: &'static str,
+            read_only: bool,
+        }
+        impl crate::tool::Tool for StubTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn spec(&self) -> crate::tool::ToolSpec {
+                crate::tool::ToolSpec {
+                    name: self.name.into(),
+                    description: String::new(),
+                    parameters: json!({}),
+                }
+            }
+            fn run<'a>(&'a self, _input: Value) -> crate::tool::ToolFuture<'a> {
+                Box::pin(async { Ok(String::new()) })
+            }
+            fn preview(&self, _input: &Value) -> Result<String, crate::tool::ToolError> {
+                Ok(String::new())
+            }
+            fn is_read_only(&self) -> bool {
+                self.read_only
+            }
+        }
+
+        let read_file = StubTool {
+            name: "read_file",
+            read_only: true,
+        };
+        let write_file = StubTool {
+            name: "write_file",
+            read_only: false,
+        };
+        let run_tool = StubTool {
+            name: "run",
+            read_only: false,
+        };
+        let bash_tool = StubTool {
+            name: "bash",
+            read_only: false,
+        };
+        let ro_wasm = StubTool {
+            name: "wasm__word-count",
+            read_only: true,
+        };
+        let rw_wasm = StubTool {
+            name: "wasm__writer",
+            read_only: false,
+        };
+
+        // Interactive mode only statically denies explicit deny_tools / Deny overrides.
+        let interactive = Policy::from_config(&PermissionsConfig {
+            deny_tools: vec!["bash".into()],
+            ..PermissionsConfig::default()
+        });
+        assert!(!interactive.is_tool_statically_denied(&read_file));
+        assert!(!interactive.is_tool_statically_denied(&write_file));
+        assert!(!interactive.is_tool_statically_denied(&run_tool));
+        assert!(interactive.is_tool_statically_denied(&bash_tool));
+
+        // Headless with allow_writes + allow_run keeps read/write/run and omits bash + untrusted rw wasm.
+        let headless_eval = Policy::from_config(&PermissionsConfig {
+            allow_run: vec![vec!["cargo".into(), "test".into(), "*".into()]],
+            ..PermissionsConfig::default()
+        })
+        .with_headless(true)
+        .with_allow_writes(true);
+        assert!(!headless_eval.is_tool_statically_denied(&read_file));
+        assert!(!headless_eval.is_tool_statically_denied(&write_file));
+        assert!(!headless_eval.is_tool_statically_denied(&run_tool));
+        assert!(headless_eval.is_tool_statically_denied(&bash_tool));
+        assert!(!headless_eval.is_tool_statically_denied(&ro_wasm));
+        assert!(headless_eval.is_tool_statically_denied(&rw_wasm));
+
+        // Headless without allow_writes or allow_run omits write_file, run, and bash.
+        let headless_ro = Policy::default().with_headless(true);
+        assert!(!headless_ro.is_tool_statically_denied(&read_file));
+        assert!(headless_ro.is_tool_statically_denied(&write_file));
+        assert!(headless_ro.is_tool_statically_denied(&run_tool));
+        assert!(headless_ro.is_tool_statically_denied(&bash_tool));
+
+        // Sandboxed worktree allows run/bash/write unless in deny_tools.
+        let worktree = Policy::default()
+            .with_headless(true)
+            .with_sandboxed_worktree(true);
+        assert!(!worktree.is_tool_statically_denied(&write_file));
+        assert!(!worktree.is_tool_statically_denied(&run_tool));
+        assert!(!worktree.is_tool_statically_denied(&bash_tool));
+
+        // Explicit Allow override keeps a custom tool available even in headless mode.
+        let with_override = headless_ro.with_override("wasm__writer", Decision::Allow);
+        assert!(!with_override.is_tool_statically_denied(&rw_wasm));
     }
 }
