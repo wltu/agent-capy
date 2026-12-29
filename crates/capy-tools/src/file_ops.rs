@@ -72,6 +72,9 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     tmp.as_file_mut()
         .write_all(bytes)
         .map_err(|e| ToolError::io(format!("failed to write {}", target.display()), e))?;
+    tmp.as_file()
+        .sync_data()
+        .map_err(|e| ToolError::io(format!("failed to sync {}", target.display()), e))?;
 
     tmp.persist(target).map_err(|e| {
         ToolError::io(

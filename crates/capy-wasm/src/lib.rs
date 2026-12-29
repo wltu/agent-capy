@@ -526,7 +526,10 @@ impl WasmManager {
             let host = match self.ensure_host() {
                 Ok(h) => h,
                 Err(e) => {
-                    let msg = format!("failed to initialize WASM host for `{}`: {e}", cand.tool_name);
+                    let msg = format!(
+                        "failed to initialize WASM host for `{}`: {e}",
+                        cand.tool_name
+                    );
                     self.record_error_status(
                         &cand,
                         &digest_short,
@@ -888,4 +891,39 @@ fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Stri
         ));
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn wasm_manager_new_initializes_host_lazily() {
+        let dir = TempDir::new().unwrap();
+        let guard = PathGuard::new(dir.path(), &[]).unwrap();
+        let mut manager = WasmManager::new(guard, Vec::new(), true).unwrap();
+        assert!(
+            manager.host().is_none(),
+            "WasmManager::new must not eagerly compile/init WasmHost"
+        );
+
+        // Isolate from any user-global WASM tools on the test machine and sync an empty project dir.
+        manager.global_dir = None;
+        let mut registry = Registry::new();
+        let report = manager
+            .sync_registry(&mut registry, |_| Box::pin(async { false }))
+            .await;
+        assert!(!report.has_changes());
+        assert!(
+            manager.host().is_none(),
+            "sync_registry with no approved tools must keep WasmHost uninitialized"
+        );
+
+        // First call to ensure_host() initializes the host; subsequent calls reuse the same Arc.
+        let first = manager.ensure_host().expect("lazy WasmHost init");
+        assert!(manager.host().is_some());
+        let second = manager.ensure_host().expect("cached WasmHost");
+        assert!(Arc::ptr_eq(&first, &second));
+    }
 }

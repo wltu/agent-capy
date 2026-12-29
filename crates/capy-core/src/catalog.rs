@@ -152,31 +152,60 @@ impl ModelCatalog {
 
     pub fn load_best_from_path(path: &Path) -> Self {
         use std::sync::{Mutex, OnceLock};
-        type CacheSlot = Option<(PathBuf, Option<std::time::SystemTime>, ModelCatalog)>;
+
+        #[derive(Clone, PartialEq, Eq)]
+        struct FileStamp {
+            mtime: Option<std::time::SystemTime>,
+            len: u64,
+            #[cfg(unix)]
+            dev_ino: (u64, u64),
+        }
+
+        fn stat_file(path: &Path) -> Option<FileStamp> {
+            let meta = fs::metadata(path).ok()?;
+            #[cfg(unix)]
+            let dev_ino = {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            };
+            Some(FileStamp {
+                mtime: meta.modified().ok(),
+                len: meta.len(),
+                #[cfg(unix)]
+                dev_ino,
+            })
+        }
+
+        type CacheSlot = Option<(PathBuf, Option<FileStamp>, ModelCatalog)>;
         static CACHE: OnceLock<Mutex<CacheSlot>> = OnceLock::new();
 
-        let cur_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        let cur_stamp = stat_file(path);
         let cache = CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(guard) = cache.lock()
-            && let Some((cached_path, cached_mtime, catalog)) = guard.as_ref()
+            && let Some((cached_path, cached_stamp, catalog)) = guard.as_ref()
             && cached_path == path
-            && *cached_mtime == cur_mtime
+            && *cached_stamp == cur_stamp
         {
             return catalog.clone();
         }
 
-        let loaded = match fs::read_to_string(path) {
+        let (loaded, should_cache) = match fs::read_to_string(path) {
             Ok(raw) => {
-                let fetched_at_unix = cur_mtime
+                let fetched_at_unix = cur_stamp
+                    .as_ref()
+                    .and_then(|s| s.mtime)
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs());
-                Self::from_models_dev_json(&raw, CatalogSource::Cached, fetched_at_unix)
-                    .unwrap_or_default()
+                let cat = Self::from_models_dev_json(&raw, CatalogSource::Cached, fetched_at_unix)
+                    .unwrap_or_default();
+                (cat, true)
             }
-            Err(_) => Self::bundled(),
+            // Only cache a miss when the file truly does not exist; do not poison the cache
+            // on transient EACCES/IO errors where metadata succeeded.
+            Err(_) => (Self::bundled(), cur_stamp.is_none()),
         };
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some((path.to_path_buf(), cur_mtime, loaded.clone()));
+        if should_cache && let Ok(mut guard) = cache.lock() {
+            *guard = Some((path.to_path_buf(), cur_stamp, loaded.clone()));
         }
         loaded
     }
@@ -478,5 +507,54 @@ mod tests {
         assert_eq!(catalog.find(ProviderKind::OpenAi, "gpt-4o-mini"), None);
         assert_eq!(catalog.find(ProviderKind::OpenAi, "gpt-5-nano"), None);
         assert_eq!(catalog.find(ProviderKind::OpenAi, "gpt-50"), None);
+    }
+
+    #[test]
+    fn load_best_from_path_cache_reloads_on_same_tick_atomic_replace_and_permission_recovery() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("catalog.json");
+
+        // Missing file -> bundled, then creating file reloads immediately.
+        assert_eq!(
+            ModelCatalog::load_best_from_path(&path).source,
+            CatalogSource::Bundled
+        );
+
+        let v1 = r#"{"anthropic":{"models":{"claude-v1":{"name":"V1","cost":{"input":1.0,"output":2.0}}}}}"#;
+        let v2 = r#"{"anthropic":{"models":{"claude-v2":{"name":"V2","cost":{"input":3.0,"output":4.0}}}}}"#;
+        save_raw_cache_to_path(&path, v1).unwrap();
+        let c1 = ModelCatalog::load_best_from_path(&path);
+        assert!(c1.find(ProviderKind::Anthropic, "claude-v1").is_some());
+
+        // Atomic replacement within the same mtime tick gets a new inode -> must reload.
+        save_raw_cache_to_path(&path, v2).unwrap();
+        let c2 = ModelCatalog::load_best_from_path(&path);
+        assert!(c2.find(ProviderKind::Anthropic, "claude-v2").is_some());
+        assert!(c2.find(ProviderKind::Anthropic, "claude-v1").is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_path = dir.path().join("perm_catalog.json");
+            save_raw_cache_to_path(&perm_path, v1).unwrap();
+            fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o000)).unwrap();
+            // Transient EACCES must fall back to bundled without poisoning the cache.
+            if fs::read_to_string(&perm_path).is_err() {
+                assert_eq!(
+                    ModelCatalog::load_best_from_path(&perm_path).source,
+                    CatalogSource::Bundled
+                );
+                fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o644)).unwrap();
+                let recovered = ModelCatalog::load_best_from_path(&perm_path);
+                assert_eq!(recovered.source, CatalogSource::Cached);
+                assert!(
+                    recovered
+                        .find(ProviderKind::Anthropic, "claude-v1")
+                        .is_some()
+                );
+            } else {
+                fs::set_permissions(&perm_path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
     }
 }

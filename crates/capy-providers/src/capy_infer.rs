@@ -326,16 +326,15 @@ impl Provider for CapyInferProvider {
                     progress,
                     source: Box::new(source),
                 })? {
-                    let raw_line = std::str::from_utf8(&line_buf).map_err(|e| {
-                        ProviderError::StreamRead {
+                    let raw_line =
+                        std::str::from_utf8(&line_buf).map_err(|e| ProviderError::StreamRead {
                             provider: "capy-infer",
                             progress,
                             source: Box::new(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
                                 format!("invalid UTF-8 in capy-infer stream: {e}"),
                             )),
-                        }
-                    })?;
+                        })?;
                     let trimmed = raw_line.trim();
                     if trimmed.is_empty() {
                         continue;
