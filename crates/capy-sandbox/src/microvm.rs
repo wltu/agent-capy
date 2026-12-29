@@ -483,14 +483,10 @@ pub async fn boot_native_microvm(
     let mut proxy_uds_path = None;
 
     if !cfg.network && !cfg.allowed_hosts.is_empty() {
-        // Keep the Unix socket path short (< 40 bytes) so it never exceeds macOS's
-        // 103-byte `sockaddr_un.sun_path` limit (standard macOS `$TMPDIR` is 49 bytes).
-        let short_id = &uuid::Uuid::now_v7().simple().to_string()[..16];
-        let sock_path = PathBuf::from(format!("/tmp/capy-p-{short_id}.sock"));
         let proxy_cfg =
             EgressProxyConfig::new(cfg.allowed_hosts.clone(), cfg.allowed_ports.clone());
-        let proxy = EgressProxy::start_uds(sock_path.clone(), proxy_cfg).await?;
-        proxy_uds_path = Some(sock_path);
+        let proxy = EgressProxy::start_uds_ephemeral(proxy_cfg).await?;
+        proxy_uds_path = proxy.uds_path().map(Path::to_path_buf);
         proxy_handle = Some(proxy);
     }
 

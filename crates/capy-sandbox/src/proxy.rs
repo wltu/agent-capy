@@ -497,6 +497,8 @@ pub struct EgressProxy {
     local_tcp_addr: Option<SocketAddr>,
     #[cfg(unix)]
     uds_path: Option<PathBuf>,
+    #[cfg(unix)]
+    _uds_dir: Option<tempfile::TempDir>,
     state: Arc<ProxyState>,
     shutdown_tx: watch::Sender<bool>,
     _bg_thread: Option<std::thread::JoinHandle<()>>,
@@ -535,9 +537,9 @@ async fn run_tcp_accept_loop(
                     continue;
                 };
                 let state_conn = Arc::clone(&state);
+                let permit = Arc::new(permit);
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    serve_connection(stream, state_conn).await;
+                    serve_connection(stream, state_conn, permit).await;
                 });
             }
         }
@@ -570,9 +572,9 @@ async fn run_uds_accept_loop(
                     continue;
                 };
                 let state_conn = Arc::clone(&state);
+                let permit = Arc::new(permit);
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    serve_connection(stream, state_conn).await;
+                    serve_connection(stream, state_conn, permit).await;
                 });
             }
         }
@@ -629,6 +631,8 @@ impl EgressProxy {
             local_tcp_addr: Some(local_addr),
             #[cfg(unix)]
             uds_path: None,
+            #[cfg(unix)]
+            _uds_dir: None,
             state,
             shutdown_tx,
             _bg_thread: bg_thread,
@@ -645,6 +649,39 @@ impl EgressProxy {
     #[cfg(unix)]
     pub fn start_uds_sync(
         socket_path: PathBuf,
+        config: EgressProxyConfig,
+    ) -> Result<Self, SandboxError> {
+        Self::start_uds_in_dir_sync(socket_path, None, config)
+    }
+
+    /// Starts the proxy synchronously inside an atomic private (`0o700`) temporary directory
+    /// under `/tmp` (keeping the socket path short for macOS/Linux `sun_path` limits while
+    /// preventing multi-user `/tmp` squatting or bind-to-chmod races).
+    #[cfg(unix)]
+    pub fn start_uds_ephemeral_sync(config: EgressProxyConfig) -> Result<Self, SandboxError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .prefix("capy-p-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .map_err(|e| {
+                SandboxError::Unavailable(format!("failed to create private proxy socket dir: {e}"))
+            })?;
+        let socket_path = dir.path().join("p.sock");
+        Self::start_uds_in_dir_sync(socket_path, Some(dir), config)
+    }
+
+    /// Async wrapper around [`Self::start_uds_ephemeral_sync`].
+    #[cfg(unix)]
+    pub async fn start_uds_ephemeral(config: EgressProxyConfig) -> Result<Self, SandboxError> {
+        Self::start_uds_ephemeral_sync(config)
+    }
+
+    #[cfg(unix)]
+    fn start_uds_in_dir_sync(
+        socket_path: PathBuf,
+        uds_dir: Option<tempfile::TempDir>,
         config: EgressProxyConfig,
     ) -> Result<Self, SandboxError> {
         use std::os::unix::fs::PermissionsExt;
@@ -708,6 +745,7 @@ impl EgressProxy {
         Ok(Self {
             local_tcp_addr: None,
             uds_path: Some(socket_path),
+            _uds_dir: uds_dir,
             state,
             shutdown_tx,
             _bg_thread: bg_thread,
@@ -773,14 +811,18 @@ async fn connect_first_validated(addrs: &[SocketAddr]) -> std::io::Result<TcpStr
         .unwrap_or_else(|| std::io::Error::other("no validated upstream addresses to connect")))
 }
 
-async fn serve_connection<S>(stream: S, state: Arc<ProxyState>)
-where
+async fn serve_connection<S>(
+    stream: S,
+    state: Arc<ProxyState>,
+    permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(stream);
     let service = service_fn(move |req: Request<Incoming>| {
         let state = Arc::clone(&state);
-        async move { handle_proxy_request(req, state).await }
+        let permit = Arc::clone(&permit);
+        async move { handle_proxy_request(req, state, permit).await }
     });
     let _ = http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
@@ -795,14 +837,19 @@ where
 async fn handle_proxy_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
+    permit: Arc<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     if req.method() == Method::CONNECT {
-        return Ok(handle_connect(req, state).await);
+        return Ok(handle_connect(req, state, permit).await);
     }
     Ok(handle_plain_http(req, state).await)
 }
 
-async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<ProxyBody> {
+async fn handle_connect(
+    req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+) -> Response<ProxyBody> {
     let authority = req
         .uri()
         .authority()
@@ -841,6 +888,7 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
     };
 
     tokio::spawn(async move {
+        let _tunnel_permit = permit;
         if let Ok(Ok(upgraded)) =
             tokio::time::timeout(HEADER_READ_TIMEOUT, hyper::upgrade::on(req)).await
         {
@@ -1322,5 +1370,77 @@ mod tests {
         let n = stream.read(&mut buf).await.unwrap();
         let resp = String::from_utf8_lossy(&buf[..n]);
         assert!(resp.contains("403 Forbidden"), "{resp}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_ephemeral_proxy_uses_private_dir_and_connect_holds_permit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Ephemeral UDS proxy creates a mode-0700 parent dir and mode-0600 socket, cleaned on drop.
+        let cfg =
+            EgressProxyConfig::new(vec!["crates.io".into()], vec![443]).with_audit_log_path(None);
+        let proxy = EgressProxy::start_uds_ephemeral(cfg).await.unwrap();
+        let sock = proxy.uds_path().unwrap().to_path_buf();
+        let parent = sock.parent().unwrap().to_path_buf();
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(proxy);
+        assert!(
+            !parent.exists(),
+            "private UDS dir should be removed on drop"
+        );
+
+        // 2. Active CONNECT tunnel holds a concurrency permit until closed.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let _upstream_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream.accept().await {
+                let mut b = [0u8; 16];
+                let _ = s.read(&mut b).await;
+            }
+        });
+
+        let cfg = EgressProxyConfig::new(vec!["crates.io".into()], vec![443])
+            .with_audit_log_path(None)
+            .with_test_upstream("crates.io", upstream_addr);
+        let proxy = EgressProxy::start_tcp(cfg).await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        assert_eq!(
+            proxy.state.conn_limit.available_permits(),
+            MAX_CONCURRENT_PROXY_CONNS
+        );
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"CONNECT crates.io:443 HTTP/1.1\r\nHost: crates.io:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = [0u8; 128];
+        let n = client.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("200 OK"));
+
+        // Even after HTTP upgrade completes, the permit must remain acquired while tunnel is open.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            proxy.state.conn_limit.available_permits(),
+            MAX_CONCURRENT_PROXY_CONNS - 1
+        );
+
+        drop(client);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while proxy.state.conn_limit.available_permits() != MAX_CONCURRENT_PROXY_CONNS {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "CONNECT permit leaked"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
