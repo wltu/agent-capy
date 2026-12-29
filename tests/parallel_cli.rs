@@ -191,7 +191,12 @@ async fn parallel_cli_judges_writes_patch_leaves_repo_untouched_and_leaks_zero_w
         .parallel
         .expect("JsonResult.parallel must be populated");
     assert_eq!(parallel.attempts.len(), 3);
-    assert_eq!(parallel.verdict.winner_attempt_id, Some(2));
+    assert_eq!(
+        parallel.verdict.winner_attempt_id,
+        Some(2),
+        "attempts: {:?}",
+        parallel.attempts
+    );
     assert!(!parallel.applied);
     assert!(parallel.telemetry.model_calls >= 6);
     assert!(
