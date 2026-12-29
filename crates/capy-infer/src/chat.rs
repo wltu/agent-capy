@@ -207,7 +207,9 @@ fn json_to_mj_owned(v: JsonValue) -> Value {
             }
         }
         JsonValue::String(s) => Value::from(s),
-        JsonValue::Array(arr) => Value::from(arr.into_iter().map(json_to_mj_owned).collect::<Vec<_>>()),
+        JsonValue::Array(arr) => {
+            Value::from(arr.into_iter().map(json_to_mj_owned).collect::<Vec<_>>())
+        }
         JsonValue::Object(map) => {
             let mut m = std::collections::BTreeMap::new();
             for (k, v) in map {
@@ -432,10 +434,7 @@ impl MuseStreamParser {
                     // Only scan newly appended bytes (with a 24-byte overlap for the 22-byte
                     // `</atem:function_calls>` closing tag) so large tool payloads are O(T)
                     // instead of O(T^2) per token.
-                    let mut scan_start = self
-                        .tool_scan_from
-                        .min(self.buf.len())
-                        .saturating_sub(24);
+                    let mut scan_start = self.tool_scan_from.min(self.buf.len()).saturating_sub(24);
                     while scan_start > 0 && !self.buf.is_char_boundary(scan_start) {
                         scan_start -= 1;
                     }

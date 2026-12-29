@@ -294,68 +294,82 @@ pub fn verify_proposal_logits(
             }
         }
 
-        let mut overlap = 0.0f64;
-        for &(idx, q_val) in &overrides {
-            overlap += p_slice[idx].max(0.0).min(q_val) as f64;
+        // Compute exact residual mass over the ~K+1 non-override segments and K overrides
+        // (avoiding `1.0 - overlap`, which drifts from `sum(p_slice)` in f32 over 202K vocab
+        // and could otherwise pick a zero-probability fallback token).
+        let mut segs: Vec<(usize, usize, f64)> = Vec::with_capacity(overrides.len() + 1);
+        let mut override_res: Vec<(usize, f64)> = Vec::with_capacity(overrides.len());
+        let mut total = 0.0f64;
+        let mut cursor = 0usize;
+        for &(o_idx, q_val) in &overrides {
+            if cursor < o_idx {
+                let seg_sum: f64 = p_slice[cursor..o_idx]
+                    .iter()
+                    .map(|&v| v.max(0.0) as f64)
+                    .sum();
+                if seg_sum > 0.0 {
+                    segs.push((cursor, o_idx, seg_sum));
+                    total += seg_sum;
+                }
+            }
+            let r = (p_slice[o_idx] - q_val).max(0.0) as f64;
+            if r > 0.0 {
+                override_res.push((o_idx, r));
+                total += r;
+            }
+            cursor = o_idx + 1;
         }
-        let total = (1.0 - overlap).max(0.0);
+        if cursor < p_slice.len() {
+            let seg_sum: f64 = p_slice[cursor..].iter().map(|&v| v.max(0.0) as f64).sum();
+            if seg_sum > 0.0 {
+                segs.push((cursor, p_slice.len(), seg_sum));
+                total += seg_sum;
+            }
+        }
 
         let next_tok = if total > 1e-12 {
             let target = (u_vals[k] as f64) * total;
             let mut acc_mass = 0.0f64;
             let mut picked: Option<u32> = None;
-            let mut last_nonzero: Option<u32> = None;
-            let mut cursor = 0usize;
 
-            for &(o_idx, q_val) in &overrides {
-                if cursor < o_idx {
-                    let seg = &p_slice[cursor..o_idx];
-                    let seg_sum: f64 = seg.iter().map(|&v| v as f64).sum();
-                    if acc_mass + seg_sum >= target {
-                        for (off, &p_val) in seg.iter().enumerate() {
-                            if p_val > 0.0 {
-                                last_nonzero = Some((cursor + off) as u32);
-                                acc_mass += p_val as f64;
-                                if acc_mass >= target {
-                                    picked = Some((cursor + off) as u32);
-                                    break;
-                                }
+            for &(start, end, seg_sum) in &segs {
+                if acc_mass + seg_sum >= target {
+                    for (off, &p_val) in p_slice[start..end].iter().enumerate() {
+                        if p_val > 0.0 {
+                            acc_mass += p_val as f64;
+                            if acc_mass >= target {
+                                picked = Some((start + off) as u32);
+                                break;
                             }
                         }
-                        if picked.is_some() {
-                            break;
-                        }
-                    } else {
-                        acc_mass += seg_sum;
-                        if seg_sum > 0.0 {
-                            last_nonzero = Some((o_idx - 1) as u32);
-                        }
                     }
+                    if picked.is_some() {
+                        break;
+                    }
+                } else {
+                    acc_mass += seg_sum;
                 }
-                let r = (p_slice[o_idx] - q_val).max(0.0);
-                if r > 0.0 {
-                    last_nonzero = Some(o_idx as u32);
-                    acc_mass += r as f64;
+            }
+            if picked.is_none() {
+                for &(o_idx, r) in &override_res {
+                    acc_mass += r;
                     if acc_mass >= target {
                         picked = Some(o_idx as u32);
                         break;
                     }
                 }
-                cursor = o_idx + 1;
             }
-            if picked.is_none() && cursor < p_slice.len() {
-                for (off, &p_val) in p_slice[cursor..].iter().enumerate() {
-                    if p_val > 0.0 {
-                        last_nonzero = Some((cursor + off) as u32);
-                        acc_mass += p_val as f64;
-                        if acc_mass >= target {
-                            picked = Some((cursor + off) as u32);
-                            break;
-                        }
-                    }
-                }
+            if let Some(tok) = picked {
+                tok
+            } else {
+                // Rare f64 boundary rounding when `u ≈ 1.0`: fall back to exact categorical
+                // sampling from target logits rather than an unverified index.
+                let row = scaled.index((accepted as i32, ..));
+                let arr =
+                    mlx_rs::random::categorical(&row, None, None, None)?.as_dtype(Dtype::Uint32)?;
+                arr.eval()?;
+                arr.item_cast()
             }
-            picked.or(last_nonzero).unwrap_or(0)
         } else {
             // Degenerate case where `p == q` everywhere: sample directly from `scaled[accepted]`.
             let row = scaled.index((accepted as i32, ..));
@@ -584,6 +598,39 @@ mod tests {
                 err < 0.04,
                 "token {i} empirical={emp:.3} vs true={:.3} (err={err:.3})",
                 p_true[i]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_proposal_logits_never_emits_zero_prob_tokens_with_gap_before_override() -> Result<()>
+    {
+        // Token 0 has tiny mass, tokens 1..99 have -inf (exact 0 probability), token 100 has
+        // almost all mass and is proposed with q=1.0. Residual sampling must NEVER emit 1..=99.
+        let mut row0 = vec![f32::NEG_INFINITY; 128];
+        row0[0] = -9.0;
+        row0[100] = 0.0;
+        let row1 = vec![0.0f32; 128];
+        let mut flat = Vec::with_capacity(256);
+        flat.extend_from_slice(&row0);
+        flat.extend_from_slice(&row1);
+        let logits_arr = Array::from_slice(&flat, &[1, 2, 128]);
+
+        let proposal = DraftProposal {
+            tokens: vec![100],
+            stochastic: Some(StochasticDraft {
+                candidates: vec![vec![100]],
+                probs: vec![vec![1.0]],
+                chosen_probs: vec![1.0],
+            }),
+        };
+        for _ in 0..500 {
+            let out = verify_proposal_logits(&logits_arr, &proposal, 1.0)?;
+            let tok = out.emitted[0];
+            assert!(
+                tok == 0 || tok == 100,
+                "emitted impossible zero-probability token {tok}"
             );
         }
         Ok(())

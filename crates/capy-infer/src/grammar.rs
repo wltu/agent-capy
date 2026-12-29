@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use llguidance::{Matcher, ParserFactory, api::TopLevelGrammar, token_bytes_from_tokenizer_json};
 use serde_json::{Value as JsonValue, json};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokenizers::{EncodeOptions, Tokenizer};
 use toktrie::{SimpleVob, TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 
@@ -41,6 +42,10 @@ pub struct GrammarFactory {
     factory: ParserFactory,
     tok_env: TokEnv,
     vocab_size: usize,
+    /// Per-factory cache of compiled `TwoStageGrammar` templates keyed by SHA-256 of the
+    /// tool/schema request bytes. Scoped to this `GrammarFactory` so distinct tokenizers
+    /// never collide and grammars are freed when the factory drops.
+    compiled_cache: Mutex<HashMap<[u8; 32], TwoStageGrammar>>,
 }
 
 impl GrammarFactory {
@@ -74,7 +79,29 @@ impl GrammarFactory {
             factory,
             tok_env,
             vocab_size,
+            compiled_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn get_cached_grammar(
+        &self,
+        key: &[u8; 32],
+        prefilled_user: bool,
+    ) -> Option<TwoStageGrammar> {
+        self.compiled_cache
+            .lock()
+            .ok()?
+            .get(key)
+            .map(|tpl| tpl.clone_fresh(prefilled_user))
+    }
+
+    pub fn insert_cached_grammar(&self, key: [u8; 32], grammar: &TwoStageGrammar) {
+        if let Ok(mut guard) = self.compiled_cache.lock() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, grammar.clone_fresh(false));
+        }
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -570,36 +597,6 @@ fn extract_json_schema(rf: Option<&JsonValue>) -> Option<JsonValue> {
     }
 }
 
-/// Apply a `toktrie::SimpleVob` allowed-token bitmask to `logits_f32` in place,
-/// setting every disallowed token to `f32::NEG_INFINITY`.
-pub fn apply_mask_to_logits(logits: &mut [f32], mask: &SimpleVob) {
-    let n = logits.len();
-    let words = mask.as_slice();
-    for (word_idx, &bits) in words.iter().enumerate() {
-        let base = word_idx * 32;
-        if base >= n {
-            break;
-        }
-        if bits == u32::MAX {
-            continue; // fast path: all 32 tokens allowed
-        }
-        let end = (base + 32).min(n);
-        if bits == 0 {
-            logits[base..end].fill(f32::NEG_INFINITY);
-            continue;
-        }
-        for bit in 0..(end - base) {
-            if (bits & (1u32 << bit)) == 0 {
-                logits[base + bit] = f32::NEG_INFINITY;
-            }
-        }
-    }
-    let covered = words.len().saturating_mul(32);
-    if covered < n {
-        logits[covered..].fill(f32::NEG_INFINITY);
-    }
-}
-
 #[inline]
 fn next_uniform_f64() -> f64 {
     use std::cell::Cell;
@@ -728,50 +725,10 @@ pub fn sample_with_bitmask(logits: &[f32], mask: &SimpleVob, temperature: f32) -
             return Ok(tok);
         }
     }
-    Ok(candidates.last().map(|&(t, _)| t).unwrap_or(argmax_idx as u32))
-}
-
-/// Sample from a masked `f32` logit slice (greedy argmax when `temperature <= 0.0` or non-finite,
-/// else numerically-stable softmax sampling). Returns an error if no finite allowed logit exists.
-pub fn sample_masked_logits(logits: &[f32], temperature: f32) -> Result<u32> {
-    let greedy = !temperature.is_finite() || temperature <= 0.0;
-    let mut best_idx: Option<usize> = None;
-    let mut max_v = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if v.is_finite() && (best_idx.is_none() || v > max_v) {
-            max_v = v;
-            best_idx = Some(i);
-        }
-    }
-    let Some(argmax_idx) = best_idx else {
-        anyhow::bail!("grammar mask left no finite allowed logits");
-    };
-    if greedy {
-        return Ok(argmax_idx as u32);
-    }
-
-    let inv_t = 1.0 / temperature;
-    let min_v = max_v - 18.0 * temperature;
-    let mut candidates: Vec<(u32, f64)> = Vec::with_capacity(64);
-    let mut sum = 0.0f64;
-    for (i, &v) in logits.iter().enumerate() {
-        if v >= min_v && v.is_finite() {
-            let p = (((v - max_v) * inv_t) as f64).exp();
-            sum += p;
-            candidates.push((i as u32, p));
-        }
-    }
-    if !sum.is_finite() || sum <= 0.0 || candidates.is_empty() {
-        return Ok(argmax_idx as u32);
-    }
-    let mut target = next_uniform_f64() * sum;
-    for &(tok, p) in &candidates {
-        target -= p;
-        if target <= 0.0 {
-            return Ok(tok);
-        }
-    }
-    Ok(candidates.last().map(|&(t, _)| t).unwrap_or(argmax_idx as u32))
+    Ok(candidates
+        .last()
+        .map(|&(t, _)| t)
+        .unwrap_or(argmax_idx as u32))
 }
 
 #[cfg(test)]
@@ -1018,27 +975,47 @@ mod tests {
     }
 
     #[test]
-    fn apply_mask_zeros_tail_beyond_mask_words_and_sample_errors_when_empty() {
+    fn sample_with_bitmask_handles_sparse_dense_tail_nan_and_empty_masks() {
+        // 1. Sparse word + tail beyond mask.as_slice().len() * 32 (indices 32..40 have huge logits
+        //    but must be ignored because they lie past the bitmask).
         let mut mask = SimpleVob::alloc(32);
         mask.allow_token(3);
         let mut logits = vec![1.0f32; 40];
-        apply_mask_to_logits(&mut logits, &mask);
-        assert!(logits[3].is_finite());
-        assert!(logits[0].is_infinite() && logits[0].is_sign_negative());
-        // Tail past bitmask length (indices 32..40) must also be masked out!
-        for &v in &logits[32..40] {
-            assert!(v.is_infinite() && v.is_sign_negative());
-        }
-        assert_eq!(sample_masked_logits(&logits, 0.0).unwrap(), 3);
-        assert_eq!(sample_masked_logits(&logits, f32::NAN).unwrap(), 3);
-        assert_eq!(sample_masked_logits(&logits, 0.7).unwrap(), 3);
+        logits[35] = 999.0;
+        assert_eq!(sample_with_bitmask(&logits, &mask, 0.0).unwrap(), 3);
+        assert_eq!(sample_with_bitmask(&logits, &mask, f32::NAN).unwrap(), 3);
+        assert_eq!(sample_with_bitmask(&logits, &mask, 0.7).unwrap(), 3);
 
-        // All disallowed or NaN logits must return Err rather than token 0
-        let all_masked = vec![f32::NEG_INFINITY; 8];
-        assert!(sample_masked_logits(&all_masked, 0.0).is_err());
-        assert!(sample_masked_logits(&all_masked, 0.7).is_err());
-        let all_nan = vec![f32::NAN; 8];
-        assert!(sample_masked_logits(&all_nan, 0.0).is_err());
-        assert!(sample_masked_logits(&all_nan, 0.7).is_err());
+        // 2. Dense word (u32::MAX) fast path + stochastic sampling over two equal peaks.
+        let mut dense_mask = SimpleVob::alloc(64);
+        dense_mask.set_all(true);
+        let mut dense_logits = vec![-100.0f32; 64];
+        dense_logits[12] = 5.0;
+        dense_logits[45] = 5.0;
+        dense_logits[13] = f32::NAN;
+        assert_eq!(
+            sample_with_bitmask(&dense_logits, &dense_mask, 0.0).unwrap(),
+            12
+        );
+        let mut seen_12 = false;
+        let mut seen_45 = false;
+        for _ in 0..100 {
+            let t = sample_with_bitmask(&dense_logits, &dense_mask, 1.0).unwrap();
+            assert!(t == 12 || t == 45, "unexpected sampled token {t}");
+            seen_12 |= t == 12;
+            seen_45 |= t == 45;
+        }
+        assert!(
+            seen_12 && seen_45,
+            "expected both equal peaks to be sampled"
+        );
+
+        // 3. Empty mask or all-NaN/non-finite allowed logits must return Err rather than token 0.
+        let empty_mask = SimpleVob::alloc(32);
+        assert!(sample_with_bitmask(&logits, &empty_mask, 0.0).is_err());
+        assert!(sample_with_bitmask(&logits, &empty_mask, 0.7).is_err());
+        let all_nan = vec![f32::NAN; 32];
+        assert!(sample_with_bitmask(&all_nan, &mask, 0.0).is_err());
+        assert!(sample_with_bitmask(&all_nan, &mask, 0.7).is_err());
     }
 }

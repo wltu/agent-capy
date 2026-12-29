@@ -884,10 +884,6 @@ impl MuseGlimmer {
     /// so request #1 avoids lazy mmap page-in latency without ~1,250 sequential sync stalls.
     pub fn eval_weights(&self) -> Result<()> {
         let mut to_eval: Vec<&Array> = Vec::with_capacity(self.layers.len() * 28 + 8);
-        let mut push_lin = |l: &'static ()| {
-            let _ = l;
-        };
-        let _ = &mut push_lin;
         fn collect_lin<'a>(out: &mut Vec<&'a Array>, l: &'a LinearLayer) {
             match l {
                 LinearLayer::Quantized {
