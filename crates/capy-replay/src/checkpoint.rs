@@ -274,8 +274,15 @@ async fn write_working_tree_oid(repo_root: &Path) -> Result<String, ReplayError>
                     repo_root.join(p)
                 }
             };
-            if real_index.is_file() {
-                let _ = fs::copy(&real_index, &index_path);
+            if real_index.is_file() && fs::copy(&real_index, &index_path).is_ok() {
+                // Backdate the copied temp index mtime to epoch + 1s (non-zero so Git's
+                // `is_racy_timestamp` triggers for every entry). Without this, `fs::copy`
+                // gives `index_path` a newer mtime than a same-size edit made within the
+                // same coarse filesystem tick as the original commit, causing `git add -A`
+                // to skip re-hashing the modified file.
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&index_path) {
+                    let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1));
+                }
             }
         }
     }
