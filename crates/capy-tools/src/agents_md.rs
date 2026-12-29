@@ -26,7 +26,20 @@ pub fn load_agents_md(guard: &PathGuard) -> Result<Option<LoadedAgentsMd>, Strin
     let canonical_file = guard
         .resolve_existing("AGENTS.md")
         .map_err(|err| format!("ignoring AGENTS.md ({err})"))?;
-    let file = std::fs::File::open(&canonical_file)
+    let pre_meta =
+        std::fs::metadata(&canonical_file).map_err(|err| format!("skipping AGENTS.md ({err})"))?;
+    if !pre_meta.is_file() {
+        return Err("ignoring AGENTS.md (not a regular file)".into());
+    }
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = open_opts
+        .open(&canonical_file)
         .map_err(|err| format!("skipping AGENTS.md ({err})"))?;
     let file_len = match file.metadata() {
         Ok(meta) if meta.is_file() => meta.len(),
@@ -145,5 +158,19 @@ mod tests {
         std::os::unix::fs::symlink(&env_file, repo.join("AGENTS.md")).unwrap();
 
         assert!(load_agents_md(&guard).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agents_md_refuses_fifo_without_blocking() {
+        let dir = TempTree::new("agents_fifo");
+        let fifo = dir.root.join("AGENTS.md");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let guard = PathGuard::default_for(&dir.root).unwrap();
+        let err = load_agents_md(&guard).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 }

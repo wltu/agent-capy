@@ -265,7 +265,7 @@ pub fn save_raw_cache_to_path(path: &Path, raw_json: &str) -> io::Result<()> {
     crate::write_file_atomic(path, raw_json.as_bytes(), false)
 }
 
-fn is_snapshot_or_tag_suffix(suffix: &str) -> bool {
+pub(crate) fn is_snapshot_or_tag_suffix(suffix: &str) -> bool {
     if suffix == "-latest" || suffix.starts_with('@') || suffix.starts_with(':') {
         return true;
     }
