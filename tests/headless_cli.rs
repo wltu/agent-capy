@@ -1033,6 +1033,70 @@ dst = "verify.py"
     assert!(cmp_stdout.contains("3a. Go/no-go row:"), "{cmp_stdout}");
 }
 
+#[tokio::test]
+async fn headless_dry_run_omits_statically_denied_tools_from_schema() {
+    let env = TestEnv::new();
+    let tool_names = |stdout: &[u8]| -> Vec<String> {
+        let payload: Value = serde_json::from_slice(stdout).unwrap();
+        payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(String::from))
+            .collect()
+    };
+
+    // 1. Default headless: read-only tools only (write_file, edit_file, run, bash omitted).
+    let ro = env
+        .capy()
+        .args(["-p", "--dry-run", "--model", "qwen3:8b", "inspect"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        ro.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ro.stderr)
+    );
+    let ro_tools = tool_names(&ro.stdout);
+    assert!(ro_tools.contains(&"read_file".to_string()), "{ro_tools:?}");
+    for denied in ["write_file", "edit_file", "run", "bash"] {
+        assert!(!ro_tools.contains(&denied.to_string()), "{ro_tools:?}");
+    }
+
+    // 2. Headless with --allow-writes + allow_run includes write/edit/run and still omits bash.
+    let cfg_dir = env.xdg_dir.path().join("config/capy");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "[permissions]\nallow_run = [[\"cargo\", \"test\", \"*\"]]\n",
+    )
+    .unwrap();
+    let rw = env
+        .capy()
+        .args([
+            "-p",
+            "--dry-run",
+            "--allow-writes",
+            "--model",
+            "qwen3:8b",
+            "fix bug",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        rw.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rw.stderr)
+    );
+    let rw_tools = tool_names(&rw.stdout);
+    for allowed in ["read_file", "write_file", "edit_file", "run"] {
+        assert!(rw_tools.contains(&allowed.to_string()), "{rw_tools:?}");
+    }
+    assert!(!rw_tools.contains(&"bash".to_string()), "{rw_tools:?}");
+}
+
 async fn drain_http_request(sock: &mut TcpStream) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];

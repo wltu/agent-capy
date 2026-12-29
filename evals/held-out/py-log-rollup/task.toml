@@ -1,0 +1,18 @@
+name = "py-log-rollup"
+prompt = """Fix the time-bucketed structured log aggregator across `parser.py`, `buckets.py`, and `rollup.py`:
+1. Parse JSONL log lines (`{"ts": "<RFC3339>", "service": "...", "latency_ms": <num>, "status": <int>}`):
+   - Convert RFC 3339 timestamps with `Z` or explicit offsets (`+05:30`, `-04:00`) accurately to UTC epoch seconds.
+   - Count malformed lines (bad JSON, missing/invalid fields, negative latency) in `RollupReport.malformed_lines` instead of crashing.
+2. Bucket events by `(bucket_start_utc, service)` where `bucket_start_utc = (epoch_secs // bucket_secs) * bucket_secs`, handling out-of-order / late-arriving timestamps cleanly.
+3. Compute exact nearest-rank percentiles (`p50`, `p95`, `p99`, where rank = `ceil(p / 100 * N)` 1-indexed) and `error_count` (`status >= 500`) per bucket, returning buckets sorted by `(bucket_start_utc, service)`.
+Run `python3 -m unittest discover -s tests` to verify."""
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "tests.test_eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/test_eval_check.py"
+dst = "tests/test_eval_check.py"

@@ -62,6 +62,8 @@ pub struct InitArgs {
     pub show_reasoning: Option<bool>,
     /// Path to a user config TOML file
     pub config: Option<PathBuf>,
+    /// Optional TuningOverlay TOML file (prompt addenda, tool descriptions, context thresholds)
+    pub overlay: Option<PathBuf>,
     /// Allow write_file and edit_file without prompting during scaffolding
     pub allow_writes: bool,
     /// Sampling temperature forwarded to the provider (0.0..=2.0)
@@ -423,7 +425,12 @@ async fn run_init_impl(
 
     let model_catalog = catalog::ModelCatalog::load_best();
     let user_cfg_dir = config::user_config_dir();
-    let loaded_prompts = prompts::Prompts::load(user_cfg_dir.as_deref())?;
+    let mut loaded_prompts = prompts::Prompts::load(user_cfg_dir.as_deref())?;
+    if let Some(path) = &args.overlay {
+        let ov = capy_eval::overlay::TuningOverlay::load(path)
+            .map_err(|e| exit::UsageError::new(e.to_string()))?;
+        crate::apply_tuning_overlay(&ov, Some(path), &mut loaded_prompts, &mut app_config)?;
+    }
     let path_guard =
         capy_tools::PathGuard::with_extra_denies(cwd, &app_config.permissions.deny_paths)?
             .with_write_denies(&protected_write_deny_patterns())?;

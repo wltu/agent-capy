@@ -1,0 +1,18 @@
+name = "py-rate-limiter"
+prompt = """Fix the multi-tenant token-bucket rate limiter across `clock.py`, `buckets.py`, and `limiter.py`:
+1. Guard against backward clock jumps (clamp elapsed time to >= 0, never subtract tokens or crash).
+2. Refill smoothly with floating-point precision capped at `capacity` (avoid truncating small intervals to 0 and losing refill progress).
+3. `try_acquire(tenant, cost=1)` must be atomic: if `cost > available`, return `(False, retry_after_secs)` WITHOUT deducting any tokens; if `cost > capacity`, raise `ValueError`.
+4. `retry_after_secs` must be the exact seconds until `cost` tokens will be available (`(cost - available) / refill_per_sec`).
+5. Support per-tenant overrides via `set_tenant_limit(tenant, capacity, refill_per_sec)` without leaking state between tenants.
+Run `python3 -m unittest discover -s tests` to verify."""
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "tests.test_eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/test_eval_check.py"
+dst = "tests/test_eval_check.py"

@@ -1,0 +1,19 @@
+name = "rs-ring-log"
+prompt = """Fix the bounded circular event log and cursor query engine in `src/buffer.rs` and `src/query.rs`:
+1. Sequence IDs start at 0 and increment by 1 on each `push`. When capacity is exceeded, the oldest entry is overwritten and `earliest_seq()` advances.
+2. `read_since(cursor, limit)` returns `Page { events, next_cursor, dropped }`:
+   - If `cursor < earliest_seq`, `dropped = earliest_seq - cursor`, and reading starts at `earliest_seq`.
+   - If `cursor >= next_seq`, return empty `events`, `next_cursor = next_seq`, `dropped = 0` (no integer underflow!).
+   - Respect `limit` (at most `limit` events returned; `next_cursor` equals `last_returned.seq + 1`, or `effective_start` if `limit == 0`).
+3. `RingLog::new(0)` must behave safely (accept pushes advancing `next_seq`, retain 0 events, report accurate `dropped`).
+Run `cargo test` to verify."""
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

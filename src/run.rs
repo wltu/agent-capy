@@ -107,6 +107,8 @@ pub struct RunArgs {
     pub show_reasoning: Option<bool>,
     /// Path to a user config TOML file
     pub config: Option<PathBuf>,
+    /// Optional TuningOverlay TOML file (prompt addenda, tool descriptions, context thresholds)
+    pub overlay: Option<PathBuf>,
     /// Sampling temperature (0.0..=2.0)
     pub temperature: Option<f32>,
     /// Disable the OS sandbox (Seatbelt / Landlock)
@@ -672,9 +674,14 @@ async fn prepare_run_context(
     let effective_allow_writes = args.allow_writes || args.yolo;
     let effective_trust = args.trust || args.yolo;
 
-    let ((gen_provider, gen_role), evaluator) = project::build_feature_roles(&app_config)?;
     let user_config_dir = config::user_config_dir();
-    let loaded_prompts = prompts::Prompts::load(user_config_dir.as_deref())?;
+    let mut loaded_prompts = prompts::Prompts::load(user_config_dir.as_deref())?;
+    if let Some(path) = &args.overlay {
+        let ov = capy_eval::overlay::TuningOverlay::load(path)
+            .map_err(|e| exit::UsageError::new(e.to_string()))?;
+        crate::apply_tuning_overlay(&ov, Some(path), &mut loaded_prompts, &mut app_config)?;
+    }
+    let ((gen_provider, gen_role), evaluator) = project::build_feature_roles(&app_config)?;
 
     let budgets = RunBudgets {
         max_duration,
@@ -699,6 +706,7 @@ async fn prepare_run_context(
         timeout: args.timeout,
         show_reasoning: args.show_reasoning,
         config: args.config.clone(),
+        overlay: args.overlay.clone(),
         allow_writes: effective_allow_writes,
         temperature: args.temperature,
         no_planner: args.no_planner,
@@ -815,6 +823,7 @@ pub async fn run_long_in_tui(
             timeout: init_template.timeout,
             show_reasoning: init_template.show_reasoning,
             config: init_template.config.clone(),
+            overlay: init_template.overlay.clone(),
             allow_writes: init_template.allow_writes,
             temperature: init_template.temperature,
             no_planner: init_template.no_planner,
@@ -1318,6 +1327,7 @@ struct InitTemplate {
     timeout: Option<u64>,
     show_reasoning: Option<bool>,
     config: Option<PathBuf>,
+    overlay: Option<PathBuf>,
     allow_writes: bool,
     temperature: Option<f32>,
     no_planner: bool,
@@ -1876,6 +1886,7 @@ impl RunExecutor for ProjectRunExecutor {
                 timeout: self.init_template.timeout,
                 show_reasoning: self.init_template.show_reasoning,
                 config: self.init_template.config.clone(),
+                overlay: self.init_template.overlay.clone(),
                 allow_writes: self.init_template.allow_writes,
                 temperature: self.init_template.temperature,
                 no_planner: self.init_template.no_planner,

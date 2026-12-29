@@ -1,4 +1,5 @@
 pub mod compare;
+pub mod tune;
 
 use crate::exit::{self, UsageError};
 use crate::headless::{JsonResult, StreamJsonEvent};
@@ -6,21 +7,24 @@ use crate::{CliCodeIntelMode, CliContextStrategy, CliProvider, parse_temperature
 use anyhow::{Context, Result, bail};
 use capy_core::agent::MalformedKind;
 use capy_core::config::{self, AppConfig, ModelPrice, PartialConfig, ProviderKind};
+use capy_core::message::Message;
+use capy_core::provider::ChatOptions;
 use clap::{Parser, Subcommand};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::task::JoinSet;
 
 pub const EVAL_SCHEMA_VERSION: u32 = 1;
 const CHECK_CMD_TIMEOUT_SECS: u64 = 60;
@@ -52,6 +56,14 @@ pub struct EvalArgs {
     /// Number of sequential trials per task
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
     pub runs: u32,
+
+    /// Maximum number of eval trials to run concurrently (default 1 = sequential)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub trial_concurrency: u32,
+
+    /// Comma-separated k values for unbiased pass@k and all@k (defaults to {1,3,5,runs} <= runs)
+    #[arg(long, value_name = "K1,K2,...", value_parser = capy_eval::stats::parse_k_values)]
+    pub k: Option<Vec<u32>>,
 
     /// Model provider override (ollama, anthropic, openai, gemini)
     #[arg(long, value_enum)]
@@ -92,6 +104,10 @@ pub struct EvalArgs {
     /// Path to a user config TOML file (replaces ~/.config/capy/config.toml)
     #[arg(long)]
     pub config: Option<PathBuf>,
+
+    /// Path to a TuningOverlay TOML file forwarded to every eval trial
+    #[arg(long, value_name = "PATH")]
+    pub overlay: Option<PathBuf>,
 
     /// Context strategy override for project-memory eval fixtures: compact or reset
     #[arg(long, value_enum)]
@@ -144,9 +160,17 @@ pub struct EvalArgs {
     /// Code intelligence ablation mode: off, treesitter (repo map + AST tools), or full (+ LSP)
     #[arg(long, value_enum)]
     pub codeintel: Option<CliCodeIntelMode>,
+
+    /// Re-run check_command twice on the same final workspace tree to flag nondeterministic checks
+    #[arg(long)]
+    pub verify_checks: bool,
+
+    /// Disable saving per-trial stream-json transcript files alongside the results JSONL
+    #[arg(long)]
+    pub no_transcripts: bool,
 }
 
-#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone)]
 pub enum EvalSubcommand {
     /// Compare two saved eval JSONL files offline (no model needed)
     Compare {
@@ -154,7 +178,47 @@ pub enum EvalSubcommand {
         baseline: PathBuf,
         /// Current eval JSONL file
         current: PathBuf,
+        /// Primary metric for the paired verdict (pass@1, pass@k, pass@<N>, all@k, all@<N>)
+        #[arg(long, default_value = "pass@1", value_parser = capy_eval::compare_stats::CompareMetric::parse)]
+        metric: capy_eval::compare_stats::CompareMetric,
     },
+    /// Analyze flaky tasks and failure taxonomy from a saved eval JSONL file
+    Analyze {
+        /// Saved eval JSONL file to analyze
+        results: PathBuf,
+        /// Also ask a judge model to cluster failed transcripts into root-cause themes
+        #[arg(long)]
+        llm_cluster: bool,
+        /// Model provider override for --llm-cluster
+        #[arg(long, value_enum)]
+        provider: Option<CliProvider>,
+        /// Provider API base URL override for --llm-cluster
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        /// Model name override for --llm-cluster
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Path to user config TOML file (for --llm-cluster)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Verify (or generate with --write) the train/held-out split manifest and content hashes
+    SplitVerify {
+        /// Split manifest path
+        #[arg(long, default_value = "evals/split.toml")]
+        manifest: PathBuf,
+        /// Training suite directory (used when --write is set or checked against manifest)
+        #[arg(long, default_value = "evals/train")]
+        train: PathBuf,
+        /// Held-out suite directory (used when --write is set)
+        #[arg(long, default_value = "evals/held-out")]
+        held_out: PathBuf,
+        /// Generate or refresh the manifest from train/ and held-out/ after checking disjointness
+        #[arg(long)]
+        write: bool,
+    },
+    /// Run a budgeted self-tuning loop on train/ (strictly isolated from held-out/)
+    Tune(Box<tune::TuneArgs>),
 }
 
 fn parse_threshold(raw: &str) -> Result<f64, String> {
@@ -283,6 +347,10 @@ fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalHeader {
     pub schema_version: u32,
@@ -308,6 +376,10 @@ pub struct EvalHeader {
     pub attempts: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codeintel_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub k_values: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -349,6 +421,50 @@ pub struct EvalTrial {
     pub stop_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_telemetry: Option<capy_harness::parallel::PrefillTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub edit_failures: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub same_file_edit_failures: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub policy_denials: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_stderr_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub check_flaky: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forbid_edits: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+}
+
+impl EvalTrial {
+    pub fn to_diagnostic(&self) -> capy_eval::analyze::TrialDiagnostic {
+        capy_eval::analyze::TrialDiagnostic {
+            task: self.task.clone(),
+            run: self.run,
+            passed: self.passed,
+            timed_out: self.timed_out,
+            status: self.status.clone(),
+            malformed_total: self.malformed.total(),
+            edit_failures: self.edit_failures,
+            same_file_edit_failures: self.same_file_edit_failures,
+            policy_denials: self.policy_denials,
+            modified_files: self.modified_files.clone(),
+            forbid_edits: self.forbid_edits
+                || self
+                    .failure_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("forbid_edits")),
+            failure_reason: self.failure_reason.clone(),
+            check_stderr_tail: self.check_stderr_tail.clone(),
+            check_flaky: self.check_flaky,
+            transcript_path: self.transcript_path.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -376,6 +492,18 @@ pub struct TaskSummary {
     pub avg_features_per_hour: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_features_per_million_tokens: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "capy_eval::stats::u32_map_serde"
+    )]
+    pub pass_at_k: BTreeMap<u32, f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "capy_eval::stats::u32_map_serde"
+    )]
+    pub all_at_k: BTreeMap<u32, f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -404,6 +532,18 @@ pub struct EvalSummary {
     pub avg_features_per_hour: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_features_per_million_tokens: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "capy_eval::stats::u32_map_serde"
+    )]
+    pub pass_at_k: BTreeMap<u32, f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "capy_eval::stats::u32_map_serde"
+    )]
+    pub all_at_k: BTreeMap<u32, f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -415,16 +555,104 @@ pub enum EvalRecord {
 }
 
 pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
-    if let Some(EvalSubcommand::Compare { baseline, current }) = args.subcommand {
-        let base_run = compare::load_eval_run(&baseline)?;
-        let curr_run = compare::load_eval_run(&current)?;
-        let cmp = compare::compare_runs(&base_run, &curr_run);
-        print!("{}", compare::format_comparison(&cmp));
-        println!(
-            "\n3a. Go/no-go row:\n{}",
-            compare::format_go_no_go_row(&curr_run.header, &curr_run.summary)
-        );
-        return Ok(exit::EXIT_OK);
+    match args.subcommand {
+        Some(EvalSubcommand::Compare {
+            baseline,
+            current,
+            metric,
+        }) => {
+            let base_run = compare::load_eval_run(&baseline)?;
+            let curr_run = compare::load_eval_run(&current)?;
+            let cmp = compare::compare_runs_with_metric(&base_run, &curr_run, metric);
+            print!("{}", compare::format_comparison(&cmp));
+            println!(
+                "\n3a. Go/no-go row:\n{}",
+                compare::format_go_no_go_row(&curr_run.header, &curr_run.summary)
+            );
+            return Ok(exit::EXIT_OK);
+        }
+        Some(EvalSubcommand::Analyze {
+            results,
+            llm_cluster,
+            provider,
+            endpoint,
+            model,
+            config: config_path,
+        }) => {
+            return run_analyze_command(
+                &results,
+                llm_cluster,
+                provider,
+                endpoint,
+                model,
+                config_path.as_deref(),
+                cwd,
+            )
+            .await;
+        }
+        Some(EvalSubcommand::SplitVerify {
+            manifest,
+            train,
+            held_out,
+            write,
+        }) => {
+            if write {
+                let train_abs = if train.is_absolute() {
+                    train.clone()
+                } else {
+                    cwd.join(&train)
+                };
+                let held_abs = if held_out.is_absolute() {
+                    held_out.clone()
+                } else {
+                    cwd.join(&held_out)
+                };
+                let generated = capy_eval::split::generate_manifest(
+                    &train_abs,
+                    &held_abs,
+                    &train.to_string_lossy(),
+                    &held_out.to_string_lossy(),
+                )?;
+                let rendered = toml::to_string_pretty(&generated)?;
+                let manifest_abs = if manifest.is_absolute() {
+                    manifest.clone()
+                } else {
+                    cwd.join(&manifest)
+                };
+                if let Some(parent) = manifest_abs.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&manifest_abs, rendered).with_context(|| {
+                    format!("failed to write split manifest {}", manifest_abs.display())
+                })?;
+                println!(
+                    "Wrote split manifest {} ({} train, {} held-out; 0 overlaps).",
+                    manifest.display(),
+                    generated.train.len(),
+                    generated.held_out.len()
+                );
+                return Ok(exit::EXIT_OK);
+            }
+            let manifest_abs = if manifest.is_absolute() {
+                manifest.clone()
+            } else {
+                cwd.join(&manifest)
+            };
+            let verified = capy_eval::split::verify_split(&manifest_abs, cwd, Some(&train))?;
+            println!(
+                "Split verified: {} train, {} held-out (0 overlaps, all hashes match {}).",
+                verified.train_count,
+                verified.held_out_count,
+                manifest.display()
+            );
+            return Ok(exit::EXIT_OK);
+        }
+        Some(EvalSubcommand::Tune(tune_args)) => {
+            return tune::run_tune_command(*tune_args, cwd).await;
+        }
+        None => {}
     }
 
     let tasks = load_suite(&args.suite, args.task.as_deref())?;
@@ -479,6 +707,40 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
             .with_context(|| format!("failed to create results directory {}", parent.display()))?;
     }
 
+    let k_values = match &args.k {
+        Some(ks) => {
+            if let Some(&bad_k) = ks.iter().find(|&&k| k > args.runs) {
+                return Err(UsageError::new(format!(
+                    "--k value {bad_k} exceeds --runs {}",
+                    args.runs
+                ))
+                .into());
+            }
+            ks.clone()
+        }
+        None => capy_eval::stats::default_k_values(args.runs),
+    };
+    if args.runs > 1 && args.temperature == 0.0 {
+        eprintln!(
+            "note: running {} trials/task at --temperature 0.0; greedy decoding has low variance (pass@k/all@k are most informative with temperature > 0)",
+            args.runs
+        );
+    }
+
+    let resolved_overlay = match &args.overlay {
+        Some(p) => {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                cwd.join(p)
+            };
+            capy_eval::overlay::TuningOverlay::load(&abs)
+                .map_err(|e| UsageError::new(e.to_string()))?;
+            Some(abs.canonicalize().unwrap_or(abs))
+        }
+        None => None,
+    };
+
     let strategy_label = args.context_strategy.map(|s| match s {
         CliContextStrategy::Compact => "compact".to_string(),
         CliContextStrategy::Reset => "reset".to_string(),
@@ -510,6 +772,8 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         attempts: (args.attempts > 1 && tasks.iter().any(|t| t.mode == TaskMode::Single))
             .then_some(args.attempts),
         codeintel_mode: codeintel_label,
+        k_values: k_values.clone(),
+        overlay: args.overlay.as_ref().map(|p| p.display().to_string()),
     };
 
     let out_file = File::create(&out_path)
@@ -517,15 +781,16 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
     let mut writer = BufWriter::new(out_file);
     write_record(&mut writer, &EvalRecord::Header(header.clone()))?;
 
+    let transcripts_dir = (!args.no_transcripts).then(|| transcripts_dir_for_results(&out_path));
     let exe = resolve_capy_exe(args.capy_bin.as_deref(), cwd)?;
-    let runner = TrialRunner {
-        exe: &exe,
+    let runner = Arc::new(TrialRunner {
+        exe,
         provider_kind,
-        endpoint: &endpoint,
-        model: &model,
+        endpoint: endpoint.clone(),
+        model: model.clone(),
         temperature: args.temperature,
         trial_timeout_secs: args.trial_timeout,
-        app_config: &app_config,
+        app_config: app_config.clone(),
         context_strategy: args.context_strategy,
         context_window_override: args.context_window,
         attempts: args.attempts,
@@ -535,46 +800,22 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
         wait_all: args.wait_all,
         shared_target: args.shared_target,
         codeintel_mode: args.codeintel,
-    };
-    let total_trials = tasks.len() * (args.runs as usize);
-    let mut trial_idx = 0usize;
-    let mut trials = Vec::with_capacity(total_trials);
+        verify_checks: args.verify_checks,
+        transcripts_dir,
+        overlay_path: resolved_overlay,
+    });
+    let trials = execute_trials_batch(
+        runner,
+        &tasks,
+        1,
+        args.runs,
+        args.max_turns,
+        args.trial_concurrency as usize,
+        |trial| write_record(&mut writer, &EvalRecord::Trial(trial.clone())),
+    )
+    .await?;
 
-    for task in &tasks {
-        for run_num in 1..=args.runs {
-            trial_idx += 1;
-            eprint!(
-                "[{trial_idx}/{total_trials}] {} (run {run_num}/{}) ... ",
-                task.manifest.name, args.runs
-            );
-            let _ = std::io::stderr().flush();
-
-            let trial = runner
-                .run_single_trial(
-                    task,
-                    run_num,
-                    args.max_turns.unwrap_or(task.manifest.max_turns),
-                )
-                .await?;
-
-            let status_label = if trial.passed { "PASS" } else { "FAIL" };
-            eprintln!(
-                "{status_label} ({} turns, {:.1}s){}",
-                trial.turns,
-                trial.wall_ms as f64 / 1000.0,
-                trial
-                    .failure_reason
-                    .as_deref()
-                    .map(|r| format!(" — {r}"))
-                    .unwrap_or_default()
-            );
-
-            write_record(&mut writer, &EvalRecord::Trial(trial.clone()))?;
-            trials.push(trial);
-        }
-    }
-
-    let summary = summarize_trials(&trials, false);
+    let summary = summarize_trials_with_k(&trials, false, &k_values);
     write_record(&mut writer, &EvalRecord::Summary(summary.clone()))?;
     drop(writer);
 
@@ -638,7 +879,150 @@ pub async fn run_command(args: EvalArgs, cwd: &Path) -> Result<u8> {
     Ok(exit::EXIT_OK)
 }
 
-fn resolve_capy_exe(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
+async fn run_analyze_command(
+    results_path: &Path,
+    llm_cluster: bool,
+    provider: Option<CliProvider>,
+    endpoint: Option<String>,
+    model: Option<String>,
+    config_path: Option<&Path>,
+    cwd: &Path,
+) -> Result<u8> {
+    let (_run, trials) = compare::load_eval_run_with_trials(results_path)?;
+    let diagnostics: Vec<capy_eval::analyze::TrialDiagnostic> =
+        trials.iter().map(EvalTrial::to_diagnostic).collect();
+    let report = capy_eval::analyze::analyze_trials(&diagnostics);
+    print!("{}", capy_eval::analyze::format_analyze_report(&report));
+
+    if llm_cluster && !report.classified_failures.is_empty() {
+        let mut app_config = config::load(cwd, config_path)?.config;
+        app_config.apply_cli(PartialConfig {
+            provider: provider.map(Into::into),
+            endpoint,
+            model,
+            ..PartialConfig::default()
+        });
+        app_config.validate()?;
+        let prov = crate::build_provider(&app_config, false)?;
+
+        let excerpts = build_llm_failure_excerpts(&trials, &report, 12);
+        let prompt = capy_eval::analyze::build_llm_cluster_prompt(&excerpts);
+        let messages = vec![
+            Message::System(
+                "You analyze coding-agent evaluation failures and output concise JSON clusters."
+                    .into(),
+            ),
+            Message::User(prompt),
+        ];
+        let reply = prov
+            .chat_stream(
+                &messages,
+                &[],
+                ChatOptions {
+                    temperature: Some(0.0),
+                    ..ChatOptions::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("LLM clustering call failed: {e}"))?;
+        let raw = reply.text.unwrap_or_default();
+        let clusters = capy_eval::analyze::parse_llm_clusters(&raw)
+            .map_err(|e| anyhow::anyhow!("failed to parse LLM clusters: {e}"))?;
+
+        println!(
+            "\nLLM root-cause clusters ({}/{}):",
+            prov.name(),
+            prov.model()
+        );
+        for (idx, c) in clusters.iter().enumerate() {
+            let ev: Vec<String> = c
+                .evidence
+                .iter()
+                .map(|e| format!("{}#run{}", e.task, e.run))
+                .collect();
+            println!(
+                "  {}. {} — {}\n     evidence: {}",
+                idx + 1,
+                c.theme,
+                c.summary,
+                ev.join(", ")
+            );
+        }
+    }
+
+    Ok(exit::EXIT_OK)
+}
+
+pub fn build_llm_failure_excerpts(
+    trials: &[EvalTrial],
+    report: &capy_eval::analyze::AnalyzeReport,
+    max_items: usize,
+) -> Vec<capy_eval::analyze::LlmFailureExcerpt> {
+    let mut trial_map: HashMap<(&str, u32), &EvalTrial> = HashMap::new();
+    for t in trials {
+        trial_map.insert((t.task.as_str(), t.run), t);
+    }
+    report
+        .classified_failures
+        .iter()
+        .take(max_items)
+        .map(|cf| {
+            let trial = trial_map.get(&(cf.task.as_str(), cf.run)).copied();
+            let transcript_excerpt = trial
+                .and_then(|t| t.transcript_path.as_deref())
+                .and_then(|p| fs::read_to_string(p).ok())
+                .map(|raw| summarize_transcript_excerpt(&raw, 1_200))
+                .unwrap_or_default();
+            capy_eval::analyze::LlmFailureExcerpt {
+                task: cf.task.clone(),
+                run: cf.run,
+                bucket: cf.bucket.as_str().to_string(),
+                failure_reason: trial
+                    .and_then(|t| t.failure_reason.clone())
+                    .unwrap_or_else(|| cf.detail.clone()),
+                stderr_excerpt: trial
+                    .and_then(|t| t.check_stderr_tail.clone())
+                    .map(|s| tail_chars(&s, 500))
+                    .unwrap_or_default(),
+                transcript_excerpt,
+            }
+        })
+        .collect()
+}
+
+pub fn summarize_transcript_excerpt(ndjson: &str, max_chars: usize) -> String {
+    let mut lines = Vec::new();
+    for raw in ndjson.lines() {
+        let Ok(ev) = serde_json::from_str::<StreamJsonEvent>(raw.trim()) else {
+            continue;
+        };
+        match ev {
+            StreamJsonEvent::ToolCallStarted { name, .. } => {
+                lines.push(format!("call:{name}"));
+            }
+            StreamJsonEvent::ToolResult {
+                name,
+                content,
+                is_error,
+                ..
+            } if is_error => {
+                lines.push(format!("err:{name}: {}", tail_chars(&content, 160)));
+            }
+            StreamJsonEvent::Result(res) => {
+                if let Some(err) = res.error {
+                    lines.push(format!("result_err: {}", tail_chars(&err, 200)));
+                } else if let Some(ans) = res.answer {
+                    lines.push(format!("answer: {}", tail_chars(&ans, 200)));
+                }
+            }
+            _ => {}
+        }
+    }
+    tail_chars(&lines.join("\n"), max_chars)
+}
+
+pub(crate) fn resolve_capy_exe(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     let resolve_candidate = |p: PathBuf| -> PathBuf {
         if !p.is_absolute() && p.components().count() > 1 {
             let joined = cwd.join(&p);
@@ -690,11 +1074,122 @@ fn default_output_path(now: &OffsetDateTime, provider: &str, model: &str) -> Pat
     PathBuf::from(format!("evals/results/{ts}-{provider}-{safe_model}.jsonl"))
 }
 
-fn write_record(writer: &mut BufWriter<File>, rec: &EvalRecord) -> Result<()> {
+pub(crate) fn write_record(writer: &mut BufWriter<File>, rec: &EvalRecord) -> Result<()> {
     serde_json::to_writer(&mut *writer, rec)?;
     writeln!(writer)?;
     writer.flush()?;
     Ok(())
+}
+
+pub(crate) async fn execute_trials_batch<F>(
+    runner: Arc<TrialRunner>,
+    tasks: &[LoadedTask],
+    run_start: u32,
+    run_end: u32,
+    max_turns_override: Option<u32>,
+    concurrency: usize,
+    mut on_trial: F,
+) -> Result<Vec<EvalTrial>>
+where
+    F: FnMut(&EvalTrial) -> Result<()>,
+{
+    if run_start > run_end || tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let runs_in_batch = (run_end - run_start + 1) as usize;
+    let total_trials = tasks.len() * runs_in_batch;
+
+    if concurrency <= 1 {
+        let mut trials = Vec::with_capacity(total_trials);
+        let mut trial_idx = 0usize;
+        for task in tasks {
+            for run_num in run_start..=run_end {
+                trial_idx += 1;
+                eprint!(
+                    "[{trial_idx}/{total_trials}] {} (run {run_num}/{run_end}) ... ",
+                    task.manifest.name
+                );
+                let _ = std::io::stderr().flush();
+                let trial = runner
+                    .run_single_trial(
+                        task,
+                        run_num,
+                        max_turns_override.unwrap_or(task.manifest.max_turns),
+                    )
+                    .await?;
+                let status_label = if trial.passed { "PASS" } else { "FAIL" };
+                eprintln!(
+                    "{status_label} ({} turns, {:.1}s){}",
+                    trial.turns,
+                    trial.wall_ms as f64 / 1000.0,
+                    trial
+                        .failure_reason
+                        .as_deref()
+                        .map(|r| format!(" — {r}"))
+                        .unwrap_or_default()
+                );
+                on_trial(&trial)?;
+                trials.push(trial);
+            }
+        }
+        return Ok(trials);
+    }
+
+    let mut set: JoinSet<Result<(usize, EvalTrial)>> = JoinSet::new();
+    let mut indexed = Vec::with_capacity(total_trials);
+    let mut order = 0usize;
+    let mut done = 0usize;
+
+    for task in tasks {
+        for run_num in run_start..=run_end {
+            if set.len() >= concurrency
+                && let Some(joined) = set.join_next().await
+            {
+                let (slot, trial) = joined.context("eval trial worker panicked")??;
+                done += 1;
+                print_completed_trial(done, total_trials, run_end, &trial);
+                on_trial(&trial)?;
+                indexed.push((slot, trial));
+            }
+            let runner_clone = Arc::clone(&runner);
+            let task_clone = task.clone();
+            let max_turns = max_turns_override.unwrap_or(task.manifest.max_turns);
+            let slot = order;
+            order += 1;
+            set.spawn(async move {
+                let trial = runner_clone
+                    .run_single_trial(&task_clone, run_num, max_turns)
+                    .await?;
+                Ok((slot, trial))
+            });
+        }
+    }
+
+    while let Some(joined) = set.join_next().await {
+        let (slot, trial) = joined.context("eval trial worker panicked")??;
+        done += 1;
+        print_completed_trial(done, total_trials, run_end, &trial);
+        on_trial(&trial)?;
+        indexed.push((slot, trial));
+    }
+    indexed.sort_by_key(|(slot, _)| *slot);
+    Ok(indexed.into_iter().map(|(_, t)| t).collect())
+}
+
+fn print_completed_trial(done: usize, total_trials: usize, run_end: u32, trial: &EvalTrial) {
+    let status_label = if trial.passed { "PASS" } else { "FAIL" };
+    eprintln!(
+        "[{done}/{total_trials}] {} (run {}/{run_end}) ... {status_label} ({} turns, {:.1}s){}",
+        trial.task,
+        trial.run,
+        trial.turns,
+        trial.wall_ms as f64 / 1000.0,
+        trial
+            .failure_reason
+            .as_deref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default()
+    );
 }
 
 pub fn load_suite(suite_dir: &Path, filter_task: Option<&str>) -> Result<Vec<LoadedTask>> {
@@ -843,40 +1338,48 @@ struct TrialPermissions<'a> {
     allow_run: &'a [Vec<String>],
 }
 
-struct TrialRunner<'a> {
-    exe: &'a Path,
-    provider_kind: ProviderKind,
-    endpoint: &'a str,
-    model: &'a str,
-    temperature: f32,
-    trial_timeout_secs: u64,
-    app_config: &'a AppConfig,
-    context_strategy: Option<CliContextStrategy>,
-    context_window_override: Option<u32>,
-    attempts: u32,
-    concurrency: Option<u32>,
-    model_concurrency: Option<u32>,
-    diversity: capy_harness::parallel::DiversityMode,
-    wait_all: bool,
-    shared_target: bool,
-    codeintel_mode: Option<CliCodeIntelMode>,
+#[derive(Clone)]
+pub(crate) struct TrialRunner {
+    pub(crate) exe: PathBuf,
+    pub(crate) provider_kind: ProviderKind,
+    pub(crate) endpoint: String,
+    pub(crate) model: String,
+    pub(crate) temperature: f32,
+    pub(crate) trial_timeout_secs: u64,
+    pub(crate) app_config: AppConfig,
+    pub(crate) context_strategy: Option<CliContextStrategy>,
+    pub(crate) context_window_override: Option<u32>,
+    pub(crate) attempts: u32,
+    pub(crate) concurrency: Option<u32>,
+    pub(crate) model_concurrency: Option<u32>,
+    pub(crate) diversity: capy_harness::parallel::DiversityMode,
+    pub(crate) wait_all: bool,
+    pub(crate) shared_target: bool,
+    pub(crate) codeintel_mode: Option<CliCodeIntelMode>,
+    pub(crate) verify_checks: bool,
+    pub(crate) transcripts_dir: Option<PathBuf>,
+    pub(crate) overlay_path: Option<PathBuf>,
 }
 
-impl<'a> TrialRunner<'a> {
+impl TrialRunner {
     fn effective_context_window(&self, task: &LoadedTask) -> u32 {
         self.context_window_override
             .or(task.manifest.context_window)
             .unwrap_or(self.app_config.context_window)
     }
 
-    fn build_trial_config(&self, task: &'a LoadedTask, max_turns: u32) -> TrialConfigFile<'a> {
+    fn build_trial_config<'a>(
+        &'a self,
+        task: &'a LoadedTask,
+        max_turns: u32,
+    ) -> TrialConfigFile<'a> {
         let provider_name = crate::provider_kind_name(self.provider_kind);
         let mut providers = BTreeMap::new();
         providers.insert(
             provider_name,
             TrialProviderSettings {
-                endpoint: self.endpoint,
-                model: self.model,
+                endpoint: &self.endpoint,
+                model: &self.model,
                 max_tokens: self.app_config.providers.get(self.provider_kind).max_tokens,
             },
         );
@@ -900,8 +1403,8 @@ impl<'a> TrialRunner<'a> {
             });
         TrialConfigFile {
             provider: provider_name,
-            endpoint: self.endpoint,
-            model: self.model,
+            endpoint: &self.endpoint,
+            model: &self.model,
             max_turns,
             timeout_secs: self.app_config.timeout_secs,
             show_reasoning: false,
@@ -933,7 +1436,7 @@ impl<'a> TrialRunner<'a> {
         cfg_home: &Path,
         data_home: &Path,
     ) -> Command {
-        let mut cmd = Command::new(self.exe);
+        let mut cmd = Command::new(&self.exe);
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
@@ -943,9 +1446,9 @@ impl<'a> TrialRunner<'a> {
             .arg("--provider")
             .arg(crate::provider_kind_name(self.provider_kind))
             .arg("--endpoint")
-            .arg(self.endpoint)
+            .arg(&self.endpoint)
             .arg("--model")
-            .arg(self.model);
+            .arg(&self.model);
         let use_parallel = self.attempts > 1 && task.mode == TaskMode::Single;
         if !use_parallel
             || self.temperature > 0.0
@@ -972,6 +1475,9 @@ impl<'a> TrialRunner<'a> {
         }
         if task.manifest.allow_writes {
             cmd.arg("--allow-writes");
+        }
+        if let Some(ov_path) = &self.overlay_path {
+            cmd.arg("--overlay").arg(ov_path);
         }
         if use_parallel {
             cmd.arg("--attempts").arg(self.attempts.to_string());
@@ -1061,11 +1567,7 @@ impl<'a> TrialRunner<'a> {
         if task.is_project_mode || self.attempts > 1 {
             init_trial_git_repo(work_dir.path()).await?;
         }
-        let before_snapshot = if task.manifest.forbid_edits {
-            Some(snapshot_dir(work_dir.path())?)
-        } else {
-            None
-        };
+        let before_snapshot = snapshot_dir(work_dir.path())?;
 
         let trial_cfg_path = xdg_dir.path().join("trial-config.toml");
         let trial_cfg = self.build_trial_config(task, max_turns);
@@ -1121,6 +1623,23 @@ impl<'a> TrialRunner<'a> {
         let _stderr_bytes = finish_pipe_task(&mut stderr_task).await;
         let stdout_str = String::from_utf8_lossy(&stdout_bytes);
 
+        let transcript_path = if let Some(dir) = &self.transcripts_dir
+            && !stdout_str.is_empty()
+        {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create transcripts dir {}", dir.display()))?;
+            let fname = format!(
+                "{}-run{run_num}.jsonl",
+                sanitize_filename(&task.manifest.name)
+            );
+            let path = dir.join(fname);
+            fs::write(&path, stdout_str.as_bytes())
+                .with_context(|| format!("failed to write transcript {}", path.display()))?;
+            Some(path.display().to_string())
+        } else {
+            None
+        };
+
         let mut metrics = parse_stream_json_metrics(&stdout_str);
         let long_run_report = (task.mode == TaskMode::LongRun)
             .then(|| load_latest_run_report(work_dir.path()))
@@ -1143,15 +1662,14 @@ impl<'a> TrialRunner<'a> {
             failure_reason = Some(format!("exit {:?}: {err_detail}", exit_code));
         }
 
-        // 1. Check forbid_edits BEFORE copying hidden check_files.
+        // 1. Diff workspace BEFORE copying hidden check_files (tracks modified_files and forbid_edits).
+        let after_snapshot = snapshot_dir(work_dir.path())?;
+        let modified_files = diff_snapshot_paths(&before_snapshot, &after_snapshot);
         if failure_reason.is_none()
-            && let Some(before) = before_snapshot
+            && task.manifest.forbid_edits
+            && before_snapshot != after_snapshot
         {
-            let after = snapshot_dir(work_dir.path())?;
-            if before != after {
-                failure_reason =
-                    Some("forbid_edits violated: workspace files were modified".into());
-            }
+            failure_reason = Some("forbid_edits violated: workspace files were modified".into());
         }
 
         // 2. Inject hidden check files AFTER capy exits so the agent never sees or modifies them.
@@ -1159,13 +1677,22 @@ impl<'a> TrialRunner<'a> {
             inject_check_files(&task.dir, work_dir.path(), &task.manifest.check_files)?;
         }
 
-        // 3. Run check_command if specified.
+        // 3. Run check_command if specified (optionally twice when --verify-checks is set).
+        let mut check_stderr_tail: Option<String> = None;
+        let mut check_flaky = false;
         if failure_reason.is_none()
             && let Some(check_argv) = &task.manifest.check_command
         {
-            match run_check_command(work_dir.path(), check_argv).await? {
-                Ok(()) => {}
-                Err(msg) => failure_reason = Some(msg),
+            let first = run_check_command(work_dir.path(), check_argv).await?;
+            if let Some(msg) = first.failure_msg {
+                failure_reason = Some(msg);
+            }
+            check_stderr_tail = first.stderr_tail;
+            if self.verify_checks {
+                let second = run_check_command(work_dir.path(), check_argv).await?;
+                if first.passed != second.passed {
+                    check_flaky = true;
+                }
             }
         }
 
@@ -1211,7 +1738,16 @@ impl<'a> TrialRunner<'a> {
                 res.reorientation_tokens,
                 res.early_wrap_ups,
             ),
-            None => (0, 0, 0, None, 0, 0, 0, 0),
+            None => (
+                metrics.streamed_turns,
+                metrics.streamed_prompt_tokens,
+                metrics.streamed_completion_tokens,
+                metrics.streamed_cost_usd,
+                0,
+                0,
+                0,
+                0,
+            ),
         };
 
         let mut features_passed = None;
@@ -1264,6 +1800,15 @@ impl<'a> TrialRunner<'a> {
             }
         }
         let prefill_telemetry = parallel_summary.map(|p| p.telemetry.clone());
+        let status = metrics.final_result.as_ref().map(|r| {
+            match r.status {
+                crate::headless::RunStatus::Ok => "ok",
+                crate::headless::RunStatus::MaxTurns => "max_turns",
+                crate::headless::RunStatus::Error => "error",
+                crate::headless::RunStatus::Cancelled => "cancelled",
+            }
+            .to_string()
+        });
 
         Ok(EvalTrial {
             task: task.manifest.name.clone(),
@@ -1291,6 +1836,15 @@ impl<'a> TrialRunner<'a> {
             flaky_checks,
             stop_reason,
             prefill_telemetry,
+            status,
+            edit_failures: metrics.edit_failures,
+            same_file_edit_failures: metrics.same_file_edit_failures,
+            policy_denials: metrics.policy_denials,
+            modified_files,
+            check_stderr_tail,
+            check_flaky,
+            forbid_edits: task.manifest.forbid_edits,
+            transcript_path,
         })
     }
 }
@@ -1403,12 +1957,19 @@ async fn init_trial_git_repo(work_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn run_check_command(
-    work_dir: &Path,
-    argv: &[String],
-) -> Result<std::result::Result<(), String>> {
+struct CheckCommandOutcome {
+    passed: bool,
+    failure_msg: Option<String>,
+    stderr_tail: Option<String>,
+}
+
+async fn run_check_command(work_dir: &Path, argv: &[String]) -> Result<CheckCommandOutcome> {
     let Some((prog, rest)) = argv.split_first() else {
-        return Ok(Err("empty check_command".into()));
+        return Ok(CheckCommandOutcome {
+            passed: false,
+            failure_msg: Some("empty check_command".into()),
+            stderr_tail: None,
+        });
     };
     let mut cmd = Command::new(prog);
     cmd.kill_on_drop(true)
@@ -1433,7 +1994,11 @@ async fn run_check_command(
         Ok(Ok(status)) if status.success() => {
             let _ = finish_pipe_task(&mut out_task).await;
             let _ = finish_pipe_task(&mut err_task).await;
-            Ok(Ok(()))
+            Ok(CheckCommandOutcome {
+                passed: true,
+                failure_msg: None,
+                stderr_tail: None,
+            })
         }
         Ok(Ok(status)) => {
             let stdout =
@@ -1443,7 +2008,19 @@ async fn run_check_command(
             let snippet = first_useful_line(&stderr)
                 .or_else(|| first_useful_line(&stdout))
                 .unwrap_or("check command failed");
-            Ok(Err(format!("check exited {:?}: {snippet}", status.code())))
+            let combined = if stderr.trim().is_empty() {
+                stdout.clone()
+            } else if stdout.trim().is_empty() {
+                stderr.clone()
+            } else {
+                format!("{stderr}\n{stdout}")
+            };
+            let tail = tail_chars(&combined, 1_500);
+            Ok(CheckCommandOutcome {
+                passed: false,
+                failure_msg: Some(format!("check exited {:?}: {snippet}", status.code())),
+                stderr_tail: (!tail.is_empty()).then_some(tail),
+            })
         }
         Ok(Err(e)) => Err(e.into()),
         Err(_) => {
@@ -1452,11 +2029,75 @@ async fn run_check_command(
             let _ = child.wait().await;
             out_task.abort();
             err_task.abort();
-            Ok(Err(format!(
-                "check command timed out after {CHECK_CMD_TIMEOUT_SECS}s"
-            )))
+            Ok(CheckCommandOutcome {
+                passed: false,
+                failure_msg: Some(format!(
+                    "check command timed out after {CHECK_CMD_TIMEOUT_SECS}s"
+                )),
+                stderr_tail: None,
+            })
         }
     }
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    trimmed.chars().skip(count - max_chars).collect()
+}
+
+pub fn sanitize_filename(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn transcripts_dir_for_results(out_path: &Path) -> PathBuf {
+    let stem = out_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "eval".into());
+    match out_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(format!("{stem}.transcripts"))
+        }
+        _ => PathBuf::from(format!("{stem}.transcripts")),
+    }
+}
+
+pub fn diff_snapshot_paths(
+    before: &BTreeMap<PathBuf, SnapshotEntry>,
+    after: &BTreeMap<PathBuf, SnapshotEntry>,
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (path, entry) in after {
+        if matches!(entry, SnapshotEntry::Dir) {
+            continue;
+        }
+        if before.get(path) != Some(entry) {
+            changed.push(path.to_string_lossy().into_owned());
+        }
+    }
+    for (path, entry) in before {
+        if matches!(entry, SnapshotEntry::Dir) {
+            continue;
+        }
+        if !after.contains_key(path) {
+            changed.push(path.to_string_lossy().into_owned());
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    changed
 }
 
 const MAX_EVAL_PIPE_BYTES: usize = 16 * 1024 * 1024;
@@ -1641,7 +2282,12 @@ pub fn snapshot_dir(root: &Path) -> Result<BTreeMap<PathBuf, SnapshotEntry>> {
             let ty = entry.file_type()?;
             let rel = path.strip_prefix(base)?.to_path_buf();
             if ty.is_dir() {
-                if entry.file_name() == ".git" || entry.file_name() == "target" {
+                let name = entry.file_name();
+                if name == ".git"
+                    || name == "target"
+                    || name == "__pycache__"
+                    || name == ".pytest_cache"
+                {
                     continue;
                 }
                 out.insert(rel, SnapshotEntry::Dir);
@@ -1663,6 +2309,13 @@ pub fn snapshot_dir(root: &Path) -> Result<BTreeMap<PathBuf, SnapshotEntry>> {
 pub struct StreamMetrics {
     pub total_tool_calls: u64,
     pub malformed: MalformedCounts,
+    pub edit_failures: u32,
+    pub same_file_edit_failures: u32,
+    pub policy_denials: u32,
+    pub streamed_turns: u32,
+    pub streamed_prompt_tokens: u64,
+    pub streamed_completion_tokens: u64,
+    pub streamed_cost_usd: Option<f64>,
     pub final_result: Option<JsonResult>,
 }
 
@@ -1680,10 +2333,31 @@ pub fn has_faked_tool_call(text: &str) -> bool {
     faked_call_regex().is_match(text)
 }
 
+fn extract_json_path_field(raw_args: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw_args).ok()?;
+    val.get("path")?.as_str().map(str::to_string)
+}
+
+fn looks_like_policy_denial(content: &str) -> bool {
+    let low = content.to_ascii_lowercase();
+    low.contains("denied by policy")
+        || low.contains("blocked by policy")
+        || low.contains("not allowed by policy")
+        || low.contains("permission denied")
+        || low.contains("declined by user")
+        || low.contains("requires interactive approval")
+        || low.contains("denied by configuration")
+        || low.contains("matches deny_run")
+        || low.contains("matches deny_bash")
+        || low.contains("sandbox")
+}
+
 pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
     let mut metrics = StreamMetrics::default();
     let mut turn_text = String::new();
     let mut turn_had_real_tool_call = false;
+    let mut call_args: HashMap<String, String> = HashMap::new();
+    let mut edit_failures_by_path: HashMap<String, u32> = HashMap::new();
 
     for line in ndjson.lines() {
         let trimmed = line.trim();
@@ -1700,13 +2374,38 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
             StreamJsonEvent::ToolCallStarted { .. } => {
                 turn_had_real_tool_call = true;
             }
-            StreamJsonEvent::ToolResult { malformed_kind, .. } => {
+            StreamJsonEvent::ToolCallArguments { id, arguments } => {
+                call_args.entry(id).or_default().push_str(&arguments);
+            }
+            StreamJsonEvent::ToolResult {
+                id,
+                name,
+                content,
+                is_error,
+                malformed_kind,
+            } => {
                 // `agent.rs` only emits `TurnDone` after the final text-only turn, so
                 // reset per-turn text state once a tool result completes so faked calls
                 // on Turn 2+ are not masked by Turn 1's real tool call.
                 turn_text.clear();
                 turn_had_real_tool_call = false;
                 metrics.total_tool_calls += 1;
+                if is_error {
+                    if name == "edit_file" {
+                        metrics.edit_failures += 1;
+                        let target_path = call_args
+                            .get(&id)
+                            .and_then(|raw| extract_json_path_field(raw))
+                            .unwrap_or_else(|| "<unknown>".into());
+                        let count = edit_failures_by_path.entry(target_path).or_insert(0);
+                        *count += 1;
+                        metrics.same_file_edit_failures =
+                            metrics.same_file_edit_failures.max(*count);
+                    }
+                    if looks_like_policy_denial(&content) {
+                        metrics.policy_denials += 1;
+                    }
+                }
                 if let Some(kind) = malformed_kind {
                     match kind {
                         MalformedKind::BadJson => metrics.malformed.bad_json += 1,
@@ -1731,10 +2430,25 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
                 }
                 metrics.final_result = Some(*res);
             }
+            StreamJsonEvent::Usage {
+                prompt_tokens,
+                completion_tokens,
+                cost_usd,
+                ..
+            } => {
+                metrics.streamed_turns = metrics.streamed_turns.saturating_add(1);
+                metrics.streamed_prompt_tokens = metrics
+                    .streamed_prompt_tokens
+                    .saturating_add(u64::from(prompt_tokens));
+                metrics.streamed_completion_tokens = metrics
+                    .streamed_completion_tokens
+                    .saturating_add(u64::from(completion_tokens));
+                if let Some(c) = cost_usd {
+                    *metrics.streamed_cost_usd.get_or_insert(0.0) += c;
+                }
+            }
             StreamJsonEvent::SessionStart { .. }
             | StreamJsonEvent::ReasoningDelta { .. }
-            | StreamJsonEvent::ToolCallArguments { .. }
-            | StreamJsonEvent::Usage { .. }
             | StreamJsonEvent::ContextWarning { .. }
             | StreamJsonEvent::Compacted { .. }
             | StreamJsonEvent::ResetRequested { .. }
@@ -1749,12 +2463,27 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
 }
 
 pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSummary {
+    let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
+    for t in trials {
+        *counts.entry(t.task.as_str()).or_insert(0) += 1;
+    }
+    let max_n = counts.values().copied().max().unwrap_or(0);
+    let ks = capy_eval::stats::default_k_values(max_n);
+    summarize_trials_with_k(trials, response_format, &ks)
+}
+
+pub fn summarize_trials_with_k(
+    trials: &[EvalTrial],
+    response_format: bool,
+    k_values: &[u32],
+) -> EvalSummary {
     let mut by_task: BTreeMap<&str, Vec<&EvalTrial>> = BTreeMap::new();
     for t in trials {
         by_task.entry(t.task.as_str()).or_default().push(t);
     }
 
     let mut tasks = Vec::with_capacity(by_task.len());
+    let mut task_nc: Vec<(u32, u32)> = Vec::with_capacity(by_task.len());
     let mut overall_passed = 0u32;
     let mut overall_total = 0u32;
     let mut total_tool_calls = 0u64;
@@ -1823,6 +2552,8 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
         });
 
         let denom = f64::from(total.max(1));
+        let task_metrics = capy_eval::stats::compute_task_pass_metrics(total, passed, k_values);
+        task_nc.push((total, passed));
         tasks.push(TaskSummary {
             task: task_name.to_string(),
             passed,
@@ -1840,8 +2571,12 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
             total_features_total: task_feat_total,
             avg_features_per_hour,
             avg_features_per_million_tokens,
+            pass_at_k: task_metrics.pass_at_k,
+            all_at_k: task_metrics.all_at_k,
         });
     }
+
+    let suite_metrics = capy_eval::stats::macro_average_pass_metrics(&task_nc, k_values);
 
     let avg_features_per_hour = (total_features_total > 0 && long_run_wall_ms > 0).then(|| {
         ((total_features_passed as f64 * 3_600_000.0 / long_run_wall_ms as f64) * 100.0).round()
@@ -1871,7 +2606,16 @@ pub fn summarize_trials(trials: &[EvalTrial], response_format: bool) -> EvalSumm
         total_features_total,
         avg_features_per_hour,
         avg_features_per_million_tokens,
+        pass_at_k: suite_metrics.pass_at_k,
+        all_at_k: suite_metrics.all_at_k,
     }
+}
+
+fn format_k_map(prefix: &str, map: &BTreeMap<u32, f64>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{prefix}@{k}={:.1}%", v * 100.0))
+        .collect::<Vec<_>>()
+        .join("  ")
 }
 
 pub fn format_run_report(header: &EvalHeader, summary: &EvalSummary, out_path: &Path) -> String {
@@ -1894,12 +2638,33 @@ pub fn format_run_report(header: &EvalHeader, summary: &EvalSummary, out_path: &
         header.temperature,
         if summary.response_format { "on" } else { "off" }
     ));
-    out.push_str(&format!(
-        "{:<22} {:<14} {:<10} {:<12} {:<10} {}\n",
-        "Task", "Pass Rate", "Avg Turns", "Avg Tokens", "Avg Time", "Malformed"
-    ));
-    out.push_str(&"-".repeat(86));
-    out.push('\n');
+    let extra_ks: Vec<u32> = summary
+        .pass_at_k
+        .keys()
+        .copied()
+        .filter(|&k| k > 1)
+        .collect();
+    if extra_ks.is_empty() {
+        out.push_str(&format!(
+            "{:<22} {:<14} {:<10} {:<12} {:<10} {}\n",
+            "Task", "Pass Rate", "Avg Turns", "Avg Tokens", "Avg Time", "Malformed"
+        ));
+        out.push_str(&"-".repeat(86));
+        out.push('\n');
+    } else {
+        out.push_str(&format!(
+            "{:<22} {:<14} {:<26} {:<10} {:<12} {:<10} {}\n",
+            "Task",
+            "Pass Rate",
+            "Unbiased pass@k / all@k",
+            "Avg Turns",
+            "Avg Tokens",
+            "Avg Time",
+            "Malformed"
+        ));
+        out.push_str(&"-".repeat(114));
+        out.push('\n');
+    }
 
     for t in &summary.tasks {
         let pass = format!("{}/{} ({:.0}%)", t.passed, t.total, t.pass_rate);
@@ -1915,23 +2680,59 @@ pub fn format_run_report(header: &EvalHeader, summary: &EvalSummary, out_path: &
                 t.malformed.top_category().unwrap_or("-")
             )
         };
-        out.push_str(&format!(
-            "{:<22} {:<14} {:<10.1} {:<12.0} {:<10} {}\n",
-            t.task,
-            pass,
-            t.avg_turns,
-            t.avg_tokens,
-            format!("{:.1}s", t.avg_wall_ms / 1000.0),
-            mal
-        ));
+        if extra_ks.is_empty() {
+            out.push_str(&format!(
+                "{:<22} {:<14} {:<10.1} {:<12.0} {:<10} {}\n",
+                t.task,
+                pass,
+                t.avg_turns,
+                t.avg_tokens,
+                format!("{:.1}s", t.avg_wall_ms / 1000.0),
+                mal
+            ));
+        } else {
+            let k_top = *extra_ks.last().unwrap();
+            let pk_str = t
+                .pass_at_k
+                .get(&k_top)
+                .map(|v| format!("p@{k_top}={:.0}%", v * 100.0))
+                .unwrap_or_else(|| "-".into());
+            let ak_str = t
+                .all_at_k
+                .get(&k_top)
+                .map(|v| format!("a@{k_top}={:.0}%", v * 100.0))
+                .unwrap_or_else(|| "-".into());
+            out.push_str(&format!(
+                "{:<22} {:<14} {:<26} {:<10.1} {:<12.0} {:<10} {}\n",
+                t.task,
+                pass,
+                format!("{pk_str} {ak_str}"),
+                t.avg_turns,
+                t.avg_tokens,
+                format!("{:.1}s", t.avg_wall_ms / 1000.0),
+                mal
+            ));
+        }
     }
 
-    out.push_str(&"-".repeat(86));
+    out.push_str(&"-".repeat(if extra_ks.is_empty() { 86 } else { 114 }));
     out.push('\n');
     out.push_str(&format!(
         "Overall:   {}/{} ({:.1}%)\n",
         summary.overall_passed, summary.overall_total, summary.overall_pass_rate
     ));
+    if !summary.pass_at_k.is_empty() {
+        out.push_str(&format!(
+            "Pass@k:    {} (macro-avg)\n",
+            format_k_map("pass", &summary.pass_at_k)
+        ));
+    }
+    if !summary.all_at_k.is_empty() {
+        out.push_str(&format!(
+            "All@k:     {} (macro-avg)\n",
+            format_k_map("all", &summary.all_at_k)
+        ));
+    }
     out.push_str(&format!(
         "Malformed: {}/{} ({:.1}%) [bad_json={}, unknown_tool={}, schema_mismatch={}, faked_call={}, truncated={}]\n",
         summary.malformed.total(),
@@ -2152,13 +2953,13 @@ mod tests {
             },
         };
         let runner = TrialRunner {
-            exe: Path::new("/tmp/capy"),
+            exe: PathBuf::from("/tmp/capy"),
             provider_kind: ProviderKind::Anthropic,
-            endpoint: "http://127.0.0.1:9999/v1",
-            model: "claude-sonnet-4-6",
+            endpoint: "http://127.0.0.1:9999/v1".into(),
+            model: "claude-sonnet-4-6".into(),
             temperature: 0.0,
             trial_timeout_secs: 60,
-            app_config: &app_cfg,
+            app_config: app_cfg.clone(),
             context_strategy: None,
             context_window_override: None,
             attempts: 1,
@@ -2168,6 +2969,9 @@ mod tests {
             wait_all: false,
             shared_target: false,
             codeintel_mode: None,
+            verify_checks: false,
+            transcripts_dir: None,
+            overlay_path: None,
         };
 
         let dir = TempDir::new().unwrap();
@@ -2232,13 +3036,13 @@ mod tests {
 
         let app_cfg = AppConfig::default();
         let runner = TrialRunner {
-            exe: Path::new("/tmp/capy"),
+            exe: PathBuf::from("/tmp/capy"),
             provider_kind: ProviderKind::Ollama,
-            endpoint: "http://127.0.0.1:11434/v1",
-            model: "qwen3:8b",
+            endpoint: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3:8b".into(),
             temperature: 0.0,
             trial_timeout_secs: 300,
-            app_config: &app_cfg,
+            app_config: app_cfg.clone(),
             context_strategy: Some(CliContextStrategy::Reset),
             context_window_override: None,
             attempts: 1,
@@ -2248,6 +3052,9 @@ mod tests {
             wait_all: false,
             shared_target: false,
             codeintel_mode: Some(CliCodeIntelMode::Treesitter),
+            verify_checks: false,
+            transcripts_dir: None,
+            overlay_path: None,
         };
         let dir = TempDir::new().unwrap();
         let cfg_path = dir.path().join("trial.toml");
@@ -2311,13 +3118,13 @@ mod tests {
 
         let app_cfg = AppConfig::default();
         let runner = TrialRunner {
-            exe: Path::new("/tmp/capy"),
+            exe: PathBuf::from("/tmp/capy"),
             provider_kind: ProviderKind::Ollama,
-            endpoint: "http://127.0.0.1:11434/v1",
-            model: "qwen3:8b",
+            endpoint: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3:8b".into(),
             temperature: 0.0,
             trial_timeout_secs: 300,
-            app_config: &app_cfg,
+            app_config: app_cfg.clone(),
             context_strategy: Some(CliContextStrategy::Reset),
             context_window_override: None,
             attempts: 1,
@@ -2327,6 +3134,9 @@ mod tests {
             wait_all: false,
             shared_target: false,
             codeintel_mode: None,
+            verify_checks: false,
+            transcripts_dir: None,
+            overlay_path: None,
         };
         let dir = TempDir::new().unwrap();
         let cfg_path = dir.path().join("trial.toml");
@@ -2477,5 +3287,268 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
         let snap = snapshot_dir(dir.path()).unwrap();
         assert!(snap.contains_key(Path::new("src.txt")));
         assert!(!snap.keys().any(|k| k.starts_with(".git")));
+    }
+
+    #[test]
+    fn summarize_and_report_include_unbiased_pass_and_all_at_k() {
+        let mut trials = Vec::new();
+        // Task A: 2/5 passed -> pass@1=0.4, pass@3=0.9, pass@5=1.0, all@3=0.0, all@5=0.0
+        for run in 1..=5 {
+            trials.push(EvalTrial {
+                task: "task-a".into(),
+                run,
+                passed: run <= 2,
+                exit_code: Some(0),
+                timed_out: false,
+                turns: 3,
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                cost_usd: None,
+                wall_ms: 1000,
+                tool_calls: 2,
+                malformed: MalformedCounts::default(),
+                failure_reason: (run > 2).then(|| "check failed".into()),
+                resets: 0,
+                reorientation_turns: 0,
+                reorientation_tokens: 0,
+                early_wrap_ups: 0,
+                features_passed: None,
+                features_total: None,
+                features_per_hour: None,
+                features_per_million_tokens: None,
+                skipped_features: 0,
+                flaky_checks: 0,
+                stop_reason: None,
+                prefill_telemetry: None,
+                status: Some("ok".into()),
+                edit_failures: 0,
+                same_file_edit_failures: 0,
+                policy_denials: 0,
+                modified_files: vec!["src/lib.rs".into()],
+                check_stderr_tail: None,
+                check_flaky: false,
+                forbid_edits: false,
+                transcript_path: None,
+            });
+        }
+        // Task B: 5/5 passed -> all 1.0
+        for run in 1..=5 {
+            trials.push(EvalTrial {
+                task: "task-b".into(),
+                run,
+                passed: true,
+                exit_code: Some(0),
+                timed_out: false,
+                turns: 2,
+                prompt_tokens: 80,
+                completion_tokens: 40,
+                cost_usd: None,
+                wall_ms: 800,
+                tool_calls: 1,
+                malformed: MalformedCounts::default(),
+                failure_reason: None,
+                resets: 0,
+                reorientation_turns: 0,
+                reorientation_tokens: 0,
+                early_wrap_ups: 0,
+                features_passed: None,
+                features_total: None,
+                features_per_hour: None,
+                features_per_million_tokens: None,
+                skipped_features: 0,
+                flaky_checks: 0,
+                stop_reason: None,
+                prefill_telemetry: None,
+                status: Some("ok".into()),
+                edit_failures: 0,
+                same_file_edit_failures: 0,
+                policy_denials: 0,
+                modified_files: vec!["src/lib.rs".into()],
+                check_stderr_tail: None,
+                check_flaky: false,
+                forbid_edits: false,
+                transcript_path: None,
+            });
+        }
+
+        let ks = capy_eval::stats::default_k_values(5);
+        assert_eq!(ks, vec![1, 3, 5]);
+        let summary = summarize_trials_with_k(&trials, false, &ks);
+        assert!((summary.pass_at_k[&1] - 0.7).abs() < 1e-12);
+        assert!((summary.pass_at_k[&3] - 0.95).abs() < 1e-12);
+        assert!((summary.pass_at_k[&5] - 1.0).abs() < 1e-12);
+        assert!((summary.all_at_k[&3] - 0.5).abs() < 1e-12);
+        assert!((summary.all_at_k[&5] - 0.5).abs() < 1e-12);
+
+        let header = EvalHeader {
+            schema_version: EVAL_SCHEMA_VERSION,
+            timestamp: "2026-12-28T00:00:00Z".into(),
+            provider: "ollama".into(),
+            model: "qwen3.8-27b".into(),
+            endpoint: "http://localhost:11434/v1".into(),
+            temperature: 0.2,
+            runs_per_task: 5,
+            suite: "evals/suite".into(),
+            response_format: false,
+            context_strategy: None,
+            context_window: None,
+            use_evaluator: None,
+            use_sprint_contracts: None,
+            evaluator_model: None,
+            attempts: None,
+            codeintel_mode: None,
+            k_values: ks,
+            overlay: None,
+        };
+        let report = format_run_report(&header, &summary, Path::new("evals/results/run.jsonl"));
+        assert!(report.contains("pass@1=70.0%"), "{report}");
+        assert!(report.contains("pass@3=95.0%"), "{report}");
+        assert!(report.contains("pass@5=100.0%"), "{report}");
+        assert!(report.contains("all@3=50.0%"), "{report}");
+        assert!(report.contains("all@5=50.0%"), "{report}");
+    }
+
+    #[test]
+    fn stream_metrics_tracks_edit_loops_and_policy_denials() {
+        let events = [
+            StreamJsonEvent::ToolCallStarted {
+                id: "e1".into(),
+                name: "edit_file".into(),
+            },
+            StreamJsonEvent::ToolCallArguments {
+                id: "e1".into(),
+                arguments: r#"{"path":"src/lib.rs","old_string":"a","new_string":"b"}"#.into(),
+            },
+            StreamJsonEvent::ToolResult {
+                id: "e1".into(),
+                name: "edit_file".into(),
+                content: "error: old_string not found".into(),
+                is_error: true,
+                malformed_kind: None,
+            },
+            StreamJsonEvent::ToolCallStarted {
+                id: "e2".into(),
+                name: "edit_file".into(),
+            },
+            StreamJsonEvent::ToolCallArguments {
+                id: "e2".into(),
+                arguments: r#"{"path":"src/lib.rs","old_string":"c","new_string":"d"}"#.into(),
+            },
+            StreamJsonEvent::ToolResult {
+                id: "e2".into(),
+                name: "edit_file".into(),
+                content: "error: old_string matched 2 times".into(),
+                is_error: true,
+                malformed_kind: None,
+            },
+            StreamJsonEvent::ToolCallStarted {
+                id: "p1".into(),
+                name: "write_file".into(),
+            },
+            StreamJsonEvent::ToolResult {
+                id: "p1".into(),
+                name: "write_file".into(),
+                content: "error: write_file denied by policy".into(),
+                is_error: true,
+                malformed_kind: None,
+            },
+        ];
+        let ndjson = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let m = parse_stream_json_metrics(&ndjson);
+        assert_eq!(m.edit_failures, 2);
+        assert_eq!(m.same_file_edit_failures, 2);
+        assert_eq!(m.policy_denials, 1);
+
+        let excerpt = summarize_transcript_excerpt(&ndjson, 500);
+        assert!(excerpt.contains("err:edit_file"), "{excerpt}");
+        assert!(excerpt.contains("err:write_file"), "{excerpt}");
+    }
+
+    #[test]
+    fn stream_metrics_tracks_usage_and_turns_without_final_result() {
+        let events = [
+            StreamJsonEvent::Usage {
+                prompt_tokens: 1200,
+                completion_tokens: 250,
+                cost_usd: Some(0.001),
+                decode_tok_s: Some(12.5),
+            },
+            StreamJsonEvent::ToolResult {
+                id: "b1".into(),
+                name: "bash".into(),
+                content: "headless mode: `bash` requires interactive approval".into(),
+                is_error: true,
+                malformed_kind: None,
+            },
+            StreamJsonEvent::Usage {
+                prompt_tokens: 1800,
+                completion_tokens: 400,
+                cost_usd: Some(0.002),
+                decode_tok_s: Some(11.0),
+            },
+        ];
+        let ndjson = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let m = parse_stream_json_metrics(&ndjson);
+        assert!(m.final_result.is_none());
+        assert_eq!(m.streamed_turns, 2);
+        assert_eq!(m.streamed_prompt_tokens, 3000);
+        assert_eq!(m.streamed_completion_tokens, 650);
+        assert!((m.streamed_cost_usd.unwrap() - 0.003).abs() < 1e-9);
+        assert_eq!(m.policy_denials, 1);
+    }
+
+    #[test]
+    fn diff_snapshot_paths_and_transcripts_dir_work() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("keep.rs"), "1").unwrap();
+        fs::write(dir.path().join("edit.rs"), "old").unwrap();
+        let before = snapshot_dir(dir.path()).unwrap();
+
+        fs::write(dir.path().join("edit.rs"), "new").unwrap();
+        fs::write(dir.path().join("added.rs"), "hi").unwrap();
+        let after = snapshot_dir(dir.path()).unwrap();
+
+        let changed = diff_snapshot_paths(&before, &after);
+        assert_eq!(changed, vec!["added.rs".to_string(), "edit.rs".to_string()]);
+
+        assert_eq!(
+            transcripts_dir_for_results(Path::new("evals/results/run1.jsonl")),
+            PathBuf::from("evals/results/run1.transcripts")
+        );
+    }
+
+    #[test]
+    fn committed_train_and_held_out_splits_load_and_verify_disjoint() {
+        let train = load_suite(Path::new("evals/train"), None).unwrap();
+        let held = load_suite(Path::new("evals/held-out"), None).unwrap();
+        assert_eq!(train.len(), 10);
+        assert_eq!(held.len(), 10);
+
+        let v = capy_eval::split::verify_split(
+            Path::new("evals/split.toml"),
+            Path::new("."),
+            Some(Path::new("evals/train")),
+        )
+        .unwrap();
+        assert_eq!(v.train_count, 10);
+        assert_eq!(v.held_out_count, 10);
+
+        // Passing held-out as --train must be hard-refused.
+        assert!(
+            capy_eval::split::verify_split(
+                Path::new("evals/split.toml"),
+                Path::new("."),
+                Some(Path::new("evals/held-out")),
+            )
+            .is_err()
+        );
     }
 }

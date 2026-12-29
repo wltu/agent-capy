@@ -12,8 +12,8 @@ mod time_travel;
 mod tui;
 
 pub(crate) use agent_capy::{
-    CliCodeIntelMode, CliContextStrategy, CliProvider, build_provider, build_provider_for_role,
-    exit, headless, parse_temperature, provider_kind_name,
+    CliCodeIntelMode, CliContextStrategy, CliProvider, apply_tuning_overlay, build_provider,
+    build_provider_for_role, exit, headless, parse_temperature, provider_kind_name,
 };
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
 use capy_tools as tools;
@@ -145,6 +145,10 @@ struct Args {
     /// Path to a user config TOML file (replaces ~/.config/capy/config.toml)
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Path to a TuningOverlay TOML file (prompt addenda, tool descriptions, context thresholds)
+    #[arg(long, value_name = "PATH")]
+    overlay: Option<PathBuf>,
 
     /// Disable the OS sandbox (Seatbelt / Landlock) and run commands without kernel isolation
     #[arg(long)]
@@ -1140,8 +1144,20 @@ async fn build_runtime(
         );
     }
 
+    let loaded_overlay = match &args.overlay {
+        Some(path) => Some((
+            path.clone(),
+            capy_eval::overlay::TuningOverlay::load(path)
+                .map_err(|e| exit::UsageError::new(e.to_string()))?,
+        )),
+        None => None,
+    };
+
     let timeout_secs = app_config.timeout_secs;
-    let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+    let mut loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+    if let Some((path, ov)) = &loaded_overlay {
+        apply_tuning_overlay(ov, Some(path), &mut loaded_prompts, &mut app_config)?;
+    }
     for path in loaded_prompts.overrides() {
         emit_notice(
             &mut startup_notices,
@@ -1474,6 +1490,28 @@ pub(crate) fn open_session_writer(
         .with_record_full_requests(record_full_requests))
 }
 
+fn build_headless_policy(app: &AppRuntime, allow_writes: bool) -> policy::Policy {
+    #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
+    let mut policy = policy::Policy::from_config(&app.app_config.permissions)
+        .with_headless(true)
+        .with_allow_writes(allow_writes);
+    #[cfg(feature = "wasm")]
+    if let Some(ref wasm_mgr) = app.wasm_manager {
+        for full_name in wasm_mgr.cli_trusted_loaded_tools() {
+            if !app
+                .app_config
+                .permissions
+                .deny_tools
+                .iter()
+                .any(|d| d == &full_name)
+            {
+                policy = policy.with_override(full_name, policy::Decision::Allow);
+            }
+        }
+    }
+    policy
+}
+
 async fn run_headless(
     app: &mut AppRuntime,
     task: String,
@@ -1497,24 +1535,7 @@ async fn run_headless(
         ts: session::utc_now_rfc3339(),
     });
 
-    #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
-    let mut policy = policy::Policy::from_config(&app.app_config.permissions)
-        .with_headless(true)
-        .with_allow_writes(allow_writes);
-    #[cfg(feature = "wasm")]
-    if let Some(ref wasm_mgr) = app.wasm_manager {
-        for full_name in wasm_mgr.cli_trusted_loaded_tools() {
-            if !app
-                .app_config
-                .permissions
-                .deny_tools
-                .iter()
-                .any(|d| d == &full_name)
-            {
-                policy = policy.with_override(full_name, policy::Decision::Allow);
-            }
-        }
-    }
+    let mut policy = build_headless_policy(app, allow_writes);
     let rt = agent::Runtime {
         provider: active_provider,
         config: &app.agent_config,
@@ -1773,6 +1794,7 @@ async fn run_cli(
                     timeout: args.timeout,
                     show_reasoning: args.show_reasoning,
                     config: args.config.clone(),
+                    overlay: args.overlay.clone(),
                     allow_writes: args.allow_writes,
                     temperature: args.temperature,
                     no_planner,
@@ -1800,7 +1822,13 @@ async fn run_cli(
                     *fallback_model = m.to_string();
                 }
                 app_config.validate()?;
-                let loaded_prompts = prompts::Prompts::load(config::user_config_dir().as_deref())?;
+                let mut loaded_prompts =
+                    prompts::Prompts::load(config::user_config_dir().as_deref())?;
+                if let Some(path) = &args.overlay {
+                    let ov = capy_eval::overlay::TuningOverlay::load(path)
+                        .map_err(|e| exit::UsageError::new(e.to_string()))?;
+                    apply_tuning_overlay(&ov, Some(path), &mut loaded_prompts, &mut app_config)?;
+                }
                 let ((gen_provider, gen_role), eval_role_pair) =
                     project::build_feature_roles(&app_config)?;
                 return project::run_project_session(
@@ -1865,6 +1893,9 @@ async fn run_cli(
                 }
                 if run_args.isolation.is_none() {
                     run_args.isolation = args.isolation;
+                }
+                if run_args.overlay.is_none() {
+                    run_args.overlay = args.overlay.clone();
                 }
                 return run::run_long(run_args, &cwd_path).await;
             }
@@ -1949,7 +1980,8 @@ async fn run_cli(
                             active_provider.endpoint_display()
                         );
                     }
-                    let specs = app.registry.specs();
+                    let policy = build_headless_policy(&app, args.allow_writes);
+                    let specs = app.registry.specs_for_policy(&policy);
                     let payload = active_provider.dry_run_request(&app.messages, &specs);
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                     Ok(exit::EXIT_OK)

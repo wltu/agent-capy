@@ -1,0 +1,18 @@
+name = "rs-lru-ttl"
+prompt = """Fix the bounded LRU+TTL cache in `src/entry.rs` and `src/cache.rs`:
+1. An entry inserted at `now` with `ttl` is expired whenever `now >= expires_at` (`inserted_at + ttl`). A `ttl` of `0` expires immediately and must not be returned on `get`.
+2. `get(key, now)` must return `None` and remove the entry if it is expired (without refreshing recency); on a live hit, it must mark the key as most-recently used.
+3. `put(key, val, now, ttl)` on an existing key must update value, TTL, and recency WITHOUT evicting another live entry.
+4. When at capacity and inserting a new key, `put` must purge expired entries FIRST; only if still at capacity should it evict the least-recently-used live entry.
+5. `len(now)` must return the count of currently non-expired entries.
+Run `cargo test` to verify."""
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

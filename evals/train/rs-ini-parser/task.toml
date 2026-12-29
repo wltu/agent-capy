@@ -1,0 +1,17 @@
+name = "rs-ini-parser"
+prompt = '''Fix the INI parser across `src/lexer.rs` and `src/parser.rs`:
+1. Strip inline comments (`#` or `;`) ONLY outside double-quoted values. Inside double-quoted values, `#`, `;`, and `=` are literal characters.
+2. Inside double-quoted values, decode escape sequences: `\n`, `\t`, `\"`, and `\\`. Return an error on unterminated quotes or trailing non-comment junk after a closing quote.
+3. Trim surrounding whitespace on keys, section names, and unquoted values; preserve whitespace inside double-quoted values.
+4. Repeated `[section]` headers must merge into the existing section (later duplicate keys overwrite earlier values rather than wiping the whole section). Return an error for malformed lines without `=` or empty keys.
+Run `cargo test` to verify.'''
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

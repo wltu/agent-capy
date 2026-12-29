@@ -1,0 +1,17 @@
+name = "py-glob-matcher"
+prompt = """Fix the gitignore-style glob & negation matcher across `pattern.py`, `rules.py`, and `matcher.py` (do NOT rely on `fnmatch` for `**` semantics):
+1. Support `*` (matches any chars except `/`), `?` (single non-`/` char), `**` (matches zero or more path segments when used as `**/`, `/**`, or `/**/`), and character classes `[abc]`, `[a-z]`, `[!0-9]`.
+2. Anchored rules (containing `/` other than trailing `/`) match relative to root; unanchored rules (no internal `/`) match any basename at any depth. Trailing `/` means directory-only (matches directories and everything inside them, NOT regular files of that name).
+3. Rules are evaluated in order (ignoring blank lines and `#` comments); last matching rule wins, including `!pattern` negations.
+4. Gitignore parent-dir invariant: if a parent directory is ignored and NOT re-included, a negation rule `!dir/file.txt` CANNOT un-ignore files inside that ignored parent directory.
+Run `python3 -m unittest discover -s tests` to verify."""
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+max_turns = 20
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "tests.test_eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/test_eval_check.py"
+dst = "tests/test_eval_check.py"

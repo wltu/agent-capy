@@ -1,0 +1,17 @@
+name = "rs-expr-eval"
+prompt = """Fix the expression parser and evaluator across `src/tokens.rs`, `src/parser.rs`, and `src/eval.rs`:
+1. Exponentiation `^` MUST be right-associative (`2 ^ 3 ^ 2 == 512`, NOT `64`) and bind tighter than unary `-` (`-2 ^ 2 == -4`, while `(-2) ^ 2 == 4` and `2 ^ -1 == 0.5`).
+2. Support comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), logical `!`, `&&`, `||` (lowest precedence: `||` < `&&` < comparisons < `+ -` < `* /` < unary `- !` < `^` with unary allowed in RHS of `^`).
+3. `&&` and `||` MUST short-circuit (e.g. `false && (1 / 0 == 0)` evaluates to `Value::Bool(false)` without triggering division-by-zero; `true || (1 / 0 == 0)` evaluates to `Value::Bool(true)`).
+4. Division by zero returns `Err(...)` instead of `inf`/`NaN`; unknown variables return `Err(...)`.
+Run `cargo test` to verify."""
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 20
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"

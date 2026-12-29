@@ -1,0 +1,19 @@
+name = "py-dag-scheduler"
+prompt = """Fix the parallel DAG task scheduler simulator across `graph.py`, `planner.py`, and `simulator.py`:
+1. Validate that all referenced dependencies exist, durations are `> 0`, `max_workers >= 1`, and the DAG is acyclic (raising `ValueError` on cycles or missing dependencies).
+2. `simulate(tasks, max_workers)` must schedule tasks onto at most `max_workers` parallel slots:
+   - A task becomes ready once ALL of its dependencies have finished (`finish_time <= current_time`).
+   - Whenever a worker is free and multiple tasks are ready, pick the task with the HIGHEST `priority` (breaking ties by lexicographically smallest `task_id`).
+   - Return `ScheduleResult(assignments, makespan, critical_path_time)` where `assignments` maps `task_id -> (start_time, end_time)`.
+3. `critical_path_time` must equal the theoretical infinite-worker makespan (longest weighted path in the DAG).
+Run `python3 -m unittest discover -s tests` to verify."""
+allow_writes = true
+allow_run = [["python3", "-m", "unittest", "*"], ["python3", "-m", "unittest"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["python3", "-m", "unittest", "tests.test_eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/test_eval_check.py"
+dst = "tests/test_eval_check.py"

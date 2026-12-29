@@ -328,7 +328,7 @@ async fn cli_headless_policy_enforces_write_wasm_approval_trust_and_deny_rules()
         .await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .and(body_string_contains("wasm__hostile-probe"))
+        .and(body_string_contains("Try writing a file via hostile-probe"))
         .respond_with(sse_response(sse_tool_call(
             "call_write_1",
             "wasm__hostile-probe",
@@ -436,7 +436,7 @@ async fn cli_headless_policy_enforces_write_wasm_approval_trust_and_deny_rules()
         .await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .and(body_string_contains("wasm__hostile-probe"))
+        .and(body_string_contains("Write out/denied.txt"))
         .respond_with(sse_response(sse_tool_call(
             "call_write_3",
             "wasm__hostile-probe",

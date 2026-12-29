@@ -1,0 +1,17 @@
+name = "rs-patch-apply"
+prompt = '''Fix the unified diff parser and strict patch applier in `src/diff.rs` and `src/apply.rs`:
+1. Parse multiple `@@ -old_start[,old_count] +new_start[,new_count] @@` hunks (ignoring `---` / `+++` file headers), supporting omitted `,count` (defaults to 1) and `old_start == 0` when inserting into an empty file.
+2. Apply multiple hunks in order while tracking cumulative line-count shifts from earlier hunks (inserts/deletes shift the target line indices of subsequent hunks).
+3. Verify EVERY context (` `) and deletion (`-`) line matches the original text strictly; if ANY hunk fails to match or goes out of bounds, return `Err(...)` cleanly without returning a partially patched string.
+4. Preserve trailing-newline behavior of the original document: if the output is non-empty and either the original ended with `\n` OR the original was empty and the patch inserted lines (ending with `\n`), end the output with `\n`.
+Run `cargo test` to verify.'''
+allow_writes = true
+allow_run = [["cargo", "test", "*"], ["cargo", "test"]]
+max_turns = 18
+forbid_edits = false
+check_command = ["cargo", "test", "--test", "eval_check"]
+answer_must_contain = []
+
+[[check_files]]
+src = "check/eval_check.rs"
+dst = "tests/eval_check.rs"
