@@ -1,7 +1,6 @@
 use crate::HarnessError;
 use crate::features::{FEATURES_REL_PATH, hex_encode, sha256_hex};
-use crate::guard::{PROGRESS_REL_PATH, RUN_STATE_REL_PATH, SPEC_REL_PATH};
-use crate::handoff::HANDOFF_REL_PATH;
+use crate::guard::{PROGRESS_REL_PATH, SPEC_REL_PATH};
 use crate::verify::VERIFY_REL_PATH;
 use capy_tools::git::DEFAULT_GIT_TIMEOUT as GIT_TIMEOUT;
 use capy_tools::{ExecOutput, exec_in_dir};
@@ -179,26 +178,9 @@ pub async fn committable_status_short(root: &Path) -> Result<String, HarnessErro
     if !is_git_repo(root).await? {
         return Ok(String::new());
     }
-    let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
-    let exclude_sprints = ":(exclude).capy/sprints";
-    let exclude_run = format!(":(exclude){RUN_STATE_REL_PATH}");
-    let exclude_reports = ":(exclude).capy/reports";
-    let exclude_checkpoints = ":(exclude).capy/checkpoints";
-    let out = run_git(
-        root,
-        &[
-            "status",
-            "--short",
-            "--",
-            ".",
-            &exclude_handoff,
-            exclude_sprints,
-            &exclude_run,
-            exclude_reports,
-            exclude_checkpoints,
-        ],
-    )
-    .await?;
+    let mut args = vec!["status", "--short", "--", "."];
+    args.extend_from_slice(capy_tools::git::EPHEMERAL_CAPY_GIT_EXCLUDES);
+    let out = run_git(root, &args).await?;
     if !out.success() {
         return Err(HarnessError::Git(format!(
             "git status --short failed: {}",
@@ -322,9 +304,6 @@ pub async fn diff_stat_since(
     Ok(sections.join("\n"))
 }
 
-const SPRINTS_REL_DIR: &str = ".capy/sprints";
-const REPORTS_REL_DIR: &str = ".capy/reports";
-const CHECKPOINTS_REL_DIR: &str = ".capy/checkpoints";
 const MAX_UNTRACKED_DIFF_FILE_BYTES: u64 = 512 * 1024;
 const MAX_UNIFIED_DIFF_BYTES: usize = 2 * 1024 * 1024;
 
@@ -333,14 +312,7 @@ fn is_excluded_path(rel: &str, exclude_all_capy: bool) -> bool {
     if exclude_all_capy {
         norm == ".capy" || norm.starts_with(".capy/")
     } else {
-        norm == HANDOFF_REL_PATH
-            || norm == RUN_STATE_REL_PATH
-            || norm == SPRINTS_REL_DIR
-            || norm.starts_with(".capy/sprints/")
-            || norm == REPORTS_REL_DIR
-            || norm.starts_with(".capy/reports/")
-            || norm == CHECKPOINTS_REL_DIR
-            || norm.starts_with(".capy/checkpoints/")
+        capy_tools::git::is_ephemeral_capy_path(&norm)
     }
 }
 
@@ -377,67 +349,20 @@ async fn working_tree_fingerprint_inner(
     }
     hasher.update(b"\0");
 
-    let exclude_handoff = format!(":(exclude){HANDOFF_REL_PATH}");
-    let exclude_sprints = format!(":(exclude){SPRINTS_REL_DIR}");
-    let exclude_run = format!(":(exclude){RUN_STATE_REL_PATH}");
-    let exclude_reports = format!(":(exclude){REPORTS_REL_DIR}");
-    let exclude_checkpoints = format!(":(exclude){CHECKPOINTS_REL_DIR}");
     let exclude_capy = ":(exclude).capy";
 
-    let status_args: Vec<&str> = if exclude_all_capy {
-        vec![
-            "status",
-            "--porcelain=v1",
-            "-uall",
-            "-z",
-            "--",
-            ".",
-            exclude_capy,
-        ]
+    let mut status_args: Vec<&str> = vec!["status", "--porcelain=v1", "-uall", "-z", "--", "."];
+    let mut diff_args: Vec<&str> = vec!["diff", "--", "."];
+    let mut cached_args: Vec<&str> = vec!["diff", "--cached", "--", "."];
+    if exclude_all_capy {
+        status_args.push(exclude_capy);
+        diff_args.push(exclude_capy);
+        cached_args.push(exclude_capy);
     } else {
-        vec![
-            "status",
-            "--porcelain=v1",
-            "-uall",
-            "-z",
-            "--",
-            ".",
-            &exclude_handoff,
-            &exclude_sprints,
-            &exclude_run,
-            &exclude_reports,
-            &exclude_checkpoints,
-        ]
-    };
-    let diff_args: Vec<&str> = if exclude_all_capy {
-        vec!["diff", "--", ".", exclude_capy]
-    } else {
-        vec![
-            "diff",
-            "--",
-            ".",
-            &exclude_handoff,
-            &exclude_sprints,
-            &exclude_run,
-            &exclude_reports,
-            &exclude_checkpoints,
-        ]
-    };
-    let cached_args: Vec<&str> = if exclude_all_capy {
-        vec!["diff", "--cached", "--", ".", exclude_capy]
-    } else {
-        vec![
-            "diff",
-            "--cached",
-            "--",
-            ".",
-            &exclude_handoff,
-            &exclude_sprints,
-            &exclude_run,
-            &exclude_reports,
-            &exclude_checkpoints,
-        ]
-    };
+        status_args.extend_from_slice(capy_tools::git::EPHEMERAL_CAPY_GIT_EXCLUDES);
+        diff_args.extend_from_slice(capy_tools::git::EPHEMERAL_CAPY_GIT_EXCLUDES);
+        cached_args.extend_from_slice(capy_tools::git::EPHEMERAL_CAPY_GIT_EXCLUDES);
+    }
 
     hasher.update(b"STATUS\0");
     hash_git_stdout(root, &status_args, &mut hasher).await?;
@@ -620,21 +545,15 @@ pub async fn commit_all(root: &Path, message: &str) -> Result<String, HarnessErr
         )));
     }
     // Unstage ephemeral runtime files even when they are not in `.gitignore`.
-    let ephemeral = [
-        HANDOFF_REL_PATH,
-        SPRINTS_REL_DIR,
-        RUN_STATE_REL_PATH,
-        REPORTS_REL_DIR,
-        CHECKPOINTS_REL_DIR,
-    ];
+    let ephemeral = capy_tools::git::EPHEMERAL_CAPY_REL_PATHS;
     let has_head = head_commit(root).await?.is_some();
     if has_head {
         let mut args = vec!["reset", "-q", "HEAD", "--"];
-        args.extend_from_slice(&ephemeral);
+        args.extend_from_slice(ephemeral);
         let _ = run_git(root, &args).await?;
     } else {
         let mut args = vec!["rm", "--cached", "-q", "-r", "--ignore-unmatch", "--"];
-        args.extend_from_slice(&ephemeral);
+        args.extend_from_slice(ephemeral);
         let _ = run_git(root, &args).await?;
     }
     let commit = run_git(root, &["commit", "-m", message]).await?;
@@ -812,6 +731,8 @@ fn collect_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::RUN_STATE_REL_PATH;
+    use crate::handoff::HANDOFF_REL_PATH;
     use tempfile::TempDir;
 
     async fn init_repo(root: &Path) {

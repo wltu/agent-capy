@@ -9,6 +9,35 @@ use tokio::process::Command;
 
 pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Ephemeral `.capy/` runtime paths excluded from commits, diffs, fingerprints, and checkpoints.
+pub const EPHEMERAL_CAPY_REL_PATHS: &[&str] = &[
+    ".capy/handoff.json",
+    ".capy/sprints",
+    ".capy/run.json",
+    ".capy/reports",
+    ".capy/checkpoints",
+];
+
+/// Git `:(exclude)<path>` pathspecs for [`EPHEMERAL_CAPY_REL_PATHS`].
+pub const EPHEMERAL_CAPY_GIT_EXCLUDES: &[&str] = &[
+    ":(exclude).capy/handoff.json",
+    ":(exclude).capy/sprints",
+    ":(exclude).capy/run.json",
+    ":(exclude).capy/reports",
+    ":(exclude).capy/checkpoints",
+];
+
+/// Returns true if a relative path matches or lies inside [`EPHEMERAL_CAPY_REL_PATHS`].
+pub fn is_ephemeral_capy_path(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    EPHEMERAL_CAPY_REL_PATHS.iter().any(|p| {
+        norm == *p
+            || norm
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 #[derive(Debug)]
 pub struct GitOutput {
     pub status: ExitStatus,

@@ -22,7 +22,6 @@ capy-sandbox = { path = "crates/capy-sandbox" }
 capy-tui = { path = "crates/capy-tui" }
 capy-codeintel = { path = "crates/capy-codeintel" }
 capy-wasm = { path = "crates/capy-wasm" }
-capy-wasm-sdk = { path = "crates/capy-wasm-sdk" }
 capy-eval = { path = "crates/capy-eval" }
 wasmtime = "52.0.1"
 wasmtime-wasi = "52.0.1"

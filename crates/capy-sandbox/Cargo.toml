@@ -36,5 +36,3 @@ cc = "1.15"
 [dev-dependencies]
 capy-tools.workspace = true
 insta.workspace = true
-serde_json.workspace = true
-tempfile.workspace = true

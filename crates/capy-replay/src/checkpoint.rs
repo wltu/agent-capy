@@ -14,13 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
-pub const EPHEMERAL_CAPY_REL_PATHS: &[&str] = &[
-    ".capy/handoff.json",
-    ".capy/sprints",
-    ".capy/run.json",
-    ".capy/reports",
-    ".capy/checkpoints",
-];
+pub use capy_tools::git::EPHEMERAL_CAPY_REL_PATHS;
 
 const COW_SKIPPED_DIRS: &[&str] = &[
     ".git",

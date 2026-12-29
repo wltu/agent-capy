@@ -3,7 +3,6 @@ use crate::state::AppState;
 use crate::terminal::TerminalGuard;
 use crate::ui;
 use capy_core::agent::{AgentEvent, ApprovalDecision};
-use capy_harness::runner::RunEvent;
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -17,7 +16,6 @@ const TICK_INTERVAL: Duration = Duration::from_millis(33);
 /// Channels connecting `capy-tui` to the agent/run driver in `src/`.
 pub struct TuiChannels {
     pub agent_rx: mpsc::Receiver<AgentEvent>,
-    pub run_rx: Option<mpsc::Receiver<RunEvent>>,
     pub driver_rx: mpsc::Receiver<DriverEvent>,
     pub cmd_tx: mpsc::Sender<UiCommand>,
 }
@@ -91,12 +89,6 @@ pub async fn run_tui(config: TuiConfig, mut channels: TuiChannels) -> anyhow::Re
                     None => agent_open = false,
                 }
             }
-            maybe_run = recv_optional(&mut channels.run_rx), if channels.run_rx.is_some() => {
-                match maybe_run {
-                    Some(ev) => state.apply_run_event(ev),
-                    None => channels.run_rx = None,
-                }
-            }
             maybe_driver = channels.driver_rx.recv(), if driver_open => {
                 match maybe_driver {
                     Some(ev) => state.apply_driver_event(ev),
@@ -128,13 +120,6 @@ pub async fn run_tui(config: TuiConfig, mut channels: TuiChannels) -> anyhow::Re
 
     drop(guard);
     Ok(state)
-}
-
-async fn recv_optional<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
-    match rx {
-        Some(r) => r.recv().await,
-        None => std::future::pending().await,
-    }
 }
 
 /// Pure key-event handler returning an optional `UiCommand` to dispatch to the

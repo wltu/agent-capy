@@ -2313,17 +2313,11 @@ impl RunExecutor for ProjectRunExecutor {
                     }
                 }
 
-                let mut gen_perms = self.app_config.permissions.clone();
-                for cmd in [
-                    &ctx.verify.build,
-                    &ctx.verify.test,
-                    &ctx.verify.smoke,
-                    &req.feature.check,
-                ] {
-                    if !cmd.is_empty() && !gen_perms.allow_run.contains(cmd) {
-                        gen_perms.allow_run.push(cmd.clone());
-                    }
-                }
+                let gen_perms = crate::project::generator_permissions(
+                    &self.app_config.permissions,
+                    &ctx.verify,
+                    &req.feature,
+                );
                 let mut policy = policy::Policy::from_config(&gen_perms)
                     .with_headless(self.is_policy_headless())
                     .with_allow_writes(self.allow_writes)

@@ -25,7 +25,7 @@ use uuid::Uuid;
 /// Atomically writes `bytes` to `path` via a unique sibling temp file + `sync_all` + `rename`.
 /// When `mode_0600` is true, creates the temp file with `0o600` on Unix before writing bytes;
 /// otherwise preserves tighter permissions if `path` already exists.
-pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], mode_0600: bool) -> io::Result<()> {
+pub fn write_file_atomic(path: &Path, bytes: &[u8], mode_0600: bool) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

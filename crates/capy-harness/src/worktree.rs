@@ -13,8 +13,6 @@
 //!    startup pruning of orphaned dead-PID directories.
 
 use crate::HarnessError;
-use crate::guard::RUN_STATE_REL_PATH;
-use crate::handoff::HANDOFF_REL_PATH;
 use capy_tools::git::{
     GitOutput, run_git_with_env as tools_run_git_env, run_git_with_env_os as tools_run_git_env_os,
     run_git_with_stdin as tools_run_git_stdin,
@@ -32,13 +30,7 @@ const WORKTREE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKTREE_ROOT_DIR_NAME: &str = "capy-worktrees";
 
 /// Ephemeral `.capy/` runtime paths excluded from base snapshots and diffs.
-const EPHEMERAL_CAPY_PATHS: &[&str] = &[
-    HANDOFF_REL_PATH,
-    RUN_STATE_REL_PATH,
-    ".capy/sprints",
-    ".capy/reports",
-    ".capy/checkpoints",
-];
+const EPHEMERAL_CAPY_PATHS: &[&str] = capy_tools::git::EPHEMERAL_CAPY_REL_PATHS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RegisteredWorktree {
@@ -844,6 +836,7 @@ async fn run_git_stdin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handoff::HANDOFF_REL_PATH;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use tempfile::TempDir;
 
