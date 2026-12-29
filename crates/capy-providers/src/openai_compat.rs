@@ -567,9 +567,12 @@ async fn process_openai_sse_data<S: EventSink>(
         if choice.finish_reason.is_some() {
             acc.saw_finish_reason = true;
         }
-        if let Some(reason) = choice.delta.reasoning
-            && !reason.is_empty()
-        {
+        let reasoning = choice
+            .delta
+            .reasoning
+            .filter(|s| !s.is_empty())
+            .or_else(|| choice.delta.reasoning_content.filter(|s| !s.is_empty()));
+        if let Some(reason) = reasoning {
             acc.reasoning_bytes += reason.len();
             if !sink.emit(StreamEvent::Reasoning(reason)).await {
                 return Ok(OpenAiEventControl::StoppedEarly);
@@ -618,6 +621,7 @@ struct StreamChoice {
 struct StreamDelta {
     content: Option<String>,
     reasoning: Option<String>,
+    reasoning_content: Option<String>,
     tool_calls: Option<Vec<StreamToolCall>>,
 }
 
@@ -1587,5 +1591,40 @@ mod tests {
         .unwrap();
         assert_eq!(normal_req["temperature"], 0.5);
         assert_eq!(normal_req["seed"], 1002);
+    }
+
+    #[tokio::test]
+    async fn process_openai_sse_data_emits_reasoning_content_and_prefers_non_empty_reasoning() {
+        let mut acc = OpenAiStreamAcc::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut sink = Some(tx);
+
+        process_openai_sse_data(
+            "OpenAI",
+            r#"{"choices":[{"delta":{"reasoning_content":"step 1"}}]}"#,
+            &mut acc,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        // Proxies sending both fields (with empty `reasoning`) must not fail JSON parsing.
+        process_openai_sse_data(
+            "OpenAI",
+            r#"{"choices":[{"delta":{"reasoning":"","reasoning_content":" step 2"}}]}"#,
+            &mut acc,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        drop(sink);
+
+        let mut chunks = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::Reasoning(r) = ev {
+                chunks.push(r);
+            }
+        }
+        assert_eq!(chunks, vec!["step 1", " step 2"]);
+        assert_eq!(acc.reasoning_bytes, "step 1 step 2".len());
     }
 }

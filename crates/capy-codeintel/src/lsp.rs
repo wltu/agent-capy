@@ -325,7 +325,8 @@ impl LspClient {
         });
         tasks.push(writer_handle);
 
-        // Stderr drain task: read raw bytes so non-UTF-8 output never closes the pipe (SIGPIPE).
+        // Stderr drain task: read raw bytes and discard bytes past `MAX_STDERR_LINE_BYTES`
+        // until `\n` so long server logs or non-UTF-8 output never close the pipe (SIGPIPE).
         if let Some(stderr) = stderr {
             let prog = spec.program.clone();
             tasks.push(tokio::spawn(async move {
@@ -333,8 +334,13 @@ impl LspClient {
                 let mut buf = Vec::with_capacity(256);
                 loop {
                     buf.clear();
-                    match read_line_bytes_bounded(&mut reader, &mut buf, MAX_STDERR_LINE_BYTES)
-                        .await
+                    match read_line_bytes_bounded(
+                        &mut reader,
+                        &mut buf,
+                        MAX_STDERR_LINE_BYTES,
+                        false,
+                    )
+                    .await
                     {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
@@ -1336,6 +1342,7 @@ async fn read_line_bytes_bounded<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     out: &mut Vec<u8>,
     max_bytes: usize,
+    error_on_overflow: bool,
 ) -> std::io::Result<usize> {
     let mut total = 0usize;
     loop {
@@ -1356,7 +1363,7 @@ async fn read_line_bytes_bounded<R: tokio::io::AsyncBufRead + Unpin>(
         out.extend_from_slice(&avail[..keep]);
         reader.consume(len);
         total += len;
-        if total > max_bytes {
+        if error_on_overflow && total > max_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "header/line exceeded maximum allowed bytes",
@@ -1372,7 +1379,7 @@ async fn read_rpc_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) ->
 
     loop {
         raw_line.clear();
-        let n = read_line_bytes_bounded(reader, &mut raw_line, MAX_RPC_HEADER_LINE_BYTES)
+        let n = read_line_bytes_bounded(reader, &mut raw_line, MAX_RPC_HEADER_LINE_BYTES, true)
             .await
             .ok()?;
         if n == 0 {
@@ -1693,6 +1700,24 @@ while True:
         let mut cursor2 = tokio::io::BufReader::new(&valid_lf[..]);
         let msg = read_rpc_message(&mut cursor2).await.unwrap();
         assert_eq!(msg["ok"], true);
+
+        // Stderr drain mode (`error_on_overflow = false`) discards excess bytes past
+        // MAX_STDERR_LINE_BYTES without failing or dropping subsequent lines.
+        let mut big_stderr = vec![b'x'; MAX_STDERR_LINE_BYTES * 3];
+        big_stderr.extend_from_slice(b"\nsecond line\n");
+        let mut cursor3 = tokio::io::BufReader::with_capacity(512, &big_stderr[..]);
+        let mut line = Vec::new();
+        let n1 = read_line_bytes_bounded(&mut cursor3, &mut line, MAX_STDERR_LINE_BYTES, false)
+            .await
+            .unwrap();
+        assert_eq!(n1, MAX_STDERR_LINE_BYTES * 3 + 1);
+        assert_eq!(line.len(), MAX_STDERR_LINE_BYTES);
+        line.clear();
+        let n2 = read_line_bytes_bounded(&mut cursor3, &mut line, MAX_STDERR_LINE_BYTES, false)
+            .await
+            .unwrap();
+        assert_eq!(n2, "second line\n".len());
+        assert_eq!(line, b"second line\n");
     }
 
     #[test]
