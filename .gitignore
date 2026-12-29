@@ -28,6 +28,7 @@ rustc-ice-*.txt
 /.worktrees/
 /plan
 /evals/results/
+/evals/tune/
 examples/wasm-tools/**/target/
 examples/wasm-tools/**/dist/
 __pycache__/
