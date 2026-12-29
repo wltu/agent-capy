@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["evals", "crates/capy-infer", "crates/capy-vm-agent"]
+exclude = ["evals", "crates/capy-infer", "crates/capy-vm-agent", "examples/wasm-tools/*"]
 
 [workspace.package]
 version = "1.0.0"
@@ -21,6 +21,11 @@ capy-mcp = { path = "crates/capy-mcp" }
 capy-sandbox = { path = "crates/capy-sandbox" }
 capy-tui = { path = "crates/capy-tui" }
 capy-codeintel = { path = "crates/capy-codeintel" }
+capy-wasm = { path = "crates/capy-wasm" }
+capy-wasm-sdk = { path = "crates/capy-wasm-sdk" }
+wasmtime = "52.0.1"
+wasmtime-wasi = "52.0.1"
+wit-bindgen = "0.64.1"
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 tree-sitter-python = "0.25"
@@ -78,7 +83,7 @@ readme = "README.md"
 default-run = "capy"
 
 [features]
-default = ["openai", "anthropic", "gemini", "capy-infer", "mcp", "sandbox", "tui", "codeintel"]
+default = ["openai", "anthropic", "gemini", "capy-infer", "mcp", "sandbox", "tui", "codeintel", "wasm"]
 openai = ["capy-providers/openai"]
 anthropic = ["capy-providers/anthropic"]
 gemini = ["capy-providers/gemini"]
@@ -88,6 +93,7 @@ sandbox = ["dep:capy-sandbox"]
 microvm = ["sandbox", "capy-sandbox/microvm"]
 tui = ["dep:capy-tui"]
 codeintel = ["dep:capy-codeintel"]
+wasm = ["dep:capy-wasm"]
 
 [dependencies]
 capy-core.workspace = true
@@ -99,6 +105,7 @@ capy-mcp = { workspace = true, optional = true }
 capy-sandbox = { workspace = true, optional = true }
 capy-tui = { workspace = true, optional = true }
 capy-codeintel = { workspace = true, optional = true }
+capy-wasm = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 regex.workspace = true
