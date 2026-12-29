@@ -644,6 +644,7 @@ where
         "/config" => Some(Some(UiCommand::ShowConfig)),
         "/doctor" => Some(Some(UiCommand::RunDoctor)),
         "/mcp" => Some(Some(UiCommand::ShowMcp)),
+        "/wasm" => Some(Some(UiCommand::ShowWasm)),
         "/sandbox" => Some(Some(UiCommand::ShowSandbox)),
         "/codeintel" => Some(Some(UiCommand::CodeIntelCommand(rest.to_string()))),
         "/permissions" => Some(Some(UiCommand::ShowPermissions)),

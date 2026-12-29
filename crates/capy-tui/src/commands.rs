@@ -171,6 +171,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         needs_args: false,
     },
     SlashCommandSpec {
+        name: "/wasm",
+        aliases: &[],
+        usage: "/wasm",
+        description: "List discovered WASM tools, capabilities, and approval status",
+        needs_args: false,
+    },
+    SlashCommandSpec {
         name: "/sandbox",
         aliases: &[],
         usage: "/sandbox",
