@@ -198,20 +198,10 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Owned wrapper for already-evaluated MLX arrays passed to the background safetensors writer.
-///
-/// SAFETY: Tensors are exclusively moved after `mlx_rs::transforms::eval` completes on the GPU
-/// worker thread, so no concurrent graph mutation occurs; the background thread only reads their
-/// materialized buffers in `Array::save_safetensors` and then drops them.
-struct EvaledTensors(std::collections::HashMap<String, Array>);
-
-// SAFETY: See struct doc comment above.
-unsafe impl Send for EvaledTensors {}
-
 struct DiskSaveJob {
     session_id: String,
     tokens: Vec<u32>,
-    tensors: EvaledTensors,
+    tensors: crate::kv_store::PreparedKvTensors,
 }
 
 struct WorkerRuntime {
@@ -351,17 +341,19 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
             });
             // Dedicated background I/O thread so 155+ MB `.safetensors` writes and directory
             // pruning never stall `capy-infer-gpu` or freeze concurrent decode streams.
-            let disk_save_tx = disk_store.as_ref().map(|ds| {
+            // Keep the JoinHandle so clean server shutdown drains in-flight disk saves.
+            let mut disk_save_handle: Option<std::thread::JoinHandle<()>> = None;
+            let disk_save_tx = disk_store.as_ref().and_then(|ds| {
                 let ds_bg = std::sync::Arc::clone(ds);
                 let (tx, rx) = std::sync::mpsc::sync_channel::<DiskSaveJob>(4);
-                let _ = std::thread::Builder::new()
+                match std::thread::Builder::new()
                     .name("capy-infer-disk-kv".into())
                     .spawn(move || {
                         while let Ok(job) = rx.recv() {
                             if let Err(e) = ds_bg.write_prepared_tensors(
                                 &job.session_id,
                                 &job.tokens,
-                                &job.tensors.0,
+                                &job.tensors,
                             ) {
                                 tracing::warn!(
                                     session_id = %job.session_id,
@@ -370,8 +362,16 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                                 );
                             }
                         }
-                    });
-                tx
+                    }) {
+                    Ok(handle) => {
+                        disk_save_handle = Some(handle);
+                        Some(tx)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to spawn disk KV writer thread");
+                        None
+                    }
+                }
             });
             let _ = ready_tx.send(Ok(ReadyPayload {
                 load_s,
@@ -490,6 +490,12 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                 }
 
                 rt.step_active_batch(&mut active, &mut lookahead);
+            }
+            // Drop `rt` first to close `disk_save_tx`, then join the background I/O thread so
+            // any in-flight `.safetensors` save finishes cleanly before daemon exit.
+            drop(rt);
+            if let Some(handle) = disk_save_handle {
+                let _ = handle.join();
             }
         })
         .context("spawning GPU worker thread")?;
@@ -633,6 +639,7 @@ struct PrefillingSeq {
     tools: Option<Vec<JsonValue>>,
     cache: ModelCache,
     cache_hit_tokens: usize,
+    last_radix_checkpoint: usize,
     pos: usize,
     step_size: usize,
     draft_keep_start: usize,
@@ -769,6 +776,7 @@ impl WorkerRuntime {
             tools,
             cache,
             cache_hit_tokens,
+            last_radix_checkpoint: cache_hit_tokens,
             pos: 0,
             step_size,
             draft_keep_start,
@@ -843,13 +851,14 @@ impl WorkerRuntime {
             if !to_eval.is_empty() {
                 mlx_rs::transforms::eval(to_eval.iter())?;
             }
-            // Checkpoint intermediate prefill chunk boundaries into RadixCache so prompts
-            // diverging later inside a long shared prefix (> sliding_window) retain full
-            // sliding-window coverage instead of suffering a 100% cache miss!
+            // Checkpoint intermediate prefill chunk boundaries into RadixCache spaced by `sw / 2`
+            // so prompts diverging inside a long shared prefix (> sliding_window) retain full
+            // sliding-window coverage without thrashing on every small interleaved chunk.
             let so_far = pf.cache_hit_tokens + end;
             let sw = self.engine.model.config.sliding_window;
-            if sw > 0 && so_far >= sw / 2 {
+            if sw > 0 && so_far.saturating_sub(pf.last_radix_checkpoint) >= sw / 2 {
                 let _ = self.radix.insert(&pf.prompt_ids[..so_far], &pf.cache);
+                pf.last_radix_checkpoint = so_far;
             }
             return Ok(PrefillStep::InProgress);
         }
@@ -1294,9 +1303,9 @@ impl WorkerRuntime {
                 }
 
                 let keep_new = emitted_count as i32;
-                if let Err(e) = seq
-                    .cache
-                    .rollback_speculative_in_place(prev_offset, (k + 1) as i32, keep_new)
+                if let Err(e) =
+                    seq.cache
+                        .rollback_speculative_in_place(prev_offset, (k + 1) as i32, keep_new)
                 {
                     let msg = format!("speculative rollback error: {e:#}");
                     let s = active.remove(0);
@@ -1808,7 +1817,7 @@ impl WorkerRuntime {
                                 .try_send(DiskSaveJob {
                                     session_id: sid.to_string(),
                                     tokens: cached_tokens,
-                                    tensors: EvaledTensors(tensors),
+                                    tensors,
                                 })
                                 .is_err()
                             {
@@ -1935,7 +1944,6 @@ async fn compile_request_grammar(
     prefilled_user: bool,
 ) -> Result<Option<TwoStageGrammar>, String> {
     use sha2::{Digest, Sha256};
-    use std::sync::{Mutex, OnceLock};
 
     let mut hasher = Sha256::new();
     if let Some(ref t) = tools
@@ -1971,22 +1979,16 @@ async fn compile_request_grammar(
         return Ok(None);
     }
 
-    // Include factory pointer identity in key so tests with distinct tokenizers never collide.
-    hasher.update((Arc::as_ptr(&gf) as usize).to_le_bytes());
     let key: [u8; 32] = hasher.finalize().into();
 
-    static GRAMMAR_CACHE: OnceLock<Mutex<std::collections::HashMap<[u8; 32], TwoStageGrammar>>> =
-        OnceLock::new();
-    let cache = GRAMMAR_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(template) = guard.get(&key)
-    {
-        return Ok(Some(template.clone_fresh(prefilled_user)));
+    if let Some(cached) = gf.get_cached_grammar(&key, prefilled_user) {
+        return Ok(Some(cached));
     }
 
+    let gf_bg = Arc::clone(&gf);
     let compiled = tokio::task::spawn_blocking(move || {
         TwoStageGrammar::new(
-            &gf,
+            &gf_bg,
             tools.as_deref(),
             response_format.as_ref(),
             prefilled_user,
@@ -1996,13 +1998,8 @@ async fn compile_request_grammar(
     .await
     .map_err(|e| format!("grammar compilation task failed: {e}"))??;
 
-    if let Some(ref g) = compiled
-        && let Ok(mut guard) = cache.lock()
-    {
-        if guard.len() >= 64 {
-            guard.clear();
-        }
-        guard.insert(key, g.clone_fresh(false));
+    if let Some(ref g) = compiled {
+        gf.insert_cached_grammar(key, g);
     }
     Ok(compiled)
 }
@@ -2740,7 +2737,7 @@ mod tests {
             .unwrap();
         assert_eq!(line, "{\"messages\":[]}");
 
-        let huge = vec![b'a'; 128];
+        let huge = [b'a'; 128];
         let mut cur_huge = BufReader::new(&huge[..]);
         let err =
             read_uds_request_line_bounded(&mut cur_huge, 64, std::time::Duration::from_secs(1))

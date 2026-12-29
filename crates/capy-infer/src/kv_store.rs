@@ -1,13 +1,102 @@
 use crate::config::{LayerType, MuseGlimmerConfig};
 use crate::kv_cache::{FullKvCache, LayerCache, ModelCache, SlidingKvCache};
 use anyhow::{Context, Result};
-use mlx_rs::{Array, ops::indexing::IndexOp};
+use mlx_rs::{Array, Dtype, ops::indexing::IndexOp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+/// Plain `Send` host-memory snapshot of contiguous KV tensors ready for pure-Rust safetensors
+/// serialization on a background I/O thread (zero cross-thread MLX FFI or Metal stream access).
+pub struct PreparedKvTensors {
+    tensors: Vec<PreparedTensor>,
+}
+
+struct PreparedTensor {
+    name: String,
+    dtype: &'static str,
+    shape: Vec<i32>,
+    bytes: Vec<u8>,
+}
+
+fn safetensors_dtype_str(dtype: Dtype) -> Result<&'static str> {
+    match dtype {
+        Dtype::Bool => Ok("BOOL"),
+        Dtype::Uint8 => Ok("U8"),
+        Dtype::Uint16 => Ok("U16"),
+        Dtype::Uint32 => Ok("U32"),
+        Dtype::Uint64 => Ok("U64"),
+        Dtype::Int8 => Ok("I8"),
+        Dtype::Int16 => Ok("I16"),
+        Dtype::Int32 => Ok("I32"),
+        Dtype::Int64 => Ok("I64"),
+        Dtype::Float16 => Ok("F16"),
+        Dtype::Bfloat16 => Ok("BF16"),
+        Dtype::Float32 => Ok("F32"),
+        other => anyhow::bail!("unsupported KV tensor dtype for safetensors: {other:?}"),
+    }
+}
+
+fn write_safetensors_file(
+    path: &Path,
+    tensors: &[PreparedTensor],
+    metadata: &HashMap<String, String>,
+) -> Result<()> {
+    let mut header_map = serde_json::Map::new();
+    if !metadata.is_empty() {
+        let mut meta_obj = serde_json::Map::new();
+        let sorted_meta: BTreeMap<&str, &str> = metadata
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        for (k, v) in sorted_meta {
+            meta_obj.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+        }
+        header_map.insert(
+            "__metadata__".to_string(),
+            serde_json::Value::Object(meta_obj),
+        );
+    }
+
+    let mut offset = 0usize;
+    for t in tensors {
+        let end = offset + t.bytes.len();
+        header_map.insert(
+            t.name.clone(),
+            serde_json::json!({
+                "dtype": t.dtype,
+                "shape": t.shape,
+                "data_offsets": [offset, end],
+            }),
+        );
+        offset = end;
+    }
+
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))?;
+    let header_len = header_bytes.len() as u64;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("creating temp safetensors {}", path.display()))?;
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+    writer.write_all(&header_len.to_le_bytes())?;
+    writer.write_all(&header_bytes)?;
+    for t in tensors {
+        writer.write_all(&t.bytes)?;
+    }
+    writer.flush()?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DiskKvManifest {
@@ -119,18 +208,21 @@ impl KvDiskStore {
         Ok(hex_encode(&hasher.finalize()))
     }
 
-    /// Extract and evaluate temporal KV tensors for persistence if within disk budget.
+    /// Extract, materialize contiguous views on the GPU thread, and copy raw bytes into a plain
+    /// `Send` buffer so the background I/O thread writes `.safetensors` with zero MLX FFI calls.
     pub fn prepare_save_tensors(
         &self,
         session_id: &str,
         tokens: &[u32],
         cache: &ModelCache,
-    ) -> Result<Option<HashMap<String, Array>>> {
+    ) -> Result<Option<PreparedKvTensors>> {
         if self.budget_bytes == 0 || tokens.is_empty() || cache.offset() as usize != tokens.len() {
             return Ok(None);
         }
 
-        let mut tensors: HashMap<String, Array> = HashMap::with_capacity(cache.layers.len() * 2);
+        let mut raw_entries: Vec<(String, &'static str, Vec<i32>, Array)> =
+            Vec::with_capacity(cache.layers.len() * 2);
+        let mut serialized_bytes = 0usize;
         for (i, lc) in cache.layers.iter().enumerate() {
             let (k, v) = match lc {
                 LayerCache::Full(fc) => {
@@ -146,10 +238,15 @@ impl KvDiskStore {
                     (k, v)
                 }
             };
-            tensors.insert(format!("l{i}.k"), k);
-            tensors.insert(format!("l{i}.v"), v);
+            for (suffix, arr) in [("k", k), ("v", v)] {
+                let dtype_str = safetensors_dtype_str(arr.dtype())?;
+                let shape = arr.shape().to_vec();
+                let nbytes = arr.nbytes();
+                serialized_bytes = serialized_bytes.saturating_add(nbytes);
+                let byte_view = arr.contiguous()?.reshape(&[-1])?.view_dtype(Dtype::Uint8)?;
+                raw_entries.push((format!("l{i}.{suffix}"), dtype_str, shape, byte_view));
+            }
         }
-        let serialized_bytes: usize = tensors.values().map(|a| a.nbytes()).sum();
         if serialized_bytes > self.budget_bytes {
             tracing::warn!(
                 session_id,
@@ -159,17 +256,27 @@ impl KvDiskStore {
             );
             return Ok(None);
         }
-        mlx_rs::transforms::eval(tensors.values())?;
-        Ok(Some(tensors))
+        mlx_rs::transforms::eval(raw_entries.iter().map(|(_, _, _, a)| a))?;
+
+        let mut prepared = Vec::with_capacity(raw_entries.len());
+        for (name, dtype, shape, byte_view) in raw_entries {
+            prepared.push(PreparedTensor {
+                name,
+                dtype,
+                shape,
+                bytes: byte_view.as_slice::<u8>().to_vec(),
+            });
+        }
+        Ok(Some(PreparedKvTensors { tensors: prepared }))
     }
 
-    /// Write already-evaluated KV tensors + manifest atomically to disk and prune LRU entries.
-    /// Safe to execute on a background I/O thread off `capy-infer-gpu`.
+    /// Write already-copied KV tensor buffers + manifest atomically to disk and prune LRU entries.
+    /// Pure Rust I/O: completely safe to run on a background thread off `capy-infer-gpu`.
     pub fn write_prepared_tensors(
         &self,
         session_id: &str,
         tokens: &[u32],
-        tensors: &HashMap<String, Array>,
+        prepared: &PreparedKvTensors,
     ) -> Result<()> {
         let stem = session_file_stem(session_id);
         let nonce = uuid::Uuid::now_v7();
@@ -189,12 +296,9 @@ impl KvDiskStore {
         );
 
         // Atomic write for both `.safetensors` and `.meta.json` with 0600 permissions.
-        Array::save_safetensors(tensors, Some(&st_meta), &st_tmp)
-            .with_context(|| format!("saving KV safetensors {}", st_tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&st_tmp, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = write_safetensors_file(&st_tmp, &prepared.tensors, &st_meta) {
+            let _ = std::fs::remove_file(&st_tmp);
+            return Err(e).with_context(|| format!("saving KV safetensors {}", st_tmp.display()));
         }
         if let Err(e) = std::fs::rename(&st_tmp, &st_path) {
             let _ = std::fs::remove_file(&st_tmp);

@@ -763,4 +763,63 @@ mod tests {
             .expect("backfilled split prefix must hit");
         assert_eq!(hit, 6);
     }
+
+    #[test]
+    fn radix_match_prefix_backs_off_to_parent_when_child_head_exceeds_sliding_window() {
+        let model = MuseGlimmer::random_tiny_for_tests(Dtype::Float32).unwrap();
+        let make = |toks: &[u32]| {
+            let mut c = model.make_cache();
+            let x: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+            let _ = model
+                .forward(&Array::from_slice(&x, &[1, x.len() as i32]), &mut c)
+                .unwrap();
+            c
+        };
+
+        // Parent covers 4 tokens (<= sliding_window=8, full sliding coverage).
+        let parent: Vec<u32> = vec![1, 2, 3, 4];
+        // Child extends parent to 18 tokens (> sliding_window=8), so its child edge's first
+        // several tokens have rotated out of sliding KV.
+        let child: Vec<u32> = (1..=18).collect();
+        let mut tree = RadixCache::new(&model.config, 64 * 1024 * 1024);
+        tree.insert(&parent, &make(&parent)).unwrap();
+        tree.insert(&child, &make(&child)).unwrap();
+
+        // Query diverges inside the rotated-out head of `child` (`[1..=6, 99]`): cannot use
+        // `child` edge safely, so `match_prefix` must back off cleanly to `parent` (hit = 4)
+        // and produce exact cold-equivalent greedy logits.
+        let query = vec![1, 2, 3, 4, 5, 6, 99];
+        let (mut warm_c, hit) = tree
+            .match_prefix(&query)
+            .unwrap()
+            .expect("expected parent backoff hit");
+        assert_eq!(hit, 4);
+        let rem: Vec<i32> = query[hit..].iter().map(|&t| t as i32).collect();
+        let warm_logits = model
+            .forward(
+                &Array::from_slice(&rem, &[1, rem.len() as i32]),
+                &mut warm_c,
+            )
+            .unwrap();
+        warm_logits.eval().unwrap();
+        let warm_tok: u32 =
+            ops::indexing::argmax(warm_logits.index((0, (rem.len() - 1) as i32, ..)), None)
+                .unwrap()
+                .item_cast();
+
+        let mut cold_c = model.make_cache();
+        let x_cold: Vec<i32> = query.iter().map(|&t| t as i32).collect();
+        let cold_logits = model
+            .forward(
+                &Array::from_slice(&x_cold, &[1, x_cold.len() as i32]),
+                &mut cold_c,
+            )
+            .unwrap();
+        cold_logits.eval().unwrap();
+        let cold_tok: u32 =
+            ops::indexing::argmax(cold_logits.index((0, (query.len() - 1) as i32, ..)), None)
+                .unwrap()
+                .item_cast();
+        assert_eq!(warm_tok, cold_tok);
+    }
 }

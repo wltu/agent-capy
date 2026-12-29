@@ -678,4 +678,55 @@ mod tests {
         fk.eval().unwrap();
         assert_eq!(fk.shape(), &[1, 2, 556, 4]);
     }
+
+    #[test]
+    fn model_cache_lookahead_snapshot_rolls_back_below_crossing_and_past_sliding_window() {
+        let mut cache = ModelCache {
+            layers: vec![
+                LayerCache::Sliding(SlidingKvCache::new(3)),
+                LayerCache::Full(FullKvCache::new()),
+            ],
+            sliding_window: 4,
+        };
+        let step_kv = |val: f32| {
+            (
+                Array::from_slice(&[val, val], &[1, 1, 1, 2]),
+                Array::from_slice(&[val, val], &[1, 1, 1, 2]),
+            )
+        };
+        let push_one = |c: &mut ModelCache, val: f32| {
+            for layer in &mut c.layers {
+                let (k, v) = step_kv(val);
+                let (fk, fv) = layer.update_and_fetch(k, v).unwrap();
+                fk.eval().unwrap();
+                fv.eval().unwrap();
+            }
+        };
+
+        // Test rollback at offsets 1 (below max_size), 2 (crossing max_size-1 -> max_size),
+        // and 4 (past wraparound).
+        for step in 1..=5 {
+            push_one(&mut cache, step as f32);
+            let before_offset = cache.offset();
+            let snap = cache.capture_lookahead_snapshot();
+            // Speculatively advance by 1 lookahead token, then roll back.
+            push_one(&mut cache, 999.0);
+            assert_eq!(cache.offset(), before_offset + 1);
+            cache.restore_lookahead_snapshot(snap);
+            assert_eq!(cache.offset(), before_offset);
+            // Verify temporal KV of both layers contains no `999.0` after rollback.
+            for layer in &cache.layers {
+                let k = match layer {
+                    LayerCache::Full(f) => f.keys_and_values().unwrap().0,
+                    LayerCache::Sliding(s) => s.keys_and_values_temporal().unwrap().unwrap().0,
+                };
+                let flat = k.contiguous().unwrap().reshape(&[-1]).unwrap();
+                flat.eval().unwrap();
+                assert!(
+                    flat.as_slice::<f32>().iter().all(|&v| v != 999.0),
+                    "rolled-back KV leaked lookahead value at step {step}"
+                );
+            }
+        }
+    }
 }
