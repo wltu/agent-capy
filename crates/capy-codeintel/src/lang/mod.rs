@@ -98,9 +98,13 @@ pub struct ExtractedFile {
 /// Language-specific tree-sitter grammar and symbol/reference extractor.
 pub trait LanguageAdapter: Send + Sync {
     fn ts_language(&self) -> tree_sitter::Language;
-    /// Optional path-sensitive grammar selection (e.g. `.ts` vs `.tsx`).
+    /// Optional path-sensitive grammar selection (e.g. `.ts` vs `.tsx`, `.c` vs `.h`).
     fn ts_language_for_path(&self, _path: &Path) -> tree_sitter::Language {
         self.ts_language()
+    }
+    /// Cache key distinguishing path-sensitive grammar variants for parser reuse.
+    fn grammar_key(&self, _path: &Path) -> u8 {
+        0
     }
     fn extract(&self, source: &str, tree: &tree_sitter::Tree) -> ExtractedFile;
 }

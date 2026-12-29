@@ -401,7 +401,7 @@ fn parse_candidates_parallel(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ParserKey {
     language: Language,
-    is_tsx: bool,
+    grammar_key: u8,
 }
 
 fn parser_for<'a>(
@@ -409,17 +409,15 @@ fn parser_for<'a>(
     language: Language,
     path: &Path,
 ) -> Result<&'a mut Parser, CodeIntelError> {
-    let is_tsx = language == Language::TypeScript
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("tsx"));
-    let key = ParserKey { language, is_tsx };
+    let adapter = adapter_for(language);
+    let key = ParserKey {
+        language,
+        grammar_key: adapter.grammar_key(path),
+    };
     match parsers.entry(key) {
         std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
         std::collections::hash_map::Entry::Vacant(entry) => {
             let mut parser = Parser::new();
-            let adapter = adapter_for(language);
             parser
                 .set_language(&adapter.ts_language_for_path(path))
                 .map_err(|err| CodeIntelError::Grammar {

@@ -13,6 +13,9 @@ pub enum Language {
 }
 
 impl Language {
+    /// All supported languages in deterministic display order.
+    pub const ALL: &'static [Self] = &[Self::Rust, Self::Python, Self::Go, Self::TypeScript];
+
     /// Detects a supported language from a file path's extension.
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
