@@ -1189,7 +1189,7 @@ async fn run_inner(
                 let Ok(input) = tools::parse_input(tool, &tc.arguments) else {
                     break;
                 };
-                if policy.decide(tool.name(), &input) != policy::Decision::Allow {
+                if policy.decide_tool(tool, &input) != policy::Decision::Allow {
                     break;
                 }
                 ro_batch.push((probe, tc, tool, input));
@@ -1342,7 +1342,7 @@ async fn run_inner(
                             let effect = tool.side_effect();
                             let mut will_run = false;
                             let pre_decision: Result<Option<ToolStep>, tools::ToolError> = async {
-                                match policy.decide(tool.name(), &input) {
+                                match policy.decide_tool(tool, &input) {
                                     policy::Decision::Deny(reason) => {
                                         Err(tools::ToolError::Denied(reason))
                                     }
