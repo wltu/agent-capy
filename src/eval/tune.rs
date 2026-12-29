@@ -183,7 +183,7 @@ impl ProposalModel for ProviderProposer {
                     &[],
                     ChatOptions {
                         temperature: Some(0.3),
-                        reasoning_effort: None,
+                        ..ChatOptions::default()
                     },
                     None,
                 )

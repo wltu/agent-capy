@@ -13,8 +13,7 @@ mod tui;
 
 pub(crate) use agent_capy::{
     CliCodeIntelMode, CliContextStrategy, CliProvider, apply_tuning_overlay, build_provider,
-    build_provider_for_role,
-    exit, headless, parse_temperature, provider_kind_name,
+    build_provider_for_role, exit, headless, parse_temperature, provider_kind_name,
 };
 use capy_core::{agent, config, context, message, policy, prompts, provider, session, tool};
 use capy_tools as tools;

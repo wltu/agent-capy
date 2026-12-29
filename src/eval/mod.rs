@@ -920,7 +920,7 @@ async fn run_analyze_command(
                 &[],
                 ChatOptions {
                     temperature: Some(0.0),
-                    reasoning_effort: None,
+                    ..ChatOptions::default()
                 },
                 None,
             )
