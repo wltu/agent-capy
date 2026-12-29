@@ -247,20 +247,21 @@ pub async fn untracked_bytes_in_git_repo(repo_root: &Path) -> Result<u64, Replay
 /// unchanged files on every checkpoint.
 async fn write_working_tree_oid(
     repo_root: &Path,
-    cached_real_index: Option<Option<&Path>>,
-    skip_ephemeral_rm: bool,
+    cached_real_index: Option<&Path>,
 ) -> Result<String, ReplayError> {
     let tmp = TempDir::new().map_err(|e| ReplayError::io(repo_root, e))?;
     // Point GIT_INDEX_FILE inside the temp dir; seed from the real index if it exists.
     let index_path = tmp.path().join("index");
     let resolved_real_index = match cached_real_index {
-        Some(opt) => opt.map(Path::to_path_buf),
+        Some(p) => Some(p.to_path_buf()),
         None => resolve_git_index_path(repo_root).await,
     };
+    let mut seeded = false;
     if let Some(real_index) = resolved_real_index
         && real_index.is_file()
         && fs::copy(&real_index, &index_path).is_ok()
     {
+        seeded = true;
         // Backdate the copied temp index mtime to epoch + 1s (non-zero so Git's
         // `is_racy_timestamp` triggers for every entry). Without this, `fs::copy`
         // gives `index_path` a newer mtime than a same-size edit made within the
@@ -284,11 +285,20 @@ async fn write_working_tree_oid(
             add.stderr
         )));
     }
-    // Remove ephemeral `.capy/*` entries only if any ephemeral path might be tracked in the index.
-    if !skip_ephemeral_rm {
-        let mut rm_args: Vec<&str> = vec!["rm", "--cached", "-q", "-r", "--ignore-unmatch", "--"];
+    // Remove any tracked ephemeral `.capy/*` entries copied from the real index.
+    // `-f` is required so git removes staged entries even when their working-tree content
+    // differs from both `HEAD` and the copied index (temp index only; never touches worktree).
+    if seeded {
+        let mut rm_args: Vec<&str> =
+            vec!["rm", "--cached", "-f", "-q", "-r", "--ignore-unmatch", "--"];
         rm_args.extend_from_slice(EPHEMERAL_CAPY_REL_PATHS);
-        let _ = run_git_with_env(repo_root, &rm_args, &envs, DEFAULT_GIT_TIMEOUT).await;
+        let rm = run_git_with_env(repo_root, &rm_args, &envs, DEFAULT_GIT_TIMEOUT).await?;
+        if !rm.success() {
+            return Err(ReplayError::Git(format!(
+                "git rm --cached (temp index) failed: {}",
+                rm.stderr
+            )));
+        }
     }
 
     let write_tree =
@@ -330,15 +340,6 @@ async fn resolve_git_index_path(repo_root: &Path) -> Option<PathBuf> {
     })
 }
 
-async fn repo_tracks_ephemeral_capy(repo_root: &Path) -> bool {
-    let mut args: Vec<&str> = vec!["ls-files", "--"];
-    args.extend_from_slice(EPHEMERAL_CAPY_REL_PATHS);
-    match run_git_untruncated(repo_root, &args, DEFAULT_GIT_TIMEOUT).await {
-        Ok(out) if out.success() => !out.stdout.is_empty(),
-        _ => true,
-    }
-}
-
 /// Parses `git ls-tree -r -z <tree>` output into `(is_gitlink, raw_path_bytes)` entries.
 fn parse_ls_tree_entries(stdout: &[u8]) -> Vec<(bool, Vec<u8>)> {
     let mut out = Vec::new();
@@ -366,8 +367,7 @@ fn is_gitignore_bytes(path: &[u8]) -> bool {
 pub struct GitCheckpointStore {
     repo_root: PathBuf,
     max_untracked_mb: u64,
-    cached_index_path: std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>,
-    cached_tracks_ephemeral: std::sync::Arc<std::sync::OnceLock<bool>>,
+    cached_index_path: std::sync::Arc<std::sync::OnceLock<PathBuf>>,
 }
 
 impl GitCheckpointStore {
@@ -376,42 +376,31 @@ impl GitCheckpointStore {
             repo_root: repo_root.into(),
             max_untracked_mb,
             cached_index_path: std::sync::Arc::new(std::sync::OnceLock::new()),
-            cached_tracks_ephemeral: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
-    fn with_caches(
+    fn with_cached_index(
         repo_root: impl Into<PathBuf>,
         max_untracked_mb: u64,
-        cached_index_path: std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>,
-        cached_tracks_ephemeral: std::sync::Arc<std::sync::OnceLock<bool>>,
+        cached_index_path: std::sync::Arc<std::sync::OnceLock<PathBuf>>,
     ) -> Self {
         Self {
             repo_root: repo_root.into(),
             max_untracked_mb,
             cached_index_path,
-            cached_tracks_ephemeral,
         }
     }
 
     async fn write_tree_oid_cached(&self) -> Result<String, ReplayError> {
-        let index_opt = match self.cached_index_path.get() {
-            Some(v) => v.as_deref(),
-            None => {
-                let resolved = resolve_git_index_path(&self.repo_root).await;
-                let _ = self.cached_index_path.set(resolved);
-                self.cached_index_path.get().and_then(|v| v.as_deref())
-            }
+        let index_path = if let Some(p) = self.cached_index_path.get() {
+            Some(p.as_path())
+        } else if let Some(resolved) = resolve_git_index_path(&self.repo_root).await {
+            let _ = self.cached_index_path.set(resolved);
+            self.cached_index_path.get().map(PathBuf::as_path)
+        } else {
+            None
         };
-        let tracks_ephemeral = match self.cached_tracks_ephemeral.get() {
-            Some(&v) => v,
-            None => {
-                let tracked = repo_tracks_ephemeral_capy(&self.repo_root).await;
-                let _ = self.cached_tracks_ephemeral.set(tracked);
-                tracked
-            }
-        };
-        write_working_tree_oid(&self.repo_root, Some(index_opt), !tracks_ephemeral).await
+        write_working_tree_oid(&self.repo_root, index_path).await
     }
 
     pub fn ref_name(session_id: &str, label: &str) -> String {
@@ -1354,8 +1343,7 @@ pub struct CheckpointManager {
     data_dir: PathBuf,
     config: CheckpointsConfig,
     cached_backend: std::sync::Arc<std::sync::OnceLock<Option<CheckpointKind>>>,
-    cached_git_index: std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>,
-    cached_tracks_ephemeral: std::sync::Arc<std::sync::OnceLock<bool>>,
+    cached_git_index: std::sync::Arc<std::sync::OnceLock<PathBuf>>,
 }
 
 impl CheckpointManager {
@@ -1370,7 +1358,6 @@ impl CheckpointManager {
             config,
             cached_backend: std::sync::Arc::new(std::sync::OnceLock::new()),
             cached_git_index: std::sync::Arc::new(std::sync::OnceLock::new()),
-            cached_tracks_ephemeral: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -1414,11 +1401,10 @@ impl CheckpointManager {
         };
         match kind {
             CheckpointKind::GitRef => {
-                let store = GitCheckpointStore::with_caches(
+                let store = GitCheckpointStore::with_cached_index(
                     &self.project_root,
                     self.config.max_untracked_mb,
                     std::sync::Arc::clone(&self.cached_git_index),
-                    std::sync::Arc::clone(&self.cached_tracks_ephemeral),
                 );
                 store.create(session_id, label).await
             }
@@ -1990,5 +1976,59 @@ mod tests {
         assert!(store.working_tree_matches(&outside).is_err());
         assert!(store.create("../evil", "0").is_err());
         assert!(store.create("ok", "-bad").is_err());
+    }
+
+    #[tokio::test]
+    async fn git_checkpoint_excludes_ephemeral_capy_staged_mid_session() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path();
+        init_git_repo(repo);
+
+        let store = GitCheckpointStore::new(repo, 500);
+
+        // Step 0: `.capy/run.json` does not exist yet and is not tracked.
+        let _cp0 = match store.create("sess-eph", "0").await.unwrap() {
+            CheckpointCreateOutcome::Created {
+                target: CheckpointTarget::GitRef(r),
+                ..
+            } => r,
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        // Mid-session: a tool/user stages `.capy/run.json` into the real git index.
+        fs::create_dir_all(repo.join(".capy")).unwrap();
+        fs::write(repo.join(".capy/run.json"), "{\"state\":\"v1\"}\n").unwrap();
+        assert!(
+            StdCommand::new("git")
+                .current_dir(repo)
+                .args(["add", "-f", ".capy/run.json"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Step 1 on the SAME store instance must still exclude `.capy/run.json` from the tree.
+        let cp1 = match store.create("sess-eph", "1").await.unwrap() {
+            CheckpointCreateOutcome::Created {
+                target: CheckpointTarget::GitRef(r),
+                ..
+            } => r,
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        let listed = git_out(repo, &["ls-tree", "-r", "--name-only", &cp1]);
+        assert!(
+            !listed.lines().any(|line| line == ".capy/run.json"),
+            "ephemeral .capy/run.json leaked into checkpoint tree: {listed}"
+        );
+
+        // Updating `.capy/run.json` must not break `working_tree_matches` or get overwritten on restore.
+        fs::write(repo.join(".capy/run.json"), "{\"state\":\"v2\"}\n").unwrap();
+        assert!(store.working_tree_matches(&cp1).await.unwrap());
+        store.restore(&cp1).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(repo.join(".capy/run.json")).unwrap(),
+            "{\"state\":\"v2\"}\n"
+        );
     }
 }

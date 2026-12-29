@@ -707,9 +707,7 @@ async fn run_inner(
         context,
     } = state;
     let specs = registry.specs_for_policy(policy);
-    let cached_tools_hash = session
-        .as_deref()
-        .map(|_| session::hash_tool_specs(&specs));
+    let cached_tools_hash = session.as_deref().map(|_| session::hash_tool_specs(&specs));
     if let Some(writer) = session.as_deref_mut() {
         let system_prompt = match history.first() {
             Some(Message::System(s)) => s.as_str(),
@@ -729,6 +727,12 @@ async fn run_inner(
             if let Some((reason, remaining)) = active_reset.as_mut() {
                 *remaining = remaining.saturating_sub(1);
                 if *remaining == 0 {
+                    flush_pending_checkpoint(
+                        progress,
+                        hooks.checkpoint_hook.as_deref_mut(),
+                        session.as_deref_mut(),
+                    )
+                    .await;
                     let closing = "[context reset forced by harness]".to_string();
                     if let Some(writer) = session.as_deref_mut() {
                         writer.append_or_warn(&SessionEvent::AssistantMessage {
@@ -757,6 +761,12 @@ async fn run_inner(
                 {
                     return TurnOutcome::Completed(Ok(()));
                 }
+                flush_pending_checkpoint(
+                    progress,
+                    hooks.checkpoint_hook.as_deref_mut(),
+                    session.as_deref_mut(),
+                )
+                .await;
                 let nudge = format!(
                     "[HARNESS NOTICE] Context reset pending ({reason}). You have {} turn(s) remaining before a forced reset — finish your micro-step and call `handoff` now.",
                     *remaining
@@ -774,6 +784,12 @@ async fn run_inner(
                     flag.store(true, Ordering::SeqCst);
                 }
                 if hooks.reset_grace_turns == 0 {
+                    flush_pending_checkpoint(
+                        progress,
+                        hooks.checkpoint_hook.as_deref_mut(),
+                        session.as_deref_mut(),
+                    )
+                    .await;
                     let closing = "[context reset forced by harness]".to_string();
                     if let Some(writer) = session.as_deref_mut() {
                         writer.append_or_warn(&SessionEvent::AssistantMessage {
@@ -800,6 +816,12 @@ async fn run_inner(
                 {
                     return TurnOutcome::Completed(Ok(()));
                 }
+                flush_pending_checkpoint(
+                    progress,
+                    hooks.checkpoint_hook.as_deref_mut(),
+                    session.as_deref_mut(),
+                )
+                .await;
                 let nudge = if hooks.reset_grace_turns >= 2 {
                     format!(
                         "[HARNESS NOTICE] Context reset requested ({reason_str}). You have {} turn(s) remaining: \
@@ -843,6 +865,12 @@ async fn run_inner(
                     }
                 }
                 if report.elided_count > 0 {
+                    flush_pending_checkpoint(
+                        progress,
+                        hooks.checkpoint_hook.as_deref_mut(),
+                        session.as_deref_mut(),
+                    )
+                    .await;
                     if let Some(writer) = session.as_deref_mut() {
                         writer.append_or_warn(&SessionEvent::CompactionStage1 {
                             elided_count: report.elided_count,
@@ -884,6 +912,12 @@ async fn run_inner(
                         .await
                         {
                             Ok(summary_reply) => {
+                                flush_pending_checkpoint(
+                                    progress,
+                                    hooks.checkpoint_hook.as_deref_mut(),
+                                    session.as_deref_mut(),
+                                )
+                                .await;
                                 if let Some(writer) = session.as_deref_mut() {
                                     let reasoning_effort = stage2_use_reasoning_effort
                                         .then(|| STAGE2_REASONING_EFFORT.to_string());
@@ -1063,9 +1097,7 @@ async fn run_inner(
                     step,
                     kind: session::RequestKind::Main,
                     messages_hash: session::hash_messages(history),
-                    tools_hash: cached_tools_hash
-                        .clone()
-                        .unwrap_or_else(|| session::hash_tool_specs(&specs)),
+                    tools_hash: cached_tools_hash.clone().unwrap_or_default(),
                     temperature: *temperature,
                     reasoning_effort: None,
                     request_json: req_json,
@@ -3014,5 +3046,237 @@ mod tests {
         let start_r3 = blog.iter().position(|e| e == "start:r3").unwrap();
         assert!(end_r1 < start_w1 && end_r2 < start_w1, "{blog:?}");
         assert!(end_w1 < start_r3, "{blog:?}");
+    }
+
+    #[tokio::test]
+    async fn deferred_checkpoint_flushes_before_compaction_events_for_step_rewind() {
+        struct RecordingCheckpointHook;
+        impl CheckpointHook for RecordingCheckpointHook {
+            fn before_mutating_tool<'a>(
+                &'a mut self,
+                _session_id: &'a str,
+            ) -> CheckpointFuture<'a> {
+                Box::pin(async {
+                    Some(SessionEvent::Checkpoint {
+                        step: 0,
+                        kind: session::CheckpointKind::GitRef,
+                        git_ref: Some("refs/capy/test/0".into()),
+                        cow_path: None,
+                        external_tools: Vec::new(),
+                        ts: session::utc_now_rfc3339(),
+                    })
+                })
+            }
+
+            fn after_mutating_step<'a>(
+                &'a mut self,
+                _session_id: &'a str,
+                step: u32,
+                external_tools: &'a [String],
+            ) -> CheckpointFuture<'a> {
+                let ext = external_tools.to_vec();
+                Box::pin(async move {
+                    Some(SessionEvent::Checkpoint {
+                        step,
+                        kind: session::CheckpointKind::GitRef,
+                        git_ref: Some(format!("refs/capy/test/{step}")),
+                        cow_path: None,
+                        external_tools: ext,
+                        ts: session::utc_now_rfc3339(),
+                    })
+                })
+            }
+        }
+
+        struct BigOutputMutatingTool;
+        impl tools::Tool for BigOutputMutatingTool {
+            fn name(&self) -> &str {
+                "write_file"
+            }
+            fn spec(&self) -> tools::ToolSpec {
+                tools::ToolSpec {
+                    name: "write_file".into(),
+                    description: "mutating tool returning bulky output".into(),
+                    parameters: serde_json::json!({"type": "object", "properties": {}}),
+                }
+            }
+            fn preview(&self, _input: &serde_json::Value) -> Result<String, tools::ToolError> {
+                Ok("write_file".into())
+            }
+            fn run<'a>(&'a self, _input: serde_json::Value) -> tools::ToolFuture<'a> {
+                Box::pin(async { Ok("x".repeat(4_000)) })
+            }
+            fn side_effect(&self) -> tools::SideEffect {
+                tools::SideEffect::WorkspaceFiles
+            }
+        }
+
+        struct TwoTurnProvider(std::sync::Mutex<usize>);
+        impl Provider for TwoTurnProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                let turn = {
+                    let mut g = self.0.lock().unwrap();
+                    *g += 1;
+                    *g
+                };
+                Box::pin(async move {
+                    if turn == 1 {
+                        Ok(provider::Reply {
+                            text: None,
+                            tool_calls: vec![crate::message::ToolCall {
+                                id: "w1".into(),
+                                name: "write_file".into(),
+                                arguments: "{}".into(),
+                                opaque_metadata: None,
+                            }],
+                            usage: None,
+                            timing: None,
+                        })
+                    } else {
+                        Ok(provider::Reply {
+                            text: Some("done".into()),
+                            tool_calls: Vec::new(),
+                            usage: None,
+                            timing: None,
+                        })
+                    }
+                })
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut writer = session::SessionWriter::create_in(&data_dir, &repo, "test-m").unwrap();
+        let path = writer.path().to_path_buf();
+
+        let mut reg = tools::Registry::new();
+        reg.register(Box::new(BigOutputMutatingTool));
+        let mut policy = policy::Policy::default().with_allow_writes(true);
+        // Pre-populate two older tool exchanges below threshold (~380 tok < 600 tok) so Turn 1
+        // does NOT compact; then Turn 1's mutating tool adds a 3rd bulky group (~1,000 tok),
+        // causing Turn 2 to cross threshold and elide `old1` via Stage 1 compaction.
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("old".into()),
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![crate::message::ToolCall {
+                    id: "old1".into(),
+                    name: "write_file".into(),
+                    arguments: "{}".into(),
+                    opaque_metadata: None,
+                }],
+            },
+            Message::ToolResult {
+                call_id: "old1".into(),
+                content: "y".repeat(600),
+                is_error: false,
+            },
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![crate::message::ToolCall {
+                    id: "old2".into(),
+                    name: "write_file".into(),
+                    arguments: "{}".into(),
+                    opaque_metadata: None,
+                }],
+            },
+            Message::ToolResult {
+                call_id: "old2".into(),
+                content: "z".repeat(600),
+                is_error: false,
+            },
+            Message::Assistant {
+                text: Some("ok".into()),
+                tool_calls: Vec::new(),
+            },
+            Message::User("new".into()),
+        ];
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "new".into(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let mut ctx_mgr = ContextManager::new(crate::context::ContextBudget {
+            context_window: 1_200,
+            reserve_output_tokens: 200,
+            compact_threshold_pct: 60,
+        });
+        let provider = TwoTurnProvider(std::sync::Mutex::new(0));
+        let cfg = Config {
+            max_turns: 4,
+            temperature: None,
+        };
+        let mut hook = RecordingCheckpointHook;
+        let (tx, mut rx) = mpsc::channel(32);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &provider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: Some(&mut writer),
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks {
+                    checkpoint_hook: Some(&mut hook),
+                    ..TurnHooks::default()
+                },
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+
+        let (raw, _, _) = session::read_raw_events(&path).unwrap();
+        let cp1_pos = raw
+            .iter()
+            .position(|e| matches!(e, SessionEvent::Checkpoint { step: 1, .. }))
+            .expect("Checkpoint(step: 1) must be recorded");
+        let compact_pos = raw
+            .iter()
+            .position(|e| matches!(e, SessionEvent::CompactionStage1 { .. }))
+            .expect("CompactionStage1 must fire on Turn 2");
+        assert!(
+            cp1_pos < compact_pos,
+            "Checkpoint(step: 1) ({cp1_pos}) must precede CompactionStage1 ({compact_pos}) so step_split_index preserves it on /undo"
+        );
+        // Verify `step_split_index(events, 1)` keeps Checkpoint(step: 1)!
+        let split = session::step_split_index(&raw, 1);
+        assert!(
+            cp1_pos < split,
+            "Checkpoint(step: 1) at {cp1_pos} must remain before step_split_index ({split})"
+        );
     }
 }
