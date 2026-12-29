@@ -448,6 +448,12 @@ fn is_test_path(path: &Path) -> bool {
             || n.ends_with(".test.tsx")
             || n.ends_with(".spec.ts")
             || n.ends_with(".spec.tsx")
+            || n.ends_with(".test.js")
+            || n.ends_with(".test.jsx")
+            || n.ends_with(".spec.js")
+            || n.ends_with(".spec.jsx")
+            || n.ends_with(".test.mjs")
+            || n.ends_with(".spec.mjs")
             || n.starts_with("test_")
     })
 }

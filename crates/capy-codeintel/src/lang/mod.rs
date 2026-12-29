@@ -1,4 +1,5 @@
 pub mod go;
+pub mod javascript;
 pub mod python;
 pub mod rust;
 pub mod typescript;
@@ -113,6 +114,7 @@ static RUST_ADAPTER: rust::RustAdapter = rust::RustAdapter;
 static PYTHON_ADAPTER: python::PythonAdapter = python::PythonAdapter;
 static GO_ADAPTER: go::GoAdapter = go::GoAdapter;
 static TS_ADAPTER: typescript::TypeScriptAdapter = typescript::TypeScriptAdapter;
+static JS_ADAPTER: javascript::JavaScriptAdapter = javascript::JavaScriptAdapter;
 
 /// Returns the static adapter for a supported language.
 pub fn adapter_for(language: Language) -> &'static dyn LanguageAdapter {
@@ -121,6 +123,7 @@ pub fn adapter_for(language: Language) -> &'static dyn LanguageAdapter {
         Language::Python => &PYTHON_ADAPTER,
         Language::Go => &GO_ADAPTER,
         Language::TypeScript => &TS_ADAPTER,
+        Language::JavaScript => &JS_ADAPTER,
     }
 }
 
@@ -308,6 +311,25 @@ mod tests {
                 .references
                 .iter()
                 .any(|r| r.name(ts_src) == "plain_str")
+        );
+
+        // JavaScript template string interpolation captures `jsExpr`, skips plain string & comments.
+        let js_src = "// js_comment\nconst s = \"js_plain\";\nconst t = `v=${jsExpr}`;\n";
+        let js = adapter_for(Language::JavaScript);
+        parser.set_language(&js.ts_language()).unwrap();
+        let tree = parser.parse(js_src, None).unwrap();
+        let extracted = js.extract(js_src, &tree);
+        assert!(
+            extracted
+                .references
+                .iter()
+                .any(|r| r.name(js_src) == "jsExpr")
+        );
+        assert!(
+            !extracted
+                .references
+                .iter()
+                .any(|r| matches!(r.name(js_src), "js_comment" | "js_plain"))
         );
     }
 }

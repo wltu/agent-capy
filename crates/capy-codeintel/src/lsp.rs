@@ -74,6 +74,7 @@ pub fn detect_server_for(language: Language) -> Option<ServerSpec> {
         ],
         Language::Go => &[("gopls", &[], "go")],
         Language::TypeScript => &[("typescript-language-server", &["--stdio"], "typescript")],
+        Language::JavaScript => &[("typescript-language-server", &["--stdio"], "javascript")],
     };
     for &(program, args, language_id) in candidates {
         if find_in_path(program).is_some() {
@@ -160,17 +161,18 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-/// Returns the LSP `languageId` for `path`, mapping `.tsx` to `"typescriptreact"`.
+/// Returns the LSP `languageId` for `path`, handling `.tsx`, `.jsx`, and `.js` variants.
 pub fn language_id_for(spec: &ServerSpec, path: &Path) -> &'static str {
-    if spec.language == Language::TypeScript
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("tsx"))
-    {
-        "typescriptreact"
-    } else {
-        spec.language_id
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match (spec.language, ext.as_deref()) {
+        (Language::TypeScript | Language::JavaScript, Some("tsx")) => "typescriptreact",
+        (Language::TypeScript | Language::JavaScript, Some("ts" | "mts" | "cts")) => "typescript",
+        (Language::TypeScript | Language::JavaScript, Some("jsx")) => "javascriptreact",
+        (Language::TypeScript | Language::JavaScript, Some("js" | "mjs" | "cjs")) => "javascript",
+        _ => spec.language_id,
     }
 }
 
@@ -1546,6 +1548,14 @@ while True:
             "typescriptreact"
         );
         assert_eq!(language_id_for(&ts_spec, Path::new("api.ts")), "typescript");
+        assert_eq!(
+            language_id_for(&ts_spec, Path::new("App.jsx")),
+            "javascriptreact"
+        );
+        assert_eq!(
+            language_id_for(&ts_spec, Path::new("index.mjs")),
+            "javascript"
+        );
     }
 
     #[tokio::test]

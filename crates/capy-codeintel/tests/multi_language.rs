@@ -548,3 +548,146 @@ pub fn run(items: &[i32]) -> Vec<i32> {
     assert!(map.content.contains("pkg/types.go"), "{}", map.content);
     assert!(map.content.contains("web/base.ts"), "{}", map.content);
 }
+
+#[tokio::test]
+async fn javascript_and_jsx_esm_commonjs_tools_and_repo_map() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "src/store.mjs",
+        r#"export class Store {
+    constructor(name) {
+        this.name = name;
+    }
+    fetchItems() {
+        return [];
+    }
+}
+
+export const createStore = (name) => new Store(name);
+
+export default class DefaultStore {
+    ping() {
+        return true;
+    }
+}
+
+export function initStore(name) {
+    return createStore(name);
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/legacy.cjs",
+        r#"exports.parseRecord = (raw) => JSON.parse(raw);
+module.exports.MAX_BATCH = 50;
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/App.jsx",
+        r#"import { initStore, createStore } from "./store.mjs";
+import { parseRecord } from "./legacy.cjs";
+
+export function App({ raw }) {
+    const store = initStore("main");
+    const items = store.fetchItems();
+    const rec = parseRecord(raw);
+    const label = `store:${store.name}:${rec}`;
+    return <div>{label}{items.length}</div>;
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/store.test.js",
+        r#"import { createStore } from "./store.mjs";
+const s = createStore("t");
+s.fetchItems();
+"#,
+    );
+
+    let index = CodeIndex::build(dir.path()).unwrap();
+    assert_eq!(index.stats().files_indexed, 4);
+
+    let store = index.get("src/store.mjs").unwrap();
+    assert_eq!(store.language, Language::JavaScript);
+    for (name, kind) in [
+        ("Store", SymbolKind::Class),
+        ("fetchItems", SymbolKind::Method),
+        ("createStore", SymbolKind::Function),
+        ("DefaultStore", SymbolKind::Class),
+        ("ping", SymbolKind::Method),
+        ("initStore", SymbolKind::Function),
+    ] {
+        assert!(
+            store
+                .symbols
+                .iter()
+                .any(|s| s.name == name && s.kind == kind),
+            "missing JS symbol `{name}` ({kind}): {:?}",
+            store.symbols
+        );
+    }
+
+    let cjs = index.get("src/legacy.cjs").unwrap();
+    assert_eq!(cjs.language, Language::JavaScript);
+    for (name, kind) in [
+        ("parseRecord", SymbolKind::Function),
+        ("MAX_BATCH", SymbolKind::Const),
+    ] {
+        assert!(
+            cjs.symbols.iter().any(|s| s.name == name && s.kind == kind),
+            "missing CommonJS symbol `{name}` ({kind}): {:?}",
+            cjs.symbols
+        );
+    }
+
+    let jsx = index.get("src/App.jsx").unwrap();
+    assert_eq!(jsx.language, Language::JavaScript);
+    assert!(
+        jsx.symbols
+            .iter()
+            .any(|s| s.name == "App" && s.kind == SymbolKind::Function)
+    );
+    assert!(
+        jsx.references
+            .iter()
+            .any(|r| r.name(&jsx.source) == "fetchItems"),
+        "missing JS method call ref `fetchItems`: {:?}",
+        jsx.references
+    );
+    assert!(
+        jsx.references.iter().any(|r| r.name(&jsx.source) == "rec"),
+        "missing template string interpolation ref `rec`"
+    );
+
+    let map = build_repo_map(&index, &RepoMapOptions::default());
+    assert!(map.content.contains("src/store.mjs"), "{}", map.content);
+    let test_pos = map
+        .ranked_files
+        .iter()
+        .position(|f| f.path == Path::new("src/store.test.js"))
+        .unwrap();
+    assert!(
+        test_pos >= 2,
+        "expected JS test file downweighted: {:?}",
+        map.ranked_files
+    );
+
+    let guard = PathGuard::default_for(dir.path()).unwrap();
+    let ci =
+        CodeIntel::with_lsp_manager(dir.path(), guard.clone(), CodeIntelConfig::default(), None)
+            .unwrap();
+    let mut reg = Registry::new();
+    ci.register_tools(&mut reg, &Prompts::builtin(), 30);
+
+    let def = reg
+        .get("find_definition")
+        .unwrap()
+        .run(json!({"symbol": "parseRecord"}))
+        .await
+        .unwrap();
+    assert!(def.contains("src/legacy.cjs"), "{def}");
+}
