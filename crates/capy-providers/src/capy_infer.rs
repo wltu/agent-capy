@@ -1,3 +1,4 @@
+use crate::openai_compat::{CompatProfile, OpenAiCompatClient};
 use capy_core::message::Message;
 #[cfg(unix)]
 use capy_core::message::ToolCall;
@@ -17,39 +18,114 @@ pub const DEFAULT_SOCKET_PATH: &str = "/tmp/capy-infer.sock";
 #[cfg(unix)]
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Native Unix domain socket NDJSON client for the local `capy-infer` MLX daemon.
+const HTTP_PROFILE: CompatProfile = CompatProfile {
+    id: "capy-infer",
+    display_name: "capy-infer",
+    unreachable_hint: " Is `capy-infer serve --http ...` running?",
+    status_hint: http_status_hint,
+    send_session_id: true,
+};
+
+fn http_status_hint(status: reqwest::StatusCode) -> &'static str {
+    use reqwest::StatusCode;
+    match status {
+        StatusCode::BAD_REQUEST => {
+            "\nhint: capy-infer rejected the request (check tool schemas or parameters with --dry-run)"
+        }
+        StatusCode::SERVICE_UNAVAILABLE => {
+            "\nhint: capy-infer inference worker is busy or still loading weights"
+        }
+        s if s.is_server_error() => {
+            "\nhint: check the capy-infer server log for engine or memory errors"
+        }
+        _ => "",
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Transport {
+    Unix(String),
+    Http(OpenAiCompatClient),
+}
+
+/// Native client for the local `capy-infer` MLX daemon.
 ///
-/// Zero ML dependencies are linked into the `capy` binary; this client speaks
-/// single-line NDJSON over a Unix domain socket and relies on socket close
-/// (drop) for immediate cooperative generation cancellation.
+/// Zero ML dependencies are linked into the `capy` binary. By default this
+/// client speaks single-line NDJSON over a Unix domain socket (relying on
+/// socket drop for immediate cooperative cancellation). When given an
+/// `http://` or `https://` endpoint (e.g. from inside a Docker container
+/// reaching `http://host.docker.internal:8080/v1`), it speaks SSE over
+/// `capy-infer`'s OpenAI-compatible HTTP endpoint while still forwarding
+/// `max_completion_tokens` and `session_id` for disk KV persistence.
 #[derive(Debug, Clone)]
 pub struct CapyInferProvider {
-    socket_path: String,
+    transport: Transport,
     model: String,
     max_tokens: Option<u32>,
 }
 
+pub(crate) fn is_http_endpoint(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+pub(crate) fn normalize_http_v1_base(endpoint: &str) -> String {
+    let base = endpoint.trim().trim_end_matches('/');
+    if let Some(prefix) = base.strip_suffix("/chat/completions") {
+        prefix.trim_end_matches('/').to_string()
+    } else if base.ends_with("/v1") {
+        base.to_string()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
+fn normalize_http_url(endpoint: &str) -> String {
+    format!("{}/chat/completions", normalize_http_v1_base(endpoint))
+}
+
 impl CapyInferProvider {
     pub fn new(endpoint: &str, model: impl Into<String>, max_tokens: Option<u32>) -> Self {
+        let model = model.into();
         let trimmed = endpoint.trim();
-        let socket_path = trimmed
-            .strip_prefix("unix://")
-            .unwrap_or(trimmed)
-            .to_string();
-        let socket_path = if socket_path.is_empty() {
-            DEFAULT_SOCKET_PATH.to_string()
+        let transport = if is_http_endpoint(trimmed) {
+            let url = normalize_http_url(trimmed);
+            Transport::Http(OpenAiCompatClient::new(
+                HTTP_PROFILE,
+                url,
+                model.clone(),
+                None,
+                max_tokens,
+            ))
         } else {
-            socket_path
+            let socket_path = trimmed
+                .strip_prefix("unix://")
+                .unwrap_or(trimmed)
+                .to_string();
+            let socket_path = if socket_path.is_empty() {
+                DEFAULT_SOCKET_PATH.to_string()
+            } else {
+                socket_path
+            };
+            Transport::Unix(socket_path)
         };
         Self {
-            socket_path,
-            model: model.into(),
+            transport,
+            model,
             max_tokens,
         }
     }
 
     pub fn socket_path(&self) -> &str {
-        &self.socket_path
+        match &self.transport {
+            Transport::Unix(path) => path,
+            Transport::Http(client) => client.endpoint_display(),
+        }
     }
 
     fn build_request_payload(
@@ -214,7 +290,10 @@ impl Provider for CapyInferProvider {
     }
 
     fn endpoint_display(&self) -> &str {
-        &self.socket_path
+        match &self.transport {
+            Transport::Unix(path) => path,
+            Transport::Http(client) => client.endpoint_display(),
+        }
     }
 
     fn chat_stream<'a>(
@@ -224,8 +303,11 @@ impl Provider for CapyInferProvider {
         options: ChatOptions<'a>,
         sink: Option<mpsc::Sender<StreamEvent>>,
     ) -> ChatFuture<'a> {
+        let socket_path = match &self.transport {
+            Transport::Http(client) => return client.chat_stream(messages, tools, options, sink),
+            Transport::Unix(path) => path.clone(),
+        };
         let payload = self.build_request_payload(messages, tools, options);
-        let socket_path = self.socket_path.clone();
 
         Box::pin(async move {
             #[cfg(not(unix))]
@@ -446,8 +528,15 @@ impl Provider for CapyInferProvider {
     }
 
     fn dry_run_request(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
-        serde_json::to_value(self.build_request_payload(messages, tools, ChatOptions::default()))
-            .expect("UdsRequestPayload serialization is infallible")
+        match &self.transport {
+            Transport::Http(client) => client.dry_run_request(messages, tools),
+            Transport::Unix(_) => serde_json::to_value(self.build_request_payload(
+                messages,
+                tools,
+                ChatOptions::default(),
+            ))
+            .expect("UdsRequestPayload serialization is infallible"),
+        }
     }
 }
 
@@ -717,5 +806,65 @@ mod tests {
         ));
 
         server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capy_infer_provider_http_forwards_session_id_and_max_tokens() {
+        let raw = include_str!("../../../fixtures/stream_plain.txt");
+        let (url, seen_reqs) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![raw.as_bytes().to_vec()],
+        )])
+        .await;
+
+        let normalized = CapyInferProvider::new(
+            "http://host.docker.internal:8080/v1/",
+            "muse-glimmer-1.5-4bit",
+            Some(4096),
+        );
+        assert_eq!(normalized.name(), "capy-infer");
+        assert_eq!(
+            normalized.endpoint_display(),
+            "http://host.docker.internal:8080/v1/chat/completions"
+        );
+        let dry = normalized.dry_run_request(&[Message::User("hi".into())], &[]);
+        assert_eq!(dry["max_completion_tokens"], 4096);
+
+        let base_no_v1 =
+            CapyInferProvider::new("HTTP://127.0.0.1:8080", "muse-glimmer-1.5-4bit", Some(4096));
+        assert_eq!(
+            base_no_v1.endpoint_display(),
+            "HTTP://127.0.0.1:8080/v1/chat/completions"
+        );
+
+        let provider = CapyInferProvider::new(&url, "muse-glimmer-1.5-4bit", Some(4096));
+        let msgs = [Message::User("hello over http".into())];
+        let reply = provider
+            .chat_stream(
+                &msgs,
+                &[],
+                ChatOptions {
+                    reasoning_effort: Some("medium"),
+                    temperature: Some(0.0),
+                    seed: None,
+                    session_id: Some("sess-http-99"),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(reply.text.is_some());
+
+        let reqs = seen_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["max_completion_tokens"], 4096);
+        assert_eq!(reqs[0]["session_id"], "sess-http-99");
+        assert_eq!(reqs[0]["model"], "muse-glimmer-1.5-4bit");
     }
 }

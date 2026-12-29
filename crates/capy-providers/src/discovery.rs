@@ -199,12 +199,48 @@ pub async fn test_provider_connection(
 #[cfg(feature = "capy-infer")]
 async fn discover_capy_infer_models(endpoint: &str) -> Result<Vec<DiscoveredModel>, String> {
     let trimmed = endpoint.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Err(
-            "capy-infer provider connects over a Unix socket path (e.g. /tmp/capy-infer.sock); \
-             to use capy-infer's HTTP server, select the `openai` provider instead"
-                .into(),
-        );
+    if crate::capy_infer::is_http_endpoint(trimmed) {
+        let base = crate::capy_infer::normalize_http_v1_base(trimmed);
+        let url = format!("{base}/models");
+        let resp = shared_discovery_client()
+            .get(&url)
+            .timeout(DISCOVERY_TOTAL_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "capy-infer unreachable at {base}: {e} (is `capy-infer serve --http ...` running?)"
+                )
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let snippet = crate::read_error_snippet(resp).await;
+            return Err(format!("capy-infer returned HTTP {status}: {snippet}"));
+        }
+        let body = read_bounded_string(resp, MAX_DISCOVERY_BYTES).await?;
+        let json: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("invalid capy-infer /v1/models JSON: {e}"))?;
+        let mut out = Vec::new();
+        if let Some(arr) = json.get("data").and_then(Value::as_array) {
+            for item in arr {
+                let Some(id) = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                out.push(DiscoveredModel {
+                    id: id.to_string(),
+                    name: format!("{id} (local MLX)"),
+                    context_window: Some(32_768),
+                    price: None,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        return Ok(out);
     }
 
     let stripped = trimmed.strip_prefix("unix://").unwrap_or(trimmed).trim();
@@ -754,17 +790,29 @@ mod tests {
 
     #[cfg(feature = "capy-infer")]
     #[tokio::test]
-    async fn capy_infer_discovery_rejects_http_urls_and_connects_uds() {
+    async fn capy_infer_discovery_supports_http_and_uds() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "list",
+                "data": [{ "id": "muse-glimmer-1.5-4bit", "owned_by": "capy-infer" }]
+            })))
+            .mount(&server)
+            .await;
+
         let catalog = ModelCatalog::bundled();
-        let err = discover_models(
-            ProviderKind::CapyInfer,
-            "http://127.0.0.1:8080/v1",
-            None,
-            &catalog,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("Unix socket"), "{err}");
+        for endpoint in [
+            server.uri(),
+            format!("{}/v1", server.uri()),
+            format!("{}/v1/chat/completions", server.uri()),
+        ] {
+            let models = discover_models(ProviderKind::CapyInfer, &endpoint, None, &catalog)
+                .await
+                .unwrap();
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].id, "muse-glimmer-1.5-4bit");
+        }
 
         #[cfg(unix)]
         {

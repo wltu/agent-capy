@@ -2032,6 +2032,8 @@ async fn http_models(State(state): State<AppState>) -> Json<JsonValue> {
     }))
 }
 
+const DEFAULT_MAX_TOKENS: usize = 4096;
+
 #[derive(Debug, Deserialize)]
 struct OpenAiChatRequest {
     #[allow(dead_code)]
@@ -2105,7 +2107,10 @@ async fn http_chat_completions(
     };
 
     let gen_params = GenerateParams {
-        max_tokens: req.max_tokens.or(req.max_completion_tokens).unwrap_or(512),
+        max_tokens: req
+            .max_tokens
+            .or(req.max_completion_tokens)
+            .unwrap_or(DEFAULT_MAX_TOKENS),
         temperature: req.temperature.unwrap_or(0.0),
         stop_token_ids: Vec::new(),
         prefill_step_size: 0,
@@ -2544,7 +2549,7 @@ async fn handle_uds_client(stream: tokio::net::UnixStream, state: AppState) -> R
             response_format: req.response_format,
         },
         gen_params: GenerateParams {
-            max_tokens: req.max_tokens.unwrap_or(512),
+            max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             temperature: req.temperature.unwrap_or(0.0),
             stop_token_ids: Vec::new(),
             prefill_step_size: 0,

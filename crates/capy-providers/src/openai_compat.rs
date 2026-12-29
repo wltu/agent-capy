@@ -15,8 +15,10 @@ pub(crate) struct CompatProfile {
     pub(crate) display_name: &'static str,
     pub(crate) unreachable_hint: &'static str,
     pub(crate) status_hint: fn(reqwest::StatusCode) -> &'static str,
+    pub(crate) send_session_id: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct OpenAiCompatClient {
     profile: CompatProfile,
     client: reqwest::Client,
@@ -91,6 +93,7 @@ impl Provider for OpenAiCompatClient {
             tools,
             ChatOptions::default(),
             self.max_completion_tokens,
+            self.profile.send_session_id,
         );
         serde_json::to_value(payload).expect("PostData serialization should not fail")
     }
@@ -102,7 +105,7 @@ pub fn build_request<'a>(
     messages: &'a [Message],
     tools: &'a [ToolSpec],
 ) -> PostData<'a> {
-    build_request_full(model, messages, tools, ChatOptions::default(), None)
+    build_request_full(model, messages, tools, ChatOptions::default(), None, false)
 }
 
 #[cfg(test)]
@@ -123,6 +126,7 @@ pub fn build_request_with_reasoning<'a>(
             session_id: None,
         },
         None,
+        false,
     )
 }
 
@@ -137,6 +141,7 @@ fn build_request_full<'a>(
     tools: &'a [ToolSpec],
     options: ChatOptions<'a>,
     max_completion_tokens: Option<u32>,
+    send_session_id: bool,
 ) -> PostData<'a> {
     let temperature = if is_openai_reasoning_model(model) {
         None
@@ -155,6 +160,7 @@ fn build_request_full<'a>(
         temperature,
         seed: options.seed,
         max_completion_tokens,
+        session_id: send_session_id.then_some(options.session_id).flatten(),
     }
 }
 
@@ -321,6 +327,7 @@ impl OpenAiCompatClient {
             tools,
             options,
             self.max_completion_tokens,
+            self.profile.send_session_id,
         );
         let started = std::time::Instant::now();
         let mut first_token_ms: Option<u64> = None;
@@ -354,6 +361,7 @@ impl OpenAiCompatClient {
                     tools,
                     fallback_opts,
                     self.max_completion_tokens,
+                    self.profile.send_session_id,
                 );
                 send_request(
                     self.profile,
@@ -497,6 +505,8 @@ pub struct PostData<'a> {
     seed: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -1568,6 +1578,7 @@ mod tests {
                 session_id: None,
             },
             None,
+            false,
         ))
         .unwrap();
         assert!(
@@ -1584,13 +1595,35 @@ mod tests {
                 reasoning_effort: None,
                 temperature: Some(0.5),
                 seed: Some(1002),
-                session_id: None,
+                session_id: Some("sess-ignored"),
             },
             None,
+            false,
         ))
         .unwrap();
         assert_eq!(normal_req["temperature"], 0.5);
         assert_eq!(normal_req["seed"], 1002);
+        assert!(
+            normal_req.get("session_id").is_none(),
+            "session_id must be omitted when send_session_id is false: {normal_req}"
+        );
+
+        let session_req = serde_json::to_value(build_request_full(
+            "muse-glimmer-1.5-4bit",
+            &msgs,
+            &[],
+            ChatOptions {
+                reasoning_effort: None,
+                temperature: Some(0.0),
+                seed: None,
+                session_id: Some("sess-kept"),
+            },
+            Some(4096),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(session_req["session_id"], "sess-kept");
+        assert_eq!(session_req["max_completion_tokens"], 4096);
     }
 
     #[tokio::test]
