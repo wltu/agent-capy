@@ -1,0 +1,27 @@
+package capy:tools@0.1.0;
+
+interface host {
+    /// Emit a structured log message captured by the capy host.
+    log: func(level: string, msg: string);
+}
+
+world tool {
+    import host;
+
+    /// Tool name (sanitized and namespaced as `wasm__<name>` by the host).
+    export name: func() -> string;
+
+    /// Short description shown to the model in the tool schema.
+    export description: func() -> string;
+
+    /// JSON Schema string describing the tool's expected object arguments.
+    export schema: func() -> string;
+
+    /// Whether the tool claims to be strictly read-only.
+    /// The host only treats a tool as read-only when BOTH the manifest grants
+    /// zero write_paths / zero network AND this returns true.
+    export is-read-only: func() -> bool;
+
+    /// Execute the tool with a JSON-encoded arguments object.
+    export run: func(args-json: string) -> result<string, string>;
+}

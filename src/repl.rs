@@ -91,6 +91,7 @@ enum ReplInput<'a> {
     Config,
     Doctor,
     Mcp,
+    Wasm,
     Sandbox,
     CodeIntel(&'a str),
     Permissions,
@@ -132,6 +133,7 @@ fn classify_input(line: &str) -> ReplInput<'_> {
         "/config" => ReplInput::Config,
         "/doctor" => ReplInput::Doctor,
         "/mcp" => ReplInput::Mcp,
+        "/wasm" => ReplInput::Wasm,
         "/sandbox" => ReplInput::Sandbox,
         "/codeintel" => ReplInput::CodeIntel(rest),
         "/permissions" => ReplInput::Permissions,
@@ -279,6 +281,42 @@ pub struct ReplRuntime {
     pub cli_no_sandbox: bool,
     #[cfg(feature = "codeintel")]
     pub codeintel: Option<std::sync::Arc<capy_codeintel::CodeIntel>>,
+    #[cfg(feature = "wasm")]
+    pub wasm_manager: Option<capy_wasm::WasmManager>,
+}
+
+#[cfg(feature = "wasm")]
+async fn sync_wasm_repl(
+    manager: &mut Option<capy_wasm::WasmManager>,
+    registry: &mut Registry,
+    specs: &mut Vec<capy_core::tool::ToolSpec>,
+) {
+    let Some(mgr) = manager.as_mut() else {
+        return;
+    };
+    let report = mgr
+        .sync_registry(registry, |pending| {
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    matches!(
+                        prompt_approval(&pending.prompt, false),
+                        ApprovalDecision::Approve
+                    )
+                })
+                .await
+                .unwrap_or(false)
+            })
+        })
+        .await;
+    if report.has_changes() {
+        *specs = registry.specs();
+    }
+    for notice in report.notices {
+        eprintln!("{DIM}→ {}{RESET}", sanitize_terminal_text(&notice));
+    }
+    for warn in report.warnings {
+        eprintln!("{DIM}⚠ {}{RESET}", sanitize_terminal_text(&warn));
+    }
 }
 
 pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyhow::Result<()> {
@@ -336,7 +374,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                 }
                 ReplInput::Help(_) => {
                     eprintln!(
-                        "{DIM}Commands: /setup  /plan <goal> [--force]  /features  /feature [id]  /run [goal|resume]  /model [provider:model] [--global]  /sessions [chain <id>]  /rename <name>  /resume <name-or-id>  /continue  /undo [n] [--steps]  /redo  /fork [session] --at <step>  /replay [session] [--strict]  /checkpoints [list|gc]  /new  /compact  /usage  /config  /doctor  /mcp  /sandbox  /codeintel [status|map]  /permissions  /reasoning  /exit{RESET}"
+                        "{DIM}Commands: /setup  /plan <goal> [--force]  /features  /feature [id]  /run [goal|resume]  /model [provider:model] [--global]  /sessions [chain <id>]  /rename <name>  /resume <name-or-id>  /continue  /undo [n] [--steps]  /redo  /fork [session] --at <step>  /replay [session] [--strict]  /checkpoints [list|gc]  /new  /compact  /usage  /config  /doctor  /mcp  /wasm  /sandbox  /codeintel [status|map]  /permissions  /reasoning  /exit{RESET}"
                     );
                 }
                 ReplInput::Reasoning => {
@@ -963,6 +1001,26 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                         diagnostics::format_mcp_report(&env.app_config, &names)
                     );
                 }
+                ReplInput::Wasm => {
+                    #[cfg(feature = "wasm")]
+                    {
+                        sync_wasm_repl(&mut env.wasm_manager, &mut env.registry, &mut specs).await;
+                        if let Some(ref mgr) = env.wasm_manager {
+                            eprintln!(
+                                "{DIM}{}{RESET}",
+                                sanitize_terminal_text(&mgr.format_status_report())
+                            );
+                        } else {
+                            eprintln!("{DIM}WASM tool runtime unavailable{RESET}");
+                        }
+                    }
+                    #[cfg(not(feature = "wasm"))]
+                    {
+                        eprintln!(
+                            "{DIM}WASM tools disabled (rebuild with `--features wasm`){RESET}"
+                        );
+                    }
+                }
                 ReplInput::Sandbox => {
                     eprintln!(
                         "{DIM}{}{RESET}",
@@ -1148,6 +1206,9 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                     Err(msg) => eprintln!("{RED}{}{RESET}", sanitize_terminal_text(&msg)),
                 },
                 ReplInput::Task(task) => {
+                    #[cfg(feature = "wasm")]
+                    sync_wasm_repl(&mut env.wasm_manager, &mut env.registry, &mut specs).await;
+
                     if state.session.is_none() {
                         match SessionWriter::create(cwd, env.provider.model()) {
                             Ok(new_session) => {
@@ -1318,6 +1379,7 @@ mod tests {
         assert_eq!(classify_input("/config"), ReplInput::Config);
         assert_eq!(classify_input("/doctor"), ReplInput::Doctor);
         assert_eq!(classify_input("/mcp"), ReplInput::Mcp);
+        assert_eq!(classify_input("/wasm"), ReplInput::Wasm);
         assert_eq!(classify_input("/sandbox"), ReplInput::Sandbox);
         assert_eq!(classify_input("/codeintel"), ReplInput::CodeIntel(""));
         assert_eq!(

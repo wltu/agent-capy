@@ -50,6 +50,10 @@ struct Args {
     #[arg(long, requires = "print")]
     trust: bool,
 
+    /// Trust a specific WASM tool digest (`<name>=<64-hex-sha256>`) without interactive prompting
+    #[arg(long = "trust-wasm", value_name = "NAME=SHA256")]
+    trust_wasm: Vec<String>,
+
     /// Print the provider request payload JSON without calling the model (headless -p only)
     #[arg(long, requires = "print")]
     dry_run: bool,
@@ -1048,6 +1052,8 @@ struct AppRuntime {
     mcp_manager: Option<capy_mcp::McpManager>,
     #[cfg(feature = "codeintel")]
     codeintel: Option<Arc<capy_codeintel::CodeIntel>>,
+    #[cfg(feature = "wasm")]
+    wasm_manager: Option<capy_wasm::WasmManager>,
 }
 
 async fn build_runtime(
@@ -1298,6 +1304,60 @@ async fn build_runtime(
         startup_notices.push(warn);
     }
 
+    #[cfg(feature = "wasm")]
+    let wasm_manager = if args.print && args.attempts > 1 {
+        None
+    } else {
+        let mut grants = Vec::with_capacity(args.trust_wasm.len());
+        for raw in &args.trust_wasm {
+            let parsed = capy_wasm::TrustedWasmGrant::parse(raw)
+                .map_err(|e| exit::UsageError::new(e.to_string()))?;
+            grants.push(parsed);
+        }
+        match capy_wasm::WasmManager::new(guard.clone(), grants, args.print) {
+            Ok(mut manager) => {
+                if !collect_notices {
+                    let report = manager
+                        .sync_registry(&mut registry, |pending| {
+                            Box::pin(async move {
+                                tokio::task::spawn_blocking(move || {
+                                    matches!(
+                                        repl::prompt_approval(&pending.prompt, false),
+                                        agent::ApprovalDecision::Approve
+                                    )
+                                })
+                                .await
+                                .unwrap_or(false)
+                            })
+                        })
+                        .await;
+                    for n in report.notices {
+                        emit_notice(&mut startup_notices, n);
+                    }
+                    for w in report.warnings {
+                        emit_warning(&mut startup_notices, w);
+                    }
+                }
+                Some(manager)
+            }
+            Err(err) => {
+                emit_warning(
+                    &mut startup_notices,
+                    format!("failed to initialize WASM tool runtime: {err}"),
+                );
+                None
+            }
+        }
+    };
+
+    #[cfg(not(feature = "wasm"))]
+    if !args.trust_wasm.is_empty() {
+        emit_warning(
+            &mut startup_notices,
+            "this capy binary was built without the `wasm` feature; ignoring --trust-wasm (rebuild with `--features wasm`)".into(),
+        );
+    }
+
     if let Some(ref agents) = loaded_agents {
         let note = if agents.truncated { ", truncated" } else { "" };
         emit_notice(
@@ -1393,6 +1453,8 @@ async fn build_runtime(
         mcp_manager,
         #[cfg(feature = "codeintel")]
         codeintel,
+        #[cfg(feature = "wasm")]
+        wasm_manager,
     })
 }
 
@@ -1435,9 +1497,24 @@ async fn run_headless(
         ts: session::utc_now_rfc3339(),
     });
 
+    #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
     let mut policy = policy::Policy::from_config(&app.app_config.permissions)
         .with_headless(true)
         .with_allow_writes(allow_writes);
+    #[cfg(feature = "wasm")]
+    if let Some(ref wasm_mgr) = app.wasm_manager {
+        for full_name in wasm_mgr.cli_trusted_loaded_tools() {
+            if !app
+                .app_config
+                .permissions
+                .deny_tools
+                .iter()
+                .any(|d| d == &full_name)
+            {
+                policy = policy.with_override(full_name, policy::Decision::Allow);
+            }
+        }
+    }
     let rt = agent::Runtime {
         provider: active_provider,
         config: &app.agent_config,
@@ -1526,6 +1603,11 @@ async fn run_cli(
             exit::UsageError::new("--dry-run cannot be combined with --attempts > 1").into(),
         );
     }
+    if args.attempts > 1 && !args.trust_wasm.is_empty() {
+        return Err(
+            exit::UsageError::new("--trust-wasm cannot be combined with --attempts > 1").into(),
+        );
+    }
 
     if args.output_format.is_json() && !args.print {
         return Err(exit::UsageError::new(
@@ -1567,6 +1649,12 @@ async fn run_cli(
         if args.attempts > 1 {
             return Err(exit::UsageError::new(
                 "--attempts > 1 cannot be combined with headless slash commands",
+            )
+            .into());
+        }
+        if !args.trust_wasm.is_empty() {
+            return Err(exit::UsageError::new(
+                "--trust-wasm cannot be combined with headless slash commands",
             )
             .into());
         }
@@ -1955,6 +2043,8 @@ async fn run_cli(
                             cli_no_sandbox: args.no_sandbox,
                             #[cfg(feature = "codeintel")]
                             codeintel: app.codeintel.clone(),
+                            #[cfg(feature = "wasm")]
+                            wasm_manager: app.wasm_manager.take(),
                         },
                     )
                     .await
@@ -1977,6 +2067,8 @@ async fn run_cli(
                         cli_no_sandbox: args.no_sandbox,
                         #[cfg(feature = "codeintel")]
                         codeintel: app.codeintel.clone(),
+                        #[cfg(feature = "wasm")]
+                        wasm_manager: app.wasm_manager.take(),
                     },
                     &app.cwd_path,
                     state,
@@ -2080,6 +2172,17 @@ mod tests {
         assert!(Args::try_parse_from(["capy", "--dry-run", "hi"]).is_err());
         assert!(Args::try_parse_from(["capy", "-p", "--trust", "/feature"]).is_ok());
         assert!(Args::try_parse_from(["capy", "--trust"]).is_err());
+
+        assert!(repl_args.trust_wasm.is_empty());
+        let wasm_args = Args::try_parse_from([
+            "capy",
+            "-p",
+            "--trust-wasm",
+            "word-count=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(wasm_args.trust_wasm.len(), 1);
     }
 
     #[test]

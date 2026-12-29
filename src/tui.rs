@@ -43,6 +43,53 @@ pub struct ReplTuiOptions {
     pub cli_no_sandbox: bool,
     #[cfg(feature = "codeintel")]
     pub codeintel: Option<Arc<capy_codeintel::CodeIntel>>,
+    #[cfg(feature = "wasm")]
+    pub wasm_manager: Option<capy_wasm::WasmManager>,
+}
+
+#[cfg(feature = "wasm")]
+async fn sync_wasm_tui(
+    manager: &mut Option<capy_wasm::WasmManager>,
+    registry: &mut Registry,
+    specs: &mut Vec<ToolSpec>,
+    agent_tx: &mpsc::Sender<agent::AgentEvent>,
+    driver_tx: &mpsc::Sender<DriverEvent>,
+) {
+    let Some(mgr) = manager.as_mut() else {
+        return;
+    };
+    let report = mgr
+        .sync_registry(registry, |pending| {
+            let tx = agent_tx.clone();
+            Box::pin(async move {
+                let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+                if tx
+                    .send(agent::AgentEvent::ApprovalNeeded {
+                        tool: pending.full_name,
+                        preview: pending.prompt,
+                        allow_session: false,
+                        respond: resp_tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                matches!(resp_rx.await, Ok(agent::ApprovalDecision::Approve))
+            })
+        })
+        .await;
+    if report.has_changes() {
+        *specs = registry.specs();
+    }
+    for notice in report.notices {
+        let _ = driver_tx.send(DriverEvent::Notice(notice)).await;
+    }
+    for warn in report.warnings {
+        let _ = driver_tx
+            .send(DriverEvent::Notice(format!("warning: {warn}")))
+            .await;
+    }
 }
 
 fn context_meter(state: &repl::ReplState, specs: &[ToolSpec]) -> ContextMeter {
@@ -308,6 +355,8 @@ pub async fn run_repl_tui(
     let mut codeintel = opts.codeintel;
     let loaded_prompts = opts.loaded_prompts;
     let mut registry = opts.registry;
+    #[cfg(feature = "wasm")]
+    let mut wasm_manager = opts.wasm_manager;
     let cwd_buf = cwd.to_path_buf();
     let mut app_config = opts.app_config;
     let cli_temperature = opts.temperature;
@@ -374,6 +423,16 @@ pub async fn run_repl_tui(
                 endpoint,
                 initial_ollama_ep,
             );
+        } else {
+            #[cfg(feature = "wasm")]
+            sync_wasm_tui(
+                &mut wasm_manager,
+                &mut registry,
+                &mut specs,
+                &agent_tx,
+                &driver_tx,
+            )
+            .await;
         }
         let mut quit_requested = false;
         while let Some(cmd) = cmd_rx.recv().await {
@@ -1269,6 +1328,32 @@ pub async fn run_repl_tui(
                     let report = diagnostics::format_mcp_report(&app_config, &tool_names);
                     let _ = driver_tx.send(DriverEvent::Notice(report)).await;
                 }
+                UiCommand::ShowWasm => {
+                    #[cfg(feature = "wasm")]
+                    {
+                        sync_wasm_tui(
+                            &mut wasm_manager,
+                            &mut registry,
+                            &mut specs,
+                            &agent_tx,
+                            &driver_tx,
+                        )
+                        .await;
+                        let report = wasm_manager
+                            .as_ref()
+                            .map(capy_wasm::WasmManager::format_status_report)
+                            .unwrap_or_else(|| "WASM tool runtime unavailable".into());
+                        let _ = driver_tx.send(DriverEvent::Notice(report)).await;
+                    }
+                    #[cfg(not(feature = "wasm"))]
+                    {
+                        let _ = driver_tx
+                            .send(DriverEvent::Notice(
+                                "WASM tools disabled (rebuild with `--features wasm`)".into(),
+                            ))
+                            .await;
+                    }
+                }
                 UiCommand::ShowSandbox => {
                     let report = diagnostics::format_sandbox_report(&app_config, &sandbox_backend);
                     let _ = driver_tx.send(DriverEvent::Notice(report)).await;
@@ -1951,6 +2036,16 @@ pub async fn run_repl_tui(
                     };
                     let task =
                         crate::ide::format_prompt_with_tui_attachments(&prompt, &attachments);
+
+                    #[cfg(feature = "wasm")]
+                    sync_wasm_tui(
+                        &mut wasm_manager,
+                        &mut registry,
+                        &mut specs,
+                        &agent_tx,
+                        &driver_tx,
+                    )
+                    .await;
 
                     if state.session.is_none() {
                         match SessionWriter::create(cwd, active_provider.model()) {

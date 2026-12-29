@@ -107,6 +107,25 @@ impl Policy {
         out
     }
 
+    /// Evaluates policy for a registered `Tool` instance.
+    ///
+    /// Matches `decide()`, except approved host-verified read-only `wasm__*` tools
+    /// (zero write paths, zero network, and `is_read_only() == true`) auto-allow
+    /// unless overridden or listed in `deny_tools`.
+    pub fn decide_tool(&self, tool: &dyn crate::tool::Tool, input: &Value) -> Decision {
+        let name = tool.name();
+        if let Some(decision) = self.overrides.get(name) {
+            return decision.clone();
+        }
+        if self.rules.deny_tools.iter().any(|t| t == name) {
+            return Decision::Deny(format!("tool `{name}` is denied by configuration"));
+        }
+        if name.starts_with("wasm__") && tool.is_read_only() {
+            return Decision::Allow;
+        }
+        self.decide(name, input)
+    }
+
     pub fn decide(&self, tool: &str, input: &Value) -> Decision {
         if let Some(decision) = self.overrides.get(tool) {
             return decision.clone();
@@ -588,6 +607,73 @@ mod tests {
         assert!(matches!(
             policy.decide("mcp__docs__edit", &json!({})),
             Decision::Deny(_)
+        ));
+    }
+
+    struct StubTool {
+        name: &'static str,
+        read_only: bool,
+    }
+
+    impl crate::tool::Tool for StubTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn spec(&self) -> crate::tool::ToolSpec {
+            crate::tool::ToolSpec {
+                name: self.name.into(),
+                description: String::new(),
+                parameters: json!({"type": "object", "properties": {}}),
+            }
+        }
+        fn run<'a>(&'a self, _input: Value) -> crate::tool::ToolFuture<'a> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn preview(&self, _input: &Value) -> Result<String, crate::tool::ToolError> {
+            Ok(String::new())
+        }
+        fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+    }
+
+    #[test]
+    fn decide_tool_auto_allows_only_host_verified_read_only_wasm_tools() {
+        let ro_wasm = StubTool {
+            name: "wasm__word-count",
+            read_only: true,
+        };
+        let rw_wasm = StubTool {
+            name: "wasm__writer",
+            read_only: false,
+        };
+        let ro_mcp = StubTool {
+            name: "mcp__srv__read",
+            read_only: true,
+        };
+
+        let interactive = Policy::default();
+        assert_eq!(
+            interactive.decide_tool(&ro_wasm, &json!({})),
+            Decision::Allow
+        );
+        assert_eq!(interactive.decide_tool(&rw_wasm, &json!({})), Decision::Ask);
+        assert_eq!(interactive.decide_tool(&ro_mcp, &json!({})), Decision::Ask);
+
+        let denied = Policy::from_config(&PermissionsConfig {
+            deny_tools: vec!["wasm__word-count".into()],
+            ..PermissionsConfig::default()
+        });
+        assert!(matches!(
+            denied.decide_tool(&ro_wasm, &json!({})),
+            Decision::Deny(msg) if msg.contains("denied by configuration")
+        ));
+
+        let headless = Policy::default().with_headless(true);
+        assert_eq!(headless.decide_tool(&ro_wasm, &json!({})), Decision::Allow);
+        assert!(matches!(
+            headless.decide_tool(&rw_wasm, &json!({})),
+            Decision::Deny(msg) if msg.contains("headless mode")
         ));
     }
 }
