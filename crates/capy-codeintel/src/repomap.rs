@@ -591,9 +591,13 @@ mod tests {
         let map1 = build_repo_map(&index, &opts);
         let map2 = build_repo_map(&index, &opts);
 
-        // 100% deterministic across runs.
+        // 100% deterministic across both cached and uncached PageRank runs.
         assert_eq!(map1.content, map2.content);
         assert_eq!(map1.estimated_tokens, map2.estimated_tokens);
+        assert_eq!(
+            rank_files_uncached(&index, &[]),
+            rank_files_uncached(&index, &[])
+        );
 
         // Strictly under configured token budget.
         assert!(map1.estimated_tokens > 0);
@@ -688,5 +692,30 @@ mod tests {
             },
         );
         assert!(zero.content.is_empty());
+    }
+
+    #[test]
+    fn cached_base_rank_invalidates_on_refresh_file_and_remove_dir_prefix() {
+        let dir = TempDir::new().unwrap();
+        write_fixture(dir.path(), "src/a.rs", "pub struct Alpha;\n");
+        let mut idx = CodeIndex::build(dir.path()).unwrap();
+        let r0 = rank_files(&idx, &[]);
+        assert_eq!(r0.len(), 1);
+
+        // Adding a new file via refresh_file invalidates cached_base_rank.
+        write_fixture(
+            dir.path(),
+            "src/sub/b.rs",
+            "pub fn use_alpha(_: Alpha) {}\n",
+        );
+        assert!(idx.refresh_file(Path::new("src/sub/b.rs")).unwrap());
+        let r1 = rank_files(&idx, &[]);
+        assert_eq!(r1.len(), 2);
+
+        // Removing the directory via remove_dir_prefix invalidates cached_base_rank.
+        assert!(idx.remove_dir_prefix(Path::new("src/sub")));
+        let r2 = rank_files(&idx, &[]);
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].path, Path::new("src/a.rs"));
     }
 }

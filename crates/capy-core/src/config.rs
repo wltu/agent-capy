@@ -179,7 +179,7 @@ impl PermissionsConfig {
 }
 
 pub const DEFAULT_REPO_MAP_TOKENS: u32 = 1_500;
-pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 350;
+pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 1_500;
 pub const DEFAULT_MAX_DIAGNOSTICS: usize = 10;
 
 /// Diagnostic severity filter for post-edit LSP feedback.

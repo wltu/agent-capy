@@ -27,10 +27,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 const STRIPPED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"];
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
-const NAV_REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
+const NAV_REQUEST_TIMEOUT: Duration = Duration::from_millis(1_500);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(150);
 const EXIT_FLUSH_GRACE: Duration = Duration::from_millis(40);
-const CLEAN_DIAGNOSTICS_GRACE: Duration = Duration::from_millis(40);
+const CLEAN_DIAGNOSTICS_GRACE: Duration = Duration::from_millis(500);
 const MAX_RPC_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RPC_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_RPC_HEADERS: usize = 64;
@@ -552,6 +552,7 @@ impl LspClient {
             Ok(Err(_)) => Err(LspError::Closed),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
+                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
                 Err(LspError::Timeout {
                     method: method.to_string(),
                     timeout,
@@ -1968,5 +1969,88 @@ while True:
                 pids[0]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sync_and_wait_diagnostics_waits_past_empty_flush_for_delayed_flycheck() {
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("mock_delayed_diag_lsp.py");
+        let src_file = dir.path().join("src/lib.rs");
+        fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+        fs::write(&src_file, "pub fn ok() -> u32 { 1 }\n").unwrap();
+        // On didChange/didOpen, immediately flush empty diagnostics (like rust-analyzer),
+        // then emit the real flycheck error 100ms later.
+        let delayed_script = r#"import json, sys, time
+
+def read_msg():
+    content_length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line_s = line.decode("utf-8", errors="replace").strip()
+        if not line_s:
+            if content_length is not None:
+                break
+            continue
+        if line_s.lower().startswith("content-length:"):
+            content_length = int(line_s.split(":", 1)[1].strip())
+    body = sys.stdin.buffer.read(content_length)
+    return json.loads(body.decode("utf-8"))
+
+def send(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {}}})
+    elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        td = params["textDocument"]
+        uri = td["uri"]
+        ver = td.get("version")
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+              "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        time.sleep(0.10)
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+              "params": {"uri": uri, "version": ver, "diagnostics": [{
+                  "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                  "severity": 1, "code": "E0308", "message": "delayed flycheck error"
+              }]}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": req_id, "result": None})
+    elif method == "exit":
+        break
+"#;
+        fs::write(&script, delayed_script).unwrap();
+
+        let spec = ServerSpec {
+            language: Language::Rust,
+            program: "python3".into(),
+            args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+            language_id: "rust",
+        };
+        let client = LspClient::start(dir.path(), spec).await.unwrap();
+        let wait = client
+            .sync_and_wait_diagnostics(
+                &src_file,
+                "pub fn broken() -> u32 { \"nope\" }\n",
+                Duration::from_millis(1500),
+            )
+            .await
+            .unwrap();
+        let DiagnosticsWait::Received(diags) = wait else {
+            panic!("expected delayed diagnostics after empty flush");
+        };
+        assert_eq!(diags.len(), 1, "delayed flycheck error must not be dropped");
+        assert!(diags[0].message.contains("delayed flycheck error"));
     }
 }
