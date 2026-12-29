@@ -127,13 +127,33 @@ pub struct Symbol {
 }
 
 /// A non-defining identifier occurrence used for reference graphs and `find_references`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Stores byte offsets into the owning [`ParsedFile::source`] to avoid per-reference heap
+/// allocations across large workspaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentifierRef {
-    pub name: String,
+    /// Start byte offset of the identifier within `ParsedFile::source`.
+    pub start_byte: u32,
+    /// End byte offset of the identifier within `ParsedFile::source`.
+    pub end_byte: u32,
     /// 1-indexed source line.
-    pub line: usize,
-    /// 0-indexed UTF-16 code unit offset on `line`.
-    pub col_utf16: usize,
+    pub line: u32,
+}
+
+impl IdentifierRef {
+    /// Returns the identifier text slice from the owning file's `source`.
+    #[inline]
+    pub fn name<'a>(&self, source: &'a str) -> &'a str {
+        source
+            .get(self.start_byte as usize..self.end_byte as usize)
+            .unwrap_or("")
+    }
+
+    /// Computes the 0-indexed UTF-16 code unit offset of this reference within its line.
+    #[inline]
+    pub fn col_utf16(&self, source: &str) -> usize {
+        utf16_col_at_byte(source, self.start_byte as usize)
+    }
 }
 
 /// Indexed representation of a single parsed source file.

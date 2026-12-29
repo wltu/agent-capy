@@ -339,8 +339,17 @@ fn find_lsp_anchor_for_definition(
         if guard.is_denied(&abs) {
             continue;
         }
-        if let Some(r) = parsed.references.iter().find(|r| r.name == symbol) {
-            return Some((parsed.language, abs, r.line, r.col_utf16));
+        if let Some(r) = parsed
+            .references
+            .iter()
+            .find(|r| r.name(&parsed.source) == symbol)
+        {
+            return Some((
+                parsed.language,
+                abs,
+                r.line as usize,
+                r.col_utf16(&parsed.source),
+            ));
         }
     }
     // Otherwise anchor on an extracted definition site.
@@ -778,21 +787,20 @@ fn find_references_treesitter(
         if guard.is_denied(&idx.root().join(rel)) {
             continue;
         }
-        let mut last_line = 0usize;
+        let mut last_line = 0u32;
         for r in &parsed.references {
-            if r.name != symbol || r.line == last_line {
+            if r.name(&parsed.source) != symbol || r.line == last_line {
                 continue;
             }
             last_line = r.line;
             total_hits += 1;
             if hits.len() < limits::GREP_MAX_MATCHES {
-                let line_text = parsed
-                    .source
-                    .lines()
-                    .nth(r.line.saturating_sub(1))
-                    .unwrap_or("")
-                    .trim();
-                hits.push((rel.as_path(), r.line, truncate_line(line_text).into_owned()));
+                let line_text = line_slice_at_byte(&parsed.source, r.start_byte as usize).trim();
+                hits.push((
+                    rel.as_path(),
+                    r.line as usize,
+                    truncate_line(line_text).into_owned(),
+                ));
             }
         }
     }
@@ -812,6 +820,15 @@ fn find_references_treesitter(
         ));
     }
     out
+}
+
+fn line_slice_at_byte(source: &str, byte_offset: usize) -> &str {
+    let clamped = source.floor_char_boundary(byte_offset.min(source.len()));
+    let start = source[..clamped].rfind('\n').map_or(0, |i| i + 1);
+    let end = source[clamped..]
+        .find('\n')
+        .map_or(source.len(), |i| clamped + i);
+    source[start..end].trim_end_matches('\r')
 }
 
 // ---------------------------------------------------------------------------

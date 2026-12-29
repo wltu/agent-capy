@@ -170,7 +170,7 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
         // Use BTreeMap so floating-point accumulation order is 100% deterministic across runs.
         let mut ref_counts: BTreeMap<&str, usize> = BTreeMap::new();
         for r in &parsed.references {
-            *ref_counts.entry(r.name.as_str()).or_insert(0) += 1;
+            *ref_counts.entry(r.name(&parsed.source)).or_insert(0) += 1;
         }
 
         let mut dst_weights: BTreeMap<usize, f64> = BTreeMap::new();

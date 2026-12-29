@@ -536,7 +536,9 @@ pub fn run(items: &[i32]) -> Vec<i32> {
         rs.symbols
     );
     assert!(
-        rs.references.iter().any(|r| r.name == "collect"),
+        rs.references
+            .iter()
+            .any(|r| r.name(&rs.source) == "collect"),
         "missing turbofish method call ref `collect`: {:?}",
         rs.references
     );

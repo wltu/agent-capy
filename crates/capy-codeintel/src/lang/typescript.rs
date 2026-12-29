@@ -1,9 +1,82 @@
-use crate::lang::{ExtractCtx, ExtractedFile, LanguageAdapter, slice_before_field};
+use crate::lang::{ExtractCtx, ExtractedFile, LanguageAdapter, RefKindTable, slice_before_field};
 use crate::model::SymbolKind;
 use std::path::Path;
+use std::sync::OnceLock;
 use tree_sitter::{Node, Tree};
 
 pub struct TypeScriptAdapter;
+
+struct TsMemberIds {
+    member_expression: u16,
+    call_expression: u16,
+}
+
+fn ts_member_ids(is_tsx: bool) -> &'static TsMemberIds {
+    static TS: OnceLock<TsMemberIds> = OnceLock::new();
+    static TSX: OnceLock<TsMemberIds> = OnceLock::new();
+    let init = |lang: tree_sitter::Language| TsMemberIds {
+        member_expression: lang.id_for_node_kind("member_expression", true),
+        call_expression: lang.id_for_node_kind("call_expression", true),
+    };
+    if is_tsx {
+        TSX.get_or_init(|| init(tree_sitter_typescript::LANGUAGE_TSX.into()))
+    } else {
+        TS.get_or_init(|| init(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()))
+    }
+}
+
+fn is_ts_call_property(node: Node<'_>) -> bool {
+    let ids = ts_member_ids(false);
+    node.parent().is_some_and(|p| {
+        p.kind_id() == ids.member_expression
+            && p.parent()
+                .is_some_and(|gp| gp.kind_id() == ids.call_expression)
+    })
+}
+
+fn is_tsx_call_property(node: Node<'_>) -> bool {
+    let ids = ts_member_ids(true);
+    node.parent().is_some_and(|p| {
+        p.kind_id() == ids.member_expression
+            && p.parent()
+                .is_some_and(|gp| gp.kind_id() == ids.call_expression)
+    })
+}
+
+fn is_ts_noise(text: &str) -> bool {
+    matches!(
+        text,
+        "this" | "super" | "undefined" | "null" | "true" | "false"
+    )
+}
+
+fn ts_ref_table(is_tsx: bool) -> &'static RefKindTable {
+    static TS_TABLE: OnceLock<RefKindTable> = OnceLock::new();
+    static TSX_TABLE: OnceLock<RefKindTable> = OnceLock::new();
+    if is_tsx {
+        TSX_TABLE.get_or_init(|| {
+            let lang: tree_sitter::Language = tree_sitter_typescript::LANGUAGE_TSX.into();
+            RefKindTable::build(
+                &lang,
+                &["identifier", "type_identifier"],
+                Some(("property_identifier", is_tsx_call_property)),
+                &["comment", "string", "number"],
+                is_ts_noise,
+            )
+        })
+    } else {
+        TS_TABLE.get_or_init(|| {
+            let lang: tree_sitter::Language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+            RefKindTable::build(
+                &lang,
+                &["identifier", "type_identifier"],
+                Some(("property_identifier", is_ts_call_property)),
+                &["comment", "string", "number"],
+                is_ts_noise,
+            )
+        })
+    }
+}
 
 impl LanguageAdapter for TypeScriptAdapter {
     fn ts_language(&self) -> tree_sitter::Language {
@@ -25,21 +98,8 @@ impl LanguageAdapter for TypeScriptAdapter {
     fn extract(&self, source: &str, tree: &Tree) -> ExtractedFile {
         let mut ctx = ExtractCtx::new(source);
         extract_program(tree.root_node(), &mut ctx);
-        ctx.into_extracted(tree.root_node(), |node, text| {
-            let is_ref = match node.kind() {
-                "identifier" | "type_identifier" => true,
-                "property_identifier" => node.parent().is_some_and(|p| {
-                    p.kind() == "member_expression"
-                        && p.parent().is_some_and(|gp| gp.kind() == "call_expression")
-                }),
-                _ => false,
-            };
-            is_ref
-                && !matches!(
-                    text,
-                    "this" | "super" | "undefined" | "null" | "true" | "false"
-                )
-        })
+        let tsx_lang: tree_sitter::Language = tree_sitter_typescript::LANGUAGE_TSX.into();
+        ctx.into_extracted(tree.root_node(), ts_ref_table(*tree.language() == tsx_lang))
     }
 }
 

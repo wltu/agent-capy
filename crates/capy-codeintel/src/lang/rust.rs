@@ -1,9 +1,56 @@
 use crate::MAX_SIGNATURE_BYTES;
-use crate::lang::{ExtractCtx, ExtractedFile, LanguageAdapter, line_range_of, slice_before_field};
+use crate::lang::{
+    ExtractCtx, ExtractedFile, LanguageAdapter, RefKindTable, line_range_of, slice_before_field,
+};
 use crate::model::{Symbol, SymbolKind, normalize_signature, utf16_col_at_byte};
+use std::sync::OnceLock;
 use tree_sitter::{Node, Tree};
 
 pub struct RustAdapter;
+
+struct RustMemberIds {
+    field_expression: u16,
+    call_expression: u16,
+    generic_function: u16,
+    field_field_id: u16,
+}
+
+fn rust_member_ids() -> &'static RustMemberIds {
+    static IDS: OnceLock<RustMemberIds> = OnceLock::new();
+    IDS.get_or_init(|| {
+        let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        RustMemberIds {
+            field_expression: lang.id_for_node_kind("field_expression", true),
+            call_expression: lang.id_for_node_kind("call_expression", true),
+            generic_function: lang.id_for_node_kind("generic_function", true),
+            field_field_id: lang
+                .field_id_for_name("field")
+                .map_or(0, std::num::NonZeroU16::get),
+        }
+    })
+}
+
+fn rust_ref_table() -> &'static RefKindTable {
+    static TABLE: OnceLock<RefKindTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        RefKindTable::build(
+            &lang,
+            &["identifier", "type_identifier"],
+            Some(("field_identifier", is_method_call_field)),
+            &[
+                "line_comment",
+                "block_comment",
+                "string_literal",
+                "raw_string_literal",
+                "char_literal",
+                "integer_literal",
+                "float_literal",
+            ],
+            is_noise_ident,
+        )
+    })
+}
 
 impl LanguageAdapter for RustAdapter {
     fn ts_language(&self) -> tree_sitter::Language {
@@ -13,14 +60,7 @@ impl LanguageAdapter for RustAdapter {
     fn extract(&self, source: &str, tree: &Tree) -> ExtractedFile {
         let mut ctx = ExtractCtx::new(source);
         extract_items(tree.root_node(), None, &mut ctx);
-        ctx.into_extracted(tree.root_node(), |node, text| {
-            let is_ref_node = match node.kind() {
-                "identifier" | "type_identifier" => true,
-                "field_identifier" => is_method_call_field(node),
-                _ => false,
-            };
-            is_ref_node && !is_noise_ident(text)
-        })
+        ctx.into_extracted(tree.root_node(), rust_ref_table())
     }
 }
 
@@ -166,23 +206,25 @@ fn extract_items(container: Node<'_>, parent: Option<ParentScope<'_>>, ctx: &mut
 }
 
 fn is_method_call_field(node: Node<'_>) -> bool {
+    let ids = rust_member_ids();
     let Some(parent) = node.parent() else {
         return false;
     };
-    if parent.kind() != "field_expression" {
+    if parent.kind_id() != ids.field_expression {
         return false;
     }
-    if parent.child_by_field_name("field").map(|n| n.id()) != Some(node.id()) {
+    if parent.child_by_field_id(ids.field_field_id).map(|n| n.id()) != Some(node.id()) {
         return false;
     }
     let Some(gp) = parent.parent() else {
         return false;
     };
-    gp.kind() == "call_expression"
-        || (gp.kind() == "generic_function"
+    let gp_kind = gp.kind_id();
+    gp_kind == ids.call_expression
+        || (gp_kind == ids.generic_function
             && gp
                 .parent()
-                .is_some_and(|ggp| ggp.kind() == "call_expression"))
+                .is_some_and(|ggp| ggp.kind_id() == ids.call_expression))
 }
 
 fn is_noise_ident(name: &str) -> bool {

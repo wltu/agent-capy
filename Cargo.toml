@@ -123,6 +123,21 @@ path = "src/main.rs"
 name = "capy-eval"
 path = "src/bin/capy_eval.rs"
 
+[profile.dev.package.tree-sitter]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-rust]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-python]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-go]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-typescript]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

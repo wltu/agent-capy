@@ -1,8 +1,42 @@
-use crate::lang::{ExtractCtx, ExtractedFile, LanguageAdapter, slice_before_field};
+use crate::lang::{ExtractCtx, ExtractedFile, LanguageAdapter, RefKindTable, slice_before_field};
 use crate::model::SymbolKind;
+use std::sync::OnceLock;
 use tree_sitter::{Node, Tree};
 
 pub struct GoAdapter;
+
+fn go_selector_expr_id() -> u16 {
+    static ID: OnceLock<u16> = OnceLock::new();
+    *ID.get_or_init(|| {
+        let lang: tree_sitter::Language = tree_sitter_go::LANGUAGE.into();
+        lang.id_for_node_kind("selector_expression", true)
+    })
+}
+
+fn is_go_selector_field(node: Node<'_>) -> bool {
+    let selector_id = go_selector_expr_id();
+    node.parent().is_some_and(|p| p.kind_id() == selector_id)
+}
+
+fn go_ref_table() -> &'static RefKindTable {
+    static TABLE: OnceLock<RefKindTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let lang: tree_sitter::Language = tree_sitter_go::LANGUAGE.into();
+        RefKindTable::build(
+            &lang,
+            &["identifier", "type_identifier"],
+            Some(("field_identifier", is_go_selector_field)),
+            &[
+                "comment",
+                "interpreted_string_literal",
+                "raw_string_literal",
+                "int_literal",
+                "float_literal",
+            ],
+            |text| matches!(text, "_" | "nil" | "true" | "false" | "iota"),
+        )
+    })
+}
 
 impl LanguageAdapter for GoAdapter {
     fn ts_language(&self) -> tree_sitter::Language {
@@ -12,16 +46,7 @@ impl LanguageAdapter for GoAdapter {
     fn extract(&self, source: &str, tree: &Tree) -> ExtractedFile {
         let mut ctx = ExtractCtx::new(source);
         extract_top_level(tree.root_node(), &mut ctx);
-        ctx.into_extracted(tree.root_node(), |node, text| {
-            let is_ref = match node.kind() {
-                "identifier" | "type_identifier" => true,
-                "field_identifier" => node
-                    .parent()
-                    .is_some_and(|p| p.kind() == "selector_expression"),
-                _ => false,
-            };
-            is_ref && !matches!(text, "_" | "nil" | "true" | "false" | "iota")
-        })
+        ctx.into_extracted(tree.root_node(), go_ref_table())
     }
 }
 

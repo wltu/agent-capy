@@ -1,8 +1,23 @@
-use crate::lang::{ExtractCtx, ExtractedFile, LanguageAdapter};
+use crate::lang::{ExtractCtx, ExtractedFile, LanguageAdapter, RefKindTable};
 use crate::model::SymbolKind;
+use std::sync::OnceLock;
 use tree_sitter::{Node, Tree};
 
 pub struct PythonAdapter;
+
+fn python_ref_table() -> &'static RefKindTable {
+    static TABLE: OnceLock<RefKindTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let lang: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
+        RefKindTable::build(
+            &lang,
+            &["identifier"],
+            None,
+            &["comment", "integer", "float"],
+            |text| matches!(text, "self" | "cls" | "None" | "True" | "False" | "_"),
+        )
+    })
+}
 
 impl LanguageAdapter for PythonAdapter {
     fn ts_language(&self) -> tree_sitter::Language {
@@ -12,10 +27,7 @@ impl LanguageAdapter for PythonAdapter {
     fn extract(&self, source: &str, tree: &Tree) -> ExtractedFile {
         let mut ctx = ExtractCtx::new(source);
         extract_block(tree.root_node(), None, &mut ctx);
-        ctx.into_extracted(tree.root_node(), |node, text| {
-            node.kind() == "identifier"
-                && !matches!(text, "self" | "cls" | "None" | "True" | "False" | "_")
-        })
+        ctx.into_extracted(tree.root_node(), python_ref_table())
     }
 }
 
