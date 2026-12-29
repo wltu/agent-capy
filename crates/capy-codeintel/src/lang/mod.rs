@@ -1,4 +1,5 @@
 pub mod go;
+pub mod java;
 pub mod javascript;
 pub mod python;
 pub mod rust;
@@ -115,6 +116,7 @@ static PYTHON_ADAPTER: python::PythonAdapter = python::PythonAdapter;
 static GO_ADAPTER: go::GoAdapter = go::GoAdapter;
 static TS_ADAPTER: typescript::TypeScriptAdapter = typescript::TypeScriptAdapter;
 static JS_ADAPTER: javascript::JavaScriptAdapter = javascript::JavaScriptAdapter;
+static JAVA_ADAPTER: java::JavaAdapter = java::JavaAdapter;
 
 /// Returns the static adapter for a supported language.
 pub fn adapter_for(language: Language) -> &'static dyn LanguageAdapter {
@@ -124,6 +126,7 @@ pub fn adapter_for(language: Language) -> &'static dyn LanguageAdapter {
         Language::Go => &GO_ADAPTER,
         Language::TypeScript => &TS_ADAPTER,
         Language::JavaScript => &JS_ADAPTER,
+        Language::Java => &JAVA_ADAPTER,
     }
 }
 

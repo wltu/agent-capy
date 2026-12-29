@@ -33,6 +33,7 @@ tree-sitter-python = "0.25"
 tree-sitter-go = "0.25"
 tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.25"
+tree-sitter-java = "0.23"
 notify-debouncer-mini = "0.8"
 lsp-types = "0.97"
 rmcp = { version = "3.17.0", default-features = false }
@@ -156,6 +157,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.tree-sitter-javascript]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-java]
 opt-level = 2
 
 [profile.release]

@@ -550,6 +550,220 @@ pub fn run(items: &[i32]) -> Vec<i32> {
 }
 
 #[tokio::test]
+async fn java_classes_interfaces_records_enums_tools_and_repo_map() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "src/main/java/com/acme/Repository.java",
+        r#"package com.acme;
+
+public interface Repository {
+    int MAX_RETRIES = 3;
+    UserRecord findById(String id);
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/main/java/com/acme/UserRecord.java",
+        r#"package com.acme;
+
+public record UserRecord(String id, Status status) {
+    public UserRecord {
+        if (id == null) {
+            throw new IllegalArgumentException("id");
+        }
+    }
+
+    public boolean isActive() {
+        return status == Status.ACTIVE;
+    }
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/main/java/com/acme/Status.java",
+        r#"package com.acme;
+
+public enum Status {
+    ACTIVE,
+    DISABLED;
+
+    public boolean canLogin() {
+        return this == ACTIVE;
+    }
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/main/java/com/acme/UserService.java",
+        r#"package com.acme;
+
+public class UserService {
+    public static final String DEFAULT_ROLE = "member";
+    @SuppressWarnings("static-access")
+    private final Repository repo;
+
+    public UserService(Repository repo) {
+        this.repo = repo;
+    }
+
+    public UserRecord load(String id) {
+        UserRecord u = repo.findById(id);
+        return u.isActive() ? u : null;
+    }
+
+    public static class Builder {
+        public UserService build(Repository repo) {
+            return new UserService(repo);
+        }
+    }
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/test/java/com/acme/UserServiceTest.java",
+        r#"package com.acme;
+
+public class UserServiceTest {
+    public void testLoad() {
+        Status s = Status.ACTIVE;
+        UserRecord r = new UserRecord("1", s);
+        r.isActive();
+    }
+}
+"#,
+    );
+
+    let index = CodeIndex::build(dir.path()).unwrap();
+    assert_eq!(index.stats().files_indexed, 5);
+
+    let repo_file = index
+        .get("src/main/java/com/acme/Repository.java")
+        .expect("Repository.java indexed");
+    assert_eq!(repo_file.language, Language::Java);
+    for (name, kind) in [
+        ("Repository", SymbolKind::Interface),
+        ("MAX_RETRIES", SymbolKind::Const),
+        ("findById", SymbolKind::Method),
+    ] {
+        assert!(
+            repo_file
+                .symbols
+                .iter()
+                .any(|s| s.name == name && s.kind == kind),
+            "missing Java symbol `{name}` ({kind}): {:?}",
+            repo_file.symbols
+        );
+    }
+
+    let svc_file = index
+        .get("src/main/java/com/acme/UserService.java")
+        .expect("UserService.java indexed");
+    for (name, kind, parent) in [
+        ("UserService", SymbolKind::Class, None),
+        ("DEFAULT_ROLE", SymbolKind::Const, Some("UserService")),
+        ("UserService", SymbolKind::Method, Some("UserService")),
+        ("load", SymbolKind::Method, Some("UserService")),
+        ("Builder", SymbolKind::Class, Some("UserService")),
+        ("build", SymbolKind::Method, Some("Builder")),
+    ] {
+        assert!(
+            svc_file
+                .symbols
+                .iter()
+                .any(|s| s.name == name && s.kind == kind && s.parent.as_deref() == parent),
+            "missing Java symbol `{name}` ({kind}, parent={parent:?}): {:?}",
+            svc_file.symbols
+        );
+    }
+
+    assert!(
+        !svc_file.symbols.iter().any(|s| s.name == "repo"),
+        "annotated non-static final instance field should not be indexed as const: {:?}",
+        svc_file.symbols
+    );
+
+    let status_file = index.get("src/main/java/com/acme/Status.java").unwrap();
+    assert!(
+        status_file
+            .symbols
+            .iter()
+            .any(|s| s.name == "Status" && s.kind == SymbolKind::Enum)
+    );
+    assert!(
+        status_file.symbols.iter().any(|s| s.name == "canLogin"
+            && s.kind == SymbolKind::Method
+            && s.parent.as_deref() == Some("Status")),
+        "missing enum method `canLogin`: {:?}",
+        status_file.symbols
+    );
+
+    let record_file = index.get("src/main/java/com/acme/UserRecord.java").unwrap();
+    assert!(
+        record_file
+            .symbols
+            .iter()
+            .any(|s| s.name == "UserRecord" && s.kind == SymbolKind::Class)
+    );
+    assert!(
+        record_file.symbols.iter().any(|s| s.name == "UserRecord"
+            && s.kind == SymbolKind::Method
+            && s.parent.as_deref() == Some("UserRecord")),
+        "missing Java record compact constructor `UserRecord`: {:?}",
+        record_file.symbols
+    );
+    assert!(
+        record_file
+            .symbols
+            .iter()
+            .any(|s| s.name == "isActive" && s.kind == SymbolKind::Method)
+    );
+
+    // Repo map ranks main Java types ahead of src/test/* files.
+    let map = build_repo_map(&index, &RepoMapOptions::default());
+    assert!(map.content.contains("Repository.java"), "{}", map.content);
+    assert!(map.content.contains("UserRecord.java"), "{}", map.content);
+    let test_pos = map
+        .ranked_files
+        .iter()
+        .position(|f| f.path.ends_with("UserServiceTest.java"))
+        .unwrap();
+    assert!(
+        test_pos >= 3,
+        "expected Java test file downweighted: {:?}",
+        map.ranked_files
+    );
+
+    // Structural tools work identically on Java.
+    let guard = PathGuard::default_for(dir.path()).unwrap();
+    let ci =
+        CodeIntel::with_lsp_manager(dir.path(), guard.clone(), CodeIntelConfig::default(), None)
+            .unwrap();
+    let mut reg = Registry::new();
+    ci.register_tools(&mut reg, &Prompts::builtin(), 30);
+
+    let def = reg
+        .get("find_definition")
+        .unwrap()
+        .run(json!({"symbol": "Repository", "kind": "interface"}))
+        .await
+        .unwrap();
+    assert!(def.contains("Repository.java"), "{def}");
+
+    let refs = reg
+        .get("find_references")
+        .unwrap()
+        .run(json!({"symbol": "Repository"}))
+        .await
+        .unwrap();
+    assert!(refs.contains("UserService.java"), "{refs}");
+}
+
+#[tokio::test]
 async fn javascript_and_jsx_esm_commonjs_tools_and_repo_map() {
     let dir = TempDir::new().unwrap();
     write_file(

@@ -11,6 +11,7 @@ pub enum Language {
     Go,
     TypeScript,
     JavaScript,
+    Java,
 }
 
 impl Language {
@@ -21,6 +22,7 @@ impl Language {
         Self::Go,
         Self::TypeScript,
         Self::JavaScript,
+        Self::Java,
     ];
 
     /// Detects a supported language from a file path's extension.
@@ -32,6 +34,7 @@ impl Language {
             "go" => Some(Self::Go),
             "ts" | "tsx" | "mts" | "cts" => Some(Self::TypeScript),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "java" => Some(Self::Java),
             _ => None,
         }
     }
@@ -43,6 +46,7 @@ impl Language {
             Self::Go => "go",
             Self::TypeScript => "typescript",
             Self::JavaScript => "javascript",
+            Self::Java => "java",
         }
     }
 }

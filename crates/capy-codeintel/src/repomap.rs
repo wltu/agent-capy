@@ -403,6 +403,9 @@ fn graph_definition_weight(
             | "is_empty"
             | "constructor"
             | "__init__"
+            | "toString"
+            | "equals"
+            | "hashCode"
     ) {
         return None;
     }
@@ -439,7 +442,12 @@ fn is_test_symbol(sym: &Symbol) -> bool {
 fn is_test_path(path: &Path) -> bool {
     path.components().any(|c| {
         let s = c.as_os_str();
-        s == "tests" || s == "__tests__" || s == "fixtures" || s == "evals" || s == "benches"
+        s == "tests"
+            || s == "test"
+            || s == "__tests__"
+            || s == "fixtures"
+            || s == "evals"
+            || s == "benches"
     }) || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
         n.ends_with("_test.rs")
             || n.ends_with("_test.go")
@@ -454,6 +462,9 @@ fn is_test_path(path: &Path) -> bool {
             || n.ends_with(".spec.jsx")
             || n.ends_with(".test.mjs")
             || n.ends_with(".spec.mjs")
+            || n.ends_with("Test.java")
+            || n.ends_with("Tests.java")
+            || n.ends_with("IT.java")
             || n.starts_with("test_")
     })
 }

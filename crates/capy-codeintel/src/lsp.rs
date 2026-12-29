@@ -75,6 +75,7 @@ pub fn detect_server_for(language: Language) -> Option<ServerSpec> {
         Language::Go => &[("gopls", &[], "go")],
         Language::TypeScript => &[("typescript-language-server", &["--stdio"], "typescript")],
         Language::JavaScript => &[("typescript-language-server", &["--stdio"], "javascript")],
+        Language::Java => &[("jdtls", &[], "java")],
     };
     for &(program, args, language_id) in candidates {
         if find_in_path(program).is_some() {
@@ -221,7 +222,32 @@ pub struct LspClient {
     ready: Arc<Mutex<ServerState>>,
     child: Arc<Mutex<Option<Child>>>,
     pgid_guard: Mutex<ProcessGroupGuard>,
+    _ephemeral_data_dir: Option<tempfile::TempDir>,
     _tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+fn prepare_jdtls_data_dir(spec: &ServerSpec) -> Result<Option<tempfile::TempDir>, LspError> {
+    if spec.language != Language::Java {
+        return Ok(None);
+    }
+    let bin = Path::new(&spec.program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !bin.eq_ignore_ascii_case("jdtls") && !bin.eq_ignore_ascii_case("jdtls.exe") {
+        return Ok(None);
+    }
+    if spec.args.iter().any(|a| a == "-data") {
+        return Ok(None);
+    }
+    tempfile::Builder::new()
+        .prefix("capy-jdtls-")
+        .tempdir()
+        .map(Some)
+        .map_err(|source| LspError::Spawn {
+            program: spec.program.clone(),
+            source,
+        })
 }
 
 impl LspClient {
@@ -232,9 +258,13 @@ impl LspClient {
             .canonicalize()
             .unwrap_or_else(|_| root.as_ref().to_path_buf());
 
+        let ephemeral_data_dir = prepare_jdtls_data_dir(&spec)?;
         let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .current_dir(&root)
+        cmd.args(&spec.args);
+        if let Some(ref data_dir) = ephemeral_data_dir {
+            cmd.arg("-data").arg(data_dir.path());
+        }
+        cmd.current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -430,6 +460,7 @@ impl LspClient {
             ready,
             child: child_slot,
             pgid_guard: Mutex::new(pgid_guard),
+            _ephemeral_data_dir: ephemeral_data_dir,
             _tasks: Mutex::new(tasks),
         });
 
@@ -1556,6 +1587,34 @@ while True:
             language_id_for(&ts_spec, Path::new("index.mjs")),
             "javascript"
         );
+
+        // jdtls gets a unique private `-data` workspace directory that cleans up on drop.
+        let jdtls_spec = ServerSpec {
+            language: Language::Java,
+            program: "jdtls".into(),
+            args: vec![],
+            language_id: "java",
+        };
+        let d1 = prepare_jdtls_data_dir(&jdtls_spec)
+            .unwrap()
+            .expect("jdtls temp data dir");
+        let d2 = prepare_jdtls_data_dir(&jdtls_spec)
+            .unwrap()
+            .expect("second unique jdtls dir");
+        assert_ne!(d1.path(), d2.path());
+        assert!(d1.path().is_dir());
+        let p1 = d1.path().to_path_buf();
+        drop(d1);
+        assert!(!p1.exists(), "TempDir should clean up on drop");
+        drop(d2);
+
+        let explicit_jdtls = ServerSpec {
+            language: Language::Java,
+            program: "jdtls".into(),
+            args: vec!["-data".into(), "/custom".into()],
+            language_id: "java",
+        };
+        assert!(prepare_jdtls_data_dir(&explicit_jdtls).unwrap().is_none());
     }
 
     #[tokio::test]
