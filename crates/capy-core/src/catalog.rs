@@ -140,6 +140,9 @@ impl ModelCatalog {
 
     /// Loads the cached `models.dev` snapshot from `$XDG_DATA_HOME/capy/catalog.json`
     /// if present and valid, otherwise falls back to the compiled-in bundled snapshot.
+    ///
+    /// Caches the parsed catalog in-process keyed by `(path, mtime)` so repeated lookups
+    /// during startup/UI commands avoid re-reading and re-parsing the multi-MB JSON file.
     pub fn load_best() -> Self {
         let Some(path) = catalog_cache_path() else {
             return Self::bundled();
@@ -148,15 +151,34 @@ impl ModelCatalog {
     }
 
     pub fn load_best_from_path(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::bundled();
+        use std::sync::{Mutex, OnceLock};
+        type CacheSlot = Option<(PathBuf, Option<std::time::SystemTime>, ModelCatalog)>;
+        static CACHE: OnceLock<Mutex<CacheSlot>> = OnceLock::new();
+
+        let cur_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock()
+            && let Some((cached_path, cached_mtime, catalog)) = guard.as_ref()
+            && cached_path == path
+            && *cached_mtime == cur_mtime
+        {
+            return catalog.clone();
+        }
+
+        let loaded = match fs::read_to_string(path) {
+            Ok(raw) => {
+                let fetched_at_unix = cur_mtime
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                Self::from_models_dev_json(&raw, CatalogSource::Cached, fetched_at_unix)
+                    .unwrap_or_default()
+            }
+            Err(_) => Self::bundled(),
         };
-        let fetched_at_unix = fs::metadata(path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
-        Self::from_models_dev_json(&raw, CatalogSource::Cached, fetched_at_unix).unwrap_or_default()
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((path.to_path_buf(), cur_mtime, loaded.clone()));
+        }
+        loaded
     }
 
     pub fn models_for(&self, provider: ProviderKind) -> Vec<&CatalogModel> {

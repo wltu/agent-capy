@@ -184,7 +184,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
-) -> std::io::Result<Option<String>> {
+) -> std::io::Result<bool> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
     buf.clear();
@@ -193,7 +193,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
         .read_until(b'\n', buf)
         .await?;
     if n == 0 {
-        return Ok(None);
+        return Ok(false);
     }
     if buf.len() > max_bytes && !buf.ends_with(b"\n") {
         return Err(std::io::Error::new(
@@ -201,13 +201,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
             format!("capy-infer NDJSON line exceeded {max_bytes} bytes"),
         ));
     }
-    let line = String::from_utf8(buf.clone()).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid UTF-8 in capy-infer stream: {e}"),
-        )
-    })?;
-    Ok(Some(line))
+    Ok(true)
 }
 
 impl Provider for CapyInferProvider {
@@ -314,7 +308,7 @@ impl Provider for CapyInferProvider {
                 let mut first_token_ms: Option<u64> = None;
                 let mut stopped_early = false;
 
-                while let Some(raw_line) = tokio::time::timeout(
+                while tokio::time::timeout(
                     crate::READ_TIMEOUT,
                     read_bounded_line(&mut reader, &mut line_buf, MAX_NDJSON_LINE_BYTES),
                 )
@@ -332,6 +326,16 @@ impl Provider for CapyInferProvider {
                     progress,
                     source: Box::new(source),
                 })? {
+                    let raw_line = std::str::from_utf8(&line_buf).map_err(|e| {
+                        ProviderError::StreamRead {
+                            provider: "capy-infer",
+                            progress,
+                            source: Box::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("invalid UTF-8 in capy-infer stream: {e}"),
+                            )),
+                        }
+                    })?;
                     let trimmed = raw_line.trim();
                     if trimmed.is_empty() {
                         continue;

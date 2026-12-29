@@ -119,7 +119,7 @@ struct DiscoveredCandidate {
 /// of WASM tools across user-global (`$XDG_CONFIG_HOME/capy/tools/`) and
 /// repo-local (`<project_root>/.capy/tools/`) directories.
 pub struct WasmManager {
-    host: Arc<WasmHost>,
+    host: Option<Arc<WasmHost>>,
     guard: PathGuard,
     approval_store: WasmApprovalStore,
     global_dir: Option<PathBuf>,
@@ -138,12 +138,11 @@ impl WasmManager {
         cli_grants: Vec<TrustedWasmGrant>,
         headless: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let host = Arc::new(WasmHost::new()?);
         let approval_store = WasmApprovalStore::default_store()?;
         let global_dir = capy_core::config::user_config_dir().map(|d| d.join("tools"));
         let project_dir = guard.root().join(".capy").join("tools");
         Ok(Self {
-            host,
+            host: None,
             guard,
             approval_store,
             global_dir,
@@ -167,7 +166,7 @@ impl WasmManager {
         headless: bool,
     ) -> Self {
         Self {
-            host,
+            host: Some(host),
             guard,
             approval_store,
             global_dir,
@@ -181,8 +180,17 @@ impl WasmManager {
         }
     }
 
-    pub fn host(&self) -> &Arc<WasmHost> {
-        &self.host
+    fn ensure_host(&mut self) -> Result<Arc<WasmHost>, String> {
+        if let Some(ref host) = self.host {
+            return Ok(Arc::clone(host));
+        }
+        let host = Arc::new(WasmHost::new().map_err(|e| e.to_string())?);
+        self.host = Some(Arc::clone(&host));
+        Ok(host)
+    }
+
+    pub fn host(&self) -> Option<&Arc<WasmHost>> {
+        self.host.as_ref()
     }
 
     pub fn global_dir(&self) -> Option<&Path> {
@@ -513,9 +521,24 @@ impl WasmManager {
                 }
             }
 
-            // Now approved — compile on a blocking thread (using precompile cache) so CPU-heavy
-            // Cranelift compilation never stalls Tokio async workers or the TUI event loop.
-            let compile_host = Arc::clone(&self.host);
+            // Now approved — lazily initialize WasmHost and compile on a blocking thread
+            // so CPU-heavy Cranelift compilation never stalls Tokio async workers or startup.
+            let host = match self.ensure_host() {
+                Ok(h) => h,
+                Err(e) => {
+                    let msg = format!("failed to initialize WASM host for `{}`: {e}", cand.tool_name);
+                    self.record_error_status(
+                        &cand,
+                        &digest_short,
+                        &summary,
+                        &msg,
+                        registry,
+                        &mut report,
+                    );
+                    continue;
+                }
+            };
+            let compile_host = Arc::clone(&host);
             let compiled = match tokio::task::spawn_blocking(move || {
                 compile_host.compile_component(&wasm_bytes)
             })
@@ -548,8 +571,7 @@ impl WasmManager {
                 }
             };
 
-            let metadata = match self
-                .host
+            let metadata = match host
                 .inspect_metadata(&compiled.component, &cand.tool_name)
                 .await
             {
@@ -588,7 +610,7 @@ impl WasmManager {
             let wasm_tool = WasmTool::new(
                 cand.tool_name.clone(),
                 metadata,
-                Arc::clone(&self.host),
+                Arc::clone(&host),
                 compiled.component,
                 capabilities,
             );
