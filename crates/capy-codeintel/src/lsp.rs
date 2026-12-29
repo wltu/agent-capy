@@ -76,6 +76,8 @@ pub fn detect_server_for(language: Language) -> Option<ServerSpec> {
         Language::TypeScript => &[("typescript-language-server", &["--stdio"], "typescript")],
         Language::JavaScript => &[("typescript-language-server", &["--stdio"], "javascript")],
         Language::Java => &[("jdtls", &[], "java")],
+        Language::C => &[("clangd", &[], "c")],
+        Language::Cpp => &[("clangd", &[], "cpp")],
     };
     for &(program, args, language_id) in candidates {
         if find_in_path(program).is_some() {
@@ -162,7 +164,8 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-/// Returns the LSP `languageId` for `path`, handling `.tsx`, `.jsx`, and `.js` variants.
+/// Returns the LSP `languageId` for `path` (handling `.tsx`, `.jsx`, `.js`, and C/C++ variants
+/// even when multiple languages share one server process like `typescript-language-server` or `clangd`).
 pub fn language_id_for(spec: &ServerSpec, path: &Path) -> &'static str {
     let ext = path
         .extension()
@@ -173,6 +176,11 @@ pub fn language_id_for(spec: &ServerSpec, path: &Path) -> &'static str {
         (Language::TypeScript | Language::JavaScript, Some("ts" | "mts" | "cts")) => "typescript",
         (Language::TypeScript | Language::JavaScript, Some("jsx")) => "javascriptreact",
         (Language::TypeScript | Language::JavaScript, Some("js" | "mjs" | "cjs")) => "javascript",
+        (Language::C | Language::Cpp, Some("c" | "h")) => "c",
+        (
+            Language::C | Language::Cpp,
+            Some("cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "tpp"),
+        ) => "cpp",
         _ => spec.language_id,
     }
 }
@@ -1587,6 +1595,17 @@ while True:
             language_id_for(&ts_spec, Path::new("index.mjs")),
             "javascript"
         );
+
+        let c_spec = ServerSpec {
+            language: Language::C,
+            program: "clangd".into(),
+            args: vec![],
+            language_id: "c",
+        };
+        assert_eq!(language_id_for(&c_spec, Path::new("main.c")), "c");
+        assert_eq!(language_id_for(&c_spec, Path::new("engine.h")), "c");
+        assert_eq!(language_id_for(&c_spec, Path::new("router.cpp")), "cpp");
+        assert_eq!(language_id_for(&c_spec, Path::new("router.hpp")), "cpp");
 
         // jdtls gets a unique private `-data` workspace directory that cleans up on drop.
         let jdtls_spec = ServerSpec {

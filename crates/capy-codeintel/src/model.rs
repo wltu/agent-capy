@@ -12,6 +12,8 @@ pub enum Language {
     TypeScript,
     JavaScript,
     Java,
+    C,
+    Cpp,
 }
 
 impl Language {
@@ -23,6 +25,8 @@ impl Language {
         Self::TypeScript,
         Self::JavaScript,
         Self::Java,
+        Self::C,
+        Self::Cpp,
     ];
 
     /// Detects a supported language from a file path's extension.
@@ -35,6 +39,10 @@ impl Language {
             "ts" | "tsx" | "mts" | "cts" => Some(Self::TypeScript),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "java" => Some(Self::Java),
+            "c" | "h" => Some(Self::C),
+            "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "tpp" => {
+                Some(Self::Cpp)
+            }
             _ => None,
         }
     }
@@ -47,6 +55,8 @@ impl Language {
             Self::TypeScript => "typescript",
             Self::JavaScript => "javascript",
             Self::Java => "java",
+            Self::C => "c",
+            Self::Cpp => "cpp",
         }
     }
 }

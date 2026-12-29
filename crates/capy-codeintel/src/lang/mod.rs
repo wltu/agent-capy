@@ -1,3 +1,4 @@
+pub mod c_cpp;
 pub mod go;
 pub mod java;
 pub mod javascript;
@@ -117,6 +118,8 @@ static GO_ADAPTER: go::GoAdapter = go::GoAdapter;
 static TS_ADAPTER: typescript::TypeScriptAdapter = typescript::TypeScriptAdapter;
 static JS_ADAPTER: javascript::JavaScriptAdapter = javascript::JavaScriptAdapter;
 static JAVA_ADAPTER: java::JavaAdapter = java::JavaAdapter;
+static C_ADAPTER: c_cpp::CAdapter = c_cpp::CAdapter;
+static CPP_ADAPTER: c_cpp::CppAdapter = c_cpp::CppAdapter;
 
 /// Returns the static adapter for a supported language.
 pub fn adapter_for(language: Language) -> &'static dyn LanguageAdapter {
@@ -127,6 +130,8 @@ pub fn adapter_for(language: Language) -> &'static dyn LanguageAdapter {
         Language::TypeScript => &TS_ADAPTER,
         Language::JavaScript => &JS_ADAPTER,
         Language::Java => &JAVA_ADAPTER,
+        Language::C => &C_ADAPTER,
+        Language::Cpp => &CPP_ADAPTER,
     }
 }
 
@@ -333,6 +338,25 @@ mod tests {
                 .references
                 .iter()
                 .any(|r| matches!(r.name(js_src), "js_comment" | "js_plain"))
+        );
+
+        // C++ skips raw string literals and comments while capturing identifiers.
+        let cpp_src = "/* cpp_comment */\nconst char* s = R\"(raw_ident)\";\nint y = real_val;\n";
+        let cpp = adapter_for(Language::Cpp);
+        parser.set_language(&cpp.ts_language()).unwrap();
+        let tree = parser.parse(cpp_src, None).unwrap();
+        let extracted = cpp.extract(cpp_src, &tree);
+        assert!(
+            extracted
+                .references
+                .iter()
+                .any(|r| r.name(cpp_src) == "real_val")
+        );
+        assert!(
+            !extracted
+                .references
+                .iter()
+                .any(|r| matches!(r.name(cpp_src), "cpp_comment" | "raw_ident"))
         );
     }
 }

@@ -764,6 +764,230 @@ public class UserServiceTest {
 }
 
 #[tokio::test]
+async fn c_and_cpp_headers_namespaces_templates_macros_and_repo_map() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "include/engine.h",
+        r#"#ifndef ENGINE_H
+#define ENGINE_H
+
+#define MAX_CONNS 64
+#define CLAMP(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
+
+typedef struct EngineCtx {
+    int fd;
+} EngineCtx, *EngineCtxPtr;
+
+enum EngineState {
+    ENGINE_IDLE = 0,
+    ENGINE_RUNNING = 1
+};
+
+int engine_run(EngineCtx *ctx);
+
+#endif
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/engine.c",
+        r#"#include "engine.h"
+
+static int validate_ctx(EngineCtx *ctx) {
+    return ctx != NULL && ctx->fd < MAX_CONNS;
+}
+
+int engine_run(EngineCtx *ctx) {
+    if (!validate_ctx(ctx)) {
+        return -1;
+    }
+    return CLAMP(ctx->fd, 0, MAX_CONNS);
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "include/router.h",
+        r#"#ifndef ROUTER_H
+#define ROUTER_H
+
+#include "engine.h"
+
+namespace net {
+
+using RouteId = unsigned long;
+
+template <typename T>
+// Dispatches typed requests through the engine.
+class Router {
+public:
+    explicit Router(EngineCtx *ctx);
+    RouteId dispatch(const T &req);
+};
+
+template <typename T>
+requires (sizeof(T) > 0)
+RouteId hash_route(const T &req) {
+    return static_cast<RouteId>(sizeof(req));
+}
+
+} // namespace net
+
+#endif
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/router.cpp",
+        r#"#include "router.h"
+
+namespace net {
+
+template <typename T>
+RouteId Router<T>::dispatch(const T &req) {
+    EngineCtx ctx{0};
+    return static_cast<RouteId>(engine_run(&ctx));
+}
+
+} // namespace net
+
+extern "C" void bridge_init(EngineCtx *ctx) {
+    engine_run(ctx);
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "tests/router_test.cpp",
+        r#"#include "router.h"
+
+void test_dispatch() {
+    EngineCtx ctx{1};
+    engine_run(&ctx);
+}
+"#,
+    );
+
+    let index = CodeIndex::build(dir.path()).unwrap();
+    assert_eq!(index.stats().files_indexed, 5);
+
+    let eng_h = index.get("include/engine.h").unwrap();
+    assert_eq!(eng_h.language, Language::C);
+    // Include guard `#define ENGINE_H` has no value and should be skipped.
+    assert!(
+        !eng_h.symbols.iter().any(|s| s.name == "ENGINE_H"),
+        "include guard should be ignored: {:?}",
+        eng_h.symbols
+    );
+    for (name, kind) in [
+        ("MAX_CONNS", SymbolKind::Macro),
+        ("CLAMP", SymbolKind::Macro),
+        ("EngineCtx", SymbolKind::Struct),
+        ("EngineCtx", SymbolKind::TypeAlias),
+        ("EngineCtxPtr", SymbolKind::TypeAlias),
+        ("EngineState", SymbolKind::Enum),
+        ("engine_run", SymbolKind::Function),
+    ] {
+        assert!(
+            eng_h
+                .symbols
+                .iter()
+                .any(|s| s.name == name && s.kind == kind),
+            "missing C header symbol `{name}` ({kind}): {:?}",
+            eng_h.symbols
+        );
+    }
+
+    let eng_c = index.get("src/engine.c").unwrap();
+    assert_eq!(eng_c.language, Language::C);
+    assert!(
+        eng_c
+            .symbols
+            .iter()
+            .any(|s| s.name == "validate_ctx" && s.kind == SymbolKind::Function)
+    );
+    assert!(
+        eng_c
+            .symbols
+            .iter()
+            .any(|s| s.name == "engine_run" && s.kind == SymbolKind::Function)
+    );
+
+    // `.h` header containing C++ namespace, template class, and `using` alias parses cleanly via tree-sitter-cpp.
+    let router_h = index.get("include/router.h").unwrap();
+    for (name, kind) in [
+        ("net", SymbolKind::Module),
+        ("RouteId", SymbolKind::TypeAlias),
+        ("Router", SymbolKind::Class),
+        ("dispatch", SymbolKind::Method),
+        ("hash_route", SymbolKind::Function),
+    ] {
+        assert!(
+            router_h
+                .symbols
+                .iter()
+                .any(|s| s.name == name && s.kind == kind),
+            "missing C++ `.h` symbol `{name}` ({kind}): {:?}",
+            router_h.symbols
+        );
+    }
+
+    let router_cpp = index.get("src/router.cpp").unwrap();
+    assert_eq!(router_cpp.language, Language::Cpp);
+    assert!(
+        router_cpp
+            .symbols
+            .iter()
+            .any(|s| s.name == "dispatch" && s.kind == SymbolKind::Method),
+        "missing out-of-line C++ method `dispatch`: {:?}",
+        router_cpp.symbols
+    );
+    assert!(
+        router_cpp
+            .symbols
+            .iter()
+            .any(|s| s.name == "bridge_init" && s.kind == SymbolKind::Function),
+        "missing extern \"C\" function `bridge_init`: {:?}",
+        router_cpp.symbols
+    );
+
+    // Repo map ranks include/engine.h centrally and downweights tests/router_test.cpp.
+    let map = build_repo_map(&index, &RepoMapOptions::default());
+    assert!(map.content.contains("include/engine.h"), "{}", map.content);
+    assert!(map.content.contains("include/router.h"), "{}", map.content);
+    assert_eq!(map.ranked_files[0].path, Path::new("include/engine.h"));
+    let test_pos = map
+        .ranked_files
+        .iter()
+        .position(|f| f.path == Path::new("tests/router_test.cpp"))
+        .unwrap();
+    assert!(
+        test_pos >= 3,
+        "expected C++ test file downweighted: {:?}",
+        map.ranked_files
+    );
+
+    // Structural tools find definitions and cross-file C/C++ references.
+    let guard = PathGuard::default_for(dir.path()).unwrap();
+    let ci =
+        CodeIntel::with_lsp_manager(dir.path(), guard.clone(), CodeIntelConfig::default(), None)
+            .unwrap();
+    let mut reg = Registry::new();
+    ci.register_tools(&mut reg, &Prompts::builtin(), 30);
+
+    let refs = reg
+        .get("find_references")
+        .unwrap()
+        .run(json!({"symbol": "EngineCtx"}))
+        .await
+        .unwrap();
+    assert!(refs.contains("src/engine.c"), "{refs}");
+    assert!(refs.contains("include/router.h"), "{refs}");
+    assert!(refs.contains("src/router.cpp"), "{refs}");
+}
+
+#[tokio::test]
 async fn javascript_and_jsx_esm_commonjs_tools_and_repo_map() {
     let dir = TempDir::new().unwrap();
     write_file(

@@ -936,10 +936,11 @@ macro_rules! make_err {
         );
         #[cfg(not(debug_assertions))]
         const BUDGET_MS: u64 = 200;
-        // Debug builds run our Rust AST walker unoptimized alongside ~28 parallel unit tests
-        // on 3-4 vCPU CI runners (while tree-sitter C grammars compile at opt-level=2).
+        // Debug builds run our Rust AST walker unoptimized alongside ~29 parallel unit tests
+        // on 3-4 vCPU CI runners across the full 400+ file polyglot workspace (while tree-sitter
+        // C grammars compile at opt-level=2).
         #[cfg(debug_assertions)]
-        const BUDGET_MS: u64 = 1_500;
+        const BUDGET_MS: u64 = 2_500;
         assert!(
             index.stats().build_duration_ms < BUDGET_MS,
             "indexing agent-capy took {}ms (budget < {BUDGET_MS}ms)",
