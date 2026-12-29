@@ -25,22 +25,20 @@ fn ts_member_ids(is_tsx: bool) -> &'static TsMemberIds {
     }
 }
 
-fn is_ts_call_property(node: Node<'_>) -> bool {
+fn is_ts_call_property(_field_id: u16, ancestors: &[u16]) -> bool {
     let ids = ts_member_ids(false);
-    node.parent().is_some_and(|p| {
-        p.kind_id() == ids.member_expression
-            && p.parent()
-                .is_some_and(|gp| gp.kind_id() == ids.call_expression)
-    })
+    let len = ancestors.len();
+    len >= 2
+        && ancestors[len - 1] == ids.member_expression
+        && ancestors[len - 2] == ids.call_expression
 }
 
-fn is_tsx_call_property(node: Node<'_>) -> bool {
+fn is_tsx_call_property(_field_id: u16, ancestors: &[u16]) -> bool {
     let ids = ts_member_ids(true);
-    node.parent().is_some_and(|p| {
-        p.kind_id() == ids.member_expression
-            && p.parent()
-                .is_some_and(|gp| gp.kind_id() == ids.call_expression)
-    })
+    let len = ancestors.len();
+    len >= 2
+        && ancestors[len - 1] == ids.member_expression
+        && ancestors[len - 2] == ids.call_expression
 }
 
 fn is_ts_noise(text: &str) -> bool {

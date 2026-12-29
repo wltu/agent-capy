@@ -27,12 +27,12 @@ pub(crate) enum KindAction {
     SkipSubtree = 3,
 }
 
-type NodePred = fn(Node<'_>) -> bool;
+type MemberPred = fn(u16, &[u16]) -> bool;
 
 /// Precomputed per-language lookup table mapping `node.kind_id()` to [`KindAction`].
 pub(crate) struct RefKindTable {
     actions: Box<[KindAction]>,
-    member_pred: Option<NodePred>,
+    member_pred: Option<MemberPred>,
     is_noise: fn(&str) -> bool,
 }
 
@@ -40,7 +40,7 @@ impl RefKindTable {
     pub fn build(
         lang: &tree_sitter::Language,
         emit_kinds: &[&str],
-        member_kind: Option<(&str, NodePred)>,
+        member_kind: Option<(&str, MemberPred)>,
         skip_kinds: &[&str],
         is_noise: fn(&str) -> bool,
     ) -> Self {
@@ -223,13 +223,18 @@ pub(crate) fn collect_references(
     let mut reached_root = false;
     let is_noise = table.is_noise;
     let mut def_idx = 0usize;
+    let mut ancestors: Vec<u16> = Vec::with_capacity(32);
 
     while !reached_root {
         let node = cursor.node();
-        let action = table.action(node.kind_id());
+        let kind_id = node.kind_id();
+        let action = table.action(kind_id);
         let should_emit = match action {
             KindAction::Emit => true,
-            KindAction::CheckMember => table.member_pred.is_some_and(|pred| pred(node)),
+            KindAction::CheckMember => table.member_pred.is_some_and(|pred| {
+                let field_id = cursor.field_id().map_or(0, std::num::NonZeroU16::get);
+                pred(field_id, &ancestors)
+            }),
             KindAction::Descend | KindAction::SkipSubtree => false,
         };
 
@@ -254,6 +259,7 @@ pub(crate) fn collect_references(
         }
 
         if action == KindAction::Descend && cursor.goto_first_child() {
+            ancestors.push(kind_id);
             continue;
         }
         if cursor.goto_next_sibling() {
@@ -264,6 +270,7 @@ pub(crate) fn collect_references(
                 reached_root = true;
                 break;
             }
+            ancestors.pop();
             if cursor.goto_next_sibling() {
                 break;
             }

@@ -26,22 +26,20 @@ fn c_cpp_member_ids(is_cpp: bool) -> &'static CCppMemberIds {
     }
 }
 
-fn is_c_call_field(node: Node<'_>) -> bool {
+fn is_c_call_field(_field_id: u16, ancestors: &[u16]) -> bool {
     let ids = c_cpp_member_ids(false);
-    node.parent().is_some_and(|p| {
-        p.kind_id() == ids.field_expression
-            && p.parent()
-                .is_some_and(|gp| gp.kind_id() == ids.call_expression)
-    })
+    let len = ancestors.len();
+    len >= 2
+        && ancestors[len - 1] == ids.field_expression
+        && ancestors[len - 2] == ids.call_expression
 }
 
-fn is_cpp_call_field(node: Node<'_>) -> bool {
+fn is_cpp_call_field(_field_id: u16, ancestors: &[u16]) -> bool {
     let ids = c_cpp_member_ids(true);
-    node.parent().is_some_and(|p| {
-        p.kind_id() == ids.field_expression
-            && p.parent()
-                .is_some_and(|gp| gp.kind_id() == ids.call_expression)
-    })
+    let len = ancestors.len();
+    len >= 2
+        && ancestors[len - 1] == ids.field_expression
+        && ancestors[len - 2] == ids.call_expression
 }
 
 fn is_c_cpp_noise(text: &str) -> bool {

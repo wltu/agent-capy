@@ -22,13 +22,12 @@ fn js_member_ids() -> &'static JsMemberIds {
     })
 }
 
-fn is_js_call_property(node: Node<'_>) -> bool {
+fn is_js_call_property(_field_id: u16, ancestors: &[u16]) -> bool {
     let ids = js_member_ids();
-    node.parent().is_some_and(|p| {
-        p.kind_id() == ids.member_expression
-            && p.parent()
-                .is_some_and(|gp| gp.kind_id() == ids.call_expression)
-    })
+    let len = ancestors.len();
+    len >= 2
+        && ancestors[len - 1] == ids.member_expression
+        && ancestors[len - 2] == ids.call_expression
 }
 
 fn is_js_noise(text: &str) -> bool {
