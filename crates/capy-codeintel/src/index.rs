@@ -47,12 +47,15 @@ pub struct CodeIndex {
     files: BTreeMap<PathBuf, ParsedFile>,
     options: IndexOptions,
     stats: IndexStats,
+    cached_gitignore: Option<(Option<std::time::SystemTime>, ignore::gitignore::Gitignore)>,
+    cached_base_rank: std::sync::Mutex<Option<std::sync::Arc<Vec<crate::repomap::RankedFile>>>>,
 }
 
 struct CandidateFile {
+    abs: PathBuf,
     rel: PathBuf,
     language: Language,
-    source: String,
+    size: u64,
 }
 
 impl CodeIndex {
@@ -118,37 +121,68 @@ impl CodeIndex {
                 continue;
             }
 
-            let Ok(bytes) = std::fs::read(&abs_path) else {
-                continue;
-            };
-            if bytes.contains(&0) {
-                stats.files_skipped_binary += 1;
-                continue;
-            }
-            let Ok(source) = String::from_utf8(bytes) else {
-                stats.files_skipped_binary += 1;
-                continue;
-            };
-
             let rel = normalize_rel_path(&root, &abs_path);
             candidates.push(CandidateFile {
+                abs: abs_path,
                 rel,
                 language,
-                source,
+                size: meta.len(),
             });
         }
 
-        let files = parse_candidates_parallel(candidates)?;
+        let (files, skipped_binary) = parse_candidates_parallel(candidates)?;
+        stats.files_skipped_binary += skipped_binary;
         stats.parse_count = files.len() as u64;
         stats.files_indexed = files.len();
         stats.build_duration_ms = started.elapsed().as_millis() as u64;
+
+        let cached_gitignore = load_root_gitignore(&root);
 
         Ok(Self {
             root,
             files,
             options,
             stats,
+            cached_gitignore,
+            cached_base_rank: std::sync::Mutex::new(None),
         })
+    }
+
+    fn invalidate_rank_cache(&self) {
+        if let Ok(mut guard) = self.cached_base_rank.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn cached_base_rank(&self) -> std::sync::Arc<Vec<crate::repomap::RankedFile>> {
+        if let Ok(guard) = self.cached_base_rank.lock()
+            && let Some(cached) = guard.as_ref()
+        {
+            return std::sync::Arc::clone(cached);
+        }
+        let computed = std::sync::Arc::new(crate::repomap::rank_files_uncached(self, &[]));
+        if let Ok(mut guard) = self.cached_base_rank.lock() {
+            *guard = Some(std::sync::Arc::clone(&computed));
+        }
+        computed
+    }
+
+    fn is_root_gitignored(&mut self, abs: &Path, is_dir: bool) -> bool {
+        let gitignore_path = self.root.join(".gitignore");
+        let cur_mtime = std::fs::metadata(&gitignore_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let needs_reload = match (&self.cached_gitignore, cur_mtime) {
+            (None, None) => false,
+            (Some((cached_mtime, _)), cur) => *cached_mtime != cur,
+            (None, Some(_)) => true,
+        };
+        if needs_reload {
+            self.cached_gitignore = load_root_gitignore(&self.root);
+        }
+        self.cached_gitignore
+            .as_ref()
+            .is_some_and(|(_, gi)| gi.matched_path_or_any_parents(abs, is_dir).is_ignore())
     }
 
     /// Re-parses a single file (using incremental `old_tree.edit(...)` when previously indexed),
@@ -168,6 +202,9 @@ impl CodeIndex {
                     return Ok(false);
                 };
                 let removed = self.files.remove(&rel).is_some();
+                if removed {
+                    self.invalidate_rank_cache();
+                }
                 self.stats.files_indexed = self.files.len();
                 return Ok(removed);
             }
@@ -179,6 +216,9 @@ impl CodeIndex {
                 return Ok(false);
             };
             let removed = self.files.remove(&rel).is_some();
+            if removed {
+                self.invalidate_rank_cache();
+            }
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
         }
@@ -194,6 +234,9 @@ impl CodeIndex {
 
         if has_ignored_dir_component(&rel) {
             let removed = self.files.remove(&rel).is_some();
+            if removed {
+                self.invalidate_rank_cache();
+            }
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
         }
@@ -201,22 +244,34 @@ impl CodeIndex {
             && guard.is_denied(&abs)
         {
             let removed = self.files.remove(&rel).is_some();
+            if removed {
+                self.invalidate_rank_cache();
+            }
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
         }
-        if is_root_gitignored(&self.root, &abs, false) {
+        if self.is_root_gitignored(&abs, false) {
             let removed = self.files.remove(&rel).is_some();
+            if removed {
+                self.invalidate_rank_cache();
+            }
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
         }
         let Some(language) = Language::from_path(&abs) else {
             let removed = self.files.remove(&rel).is_some();
+            if removed {
+                self.invalidate_rank_cache();
+            }
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
         };
 
         if lmeta.len() > self.options.max_file_bytes {
             let removed = self.files.remove(&rel).is_some();
+            if removed {
+                self.invalidate_rank_cache();
+            }
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
         }
@@ -227,11 +282,17 @@ impl CodeIndex {
         })?;
         if bytes.contains(&0) {
             let removed = self.files.remove(&rel).is_some();
+            if removed {
+                self.invalidate_rank_cache();
+            }
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
         }
         let Ok(source) = String::from_utf8(bytes) else {
             let removed = self.files.remove(&rel).is_some();
+            if removed {
+                self.invalidate_rank_cache();
+            }
             self.stats.files_indexed = self.files.len();
             return Ok(removed);
         };
@@ -278,6 +339,7 @@ impl CodeIndex {
         )?;
         self.stats.parse_count += 1;
         self.files.insert(rel, parsed);
+        self.invalidate_rank_cache();
         self.stats.files_indexed = self.files.len();
         Ok(true)
     }
@@ -297,8 +359,12 @@ impl CodeIndex {
         }
         let before = self.files.len();
         self.files.retain(|k, _| !k.starts_with(&rel_dir));
+        let changed = self.files.len() != before;
+        if changed {
+            self.invalidate_rank_cache();
+        }
         self.stats.files_indexed = self.files.len();
-        self.files.len() != before
+        changed
     }
 
     pub fn root(&self) -> &Path {
@@ -326,23 +392,43 @@ impl CodeIndex {
     }
 }
 
+fn read_candidate_source(abs: &Path) -> Option<Result<String, ()>> {
+    let bytes = std::fs::read(abs).ok()?;
+    if bytes.contains(&0) {
+        return Some(Err(()));
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => Some(Ok(s)),
+        Err(_) => Some(Err(())),
+    }
+}
+
 fn parse_candidates_parallel(
     mut candidates: Vec<CandidateFile>,
-) -> Result<BTreeMap<PathBuf, ParsedFile>, CodeIntelError> {
+) -> Result<(BTreeMap<PathBuf, ParsedFile>, usize), CodeIntelError> {
     if candidates.len() <= 4 {
         let mut parsers = HashMap::new();
         let mut files = BTreeMap::new();
+        let mut skipped_binary = 0usize;
         for c in candidates {
+            let source = match read_candidate_source(&c.abs) {
+                Some(Ok(s)) => s,
+                Some(Err(())) => {
+                    skipped_binary += 1;
+                    continue;
+                }
+                None => continue,
+            };
             let parser = parser_for(&mut parsers, c.language, &c.rel)?;
-            let parsed = parse_source(parser, c.language, &c.rel, c.source, None)?;
+            let parsed = parse_source(parser, c.language, &c.rel, source, None)?;
             files.insert(c.rel, parsed);
         }
-        return Ok(files);
+        return Ok((files, skipped_binary));
     }
 
     // Schedule largest files first (LPT) so tail workers finish on small files rather than
     // idling behind a single late large file. Output BTreeMap remains deterministic by path.
-    candidates.sort_unstable_by_key(|c| std::cmp::Reverse(c.source.len()));
+    candidates.sort_unstable_by_key(|c| std::cmp::Reverse(c.size));
 
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -350,14 +436,14 @@ fn parse_candidates_parallel(
         .min(candidates.len());
 
     // Move each candidate into an Option slot so scoped workers can take ownership cleanly
-    // without cloning source buffers.
+    // without cloning path buffers.
     let slots: Vec<std::sync::Mutex<Option<CandidateFile>>> = candidates
         .into_iter()
         .map(|c| std::sync::Mutex::new(Some(c)))
         .collect();
     let next = AtomicUsize::new(0);
 
-    let per_worker_results: Vec<Result<Vec<(PathBuf, ParsedFile)>, CodeIntelError>> =
+    let per_worker_results: Vec<Result<(Vec<(PathBuf, ParsedFile)>, usize), CodeIntelError>> =
         std::thread::scope(|scope| {
             let slots_ref = &slots;
             let next_ref = &next;
@@ -366,6 +452,7 @@ fn parse_candidates_parallel(
                     scope.spawn(move || {
                         let mut parsers = HashMap::new();
                         let mut local = Vec::new();
+                        let mut local_binary = 0usize;
                         loop {
                             let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                             if idx >= slots_ref.len() {
@@ -374,11 +461,19 @@ fn parse_candidates_parallel(
                             let Some(c) = slots_ref[idx].lock().unwrap().take() else {
                                 continue;
                             };
+                            let source = match read_candidate_source(&c.abs) {
+                                Some(Ok(s)) => s,
+                                Some(Err(())) => {
+                                    local_binary += 1;
+                                    continue;
+                                }
+                                None => continue,
+                            };
                             let parser = parser_for(&mut parsers, c.language, &c.rel)?;
-                            let parsed = parse_source(parser, c.language, &c.rel, c.source, None)?;
+                            let parsed = parse_source(parser, c.language, &c.rel, source, None)?;
                             local.push((c.rel, parsed));
                         }
-                        Ok(local)
+                        Ok((local, local_binary))
                     })
                 })
                 .collect();
@@ -390,12 +485,15 @@ fn parse_candidates_parallel(
         });
 
     let mut files = BTreeMap::new();
+    let mut skipped_binary = 0usize;
     for worker_res in per_worker_results {
-        for (rel, parsed) in worker_res? {
+        let (worker_files, worker_bin) = worker_res?;
+        skipped_binary += worker_bin;
+        for (rel, parsed) in worker_files {
             files.insert(rel, parsed);
         }
     }
-    Ok(files)
+    Ok((files, skipped_binary))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -527,13 +625,18 @@ fn has_ignored_dir_component(rel: &Path) -> bool {
         .is_some_and(|p| p.components().any(|c| is_ignored_dir_name(c.as_os_str())))
 }
 
-fn is_root_gitignored(root: &Path, abs: &Path, is_dir: bool) -> bool {
+fn load_root_gitignore(
+    root: &Path,
+) -> Option<(Option<std::time::SystemTime>, ignore::gitignore::Gitignore)> {
     let gitignore_path = root.join(".gitignore");
     if !gitignore_path.is_file() {
-        return false;
+        return None;
     }
+    let mtime = std::fs::metadata(&gitignore_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
     let (gi, _err) = ignore::gitignore::Gitignore::new(gitignore_path);
-    gi.matched_path_or_any_parents(abs, is_dir).is_ignore()
+    Some((mtime, gi))
 }
 
 /// Resolves a missing, deleted, or symlinked path relative to canonical `root` by canonicalizing

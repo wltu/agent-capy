@@ -1,7 +1,7 @@
 use crate::index::CodeIndex;
 use crate::model::{Language, ParsedFile, Symbol, SymbolKind};
 use capy_core::context::estimate_str_tokens;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const PAGERANK_DAMPING: f64 = 0.85;
@@ -118,17 +118,24 @@ pub fn build_repo_map(index: &CodeIndex, options: &RepoMapOptions) -> RepoMap {
 /// (`src != dst`), weighted by `ln(1 + ref_count) / defining_file_count` so core
 /// uniquely-defined abstractions outweigh ubiquitous method names.
 pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile> {
-    let paths: Vec<&PathBuf> = index.files().keys().collect();
-    let n = paths.len();
+    if focus_files.is_empty() {
+        return (*index.cached_base_rank()).clone();
+    }
+    rank_files_uncached(index, focus_files)
+}
+
+pub(crate) fn rank_files_uncached(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile> {
+    let entries: Vec<(&PathBuf, &ParsedFile)> = index.files().iter().collect();
+    let n = entries.len();
     if n == 0 {
         return Vec::new();
     }
 
-    // Map symbol name -> sorted distinct defining file indices, weighted by symbol kind
-    // so cross-file type/trait definitions dominate over private helpers and module stubs.
-    let mut definitions: BTreeMap<&str, BTreeMap<usize, f64>> = BTreeMap::new();
-    for (idx, path) in paths.iter().enumerate() {
-        let parsed = &index.files()[*path];
+    // Map symbol name -> sorted distinct `(file_idx, kind_weight)` entries.
+    // Because `entries` is iterated in ascending `idx` order, each Vec stays sorted by `idx`.
+    let mut definitions: std::collections::HashMap<&str, Vec<(usize, f64)>> =
+        std::collections::HashMap::with_capacity(n * 8);
+    for (idx, &(_, parsed)) in entries.iter().enumerate() {
         let trait_names: HashSet<&str> = if parsed.language == Language::Rust {
             parsed
                 .symbols
@@ -150,13 +157,15 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
             else {
                 continue;
             };
-            let entry = definitions
-                .entry(sym.name.as_str())
-                .or_default()
-                .entry(idx)
-                .or_insert(0.0);
-            if kind_weight > *entry {
-                *entry = kind_weight;
+            let list = definitions.entry(sym.name.as_str()).or_default();
+            if let Some(last) = list.last_mut()
+                && last.0 == idx
+            {
+                if kind_weight > last.1 {
+                    last.1 = kind_weight;
+                }
+            } else {
+                list.push((idx, kind_weight));
             }
         }
     }
@@ -164,17 +173,28 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
     // Build weighted directed adjacency lists: out_edges[src] = Vec<(dst, weight)>.
     let mut out_edges: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     let mut out_weight_sum: Vec<f64> = vec![0.0; n];
+    let mut ref_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(256);
+    let mut ref_sorted: Vec<(&str, usize)> = Vec::with_capacity(256);
+    let mut dst_weights: Vec<f64> = vec![0.0; n];
+    let mut touched: Vec<usize> = Vec::with_capacity(64);
+    let is_test: Vec<bool> = entries.iter().map(|&(p, _)| is_test_path(p)).collect();
 
-    for (src_idx, path) in paths.iter().enumerate() {
-        let parsed = &index.files()[*path];
-        // Use BTreeMap so floating-point accumulation order is 100% deterministic across runs.
-        let mut ref_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (src_idx, &(_, parsed)) in entries.iter().enumerate() {
+        ref_counts.clear();
         for r in &parsed.references {
-            *ref_counts.entry(r.name(&parsed.source)).or_insert(0) += 1;
+            let name = r.name(&parsed.source);
+            if definitions.contains_key(name) {
+                *ref_counts.entry(name).or_insert(0) += 1;
+            }
         }
+        // Sort matched identifiers once so floating-point accumulation order is 100% deterministic.
+        ref_sorted.clear();
+        ref_sorted.extend(ref_counts.iter().map(|(&k, &v)| (k, v)));
+        ref_sorted.sort_unstable_by_key(|&(k, _)| k);
 
-        let mut dst_weights: BTreeMap<usize, f64> = BTreeMap::new();
-        for (ident, count) in ref_counts {
+        touched.clear();
+        for &(ident, count) in &ref_sorted {
             let Some(def_files) = definitions.get(ident) else {
                 continue;
             };
@@ -183,16 +203,23 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
             }
             let idf = 1.0 / (def_files.len() as f64);
             let tf = (1.0 + count as f64).ln();
-            for (&dst_idx, &kind_weight) in def_files {
+            let scale = tf * idf;
+            for &(dst_idx, kind_weight) in def_files {
                 if dst_idx != src_idx {
-                    *dst_weights.entry(dst_idx).or_insert(0.0) += tf * idf * kind_weight;
+                    if dst_weights[dst_idx] == 0.0 {
+                        touched.push(dst_idx);
+                    }
+                    dst_weights[dst_idx] += scale * kind_weight;
                 }
             }
         }
 
+        touched.sort_unstable();
         let mut total = 0.0;
-        for (dst_idx, mut w) in dst_weights {
-            if is_test_path(paths[dst_idx]) {
+        for &dst_idx in &touched {
+            let mut w = dst_weights[dst_idx];
+            dst_weights[dst_idx] = 0.0;
+            if is_test[dst_idx] {
                 w *= 0.15;
             }
             if w > 0.0 {
@@ -206,8 +233,8 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
     // Personalization vector (uniform base, downweighted for test paths, boosted for focus files).
     let mut personalization = vec![0.0f64; n];
     let mut p_sum = 0.0;
-    for (idx, path) in paths.iter().enumerate() {
-        let mut p = if is_test_path(path) { 0.25 } else { 1.0 };
+    for (idx, &(path, _)) in entries.iter().enumerate() {
+        let mut p = if is_test[idx] { 0.25 } else { 1.0 };
         if is_focused(path, focus_files) {
             p += FOCUS_PERSONALIZATION_BOOST;
         }
@@ -249,10 +276,10 @@ pub fn rank_files(index: &CodeIndex, focus_files: &[PathBuf]) -> Vec<RankedFile>
         std::mem::swap(&mut ranks, &mut next);
     }
 
-    let mut ranked: Vec<RankedFile> = paths
+    let mut ranked: Vec<RankedFile> = entries
         .into_iter()
         .enumerate()
-        .map(|(idx, path)| RankedFile {
+        .map(|(idx, (path, _))| RankedFile {
             path: path.clone(),
             score: ranks[idx],
         })

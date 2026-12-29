@@ -1,6 +1,5 @@
 use crate::index::CodeIndex;
 use crate::model::{Language, Symbol, SymbolKind};
-use crate::repomap::rank_files;
 use capy_core::tool::{
     Tool, ToolError, ToolFuture, Typed, TypedTool, limits, truncate, truncate_line,
 };
@@ -482,7 +481,7 @@ fn find_definitions_treesitter(
     }
 
     if matches.len() > 1 {
-        let ranked = rank_files(idx, &[]);
+        let ranked = idx.cached_base_rank();
         let rank_pos: HashMap<&Path, usize> = ranked
             .iter()
             .enumerate()
