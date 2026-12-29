@@ -124,7 +124,7 @@ pub struct RunResourceSlots {
     pub mcp: Arc<tokio::sync::Mutex<Option<capy_mcp::McpManager>>>,
     #[cfg(feature = "codeintel")]
     pub codeintel: Arc<tokio::sync::Mutex<Option<Arc<capy_codeintel::CodeIntel>>>>,
-    #[cfg(feature = "sandbox")]
+    #[cfg(all(feature = "sandbox", feature = "tui"))]
     pub isolated_workspace:
         Arc<tokio::sync::Mutex<Option<(capy_sandbox::workspace::IsolatedWorkspace, String)>>>,
 }
@@ -143,7 +143,7 @@ impl RunResourceSlots {
 
     /// Saves any still-pending isolated workspace handoff (e.g. after TUI `ForceStop` or `Quit`)
     /// so non-empty diffs are never silently deleted when a `/run` future is aborted.
-    #[cfg(feature = "sandbox")]
+    #[cfg(all(feature = "sandbox", feature = "tui"))]
     pub async fn save_pending_isolated_workspace(
         &self,
     ) -> Option<Result<Option<capy_sandbox::workspace::SavedWorkspaceManifest>, String>> {
@@ -948,12 +948,12 @@ pub async fn run_long_in_tui(
 
     slots.shutdown_all().await;
 
-    let run_id_label = run_res
-        .as_ref()
-        .map(|(st, _)| st.run_id.clone())
-        .unwrap_or_else(|_| "error".into());
     #[cfg(feature = "sandbox")]
     if let Some((ws, _)) = slots.isolated_workspace.lock().await.take() {
+        let run_id_label = run_res
+            .as_ref()
+            .map(|(st, _)| st.run_id.clone())
+            .unwrap_or_else(|_| "error".into());
         match save_or_cleanup_isolated_workspace_async(ws, run_id_label).await {
             Ok(Some(manifest)) => {
                 let _ = driver_tx
