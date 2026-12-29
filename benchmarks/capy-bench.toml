@@ -1,0 +1,112 @@
+# Container-only capy user config for external benchmarks (Terminal-Bench & SWE-bench).
+# Safe ONLY inside disposable benchmark Docker containers.
+
+provider = "capy-infer"
+model = "muse-glimmer-1.5-4bit"
+max_turns = 50
+timeout_secs = 120
+context_window = 32768
+show_reasoning = false
+
+[providers.capy-infer]
+endpoint = "http://host.docker.internal:8080/v1"
+
+[providers.ollama]
+endpoint = "http://host.docker.internal:11434/v1"
+
+[sandbox]
+enabled = false
+
+[permissions]
+# Allow standard CLI / build / test binaries inside the isolated benchmark container.
+allow_run = [
+    ["bash", "*"],
+    ["sh", "*"],
+    ["/bin/bash", "*"],
+    ["/bin/sh", "*"],
+    ["env", "*"],
+    ["python", "*"],
+    ["python3", "*"],
+    ["pytest", "*"],
+    ["pip", "*"],
+    ["pip3", "*"],
+    ["uv", "*"],
+    ["conda", "*"],
+    ["tox", "*"],
+    ["nox", "*"],
+    ["git", "*"],
+    ["cargo", "*"],
+    ["rustc", "*"],
+    ["rustup", "*"],
+    ["go", "*"],
+    ["node", "*"],
+    ["npm", "*"],
+    ["npx", "*"],
+    ["pnpm", "*"],
+    ["yarn", "*"],
+    ["bun", "*"],
+    ["make", "*"],
+    ["cmake", "*"],
+    ["ninja", "*"],
+    ["meson", "*"],
+    ["gcc", "*"],
+    ["g++", "*"],
+    ["cc", "*"],
+    ["clang", "*"],
+    ["clang++", "*"],
+    ["mvn", "*"],
+    ["gradle", "*"],
+    ["./gradlew", "*"],
+    ["javac", "*"],
+    ["java", "*"],
+    ["dotnet", "*"],
+    ["ruby", "*"],
+    ["bundle", "*"],
+    ["rspec", "*"],
+    ["php", "*"],
+    ["composer", "*"],
+    ["phpunit", "*"],
+    ["ls", "*"],
+    ["find", "*"],
+    ["grep", "*"],
+    ["rg", "*"],
+    ["fd", "*"],
+    ["cat", "*"],
+    ["head", "*"],
+    ["tail", "*"],
+    ["wc", "*"],
+    ["sort", "*"],
+    ["uniq", "*"],
+    ["cut", "*"],
+    ["tr", "*"],
+    ["sed", "*"],
+    ["awk", "*"],
+    ["diff", "*"],
+    ["patch", "*"],
+    ["mkdir", "*"],
+    ["cp", "*"],
+    ["mv", "*"],
+    ["rm", "*"],
+    ["touch", "*"],
+    ["chmod", "*"],
+    ["ln", "*"],
+    ["tar", "*"],
+    ["gzip", "*"],
+    ["gunzip", "*"],
+    ["unzip", "*"],
+    ["zip", "*"],
+    ["jq", "*"],
+    ["curl", "*"],
+    ["wget", "*"],
+    ["which", "*"],
+    ["file", "*"],
+    ["stat", "*"],
+    ["ps", "*"],
+    ["pkill", "*"],
+    ["kill", "*"],
+    ["sqlite3", "*"],
+    ["psql", "*"],
+    ["redis-cli", "*"],
+    ["apt-get", "*"],
+    ["dpkg", "*"],
+]

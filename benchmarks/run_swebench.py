@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Run agent-capy on SWE-bench Verified or SWE-bench Multilingual inside official Docker images.
+
+Generates standard SWE-bench `predictions.jsonl` patches and prints (or optionally executes)
+the official `swebench.harness.run_evaluation` grading command.
+
+Examples:
+    # Dry-run: verify dataset loading and stratified 50-task selection (no Docker / LLM calls)
+    benchmarks/.venv/bin/python benchmarks/run_swebench.py --dataset verified --subset 50 --dry-run
+
+    # Generate predictions for a 50-task stratified ablation slice on local Ollama ($0)
+    benchmarks/.venv/bin/python benchmarks/run_swebench.py \
+        --dataset verified --subset 50 --seed 42 \
+        --model qwen3.8-27b:latest --codeintel treesitter --run-id capy-v2-qwen38
+
+    # Grade predictions with the official SWE-bench Docker harness
+    benchmarks/.venv/bin/python -m swebench.harness.run_evaluation \
+        --dataset_name SWE-bench/SWE-bench_Verified \
+        --predictions_path benchmarks/results/capy-v2-qwen38/predictions.jsonl \
+        --max_workers 2 --run_id capy-v2-qwen38
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import random
+import shlex
+import subprocess
+import sys
+import tarfile
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from datasets import load_dataset
+
+_BENCHMARKS_DIR = Path(__file__).resolve().parent
+_DEFAULT_BIN_DIR = _BENCHMARKS_DIR / "bin"
+_DEFAULT_CONFIG = _BENCHMARKS_DIR / "capy-bench.toml"
+_DEFAULT_RESULTS_DIR = _BENCHMARKS_DIR / "results"
+
+DATASETS: dict[str, tuple[str, str]] = {
+    "verified": ("SWE-bench/SWE-bench_Verified", "test"),
+    "multilingual": ("SWE-bench/SWE-bench_Multilingual", "test"),
+}
+
+
+def stratified_sample(
+    instances: list[dict[str, Any]], count: int, seed: int
+) -> list[dict[str, Any]]:
+    """Select `count` instances proportionally across repositories with a deterministic seed."""
+    if count <= 0 or count >= len(instances):
+        return list(instances)
+
+    rng = random.Random(seed)
+    by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for inst in instances:
+        by_repo[inst.get("repo", "unknown")].append(inst)
+
+    for repo_items in by_repo.values():
+        rng.shuffle(repo_items)
+
+    # Largest-remainder proportional allocation across repositories.
+    repos = sorted(by_repo.keys())
+    total = len(instances)
+    quotas: dict[str, int] = {}
+    remainders: dict[str, float] = {}
+    for repo in repos:
+        exact = count * len(by_repo[repo]) / total
+        quota = min(len(by_repo[repo]), int(exact))
+        quotas[repo] = quota
+        remainders[repo] = exact - quota
+
+    left = count - sum(quotas.values())
+    if left > 0:
+        spare = [r for r in repos if quotas[r] < len(by_repo[r])]
+        spare.sort(key=lambda r: (-remainders[r], r))
+        for repo in spare[:left]:
+            quotas[repo] += 1
+
+    selected: list[dict[str, Any]] = []
+    for repo in repos:
+        selected.extend(by_repo[repo][: quotas[repo]])
+
+    selected.sort(key=lambda x: x["instance_id"])
+    return selected
+
+
+def _make_tar_bytes(files: list[tuple[str, bytes, int]]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for arcname, data, mode in files:
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(data)
+            info.mode = mode
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _resolve_binary(arch: str, override: str | None) -> Path:
+    if override:
+        path = Path(override).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"capy binary not found: {path}")
+        return path
+
+    norm = arch.strip().lower()
+    if norm in ("aarch64", "arm64"):
+        path = _DEFAULT_BIN_DIR / "capy-linux-aarch64"
+    elif norm in ("x86_64", "amd64"):
+        path = _DEFAULT_BIN_DIR / "capy-linux-x86_64"
+    else:
+        raise RuntimeError(f"Unsupported container arch: {arch!r}")
+
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Missing Linux capy binary at {path}. Build it with cargo zigbuild first."
+        )
+    return path
+
+
+def _build_task_prompt(instance: dict[str, Any]) -> str:
+    repo = instance.get("repo", "")
+    problem = instance.get("problem_statement", "").strip()
+    return (
+        f"You are working in the repository `{repo}` at `/testbed`.\n"
+        "Resolve the following GitHub issue by editing the repository directly and "
+        "verifying your fix with the relevant tests. Do not commit your changes; leave "
+        "your final edits cleanly in the working tree.\n\n"
+        f"<issue>\n{problem}\n</issue>\n"
+    )
+
+
+def _run_instance_in_docker(
+    instance: dict[str, Any],
+    args: argparse.Namespace,
+    run_dir: Path,
+) -> dict[str, Any]:
+    import docker
+    from swebench.harness.utils import make_test_spec
+
+    spec = make_test_spec(instance)
+    image_name = spec.image
+    client = docker.from_env(timeout=max(int(args.instance_timeout) + 120, 300))
+
+    try:
+        client.images.get(image_name)
+    except docker.errors.ImageNotFound:
+        print(f"  pulling {image_name}...", flush=True)
+        client.images.pull(image_name)
+
+    container = client.containers.run(
+        image_name,
+        command="sleep infinity",
+        detach=True,
+        working_dir="/testbed",
+        extra_hosts={"host.docker.internal": "host-gateway"},
+    )
+
+    started = time.monotonic()
+    instance_id = instance["instance_id"]
+    log_dir = run_dir / "logs" / instance_id
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        arch_code, arch_out = container.exec_run("uname -m")
+        if arch_code != 0:
+            raise RuntimeError(f"uname -m failed: {arch_out!r}")
+        arch = arch_out.decode("utf-8", errors="replace").strip()
+
+        local_bin = _resolve_binary(arch, args.binary)
+        local_cfg = Path(args.config).expanduser().resolve()
+        prompt_bytes = _build_task_prompt(instance).encode("utf-8")
+
+        tar_bin = _make_tar_bytes([("capy", local_bin.read_bytes(), 0o755)])
+        container.put_archive("/usr/local/bin", tar_bin)
+
+        tar_tmp = _make_tar_bytes(
+            [
+                ("capy-bench.toml", local_cfg.read_bytes(), 0o644),
+                ("capy-prompt.txt", prompt_bytes, 0o644),
+            ]
+        )
+        container.put_archive("/tmp", tar_tmp)
+
+        endpoint = args.endpoint or (
+            "http://host.docker.internal:8080/v1"
+            if args.provider == "capy-infer"
+            else "http://host.docker.internal:11434/v1"
+            if args.provider == "ollama"
+            else None
+        )
+
+        capy_argv = [
+            "/usr/local/bin/capy",
+            "-p",
+            "--allow-writes",
+            "--no-sandbox",
+            "--output-format",
+            "stream-json",
+            "--config",
+            "/tmp/capy-bench.toml",
+            "--provider",
+            args.provider,
+            "--model",
+            args.model,
+            "--max-turns",
+            str(args.max_turns),
+            "--context-window",
+            str(args.context_window),
+            "--temperature",
+            str(args.temperature),
+            "--timeout",
+            str(args.cmd_timeout),
+        ]
+        if endpoint:
+            capy_argv.extend(["--endpoint", endpoint])
+        if args.codeintel:
+            capy_argv.extend(["--codeintel", args.codeintel])
+        if args.attempts > 1:
+            capy_argv.extend(["--attempts", str(args.attempts), "--apply", "--model-judge"])
+
+        exec_env = {
+            k: os.environ[k]
+            for k in (
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+                "GEMINI_API_KEY",
+                "OPENAI_BASE_URL",
+                "OLLAMA_HOST",
+            )
+            if os.environ.get(k)
+        }
+
+        shell_cmd = (
+            f"timeout {int(args.instance_timeout)} "
+            f"{shlex.join(capy_argv)} < /tmp/capy-prompt.txt "
+            f"> /tmp/capy-stream.jsonl 2> /tmp/capy-stderr.log"
+        )
+        exit_code, _ = container.exec_run(
+            ["bash", "-lc", shell_cmd],
+            workdir="/testbed",
+            environment=exec_env or None,
+        )
+
+        # Save stream & stderr logs
+        for remote, local_name in (
+            ("/tmp/capy-stream.jsonl", "capy-stream.jsonl"),
+            ("/tmp/capy-stderr.log", "capy-stderr.log"),
+        ):
+            rc, out = container.exec_run(["cat", remote])
+            if rc == 0 and out:
+                (log_dir / local_name).write_bytes(out)
+
+        # Extract git diff against HEAD including newly created files (excluding ephemeral `.capy`)
+        diff_code, diff_out = container.exec_run(
+            [
+                "bash",
+                "-lc",
+                "git -C /testbed add -N -- . ':(exclude).capy' && "
+                "git -C /testbed diff HEAD -- . ':(exclude).capy'",
+            ],
+            workdir="/testbed",
+        )
+        patch = (
+            diff_out.decode("utf-8", errors="replace") if diff_code == 0 else ""
+        )
+        elapsed = round(time.monotonic() - started, 2)
+
+        return {
+            "instance_id": instance_id,
+            "model_name_or_path": args.run_id,
+            "model_patch": patch,
+            "capy_exit_code": exit_code,
+            "elapsed_sec": elapsed,
+        }
+    finally:
+        try:
+            container.remove(force=True)
+        except Exception:
+            pass
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dataset",
+        choices=sorted(DATASETS.keys()),
+        default="verified",
+        help="SWE-bench dataset split to run (default: verified)",
+    )
+    parser.add_argument(
+        "--subset",
+        type=int,
+        default=0,
+        help="Stratified subset size (0 = full dataset)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for stratified subset selection",
+    )
+    parser.add_argument(
+        "--instance-ids",
+        nargs="+",
+        default=None,
+        help="Explicit list of instance IDs to run",
+    )
+    parser.add_argument("--provider", default="ollama")
+    parser.add_argument("--model", default="qwen3.8-27b:latest")
+    parser.add_argument(
+        "--endpoint",
+        default=None,
+        help=(
+            "Override LLM endpoint (defaults to http://host.docker.internal:8080/v1 "
+            "for capy-infer and http://host.docker.internal:11434/v1 for ollama)"
+        ),
+    )
+    parser.add_argument("--codeintel", default=None, choices=["off", "treesitter", "full"])
+    parser.add_argument("--attempts", type=int, default=1)
+    parser.add_argument("--max-turns", type=int, default=50)
+    parser.add_argument("--context-window", type=int, default=32768)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--cmd-timeout", type=int, default=120)
+    parser.add_argument("--instance-timeout", type=int, default=1800)
+    parser.add_argument("--binary", default=None, help="Override Linux capy binary path")
+    parser.add_argument("--config", default=str(_DEFAULT_CONFIG))
+    parser.add_argument("--run-id", default="capy-local")
+    parser.add_argument("--out-dir", default=str(_DEFAULT_RESULTS_DIR))
+    parser.add_argument(
+        "--grade",
+        action="store_true",
+        help="Run official swebench.harness.run_evaluation immediately after generating patches",
+    )
+    parser.add_argument("--max-workers", type=int, default=2)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Load dataset and print selected instance IDs without starting Docker or LLM calls",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    dataset_name, split = DATASETS[args.dataset]
+    print(f"Loading {dataset_name} ({split})...", flush=True)
+    ds = load_dataset(dataset_name, split=split)
+    instances = [dict(row) for row in ds]
+
+    if args.instance_ids:
+        wanted = set(args.instance_ids)
+        selected = [row for row in instances if row["instance_id"] in wanted]
+    elif args.subset > 0:
+        selected = stratified_sample(instances, args.subset, args.seed)
+    else:
+        selected = instances
+
+    print(
+        f"Selected {len(selected)} / {len(instances)} instances "
+        f"(dataset={args.dataset}, seed={args.seed}).",
+        flush=True,
+    )
+
+    if args.dry_run:
+        repos = sorted({row["repo"] for row in selected})
+        print(f"Repos ({len(repos)}): {', '.join(repos[:10])}" + (" ..." if len(repos) > 10 else ""))
+        print("First 5 instances:", [row["instance_id"] for row in selected[:5]])
+        return 0
+
+    run_dir = Path(args.out_dir).expanduser().resolve() / args.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    predictions_path = run_dir / "predictions.jsonl"
+
+    done_ids: set[str] = set()
+    if predictions_path.exists():
+        for line in predictions_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                done_ids.add(json.loads(line)["instance_id"])
+        print(f"Resuming: {len(done_ids)} instances already recorded in {predictions_path}")
+
+    with predictions_path.open("a", encoding="utf-8") as out_f:
+        for i, instance in enumerate(selected, start=1):
+            iid = instance["instance_id"]
+            if iid in done_ids:
+                continue
+            print(f"[{i}/{len(selected)}] Running {iid}...", flush=True)
+            try:
+                record = _run_instance_in_docker(instance, args, run_dir)
+            except Exception as exc:
+                print(f"  ERROR on {iid}: {exc}", file=sys.stderr, flush=True)
+                record = {
+                    "instance_id": iid,
+                    "model_name_or_path": args.run_id,
+                    "model_patch": "",
+                    "capy_exit_code": -1,
+                    "elapsed_sec": 0.0,
+                    "error": str(exc),
+                }
+            out_f.write(json.dumps(record) + "\n")
+            out_f.flush()
+            print(
+                f"  done in {record['elapsed_sec']}s "
+                f"(exit={record['capy_exit_code']}, patch_bytes={len(record['model_patch'])})",
+                flush=True,
+            )
+
+    eval_cmd = [
+        sys.executable,
+        "-m",
+        "swebench.harness.run_evaluation",
+        "--dataset_name",
+        dataset_name,
+        "--predictions_path",
+        str(predictions_path),
+        "--max_workers",
+        str(args.max_workers),
+        "--run_id",
+        args.run_id,
+    ]
+    print("\nOfficial grading command:")
+    print(" ", shlex.join(eval_cmd))
+
+    if args.grade:
+        return subprocess.call(eval_cmd, env=os.environ.copy())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
