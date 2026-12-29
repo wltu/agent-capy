@@ -116,86 +116,114 @@ impl RadixCache {
         }
 
         // Verify that every sliding layer has full coverage for the trailing `min(matched, sliding_window)` tokens.
-        // If not (e.g., an ancestor's sliding KV was already rotated out at insert time), walk back to a safe prefix
-        // or return None cleanly rather than producing corrupt attention!
-        let need_sliding = matched.min(self.sliding_window);
-        let mut layers = Vec::with_capacity(self.layer_types.len());
+        // If a partial match at the tail of an edge longer than `sliding_window` lacks full sliding coverage,
+        // back off to the longest ancestor prefix in `path` that DOES have full coverage instead of discarding
+        // the entire matched prefix and triggering a full cold re-prefill.
+        let mut usable_segments = path.len();
+        let mut usable_matched = matched;
 
-        for (layer_idx, &lt) in self.layer_types.iter().enumerate() {
-            match lt {
-                LayerType::FullAttention => {
-                    let mut ks = Vec::with_capacity(path.len());
-                    let mut vs = Vec::with_capacity(path.len());
-                    for &(nid, take_len) in &path {
-                        let node = &self.nodes[&nid];
-                        let Some((k, v)) = &node.kv[layer_idx] else {
-                            return Ok(None);
-                        };
-                        let tlen = take_len as i32;
-                        if tlen < k.shape()[2] {
-                            ks.push(k.index((.., .., ..tlen, ..)));
-                            vs.push(v.index((.., .., ..tlen, ..)));
-                        } else {
-                            ks.push(k.clone());
-                            vs.push(v.clone());
+        let layers = loop {
+            if usable_segments == 0 || usable_matched == 0 {
+                return Ok(None);
+            }
+            let active_path = &path[..usable_segments];
+            let need_sliding = usable_matched.min(self.sliding_window);
+            let mut candidate_layers = Vec::with_capacity(self.layer_types.len());
+            let mut valid = true;
+
+            for (layer_idx, &lt) in self.layer_types.iter().enumerate() {
+                match lt {
+                    LayerType::FullAttention => {
+                        let mut ks = Vec::with_capacity(active_path.len());
+                        let mut vs = Vec::with_capacity(active_path.len());
+                        for &(nid, take_len) in active_path {
+                            let node = &self.nodes[&nid];
+                            let Some((k, v)) = &node.kv[layer_idx] else {
+                                valid = false;
+                                break;
+                            };
+                            let tlen = take_len as i32;
+                            if tlen < k.shape()[2] {
+                                ks.push(k.index((.., .., ..tlen, ..)));
+                                vs.push(v.index((.., .., ..tlen, ..)));
+                            } else {
+                                ks.push(k.clone());
+                                vs.push(v.clone());
+                            }
                         }
-                    }
-                    let (k_cat, v_cat) = concat_kv(&ks, &vs)?;
-                    layers.push(LayerCache::Full(FullKvCache::from_kv(k_cat, v_cat)));
-                }
-                LayerType::SlidingAttention => {
-                    // Gather only the trailing `need_sliding` tokens along the path from tail backward.
-                    let mut rem = need_sliding;
-                    let mut rev_ks = Vec::new();
-                    let mut rev_vs = Vec::new();
-                    for &(nid, take_len) in path.iter().rev() {
-                        if rem == 0 {
+                        if !valid {
                             break;
                         }
-                        let node = &self.nodes[&nid];
-                        let Some((k, v)) = &node.kv[layer_idx] else {
-                            return Ok(None);
-                        };
-                        let avail = k.shape()[2] as usize;
-                        // In a node of edge length `E`, `k` stores the last `avail` tokens of the edge.
-                        // If we only matched `take_len < E`, check whether the requested tail falls inside `avail`.
-                        let edge_len = node.tokens.len();
-                        let skipped_head = edge_len.saturating_sub(avail);
-                        if take_len <= skipped_head {
-                            return Ok(None);
-                        }
-                        let valid_end = take_len - skipped_head;
-                        let take = rem.min(valid_end);
-                        let start = (valid_end - take) as i32;
-                        let end = valid_end as i32;
-                        rev_ks.push(k.index((.., .., start..end, ..)));
-                        rev_vs.push(v.index((.., .., start..end, ..)));
-                        rem -= take;
-                        if take < take_len && rem > 0 {
-                            // Node didn't have enough sliding tokens to cover the full window
-                            return Ok(None);
-                        }
+                        let (k_cat, v_cat) = concat_kv(&ks, &vs)?;
+                        candidate_layers.push(LayerCache::Full(FullKvCache::from_kv(k_cat, v_cat)));
                     }
-                    if rem > 0 {
-                        return Ok(None);
+                    LayerType::SlidingAttention => {
+                        // Gather only the trailing `need_sliding` tokens along the path from tail backward.
+                        let mut rem = need_sliding;
+                        let mut rev_ks = Vec::new();
+                        let mut rev_vs = Vec::new();
+                        for &(nid, take_len) in active_path.iter().rev() {
+                            if rem == 0 {
+                                break;
+                            }
+                            let node = &self.nodes[&nid];
+                            let Some((k, v)) = &node.kv[layer_idx] else {
+                                valid = false;
+                                break;
+                            };
+                            let avail = k.shape()[2] as usize;
+                            // In a node of edge length `E`, `k` stores the last `avail` tokens of the edge.
+                            // If we only matched `take_len < E`, check whether the requested tail falls inside `avail`.
+                            let edge_len = node.tokens.len();
+                            let skipped_head = edge_len.saturating_sub(avail);
+                            if take_len <= skipped_head {
+                                valid = false;
+                                break;
+                            }
+                            let valid_end = take_len - skipped_head;
+                            let take = rem.min(valid_end);
+                            let start = (valid_end - take) as i32;
+                            let end = valid_end as i32;
+                            rev_ks.push(k.index((.., .., start..end, ..)));
+                            rev_vs.push(v.index((.., .., start..end, ..)));
+                            rem -= take;
+                            if take < take_len && rem > 0 {
+                                // Node didn't have enough sliding tokens to cover the full window
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if !valid || rem > 0 {
+                            valid = false;
+                            break;
+                        }
+                        rev_ks.reverse();
+                        rev_vs.reverse();
+                        let (k_cat, v_cat) = concat_kv(&rev_ks, &rev_vs)?;
+                        candidate_layers.push(LayerCache::Sliding(
+                            SlidingKvCache::from_temporal_kv(
+                                k_cat,
+                                v_cat,
+                                usable_matched as i32,
+                                self.sliding_window,
+                            ),
+                        ));
                     }
-                    rev_ks.reverse();
-                    rev_vs.reverse();
-                    let (k_cat, v_cat) = concat_kv(&rev_ks, &rev_vs)?;
-                    layers.push(LayerCache::Sliding(SlidingKvCache::from_temporal_kv(
-                        k_cat,
-                        v_cat,
-                        matched as i32,
-                        self.sliding_window,
-                    )));
                 }
             }
-        }
+
+            if valid {
+                break candidate_layers;
+            }
+            let (_, dropped_len) = path[usable_segments - 1];
+            usable_segments -= 1;
+            usable_matched = usable_matched.saturating_sub(dropped_len);
+        };
 
         // Touch LRU timestamps along the matched path (keeps hot shared roots pinned!)
         self.clock += 1;
         let ts = self.clock;
-        for &(nid, _) in &path {
+        for &(nid, _) in &path[..usable_segments] {
             if let Some(n) = self.nodes.get_mut(&nid) {
                 n.last_used = ts;
             }
@@ -206,7 +234,7 @@ impl RadixCache {
                 layers,
                 sliding_window: self.sliding_window as i32,
             },
-            matched,
+            usable_matched,
         )))
     }
 

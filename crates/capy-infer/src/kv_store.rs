@@ -119,9 +119,15 @@ impl KvDiskStore {
         Ok(hex_encode(&hasher.finalize()))
     }
 
-    pub fn save(&self, session_id: &str, tokens: &[u32], cache: &ModelCache) -> Result<()> {
+    /// Extract and evaluate temporal KV tensors for persistence if within disk budget.
+    pub fn prepare_save_tensors(
+        &self,
+        session_id: &str,
+        tokens: &[u32],
+        cache: &ModelCache,
+    ) -> Result<Option<HashMap<String, Array>>> {
         if self.budget_bytes == 0 || tokens.is_empty() || cache.offset() as usize != tokens.len() {
-            return Ok(());
+            return Ok(None);
         }
 
         let mut tensors: HashMap<String, Array> = HashMap::with_capacity(cache.layers.len() * 2);
@@ -151,15 +157,26 @@ impl KvDiskStore {
                 budget_bytes = self.budget_bytes,
                 "skipping disk KV save: serialized tensors exceed disk budget"
             );
-            return Ok(());
+            return Ok(None);
         }
+        mlx_rs::transforms::eval(tensors.values())?;
+        Ok(Some(tensors))
+    }
+
+    /// Write already-evaluated KV tensors + manifest atomically to disk and prune LRU entries.
+    /// Safe to execute on a background I/O thread off `capy-infer-gpu`.
+    pub fn write_prepared_tensors(
+        &self,
+        session_id: &str,
+        tokens: &[u32],
+        tensors: &HashMap<String, Array>,
+    ) -> Result<()> {
         let stem = session_file_stem(session_id);
         let nonce = uuid::Uuid::now_v7();
         let st_path = self.dir.join(format!("{stem}.safetensors"));
         let st_tmp = self.dir.join(format!(".{stem}.{nonce}.tmp.safetensors"));
         let meta_path = self.dir.join(format!("{stem}.meta.json"));
         let meta_tmp = self.dir.join(format!(".{stem}.{nonce}.tmp.meta.json"));
-        mlx_rs::transforms::eval(tensors.values())?;
 
         let token_ids_hash = hash_tokens(tokens);
         let mut st_meta: HashMap<String, String> = HashMap::new();
@@ -172,7 +189,7 @@ impl KvDiskStore {
         );
 
         // Atomic write for both `.safetensors` and `.meta.json` with 0600 permissions.
-        Array::save_safetensors(&tensors, Some(&st_meta), &st_tmp)
+        Array::save_safetensors(tensors, Some(&st_meta), &st_tmp)
             .with_context(|| format!("saving KV safetensors {}", st_tmp.display()))?;
         #[cfg(unix)]
         {
@@ -200,6 +217,13 @@ impl KvDiskStore {
 
         self.prune_to_budget()?;
         Ok(())
+    }
+
+    pub fn save(&self, session_id: &str, tokens: &[u32], cache: &ModelCache) -> Result<()> {
+        let Some(tensors) = self.prepare_save_tensors(session_id, tokens, cache)? else {
+            return Ok(());
+        };
+        self.write_prepared_tensors(session_id, tokens, &tensors)
     }
 
     /// Try restoring a persisted session cache for `prompt_tokens`.
