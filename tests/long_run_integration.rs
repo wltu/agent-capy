@@ -260,6 +260,17 @@ async fn capy_run_safety_caps_refuse_yolo_without_isolation_long_and_unpriced_co
         "--features microvm",
     ));
 
+    #[cfg(not(feature = "sandbox"))]
+    cases.push((
+        vec![
+            "-p",
+            "--model",
+            "qwen3:8b",
+            "/run --isolation cow build cli",
+        ],
+        "--features sandbox",
+    ));
+
     for (args, expected_substr) in cases {
         let out = env.capy().args(&args).output().await.unwrap();
         assert_eq!(out.status.code(), Some(2), "args={args:?}");
