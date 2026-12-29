@@ -240,13 +240,7 @@ pub async fn apply_fork(
         origin,
         &plan.prefix_events,
     )?;
-    let mut loaded = session::load_session(writer.path())?;
-    if !loaded.repair_events.is_empty() {
-        for ev in &loaded.repair_events {
-            writer.append(ev)?;
-        }
-        loaded = session::load_session(writer.path())?;
-    }
+    let loaded = session::load_session(writer.path())?;
     writer.sync_from_loaded(&loaded);
 
     Ok(ForkApplied {
@@ -569,5 +563,62 @@ mod tests {
                 .any(|cp| cp.step == 0 && cp.git_ref.as_deref() == Some(cp0.as_str())),
             "rescued step-0 checkpoint must carry over into fork"
         );
+    }
+
+    #[tokio::test]
+    async fn rewinding_parent_does_not_overwrite_forked_step_checkpoint_and_skipped_step0_locks() {
+        use crate::checkpoint::AgentCheckpointHook;
+        use capy_core::agent::CheckpointHook;
+
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        fs::write(repo.join("a.txt"), "v0\n").unwrap();
+
+        let mgr = CheckpointManager::new(&repo, &data_dir, CheckpointsConfig::default());
+        let mut hook = AgentCheckpointHook::new(mgr.clone());
+
+        let mut parent = SessionWriter::create_in(&data_dir, &repo, "m1").unwrap();
+        let sid = parent.id().to_string();
+
+        // Step 1 creates a checkpoint with `"v1\n"`.
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        let ev1 = hook.after_mutating_step(&sid, 1, &[]).await.unwrap();
+        let ref1 = match &ev1 {
+            SessionEvent::Checkpoint { git_ref, .. } => git_ref.clone().unwrap(),
+            other => panic!("expected checkpoint, got {other:?}"),
+        };
+
+        // Rewinding parent and running a new step 1 must allocate a distinct ref (never overwriting ref1).
+        fs::write(repo.join("a.txt"), "v1-alt\n").unwrap();
+        let ev1_alt = hook.after_mutating_step(&sid, 1, &[]).await.unwrap();
+        let ref1_alt = match &ev1_alt {
+            SessionEvent::Checkpoint { git_ref, .. } => git_ref.clone().unwrap(),
+            other => panic!("expected checkpoint, got {other:?}"),
+        };
+        assert_ne!(ref1, ref1_alt, "step checkpoints must use unique refs");
+
+        // Restoring ref1 still yields `"v1\n"` (forked child's checkpoint is intact).
+        mgr.restore(&CheckpointTarget::GitRef(ref1)).await.unwrap();
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "v1\n");
+
+        // Skipped step-0 checkpoint marks `has_step0_checkpoint = true` so later turns do not
+        // record a post-mutation workspace as step 0.
+        parent
+            .append(&SessionEvent::Checkpoint {
+                step: 0,
+                kind: CheckpointKind::Skipped,
+                git_ref: None,
+                cow_path: None,
+                external_tools: Vec::new(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+        assert!(parent.has_step0_checkpoint());
+        let loaded = session::load_session(parent.path()).unwrap();
+        parent.sync_from_loaded(&loaded);
+        assert!(parent.has_step0_checkpoint());
     }
 }

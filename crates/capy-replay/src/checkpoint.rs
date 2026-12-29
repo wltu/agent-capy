@@ -1485,6 +1485,19 @@ impl AgentCheckpointHook {
     }
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static STEP_LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_step_label(step: u32) -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = STEP_LABEL_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{step}-{ms}-{seq}")
+}
+
 impl CheckpointHook for AgentCheckpointHook {
     fn before_mutating_tool<'a>(&'a mut self, session_id: &'a str) -> CheckpointFuture<'a> {
         Box::pin(async move {
@@ -1512,13 +1525,29 @@ impl CheckpointHook for AgentCheckpointHook {
                         untracked_bytes / (1024 * 1024),
                         cap_bytes / (1024 * 1024)
                     ));
-                    None
+                    // Record a Skipped step-0 marker so later turns cannot record post-mutation
+                    // workspace state as the step-0 baseline.
+                    Some(SessionEvent::Checkpoint {
+                        step: 0,
+                        kind: CheckpointKind::Skipped,
+                        git_ref: None,
+                        cow_path: None,
+                        external_tools: Vec::new(),
+                        ts: session::utc_now_rfc3339(),
+                    })
                 }
                 Ok(CheckpointCreateOutcome::Disabled) => None,
                 Err(err) => {
                     self.warnings
                         .push(format!("warning: step 0 checkpoint failed: {err}"));
-                    None
+                    Some(SessionEvent::Checkpoint {
+                        step: 0,
+                        kind: CheckpointKind::Skipped,
+                        git_ref: None,
+                        cow_path: None,
+                        external_tools: Vec::new(),
+                        ts: session::utc_now_rfc3339(),
+                    })
                 }
             }
         })
@@ -1531,7 +1560,7 @@ impl CheckpointHook for AgentCheckpointHook {
         external_tools: &'a [String],
     ) -> CheckpointFuture<'a> {
         Box::pin(async move {
-            let label = step.to_string();
+            let label = unique_step_label(step);
             match self.manager.create_checkpoint(session_id, &label).await {
                 Ok(CheckpointCreateOutcome::Created { target, .. }) => {
                     let (kind, git_ref, cow_path) = match target {

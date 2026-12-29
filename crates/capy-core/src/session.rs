@@ -873,7 +873,6 @@ pub fn resolve_active_timeline(raw: &[SessionEvent]) -> ActiveTimeline {
                         ..
                     } = &pev
                         && step0_checkpoint.is_none()
-                        && (git_ref.is_some() || cow_path.is_some())
                     {
                         step0_checkpoint = Some(RecordedCheckpoint {
                             step: 0,
@@ -902,7 +901,13 @@ pub fn resolve_active_timeline(raw: &[SessionEvent]) -> ActiveTimeline {
                 }
             }
             other => {
-                if matches!(other, SessionEvent::UserMessage { .. }) {
+                if matches!(
+                    other,
+                    SessionEvent::UserMessage { .. }
+                        | SessionEvent::AssistantMessage { .. }
+                        | SessionEvent::ToolResult { .. }
+                        | SessionEvent::Compaction { .. }
+                ) {
                     undone_stack.clear();
                 }
                 if let SessionEvent::Checkpoint {
@@ -913,7 +918,6 @@ pub fn resolve_active_timeline(raw: &[SessionEvent]) -> ActiveTimeline {
                     ..
                 } = other
                     && step0_checkpoint.is_none()
-                    && (git_ref.is_some() || cow_path.is_some())
                 {
                     step0_checkpoint = Some(RecordedCheckpoint {
                         step: 0,
@@ -939,7 +943,7 @@ pub fn resolve_active_timeline(raw: &[SessionEvent]) -> ActiveTimeline {
             ..
         } = ev
         {
-            if *step == 0 && (git_ref.is_some() || cow_path.is_some()) {
+            if *step == 0 {
                 has_step0 = true;
             }
             checkpoints.push(RecordedCheckpoint {
@@ -1438,10 +1442,7 @@ impl SessionWriter {
             .system_prompt
             .as_deref()
             .map(|sp| snapshot_hash(sp, &loaded.tool_specs));
-        let has_step0_checkpoint = loaded
-            .checkpoints
-            .iter()
-            .any(|cp| cp.step == 0 && (cp.git_ref.is_some() || cp.cow_path.is_some()));
+        let has_step0_checkpoint = loaded.checkpoints.iter().any(|cp| cp.step == 0);
         let mut session = Self {
             id: loaded.id.clone(),
             name: loaded.name.clone(),
@@ -1641,10 +1642,7 @@ impl SessionWriter {
         self.current_step = loaded.active_step;
         self.usage = loaded.usage;
         self.name = loaded.name.clone();
-        self.has_step0_checkpoint = loaded
-            .checkpoints
-            .iter()
-            .any(|cp| cp.step == 0 && (cp.git_ref.is_some() || cp.cow_path.is_some()));
+        self.has_step0_checkpoint = loaded.checkpoints.iter().any(|cp| cp.step == 0);
         self.last_snapshot_hash = loaded
             .system_prompt
             .as_deref()
@@ -1712,12 +1710,7 @@ impl SessionWriter {
             SessionEvent::Rewind { .. } | SessionEvent::Redo { .. } => {
                 self.last_snapshot_hash = None;
             }
-            SessionEvent::Checkpoint {
-                step: 0,
-                git_ref,
-                cow_path,
-                ..
-            } if git_ref.is_some() || cow_path.is_some() => {
+            SessionEvent::Checkpoint { step: 0, .. } => {
                 self.has_step0_checkpoint = true;
             }
             _ => {}

@@ -208,13 +208,11 @@ pub async fn apply_undo(
         ts: session::utc_now_rfc3339(),
     })?;
 
-    let mut loaded = session::load_session(writer.path())?;
-    if !loaded.repair_events.is_empty() {
-        for ev in &loaded.repair_events {
-            writer.append(ev)?;
-        }
-        loaded = session::load_session(writer.path())?;
-    }
+    // Do not persist synthetic `[interrupted]` repair events after an explicit rewind:
+    // persisting an `AssistantMessage` bumps `active_step` by 1 (causing repeated
+    // `/undo --step 1` to loop forever) and shifts step indices out of sync with
+    // checkpoints. `load_session` already repairs `loaded.messages` in memory.
+    let loaded = session::load_session(writer.path())?;
     writer.sync_from_loaded(&loaded);
 
     Ok(UndoApplied {
@@ -314,13 +312,11 @@ pub async fn apply_redo(
         ts: session::utc_now_rfc3339(),
     })?;
 
-    let mut loaded = session::load_session(writer.path())?;
-    if !loaded.repair_events.is_empty() {
-        for ev in &loaded.repair_events {
-            writer.append(ev)?;
-        }
-        loaded = session::load_session(writer.path())?;
-    }
+    // Do not persist synthetic `[interrupted]` repair events after an explicit rewind:
+    // persisting an `AssistantMessage` bumps `active_step` by 1 (causing repeated
+    // `/undo --step 1` to loop forever) and shifts step indices out of sync with
+    // checkpoints. `load_session` already repairs `loaded.messages` in memory.
+    let loaded = session::load_session(writer.path())?;
     writer.sync_from_loaded(&loaded);
 
     Ok(RedoApplied {
@@ -612,5 +608,78 @@ mod tests {
             Some("sys"),
             "SessionSnapshot must be re-emitted after rewind to step 0"
         );
+    }
+
+    #[tokio::test]
+    async fn step_undo_onto_tool_step_does_not_loop_and_redo_stays_consistent() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+
+        let mut writer = SessionWriter::create_in(&data_dir, &repo, "test-model").unwrap();
+        let path = writer.path().to_path_buf();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "inspect lib".into(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionEvent::AssistantMessage {
+                text: None,
+                tool_calls: vec![capy_core::message::ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"a.txt"}"#.into(),
+                    opaque_metadata: None,
+                }],
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionEvent::ToolResult {
+                call_id: "c1".into(),
+                content: "ok".into(),
+                is_error: false,
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionEvent::AssistantMessage {
+                text: Some("Done".into()),
+                tool_calls: Vec::new(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        // Step-undo 1 lands cleanly on step 1 (no synthetic persisted AssistantMessage bumping it to 2).
+        let p1 = plan_undo(&path, 1, UndoGranularity::Steps, None)
+            .await
+            .unwrap();
+        assert_eq!(p1.to_step, 1);
+        let a1 = apply_undo(&mut writer, &p1, None).await.unwrap();
+        assert_eq!(a1.to_step, 1);
+        assert_eq!(a1.loaded.active_step, 1);
+
+        // Redo restores Step 2 cleanly with no duplicate assistant message.
+        let rp = plan_redo(&path, None).await.unwrap();
+        let ra = apply_redo(&mut writer, &rp, None).await.unwrap();
+        assert_eq!(ra.to_step, 2);
+        assert_eq!(ra.loaded.active_step, 2);
+        assert_eq!(ra.loaded.messages.len(), 4);
+
+        // Two consecutive `/undo --step 1` calls reach step 1 and then step 0 without looping.
+        let p_back1 = plan_undo(&path, 1, UndoGranularity::Steps, None)
+            .await
+            .unwrap();
+        let a_back1 = apply_undo(&mut writer, &p_back1, None).await.unwrap();
+        assert_eq!(a_back1.to_step, 1);
+        let p_back0 = plan_undo(&path, 1, UndoGranularity::Steps, None)
+            .await
+            .unwrap();
+        assert_eq!(p_back0.to_step, 0);
+        let a_back0 = apply_undo(&mut writer, &p_back0, None).await.unwrap();
+        assert_eq!(a_back0.to_step, 0);
     }
 }
