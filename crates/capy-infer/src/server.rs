@@ -198,11 +198,28 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Owned wrapper for already-evaluated MLX arrays passed to the background safetensors writer.
+///
+/// SAFETY: Tensors are exclusively moved after `mlx_rs::transforms::eval` completes on the GPU
+/// worker thread, so no concurrent graph mutation occurs; the background thread only reads their
+/// materialized buffers in `Array::save_safetensors` and then drops them.
+struct EvaledTensors(std::collections::HashMap<String, Array>);
+
+// SAFETY: See struct doc comment above.
+unsafe impl Send for EvaledTensors {}
+
+struct DiskSaveJob {
+    session_id: String,
+    tokens: Vec<u32>,
+    tensors: EvaledTensors,
+}
+
 struct WorkerRuntime {
     engine: Engine,
     draft_model: Option<DFlash2DraftModel>,
     radix: RadixCache,
-    disk_store: Option<KvDiskStore>,
+    disk_store: Option<std::sync::Arc<KvDiskStore>>,
+    disk_save_tx: Option<std::sync::mpsc::SyncSender<DiskSaveJob>>,
     default_prefill_step: usize,
     use_async_eval: bool,
     use_ff_tokens: bool,
@@ -321,7 +338,7 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                     }
                 };
                 match KvDiskStore::new(&dir, kv_disk_budget_bytes, hash, &engine.model.config) {
-                    Ok(ds) => Some(ds),
+                    Ok(ds) => Some(std::sync::Arc::new(ds)),
                     Err(e) => {
                         tracing::warn!(
                             error = %e,
@@ -331,6 +348,30 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                         None
                     }
                 }
+            });
+            // Dedicated background I/O thread so 155+ MB `.safetensors` writes and directory
+            // pruning never stall `capy-infer-gpu` or freeze concurrent decode streams.
+            let disk_save_tx = disk_store.as_ref().map(|ds| {
+                let ds_bg = std::sync::Arc::clone(ds);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<DiskSaveJob>(4);
+                let _ = std::thread::Builder::new()
+                    .name("capy-infer-disk-kv".into())
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            if let Err(e) = ds_bg.write_prepared_tensors(
+                                &job.session_id,
+                                &job.tokens,
+                                &job.tensors.0,
+                            ) {
+                                tracing::warn!(
+                                    session_id = %job.session_id,
+                                    error = %e,
+                                    "failed to persist KV cache to disk"
+                                );
+                            }
+                        }
+                    });
+                tx
             });
             let _ = ready_tx.send(Ok(ReadyPayload {
                 load_s,
@@ -342,6 +383,7 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                 draft_model,
                 radix,
                 disk_store,
+                disk_save_tx,
                 default_prefill_step,
                 use_async_eval,
                 use_ff_tokens,
@@ -801,6 +843,14 @@ impl WorkerRuntime {
             if !to_eval.is_empty() {
                 mlx_rs::transforms::eval(to_eval.iter())?;
             }
+            // Checkpoint intermediate prefill chunk boundaries into RadixCache so prompts
+            // diverging later inside a long shared prefix (> sliding_window) retain full
+            // sliding-window coverage instead of suffering a 100% cache miss!
+            let so_far = pf.cache_hit_tokens + end;
+            let sw = self.engine.model.config.sliding_window;
+            if sw > 0 && so_far >= sw / 2 {
+                let _ = self.radix.insert(&pf.prompt_ids[..so_far], &pf.cache);
+            }
             return Ok(PrefillStep::InProgress);
         }
 
@@ -826,10 +876,8 @@ impl WorkerRuntime {
             _ => (None, None),
         };
 
-        // Immediately insert the full prompt KV into RadixCache so concurrent sibling attempts
-        // waiting behind us in the batch get a 100% shared prefix hit right away!
-        let _ = self.radix.insert(&pf.prompt_ids, &pf.cache);
-
+        // Sample & emit token 0 BEFORE compacting RadixCache so TTFT is never inflated by
+        // 52-layer KV slice copies; `seq.cache` still has exact offset == prompt_ids.len().
         let first_id = sample_with_optional_grammar(
             &first_logits,
             pf.gen_params.temperature,
@@ -889,6 +937,10 @@ impl WorkerRuntime {
         let keep_going = emit_step(&self.engine, &mut seq, first_id, true)?;
         let hit_stop = seq.stop_ids.contains(&first_id);
         let reached_max = seq.generated_ids.len() >= seq.max_tokens;
+
+        // Now that token 0 is already on the wire, insert the full prompt KV into RadixCache
+        // so concurrent sibling attempts waiting behind us get a 100% shared prefix hit.
+        let _ = self.radix.insert(&seq.prompt_ids, &seq.cache);
 
         if hit_stop || reached_max || !keep_going || seq.cancel.load(Ordering::Relaxed) {
             let reason = if hit_stop {
@@ -1132,7 +1184,7 @@ impl WorkerRuntime {
 
         let seq = &mut active[0];
         let k = proposal.tokens.len();
-        let prev_cache = seq.cache.clone();
+        let prev_offset = seq.cache.offset();
         let mut x_in = Vec::with_capacity(k + 1);
         x_in.push(*seq.generated_ids.last().unwrap() as i32);
         for &tok in &proposal.tokens {
@@ -1244,7 +1296,7 @@ impl WorkerRuntime {
                 let keep_new = emitted_count as i32;
                 if let Err(e) = seq
                     .cache
-                    .rollback_speculative(prev_cache, (k + 1) as i32, keep_new)
+                    .rollback_speculative_in_place(prev_offset, (k + 1) as i32, keep_new)
                 {
                     let msg = format!("speculative rollback error: {e:#}");
                     let s = active.remove(0);
@@ -1291,7 +1343,6 @@ impl WorkerRuntime {
                 true
             }
             Err(e) => {
-                seq.cache = prev_cache;
                 let msg = format!("speculative verify error: {e:#}");
                 let s = active.remove(0);
                 let _ = s.tx.send(WorkerEvent::Error(msg));
@@ -1347,12 +1398,11 @@ impl WorkerRuntime {
                 chunk_in.push(t as i32);
             }
         }
-        let prev_cache = seq.cache.clone();
+        let prev_offset = seq.cache.offset();
         let x = Array::from_slice(&chunk_in, &[1, chunk_in.len() as i32]);
         let logits = match self.engine.model.forward(&x, &mut seq.cache) {
             Ok(l) => l,
             Err(e) => {
-                seq.cache = prev_cache;
                 let msg = format!("fast-forward error: {e:#}");
                 let s = active.remove(idx);
                 let _ = s.tx.send(WorkerEvent::Error(msg));
@@ -1415,8 +1465,8 @@ impl WorkerRuntime {
                     }
                 }
                 Err(e) => {
-                    let _ = seq.cache.rollback_speculative(
-                        prev_cache,
+                    let _ = seq.cache.rollback_speculative_in_place(
+                        prev_offset,
                         chunk_in.len() as i32,
                         emitted_count as i32,
                     );
@@ -1430,8 +1480,8 @@ impl WorkerRuntime {
         }
 
         if emitted_count < chunk_in.len()
-            && let Err(e) = seq.cache.rollback_speculative(
-                prev_cache,
+            && let Err(e) = seq.cache.rollback_speculative_in_place(
+                prev_offset,
                 chunk_in.len() as i32,
                 emitted_count as i32,
             )
@@ -1504,7 +1554,10 @@ impl WorkerRuntime {
                     .iter()
                     .all(|s| s.generated_ids.len() + 1 < s.max_tokens);
             if can_pipeline {
-                let prev_caches: Vec<ModelCache> = active.iter().map(|s| s.cache.clone()).collect();
+                let prev_snapshots: Vec<crate::kv_cache::LookaheadSnapshot> = active
+                    .iter()
+                    .map(|s| s.cache.capture_lookahead_snapshot())
+                    .collect();
                 let b = active.len() as i32;
                 let next_in = cur_tokens_gpu
                     .as_dtype(Dtype::Int32)
@@ -1521,11 +1574,11 @@ impl WorkerRuntime {
                         let _ = mlx_rs::transforms::async_eval([&next_toks]);
                         *lookahead = Some(PendingLookahead {
                             next_tokens: next_toks,
-                            prev_caches,
+                            prev_snapshots,
                         });
                     } else {
-                        for (seq, prev) in active.iter_mut().zip(prev_caches) {
-                            seq.cache = prev;
+                        for (seq, snap) in active.iter_mut().zip(prev_snapshots) {
+                            seq.cache.restore_lookahead_snapshot(snap);
                         }
                     }
                 }
@@ -1694,18 +1747,6 @@ impl WorkerRuntime {
         if seq.generated_ids.len() > 1 {
             cached_tokens.extend_from_slice(&seq.generated_ids[..seq.generated_ids.len() - 1]);
         }
-        if cached_tokens.len() == seq.cache.offset() as usize {
-            let _ = self.radix.insert(&cached_tokens, &seq.cache);
-            if let (Some(ds), Some(sid)) = (self.disk_store.as_ref(), seq.session_id.as_deref())
-                && let Err(e) = ds.save(sid, &cached_tokens, &seq.cache)
-            {
-                tracing::warn!(
-                    session_id = sid,
-                    error = %e,
-                    "failed to persist KV cache to disk"
-                );
-            }
-        }
 
         let uncached = seq
             .prompt_ids
@@ -1732,12 +1773,18 @@ impl WorkerRuntime {
             None => (0, 0.0, 0),
         };
 
+        // Emit `WorkerEvent::Done` IMMEDIATELY so the client never waits behind Radix compaction
+        // or 155+ MB disk `.safetensors` persistence.
+        let prompt_tokens = seq.prompt_ids.len();
+        let completion_tokens = seq.generated_ids.len();
+        let generated_ids = std::mem::take(&mut seq.generated_ids);
+        let text = seq.decoder.into_text();
         let _ = seq.tx.send(WorkerEvent::Done(GenerateResult {
-            prompt_tokens: seq.prompt_ids.len(),
-            completion_tokens: seq.generated_ids.len(),
+            prompt_tokens,
+            completion_tokens,
             cache_hit_tokens: seq.cache_hit_tokens,
-            generated_ids: seq.generated_ids,
-            text: seq.decoder.into_text(),
+            generated_ids,
+            text,
             prefill_ms: seq.prefill_ms,
             decode_ms,
             prefill_tok_s,
@@ -1750,21 +1797,62 @@ impl WorkerRuntime {
             spec_drafted: seq.spec_drafted,
             spec_accepted: seq.spec_accepted,
         }));
+
+        if cached_tokens.len() == seq.cache.offset() as usize {
+            let _ = self.radix.insert(&cached_tokens, &seq.cache);
+            if let (Some(ds), Some(sid)) = (self.disk_store.as_ref(), seq.session_id.as_deref()) {
+                match ds.prepare_save_tensors(sid, &cached_tokens, &seq.cache) {
+                    Ok(Some(tensors)) => {
+                        if let Some(tx) = self.disk_save_tx.as_ref() {
+                            if tx
+                                .try_send(DiskSaveJob {
+                                    session_id: sid.to_string(),
+                                    tokens: cached_tokens,
+                                    tensors: EvaledTensors(tensors),
+                                })
+                                .is_err()
+                            {
+                                tracing::debug!(
+                                    session_id = sid,
+                                    "disk KV writer queue full; skipping persistence for this turn"
+                                );
+                            }
+                        } else if let Err(e) =
+                            ds.write_prepared_tensors(sid, &cached_tokens, &tensors)
+                        {
+                            tracing::warn!(
+                                session_id = sid,
+                                error = %e,
+                                "failed to persist KV cache to disk"
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            session_id = sid,
+                            error = %e,
+                            "failed to prepare KV cache tensors for disk persistence"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
 struct PendingLookahead {
     /// Sampled GPU token IDs `[B]` for the already-queued next decode step.
     next_tokens: Array,
-    /// Copy-on-write O(1) cache snapshots from BEFORE the lookahead step ran,
-    /// used to cleanly roll back if any sequence hits EOS/cancel/admission/Stage B.
-    prev_caches: Vec<ModelCache>,
+    /// Lightweight rollback snapshots from BEFORE the lookahead step ran (zero-copy for
+    /// `FullKvCache` and non-wrapped `SlidingKvCache` layers so MLX donates KV buffers in place).
+    prev_snapshots: Vec<crate::kv_cache::LookaheadSnapshot>,
 }
 
 impl PendingLookahead {
     fn rollback(self, active: &mut [ActiveSeq]) {
-        for (seq, prev) in active.iter_mut().zip(self.prev_caches) {
-            seq.cache = prev;
+        for (seq, snap) in active.iter_mut().zip(self.prev_snapshots) {
+            seq.cache.restore_lookahead_snapshot(snap);
         }
     }
 }
@@ -1846,6 +1934,10 @@ async fn compile_request_grammar(
     response_format: Option<JsonValue>,
     prefilled_user: bool,
 ) -> Result<Option<TwoStageGrammar>, String> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{Mutex, OnceLock};
+
+    let mut hasher = Sha256::new();
     if let Some(ref t) = tools
         && !t.is_empty()
     {
@@ -1856,6 +1948,8 @@ async fn compile_request_grammar(
                 bytes.len()
             ));
         }
+        hasher.update(b"tools:");
+        hasher.update(&bytes);
     }
     if let Some(ref rf) = response_format {
         let bytes =
@@ -1866,6 +1960,8 @@ async fn compile_request_grammar(
                 bytes.len()
             ));
         }
+        hasher.update(b"|rf:");
+        hasher.update(&bytes);
     }
     let Some(gf) = factory else {
         return Ok(None);
@@ -1875,7 +1971,20 @@ async fn compile_request_grammar(
         return Ok(None);
     }
 
-    tokio::task::spawn_blocking(move || {
+    // Include factory pointer identity in key so tests with distinct tokenizers never collide.
+    hasher.update((Arc::as_ptr(&gf) as usize).to_le_bytes());
+    let key: [u8; 32] = hasher.finalize().into();
+
+    static GRAMMAR_CACHE: OnceLock<Mutex<std::collections::HashMap<[u8; 32], TwoStageGrammar>>> =
+        OnceLock::new();
+    let cache = GRAMMAR_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(template) = guard.get(&key)
+    {
+        return Ok(Some(template.clone_fresh(prefilled_user)));
+    }
+
+    let compiled = tokio::task::spawn_blocking(move || {
         TwoStageGrammar::new(
             &gf,
             tools.as_deref(),
@@ -1885,7 +1994,17 @@ async fn compile_request_grammar(
         .map_err(|e| format!("invalid tool or response_format schema: {e:#}"))
     })
     .await
-    .map_err(|e| format!("grammar compilation task failed: {e}"))?
+    .map_err(|e| format!("grammar compilation task failed: {e}"))??;
+
+    if let Some(ref g) = compiled
+        && let Ok(mut guard) = cache.lock()
+    {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, g.clone_fresh(false));
+    }
+    Ok(compiled)
 }
 
 // ============================================================================
