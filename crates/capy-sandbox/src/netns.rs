@@ -144,9 +144,21 @@ mod linux_impl {
             })
     }
 
-    /// Probes whether unprivileged `CLONE_NEWUSER | CLONE_NEWNET` is permitted by this kernel
-    /// (e.g. not blocked by `kernel.unprivileged_userns_clone=0` or Ubuntu AppArmor restrictions).
+    /// Probes whether unprivileged `CLONE_NEWUSER | CLONE_NEWNET` is **fully** usable by this
+    /// kernel (including `/proc/self/uid_map`, `/proc/self/gid_map`, and `SIOCSIFFLAGS(lo)`).
+    ///
+    /// Testing only `unshare()` is insufficient on Ubuntu 24.04+ with
+    /// `kernel.apparmor_restrict_unprivileged_userns=1`, where `unshare(CLONE_NEWUSER)` can
+    /// succeed and then strip capabilities inside the new user namespace, causing `uid_map` or
+    /// `SIOCSIFFLAGS(lo)` to fail with `EPERM`/`EACCES` at runtime.
     pub fn probe_user_netns() -> Result<(), SandboxError> {
+        // Pre-format all buffers BEFORE fork() so the child performs zero heap allocations.
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let uid_map = format!("{uid} {uid} 1\n");
+        let gid_map = format!("{gid} {gid} 1\n");
+        let deny = b"deny\n";
+
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             return Err(SandboxError::Unavailable(format!(
@@ -155,7 +167,14 @@ mod linux_impl {
             )));
         }
         if pid == 0 {
-            let ok = unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET).is_ok();
+            let ok = unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET).is_ok() && {
+                // Denying setgroups may fail on older kernels; ignore its return value
+                // just like `write_user_ns_id_maps`, then require uid_map & gid_map writes.
+                let _ = raw_write_proc(c"/proc/self/setgroups", deny);
+                raw_write_proc(c"/proc/self/uid_map", uid_map.as_bytes())
+                    && raw_write_proc(c"/proc/self/gid_map", gid_map.as_bytes())
+                    && raw_bring_up_loopback()
+            };
             unsafe { libc::_exit(if ok { 0 } else { 1 }) };
         }
         let mut status: libc::c_int = 0;
@@ -176,9 +195,41 @@ mod linux_impl {
             Ok(())
         } else {
             Err(SandboxError::Unavailable(
-                "unprivileged CLONE_NEWUSER|CLONE_NEWNET denied by kernel/AppArmor".into(),
+                "unprivileged CLONE_NEWUSER|CLONE_NEWNET (uid_map/lo setup) denied by kernel/AppArmor"
+                    .into(),
             ))
         }
+    }
+
+    fn raw_write_proc(path: &std::ffi::CStr, data: &[u8]) -> bool {
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY) };
+        if fd < 0 {
+            return false;
+        }
+        let written = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        unsafe { libc::close(fd) };
+        written == data.len() as isize
+    }
+
+    fn raw_bring_up_loopback() -> bool {
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if fd < 0 {
+            return false;
+        }
+        let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+        ifr.ifr_name[0] = b'l' as libc::c_char;
+        ifr.ifr_name[1] = b'o' as libc::c_char;
+
+        let ok = unsafe {
+            if libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut ifr) != 0 {
+                false
+            } else {
+                ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+                libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &ifr) == 0
+            }
+        };
+        unsafe { libc::close(fd) };
+        ok
     }
 
     /// Linux sandbox composing unprivileged network namespaces (`lo`-only), UDS proxy bridging,

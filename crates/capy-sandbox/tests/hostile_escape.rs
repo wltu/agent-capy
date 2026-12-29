@@ -328,6 +328,11 @@ sys.exit(42)
 #[tokio::test]
 async fn hostile_disk_fill_stopped_by_rlimit_fsize() {
     let project = TempDir::new().unwrap();
+    // Create a writable subdirectory before building the Landlock ruleset (Landlock keeps
+    // `project_root` itself read-only to protect top-level `.git`/`.capy` entries).
+    let work_dir = project.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+
     let cfg = SandboxConfig {
         max_file_size_mb: Some(1),
         ..SandboxConfig::default()
@@ -339,7 +344,7 @@ async fn hostile_disk_fill_stopped_by_rlimit_fsize() {
     let fill_script = r#"
 import errno, sys
 try:
-    with open("disk_bomb.bin", "wb") as f:
+    with open("work/disk_bomb.bin", "wb") as f:
         for _ in range(16):
             f.write(b"A" * (1024 * 1024))
     print("FILLED_16MB")
@@ -347,6 +352,7 @@ try:
 except OSError as e:
     if e.errno == errno.EFBIG:
         sys.exit(43)
+    print(f"unexpected OSError: errno={e.errno} {e}", file=sys.stderr)
     sys.exit(44)
 "#;
     let out = exec_in_dir_sandboxed(
@@ -364,7 +370,7 @@ except OSError as e:
         "16 MB disk fill under 1 MB RLIMIT_FSIZE must hit EFBIG or SIGXFSZ: {out:?}"
     );
     assert!(!out.stdout.contains("FILLED_16MB"), "{out:?}");
-    let size = fs::metadata(project.path().join("disk_bomb.bin"))
+    let size = fs::metadata(work_dir.join("disk_bomb.bin"))
         .map(|m| m.len())
         .unwrap_or(0);
     assert!(
