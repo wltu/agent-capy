@@ -2032,7 +2032,7 @@ async fn http_models(State(state): State<AppState>) -> Json<JsonValue> {
     }))
 }
 
-const DEFAULT_MAX_TOKENS: usize = 4096;
+const DEFAULT_MAX_TOKENS: usize = 16384;
 
 #[derive(Debug, Deserialize)]
 struct OpenAiChatRequest {
