@@ -146,17 +146,41 @@ def _build_task_prompt(instance: dict[str, Any]) -> str:
     )
 
 
+def _extract_git_diff(container: Any) -> str:
+    """Extract unified diff against HEAD (including untracked files) without stderr noise."""
+    diff_code, diff_streams = container.exec_run(
+        [
+            "bash",
+            "-lc",
+            "git config --global --add safe.directory /testbed && "
+            "git -C /testbed add -N -- . ':(exclude).capy' && "
+            "git -C /testbed diff HEAD -- . ':(exclude).capy'",
+        ],
+        workdir="/testbed",
+        demux=True,
+    )
+    stdout_bytes, stderr_bytes = diff_streams
+    if diff_code != 0:
+        err_msg = (stderr_bytes or stdout_bytes or b"").decode(
+            "utf-8", errors="replace"
+        ).strip()
+        raise RuntimeError(
+            f"git diff failed inside /testbed (exit={diff_code}): {err_msg}"
+        )
+    return (stdout_bytes or b"").decode("utf-8", errors="replace")
+
+
 def _run_instance_in_docker(
     instance: dict[str, Any],
     args: argparse.Namespace,
     run_dir: Path,
+    client: Any,
 ) -> dict[str, Any]:
     import docker
     from swebench.harness.utils import make_test_spec
 
     spec = make_test_spec(instance)
     image_name = spec.image
-    client = docker.from_env(timeout=max(int(args.instance_timeout) + 120, 300))
 
     try:
         client.images.get(image_name)
@@ -257,7 +281,9 @@ def _run_instance_in_docker(
             exec_env["OPENAI_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
 
         shell_cmd = (
-            f"timeout {int(args.instance_timeout)} "
+            "[ -f /opt/miniconda3/bin/activate ] && "
+            "source /opt/miniconda3/bin/activate && conda activate testbed || true; "
+            f"timeout -k 10 {int(args.instance_timeout)} "
             f"{shlex.join(capy_argv)} < /tmp/capy-prompt.txt "
             f"> /tmp/capy-stream.jsonl 2> /tmp/capy-stderr.log"
         )
@@ -277,18 +303,7 @@ def _run_instance_in_docker(
                 (log_dir / local_name).write_bytes(out)
 
         # Extract git diff against HEAD including newly created files (excluding ephemeral `.capy`)
-        diff_code, diff_out = container.exec_run(
-            [
-                "bash",
-                "-lc",
-                "git -C /testbed add -N -- . ':(exclude).capy' && "
-                "git -C /testbed diff HEAD -- . ':(exclude).capy'",
-            ],
-            workdir="/testbed",
-        )
-        patch = (
-            diff_out.decode("utf-8", errors="replace") if diff_code == 0 else ""
-        )
+        patch = _extract_git_diff(container)
         elapsed = round(time.monotonic() - started, 2)
 
         return {
@@ -403,12 +418,27 @@ def main() -> int:
     run_dir = Path(args.out_dir).expanduser().resolve() / args.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     predictions_path = run_dir / "predictions.jsonl"
+    errors_path = run_dir / "errors.jsonl"
 
     done_ids: set[str] = set()
     if predictions_path.exists():
-        for line in predictions_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                done_ids.add(json.loads(line)["instance_id"])
+        for lineno, line in enumerate(
+            predictions_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+            start=1,
+        ):
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                print(
+                    f"WARN: ignoring malformed line {lineno} in {predictions_path}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if rec.get("capy_exit_code") != -1 and "instance_id" in rec:
+                done_ids.add(rec["instance_id"])
         print(f"Resuming: {len(done_ids)} instances already recorded in {predictions_path}")
 
     pending = [inst for inst in selected if inst["instance_id"] not in done_ids]
@@ -416,11 +446,15 @@ def main() -> int:
     total_selected = len(selected)
     completed_count = len(done_ids)
 
+    import docker
+
+    client = docker.from_env(timeout=max(int(args.instance_timeout) + 120, 300))
+
     def _run_one(instance: dict[str, Any]) -> dict[str, Any]:
         iid = instance["instance_id"]
         print(f"  starting {iid}...", flush=True)
         try:
-            return _run_instance_in_docker(instance, args, run_dir)
+            return _run_instance_in_docker(instance, args, run_dir, client)
         except Exception as exc:
             print(f"  ERROR on {iid}: {exc}", file=sys.stderr, flush=True)
             return {
@@ -432,35 +466,40 @@ def main() -> int:
                 "error": str(exc),
             }
 
-    with predictions_path.open("a", encoding="utf-8") as out_f:
-        workers = max(1, int(args.concurrency))
-        if workers == 1:
-            for instance in pending:
-                record = _run_one(instance)
+    try:
+        with (
+            predictions_path.open("a", encoding="utf-8") as out_f,
+            errors_path.open("a", encoding="utf-8") as err_f,
+        ):
+            def _record(record: dict[str, Any]) -> None:
+                nonlocal completed_count
                 completed_count += 1
-                out_f.write(json.dumps(record) + "\n")
-                out_f.flush()
+                if record.get("capy_exit_code") == -1:
+                    err_f.write(json.dumps(record) + "\n")
+                    err_f.flush()
+                else:
+                    out_f.write(json.dumps(record) + "\n")
+                    out_f.flush()
                 print(
                     f"[{completed_count}/{total_selected}] {record['instance_id']} "
                     f"done in {record['elapsed_sec']}s "
                     f"(exit={record['capy_exit_code']}, patch_bytes={len(record['model_patch'])})",
                     flush=True,
                 )
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(_run_one, inst) for inst in pending]
-                for fut in as_completed(futures):
-                    record = fut.result()
-                    with write_lock:
-                        completed_count += 1
-                        out_f.write(json.dumps(record) + "\n")
-                        out_f.flush()
-                        print(
-                            f"[{completed_count}/{total_selected}] {record['instance_id']} "
-                            f"done in {record['elapsed_sec']}s "
-                            f"(exit={record['capy_exit_code']}, patch_bytes={len(record['model_patch'])})",
-                            flush=True,
-                        )
+
+            workers = max(1, int(args.concurrency))
+            if workers == 1:
+                for instance in pending:
+                    _record(_run_one(instance))
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_run_one, inst) for inst in pending]
+                    for fut in as_completed(futures):
+                        record = fut.result()
+                        with write_lock:
+                            _record(record)
+    finally:
+        client.close()
 
     eval_cmd = [
         sys.executable,
@@ -470,6 +509,8 @@ def main() -> int:
         dataset_name,
         "--predictions_path",
         str(predictions_path),
+        "--report_dir",
+        str(run_dir),
         "--max_workers",
         str(args.max_workers),
         "--run_id",
@@ -479,7 +520,7 @@ def main() -> int:
     print(" ", shlex.join(eval_cmd))
 
     if args.grade:
-        return subprocess.call(eval_cmd, env=os.environ.copy())
+        return subprocess.call(eval_cmd, cwd=run_dir, env=os.environ.copy())
     return 0
 
 

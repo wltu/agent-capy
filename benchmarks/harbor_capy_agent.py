@@ -13,6 +13,7 @@ Usage with Harbor:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import platform
@@ -201,7 +202,9 @@ class CapyAgent(BaseAgent):
         provider, model = _split_provider_and_model(
             self.model_name, self._provider_override
         )
-        endpoint = self._endpoint_override or (
+        conn = getattr(self, "model_connection", None)
+        conn_base_url = getattr(conn, "execution_base_url", None) if conn else None
+        endpoint = self._endpoint_override or conn_base_url or (
             "http://host.docker.internal:8080/v1"
             if provider == "capy-infer"
             else "http://host.docker.internal:11434/v1"
@@ -255,12 +258,26 @@ class CapyAgent(BaseAgent):
                 argv.append("--model-judge")
         argv.extend(self._extra_args)
 
+        # Write stream & stderr directly into Harbor's mounted agent logs dir when available so
+        # logs and token metrics survive trial timeouts (`CancelledError`).
+        env_logs_dir = getattr(self, "environment_logs_dir", None)
+        if env_logs_dir:
+            remote_stream = f"{env_logs_dir}/capy-stream.jsonl"
+            remote_stderr = f"{env_logs_dir}/capy-stderr.log"
+        else:
+            remote_stream = _REMOTE_STREAM_PATH
+            remote_stderr = "/tmp/capy-stderr.log"
+
         cmd = (
             f"{shlex.join(argv)} < {shlex.quote(_REMOTE_INSTRUCTION_PATH)} "
-            f"> {shlex.quote(_REMOTE_STREAM_PATH)}"
+            f"> {shlex.quote(remote_stream)} 2> {shlex.quote(remote_stderr)}"
         )
 
-        env = dict(self._extra_env)
+        env: dict[str, str] = {}
+        conn_env = getattr(conn, "env", None) if conn else None
+        if isinstance(conn_env, dict):
+            env.update(conn_env)
+        env.update(self._extra_env)
         for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
             if key not in env and os.environ.get(key):
                 env[key] = os.environ[key]
@@ -270,22 +287,36 @@ class CapyAgent(BaseAgent):
             and os.environ.get("OPENROUTER_API_KEY")
         ):
             env["OPENAI_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
-        exec_result = await environment.exec(cmd, env=env or None)
 
         local_stream = self.logs_dir / "capy-stream.jsonl"
+        local_stderr = self.logs_dir / "capy-stderr.log"
+        return_code = -1
+        exec_result = None
+        cancelled = False
         try:
-            await environment.download_file(_REMOTE_STREAM_PATH, local_stream)
-        except Exception as exc:
-            self.logger.warning("Failed to download capy stream log: %s", exc)
-            if exec_result.stdout:
-                local_stream.write_text(exec_result.stdout, encoding="utf-8")
+            exec_result = await environment.exec(cmd, env=env or None)
+            return_code = exec_result.return_code
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            try:
+                if not cancelled and not local_stream.is_file():
+                    try:
+                        await environment.download_file(remote_stream, local_stream)
+                    except Exception as exc:
+                        self.logger.warning("Failed to download capy stream log: %s", exc)
+                        if exec_result and exec_result.stdout:
+                            local_stream.write_text(exec_result.stdout, encoding="utf-8")
 
-        if exec_result.stderr:
-            (self.logs_dir / "capy-stderr.log").write_text(
-                exec_result.stderr, encoding="utf-8"
-            )
-
-        self._populate_context_from_stream(local_stream, context, exec_result.return_code)
+                if not cancelled and not local_stderr.is_file():
+                    try:
+                        await environment.download_file(remote_stderr, local_stderr)
+                    except Exception:
+                        if exec_result and exec_result.stderr:
+                            local_stderr.write_text(exec_result.stderr, encoding="utf-8")
+            finally:
+                self._populate_context_from_stream(local_stream, context, return_code)
 
     def _populate_context_from_stream(
         self, stream_path: Path, context: AgentContext, return_code: int

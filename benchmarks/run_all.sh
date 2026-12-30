@@ -30,7 +30,7 @@ STAGE="${STAGE:-all}"
 PRUNE_BETWEEN_STAGES="${PRUNE_BETWEEN_STAGES:-1}"
 MAX_TURNS="${MAX_TURNS:-100}"
 RESERVE_OUTPUT="${RESERVE_OUTPUT:-16384}"
-CODEINTEL="${CODEINTEL:-treesitter}"
+CODEINTEL="${CODEINTEL:-}"
 
 if [ "$BACKEND" = "openrouter" ]; then
   if [ -z "${OPENROUTER_API_KEY:-}" ]; then
@@ -92,12 +92,16 @@ prune_docker_images() {
   fi
 }
 
+FAILED=0
+
 run_capy() {
   local job_name="$1"
   local dataset="$2"
   shift 2
   check_backend
-  log "=== Running capy: job=$job_name dataset=$dataset model=$CAPY_MODEL concurrency=$CONCURRENCY ==="
+  local ci_args=()
+  [ -n "$CODEINTEL" ] && ci_args=(--ak "codeintel=$CODEINTEL")
+  log "=== Running capy: job=$job_name dataset=$dataset model=$CAPY_MODEL concurrency=$CONCURRENCY codeintel=${CODEINTEL:-auto(min_files=20)} ==="
   "$HARBOR" run \
     --dataset "$dataset" \
     "$@" \
@@ -105,14 +109,14 @@ run_capy() {
     --model "$CAPY_MODEL" \
     --base-url "$ENDPOINT" \
     --skip-credential-checks \
-    --ak "codeintel=$CODEINTEL" \
+    "${ci_args[@]}" \
     --ak "max_turns=$MAX_TURNS" \
     --ak "context_window=$CONTEXT_WINDOW" \
     --ak "reserve_output=$RESERVE_OUTPUT" \
     --n-concurrent "$CONCURRENCY" \
     --jobs-dir benchmarks/jobs \
     --job-name "$job_name" \
-    --yes || log "WARN: $job_name exited non-zero ($?)"
+    --yes || { log "WARN: $job_name exited non-zero ($?)"; FAILED=1; }
 }
 
 run_pi() {
@@ -135,7 +139,7 @@ run_pi() {
     --n-concurrent "$CONCURRENCY" \
     --jobs-dir benchmarks/jobs \
     --job-name "$job_name" \
-    --yes || log "WARN: $job_name exited non-zero ($?)"
+    --yes || { log "WARN: $job_name exited non-zero ($?)"; FAILED=1; }
 }
 
 run_opencode() {
@@ -155,7 +159,7 @@ run_opencode() {
     --n-concurrent "$CONCURRENCY" \
     --jobs-dir benchmarks/jobs \
     --job-name "$job_name" \
-    --yes || log "WARN: $job_name exited non-zero ($?)"
+    --yes || { log "WARN: $job_name exited non-zero ($?)"; FAILED=1; }
 }
 
 VERIFIED_ARGS=()
@@ -215,4 +219,5 @@ if want_stage 3c; then
   run_opencode "swebench-m50-${RUN_TAG}-opencode" "swebench_multilingual@1.0" "${MULTILINGUAL_ARGS[@]}"
 fi
 
-log "=== Benchmark pipeline complete ==="
+log "=== Benchmark pipeline complete (failed=$FAILED) ==="
+exit "$FAILED"

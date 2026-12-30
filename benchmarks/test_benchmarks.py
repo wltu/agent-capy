@@ -1,0 +1,172 @@
+"""Unit tests for benchmarks/harbor_capy_agent.py and benchmarks/run_swebench.py."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+_BENCHMARKS_DIR = Path(__file__).resolve().parent
+
+
+def _load_swebench():
+    sys.modules.setdefault("datasets", types.SimpleNamespace(load_dataset=None))
+    spec = importlib.util.spec_from_file_location(
+        "bench_run_swebench", _BENCHMARKS_DIR / "run_swebench.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_harbor_agent():
+    for name in [
+        "harbor",
+        "harbor.agents",
+        "harbor.agents.agent_auth_resolution",
+        "harbor.agents.base",
+        "harbor.agents.capabilities",
+        "harbor.environments",
+        "harbor.environments.base",
+        "harbor.models",
+        "harbor.models.agent",
+        "harbor.models.agent.context",
+        "harbor.models.model_api_format",
+    ]:
+        sys.modules.setdefault(name, types.ModuleType(name))
+
+    sys.modules["harbor.agents.agent_auth_resolution"].ModelConnectionSpec = lambda **kw: kw
+    sys.modules["harbor.agents.agent_auth_resolution"].ProviderAccess = lambda **kw: kw
+
+    class _FakeBase:
+        def __init__(self, logs_dir: Path, model_name: str | None = None, **kw):
+            self.logs_dir = logs_dir
+            self.model_name = model_name
+            self._base_url = None
+            self._extra_env: dict[str, str] = {}
+            self.model_connection = None
+            self.environment_logs_dir = None
+            self.logger = types.SimpleNamespace(warning=lambda *a, **k: None)
+
+    sys.modules["harbor.agents.base"].BaseAgent = _FakeBase
+    sys.modules["harbor.agents.capabilities"].AgentCapabilities = lambda **kw: kw
+    sys.modules["harbor.environments.base"].BaseEnvironment = object
+    sys.modules["harbor.models.agent.context"].AgentContext = object
+    sys.modules["harbor.models.model_api_format"].ModelApiFormat = types.SimpleNamespace(
+        OPENAI_CHAT_COMPLETIONS="oai",
+        ANTHROPIC_MESSAGES="ant",
+        GOOGLE_GENERATE_CONTENT="goog",
+    )
+
+    spec = importlib.util.spec_from_file_location(
+        "bench_harbor_capy_agent", _BENCHMARKS_DIR / "harbor_capy_agent.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class BenchmarkTests(unittest.TestCase):
+    def test_stratified_sample_is_proportional_and_deterministic(self) -> None:
+        mod = _load_swebench()
+        items = [{"instance_id": f"a-{i:02d}", "repo": "repo-a"} for i in range(80)] + [
+            {"instance_id": f"b-{i:02d}", "repo": "repo-b"} for i in range(20)
+        ]
+        s1 = mod.stratified_sample(items, 10, 42)
+        s2 = mod.stratified_sample(items, 10, 42)
+        self.assertEqual(s1, s2)
+        self.assertEqual(len(s1), 10)
+        self.assertEqual(sum(1 for x in s1 if x["repo"] == "repo-a"), 8)
+        self.assertEqual(sum(1 for x in s1 if x["repo"] == "repo-b"), 2)
+
+    def test_split_provider_and_model_handles_aliases_and_slashed_ids(self) -> None:
+        mod = _load_harbor_agent()
+        self.assertEqual(
+            mod._split_provider_and_model("google/gemini-2.5-pro", None),
+            ("gemini", "gemini-2.5-pro"),
+        )
+        self.assertEqual(
+            mod._split_provider_and_model("meta-llama/Llama-3.3-70B", "openai"),
+            ("openai", "meta-llama/Llama-3.3-70B"),
+        )
+        self.assertEqual(
+            mod._split_provider_and_model("capy-infer/muse-glimmer-1.5-4bit", None),
+            ("capy-infer", "muse-glimmer-1.5-4bit"),
+        )
+
+    def test_harbor_agent_merges_model_connection_and_preserves_logs_on_timeout(self) -> None:
+        mod = _load_harbor_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            agent = mod.CapyAgent(
+                logs_dir=logs_dir,
+                model_name="anthropic/claude-sonnet-4-6",
+                extra_args='--check "pytest -q"',
+            )
+            self.assertEqual(agent._extra_args, ["--check", "pytest -q"])
+            agent.model_connection = types.SimpleNamespace(
+                env={"ANTHROPIC_API_KEY": "sk-test-conn"},
+                execution_base_url="https://proxy.example/v1",
+            )
+            agent.environment_logs_dir = str(logs_dir)
+
+            seen: dict[str, object] = {}
+
+            class _FakeEnv:
+                async def upload_file(self, src: Path, dst: str) -> None:
+                    seen["uploaded"] = (src, dst)
+
+                async def exec(self, cmd: str, env=None):
+                    seen["cmd"] = cmd
+                    seen["env"] = env
+                    # Simulate partial streamed usage before Harbor cancels on timeout.
+                    (logs_dir / "capy-stream.jsonl").write_text(
+                        json.dumps({"type": "usage", "prompt_tokens": 120, "completion_tokens": 45})
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    raise asyncio.CancelledError()
+
+                async def download_file(self, src: str, dst: Path) -> None:
+                    raise asyncio.CancelledError()
+
+            ctx = types.SimpleNamespace(
+                n_input_tokens=0, n_output_tokens=0, cost_usd=None, metadata=None
+            )
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(agent.run("solve it", _FakeEnv(), ctx))
+
+            self.assertEqual(seen["env"]["ANTHROPIC_API_KEY"], "sk-test-conn")
+            self.assertIn("--endpoint https://proxy.example/v1", str(seen["cmd"]))
+            self.assertEqual(ctx.n_input_tokens, 120)
+            self.assertEqual(ctx.n_output_tokens, 45)
+            self.assertEqual(ctx.metadata["return_code"], -1)
+
+    def test_extract_git_diff_demuxes_stderr_warnings(self) -> None:
+        mod = _load_swebench()
+
+        class _FakeContainer:
+            def exec_run(self, cmd, *, workdir=None, demux=False):
+                assert demux is True
+                return (
+                    0,
+                    (
+                        b"diff --git a/foo.py b/foo.py\n+ok\n",
+                        b"warning: LF will be replaced by CRLF in foo.py\n",
+                    ),
+                )
+
+        patch = mod._extract_git_diff(_FakeContainer())
+        self.assertEqual(patch, "diff --git a/foo.py b/foo.py\n+ok\n")
+        self.assertNotIn("warning:", patch)
+
+
+if __name__ == "__main__":
+    unittest.main()
