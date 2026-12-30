@@ -18,26 +18,7 @@ use std::path::Path;
 #[cfg(feature = "tui")]
 use capy_tui::{ModelSwitchSnapshot, SessionListItem};
 
-/// Parses `<provider>:<model>` when the prefix is a known provider (`ollama`, `anthropic`,
-/// `openai`, `gemini`), otherwise treats the whole string as a model name (preserving Ollama tags).
-pub fn parse_model_spec(raw: &str) -> (Option<ProviderKind>, String) {
-    if let Some((prefix, rest)) = raw.split_once(':') {
-        let parsed = match prefix.trim().to_ascii_lowercase().as_str() {
-            "ollama" => Some(ProviderKind::Ollama),
-            "anthropic" | "claude" => Some(ProviderKind::Anthropic),
-            "openai" => Some(ProviderKind::OpenAi),
-            "gemini" | "google" => Some(ProviderKind::Gemini),
-            "capy-infer" | "capy_infer" => Some(ProviderKind::CapyInfer),
-            _ => None,
-        };
-        if let Some(kind) = parsed
-            && !rest.trim().is_empty()
-        {
-            return (Some(kind), rest.trim().to_string());
-        }
-    }
-    (None, raw.trim().to_string())
-}
+pub use capy_core::config::parse_model_spec;
 
 /// Formats `/usage` consistently across REPL and TUI.
 pub fn format_usage_summary(
@@ -145,8 +126,9 @@ pub fn format_config_report(
             app_config.max_resets
         ),
         format!(
-            "CodeIntel: enabled={} · repo_map={} ({} tok) · lsp={} (timeout={}ms, {} <= {})",
+            "CodeIntel: enabled={} (min_files={}) · repo_map={} ({} tok) · lsp={} (timeout={}ms, {} <= {})",
             app_config.codeintel.enabled,
+            app_config.codeintel.min_files,
             app_config.codeintel.repo_map,
             app_config.codeintel.repo_map_tokens,
             app_config.codeintel.lsp,
@@ -476,11 +458,19 @@ pub async fn compact_now(
     session: Option<&mut SessionWriter>,
     specs: &[ToolSpec],
 ) -> anyhow::Result<String> {
+    let mut session = session;
     let before = context.status(history, specs);
     let stage1 = context.compact_stage1(history);
 
     let mut notes = Vec::new();
     if stage1.elided_count > 0 {
+        if let Some(writer) = session.as_deref_mut() {
+            writer.append_or_warn(&SessionEvent::CompactionStage1 {
+                elided_count: stage1.elided_count,
+                kept_recent: capy_core::context::DEFAULT_STAGE1_KEEP_GROUPS,
+                ts: session::utc_now_rfc3339(),
+            });
+        }
         notes.push(format!(
             "stage 1 elided {} tool output(s) (~{} bytes)",
             stage1.elided_count, stage1.bytes_freed

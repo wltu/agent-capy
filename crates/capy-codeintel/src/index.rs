@@ -87,27 +87,7 @@ impl CodeIndex {
         let mut candidates = Vec::new();
         let mut overflow: VecDeque<(PathBuf, Language)> = VecDeque::new();
 
-        let filter_guard = options.path_guard.clone();
-        let walker = WalkBuilder::new(&root)
-            .hidden(false)
-            .require_git(false)
-            .follow_links(false)
-            .sort_by_file_path(Ord::cmp)
-            .filter_entry(move |entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                if is_ignored_dir(entry) {
-                    return false;
-                }
-                if let Some(guard) = &filter_guard
-                    && guard.is_denied(entry.path())
-                {
-                    return false;
-                }
-                true
-            })
-            .build();
+        let walker = build_workspace_walker(&root, options.path_guard.as_ref(), true);
 
         for entry in walker.filter_map(Result::ok) {
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -623,6 +603,35 @@ pub(crate) fn is_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
         || name == ".worktrees"
 }
 
+fn build_workspace_walker(root: &Path, guard: Option<&PathGuard>, sort: bool) -> ignore::Walk {
+    let filter_guard = guard.cloned();
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .require_git(false)
+        .parents(false)
+        .follow_links(false);
+    if sort {
+        builder.sort_by_file_path(Ord::cmp);
+    }
+    builder
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if is_ignored_dir(entry) {
+                return false;
+            }
+            if let Some(g) = &filter_guard
+                && g.is_denied(entry.path())
+            {
+                return false;
+            }
+            true
+        })
+        .build()
+}
+
 /// Counts indexable source files under `root`, stopping early once `limit` is reached.
 ///
 /// Used by `CodeIntel::start_if_eligible` to skip tree-sitter indexing, repo-map injection,
@@ -639,26 +648,7 @@ pub fn count_supported_files_up_to(
     let root = root_path
         .canonicalize()
         .unwrap_or_else(|_| root_path.to_path_buf());
-    let filter_guard = guard.cloned();
-    let walker = WalkBuilder::new(&root)
-        .hidden(false)
-        .require_git(false)
-        .follow_links(false)
-        .filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            if is_ignored_dir(entry) {
-                return false;
-            }
-            if let Some(g) = &filter_guard
-                && g.is_denied(entry.path())
-            {
-                return false;
-            }
-            true
-        })
-        .build();
+    let walker = build_workspace_walker(&root, guard, false);
 
     let mut count = 0usize;
     for entry in walker.filter_map(Result::ok) {

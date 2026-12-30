@@ -649,22 +649,28 @@ impl ProvidersConfig {
             ProviderKind::CapyInfer => &mut self.capy_infer,
         }
     }
+}
 
-    fn has_any_endpoint(&self) -> bool {
-        self.ollama.endpoint.is_some()
-            || self.anthropic.endpoint.is_some()
-            || self.openai.endpoint.is_some()
-            || self.gemini.endpoint.is_some()
-            || self.capy_infer.endpoint.is_some()
+/// Parses `<provider>:<model>` when the prefix is a known provider (`ollama`, `anthropic`,
+/// `openai`, `gemini`, `capy-infer`), otherwise treats the whole string as a model name
+/// (preserving Ollama tags like `qwen3:8b`).
+pub fn parse_model_spec(raw: &str) -> (Option<ProviderKind>, String) {
+    if let Some((prefix, rest)) = raw.split_once(':') {
+        let parsed = match prefix.trim().to_ascii_lowercase().as_str() {
+            "ollama" => Some(ProviderKind::Ollama),
+            "anthropic" | "claude" => Some(ProviderKind::Anthropic),
+            "openai" => Some(ProviderKind::OpenAi),
+            "gemini" | "google" => Some(ProviderKind::Gemini),
+            "capy-infer" | "capy_infer" => Some(ProviderKind::CapyInfer),
+            _ => None,
+        };
+        if let Some(kind) = parsed
+            && !rest.trim().is_empty()
+        {
+            return (Some(kind), rest.trim().to_string());
+        }
     }
-
-    fn has_any_max_tokens(&self) -> bool {
-        self.ollama.max_tokens.is_some()
-            || self.anthropic.max_tokens.is_some()
-            || self.openai.max_tokens.is_some()
-            || self.gemini.max_tokens.is_some()
-            || self.capy_infer.max_tokens.is_some()
-    }
+    (None, raw.trim().to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, Deserialize)]
@@ -2230,12 +2236,7 @@ fn load_with_requirement(
                 path.display()
             )));
         }
-        if layer.endpoint.is_some()
-            || layer
-                .providers
-                .as_ref()
-                .is_some_and(ProvidersConfig::has_any_endpoint)
-        {
+        if layer.endpoint.is_some() {
             return Err(ConfigError::Invalid(format!(
                 "{}: `endpoint` and `providers.*.endpoint` can only be set in user config or via --endpoint",
                 path.display()
@@ -2250,10 +2251,6 @@ fn load_with_requirement(
         if layer.context_window.is_some()
             || layer.reserve_output_tokens.is_some()
             || layer.compact_threshold_pct.is_some()
-            || layer
-                .providers
-                .as_ref()
-                .is_some_and(ProvidersConfig::has_any_max_tokens)
         {
             return Err(ConfigError::Invalid(format!(
                 "{}: `context_window`, `reserve_output_tokens`, `providers.*.max_tokens`, and `compact_threshold_pct` can only be set in user config or via CLI flags",

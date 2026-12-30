@@ -41,34 +41,60 @@ pub use todo_write::{
 };
 pub use write_file::WriteFileTool;
 
-fn is_default_ignored_dir(name: &std::ffi::OsStr) -> bool {
-    name.eq_ignore_ascii_case(".git")
-        || name == "node_modules"
-        || name == "target"
-        || name == ".venv"
-        || name == "__pycache__"
-        || name == ".worktrees"
+fn is_build_target_dir(dir: &Path) -> bool {
+    dir.join("CACHEDIR.TAG").is_file()
+        || dir.join("debug").is_dir()
+        || dir.join("release").is_dir()
+        || dir
+            .parent()
+            .is_some_and(|p| p.join("Cargo.toml").is_file() || p.join("pom.xml").is_file())
 }
 
-// Regular files under `start`, respecting `.gitignore` (even without `.git/`),
-// skipping `.git/`, common dependency/build directories, denied paths, and symlinks.
+fn is_default_ignored_dir(dir: &Path, name: &std::ffi::OsStr) -> bool {
+    if name == "target" {
+        return is_build_target_dir(dir);
+    }
+    name == "node_modules" || name == ".venv" || name == "__pycache__" || name == ".worktrees"
+}
+
+// Regular files under `start`, respecting `.gitignore` files strictly within `guard.root()`
+// (never leaking ancestor `.gitignore` files above the project root), skipping `.git/`,
+// common dependency/build directories, denied paths, and symlinks.
 pub(crate) fn walk_files<'a>(
     start: &Path,
     guard: &'a PathGuard,
 ) -> impl Iterator<Item = PathBuf> + 'a {
     let filter_guard = guard.clone();
-    WalkBuilder::new(start)
+    let mut builder = WalkBuilder::new(start);
+    builder
         .hidden(false)
         .require_git(false)
+        .parents(false)
         .follow_links(false)
-        .sort_by_file_path(Ord::cmp)
+        .sort_by_file_path(Ord::cmp);
+
+    // Register `.gitignore` files from `guard.root()` down to `start.parent()` so subdirectory
+    // searches honor repo-local `.gitignore` rules without ever walking above `guard.root()`.
+    if let Ok(rel) = start.strip_prefix(guard.root()) {
+        let mut cur = guard.root().to_path_buf();
+        let components: Vec<_> = rel.components().collect();
+        for comp in components {
+            let gi = cur.join(".gitignore");
+            if gi.is_file() {
+                let _ = builder.add_ignore(&gi);
+            }
+            cur.push(comp);
+        }
+    }
+
+    builder
         .filter_entry(move |e| {
             if e.file_name().eq_ignore_ascii_case(".git") {
                 return false;
             }
             if e.depth() > 0 {
                 if e.file_type().is_some_and(|ft| ft.is_dir())
-                    && is_default_ignored_dir(e.file_name())
+                    && is_default_ignored_dir(e.path(), e.file_name())
                 {
                     return false;
                 }
@@ -273,5 +299,81 @@ mod tests {
     fn registering_a_name_twice_panics() {
         let mut registry = registry_with_tools();
         registry.register(bash());
+    }
+
+    #[test]
+    fn walk_files_ignores_ancestor_gitignore_and_keeps_non_build_target_dirs() {
+        let outer = tempfile::TempDir::new().unwrap();
+        // Outer directory has a `.gitignore` hiding `secret_name.rs` and `src/debug/`.
+        std::fs::write(outer.path().join(".gitignore"), "secret_name.rs\ndebug/\n").unwrap();
+
+        let project = outer.path().join("workspace");
+        std::fs::create_dir_all(project.join("src/debug")).unwrap();
+        std::fs::create_dir_all(project.join("src/target")).unwrap();
+        std::fs::create_dir_all(project.join("cargo_pkg/target")).unwrap();
+        std::fs::write(project.join(".gitignore"), "local_ignored.rs\n").unwrap();
+        std::fs::write(project.join("secret_name.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(project.join("src/debug/mod.rs"), "pub fn d() {}\n").unwrap();
+        std::fs::write(project.join("src/target/x86.rs"), "pub fn x() {}\n").unwrap();
+        std::fs::write(project.join("src/local_ignored.rs"), "pub fn skip() {}\n").unwrap();
+        std::fs::write(project.join("cargo_pkg/Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(project.join("cargo_pkg/target/out.rs"), "pub fn b() {}\n").unwrap();
+
+        let guard = PathGuard::new(&project, &[]).unwrap();
+        let files: Vec<String> = walk_files(guard.root(), &guard)
+            .map(|p| {
+                p.strip_prefix(guard.root())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(files.contains(&"secret_name.rs".to_string()), "{files:?}");
+        assert!(files.contains(&"src/debug/mod.rs".to_string()), "{files:?}");
+        assert!(
+            files.contains(&"src/target/x86.rs".to_string()),
+            "non-build src/target must remain visible: {files:?}"
+        );
+        assert!(
+            !files.contains(&"src/local_ignored.rs".to_string()),
+            "project .gitignore must still apply: {files:?}"
+        );
+        assert!(
+            !files.contains(&"cargo_pkg/target/out.rs".to_string()),
+            "Cargo build target/ must be skipped: {files:?}"
+        );
+
+        // Subdirectory walk still applies `<project>/.gitignore` without reading outer `.gitignore`.
+        let sub_files: Vec<String> = walk_files(&guard.root().join("src"), &guard)
+            .map(|p| {
+                p.strip_prefix(guard.root())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(sub_files.contains(&"src/debug/mod.rs".to_string()));
+        assert!(!sub_files.contains(&"src/local_ignored.rs".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_does_not_force_0600_on_new_files_and_preserves_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let new_file = dir.path().join("hello.rs");
+        file_ops::write_atomic(&new_file, b"fn main() {}\n").unwrap();
+        let mode = std::fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
+        assert_ne!(
+            mode, 0o600,
+            "new project files must inherit umask instead of hardcoded 0600 (got {mode:o})"
+        );
+
+        // Existing executable/group-writable permissions survive atomic overwrite.
+        std::fs::set_permissions(&new_file, std::fs::Permissions::from_mode(0o775)).unwrap();
+        file_ops::write_atomic(&new_file, b"#!/bin/sh\necho ok\n").unwrap();
+        let updated = std::fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(updated, 0o775);
     }
 }

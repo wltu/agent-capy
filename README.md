@@ -8,10 +8,10 @@ A terminal AI coding agent in Rust for macOS and Linux. Run `capy` with no subco
 
 ## Highlights
 
-- **Four providers behind one trait**: Local **Ollama** plus **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini** with shared SSE streaming, live model discovery, daily `models.dev` pricing & context-window sync, and optional Cargo features (`--no-default-features` builds strictly local Ollama).
+- **Five providers behind one trait**: Local **Ollama** and **`capy-infer`** (Apple Silicon MLX daemon over UDS/HTTP) plus **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini** with shared SSE streaming, live model discovery, daily `models.dev` pricing & context-window sync, and optional Cargo features (`--no-default-features` builds strictly local Ollama).
 - **Interactive capybara TUI (`capy-tui`)**: Streaming Markdown rendering, copy-friendly single-column layout with stacked `Tools` strip (`F2`/`Alt+T`), mouse-wheel chat scrolling, drag-to-copy, `/copy` (`Alt+Y`), built-in & custom color themes (`/theme`), searchable `/` slash-command palette, scrollable diff approvals, `--ascii` mode, and `--no-tui` `reedline` fallback.
 - **IDE code-selection bridge (`/ide`)**: Send highlighted code from VS Code, Cursor, or Zed (`Cmd+Shift+L`) directly into the active `capy` terminal as context chips over a local mode-`0600` Unix socket.
-- **Safety & OS sandboxing**: Seven built-in tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run`, `bash`) plus stdio MCP servers (`mcp__<server>__<tool>`) behind a single `Policy` choke point, unified `PathGuard`, mode-`0600` credential storage, and OS-level kernel sandboxing (macOS Seatbelt / Linux Landlock). See [SECURITY.md](SECURITY.md).
+- **Safety & OS sandboxing**: Eight built-in tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run`, `bash`, `todo_write`) plus tree-sitter/LSP code-intelligence tools, WebAssembly plugins (`wasm__*`), and stdio MCP servers (`mcp__<server>__<tool>`) behind a single `Policy` choke point, unified `PathGuard`, mode-`0600` credential storage, and OS-level kernel/microVM sandboxing (macOS Seatbelt / Linux Landlock / Firecracker / Apple VZ). See [SECURITY.md](SECURITY.md).
 - **Durable project memory & autonomous runs**: In-session `/plan`, `/features`, `/feature`, and crash-resumable `/run` workflows backed by `.capy/features.json`, `verify.toml`, `handoff.json` context resets, Planner/Generator/Evaluator roles, sprint contracts, stub detection, and a live `/run` dashboard.
 - **Headless CI pipelines & evals**: Deny-by-default one-shot execution (`capy -p` with `text`, `json`, and `stream-json` output and typed exit codes) plus the standalone `capy-eval` benchmark runner. See [CHANGELOG.md](CHANGELOG.md).
 
@@ -152,11 +152,17 @@ Recorded gate evaluation reports live under [`evals/`](evals/): [`gate1`](evals/
 | `-p, --print` | `false` | Headless mode: no prompts, no TUI/REPL, deny-by-default permissions, quiet stderr (required for one-shot prompts and `-p "/..."` workflows) |
 | `--output-format` | `text` | Headless output format: `text`, `json`, or `stream-json` (requires `-p`) |
 | `--allow-writes` | `false` | Allow `write_file` and `edit_file` without prompting (`deny_*` rules and `PathGuard` still win) |
+| `--dangerously-allow-all` | `false` | Auto-allow file writes, `run`, and `bash` in headless `-p` mode (for disposable containers; explicit deny rules and `PathGuard` still win) |
+| `--codeintel` | *(config)* | Override code intelligence mode: `off`, `treesitter`, or `full` (`treesitter`/`full` force activation regardless of `min_files`) |
+| `--attempts` | `1` | Run `N` parallel worktree attempts in `-p` mode (with `--check`, `--model-judge`, `--apply`, `--concurrency`, `--model-concurrency`) |
+| `--isolation` | *(config)* | Isolation mode override for `/run`: `auto`, `cow`, or `microvm` |
+| `--overlay <PATH>` | | Load a `capy-eval` tuning overlay TOML |
+| `--trust-wasm <NAME=SHA256>` | | Pre-approve a WASM tool digest non-interactively |
 | `--trust` | `false` | Trust `.capy/verify.toml` and `.capy/features.json` non-interactively (requires `-p`) |
 | `--dry-run` | `false` | Print the provider request JSON (including discovered MCP tool schemas) without calling the model (requires `-p`) |
 | `-c, --continue` | | Resume the most recent saved session for this project |
 | `--resume <NAME_OR_ID>` | | Resume a specific saved session by name, full ID, or unique prefix |
-| `--provider` | `ollama` | Provider override: `ollama`, `anthropic`, `openai`, or `gemini` |
+| `--provider` | `ollama` | Provider override: `ollama`, `anthropic`, `openai`, `gemini`, or `capy-infer` |
 | `-m, --model` | *(config)* | Model name override (takes priority over saved config without mutating files) |
 | `-e, --endpoint` | *(per provider)* | Provider API base URL override |
 | `--temperature` | *(provider default)* | Sampling temperature forwarded to the provider (`0.0..=2.0`) |
@@ -234,23 +240,32 @@ deny_paths = []                       # extra globs added to built-in secret-pat
 
 - **Root (`agent-capy` / `capy` & `capy-eval` binaries):** CLI argument parsing (`src/main.rs`), exit-code classification (`src/exit.rs`), terminal rendering (`src/cli.rs`), interactive REPL (`src/repl.rs`), TUI driver (`src/tui.rs`), setup & diagnostics (`src/setup.rs`, `src/diagnostics.rs`), IDE socket bridge (`src/ide.rs`, `editors/vscode/`), project-memory & long-run drivers (`src/project.rs`, `src/run.rs`), headless text/JSON/NDJSON runner (`src/headless.rs`), and the standalone `capy-eval` binary (`src/bin/capy_eval.rs`, `src/eval/`).
 - **`crates/capy-core`:** `Message`, `Provider`, `Tool`, and `Sandbox` traits, `Registry`, `agent` loop (`AgentEvent`, `MalformedKind`, parallel read-only dispatch), `ContextManager`, `Policy`, `SessionWriter`, `AppConfig`, `Prompts`, and terminal text sanitization (zero `reqwest`, `rmcp`, `clap`, `ratatui`, or `landlock`).
-- **`crates/capy-tools`:** 7 built-in tools, sandboxed command executor (`exec.rs`), `PathGuard`, and `AGENTS.md` loader.
-- **`crates/capy-providers`:** Shared `sse` parser, Ollama OpenAI-compatible client (with feature-gated `openai` support), feature-gated native `anthropic`, and feature-gated native `gemini`.
+- **`crates/capy-tools`:** 8 built-in tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run`, `bash`, `todo_write`), sandboxed command executor (`exec.rs`), `PathGuard`, and `AGENTS.md` loader.
+- **`crates/capy-providers`:** Shared `sse` parser, Ollama OpenAI-compatible client (with feature-gated `openai` and `capy-infer` UDS/HTTP support), feature-gated native `anthropic`, and feature-gated native `gemini`.
+- **`crates/capy-codeintel`:** Tree-sitter symbol indexing, PageRank repo map, live watcher, and LSP integration (`outline`, `find_definition`, `find_references`, post-edit diagnostics).
+- **`crates/capy-replay`:** Offline session replay and git/CoW checkpoint `/undo`, `/redo`, and `/fork`.
+- **`crates/capy-wasm` & `crates/capy-wasm-sdk`:** Capability-sandboxed WASI Preview 2 WebAssembly tool host and guest SDK.
+- **`crates/capy-eval`:** Statistical evaluation, dataset split, and tuning overlay engine behind `capy-eval`.
 - **`crates/capy-mcp`:** `rmcp` stdio client, `McpTool` adapter, and `McpManager` lifecycle handler.
-- **`crates/capy-harness`:** Durable project memory (`features.json`, `verify.toml`, `progress.md`, tamper guard), `handoff.json` resets, Planner/Generator/Evaluator roles, sprint contracts, stub scanner, and crash-resumable `RunController` (`RunEvent`).
-- **`crates/capy-sandbox`:** OS-level command isolation via macOS `/usr/bin/sandbox-exec` (Seatbelt) and Linux Landlock.
+- **`crates/capy-harness`:** Durable project memory (`features.json`, `verify.toml`, `progress.md`, tamper guard), `handoff.json` resets, Planner/Generator/Evaluator roles, sprint contracts, parallel worktree runner, stub scanner, and crash-resumable `RunController` (`RunEvent`).
+- **`crates/capy-sandbox` & `crates/capy-vm-agent`:** OS-level command isolation via macOS `/usr/bin/sandbox-exec` (Seatbelt), Linux Landlock/NetNS/cgroups v2, egress proxy, CoW workspaces, and Firecracker / Apple VZ microVMs (with excluded guest agent `crates/capy-vm-agent`).
+- **`crates/capy-infer`:** Excluded standalone Apple Silicon MLX inference daemon with RadixAttention, disk KV cache, `llguidance` grammar, and speculative decoding.
 - **`crates/capy-tui`:** Pure-consumer `ratatui` interface (panic-safe terminal guard, streaming Markdown conversation, drag-to-copy & `/copy`, scrollable diff approval modal, stacked tool activity strip, live `/run` dashboard, original capybara mascot & bath-level context meter).
 
-Optional Cargo features (`default = ["openai", "anthropic", "gemini", "mcp", "sandbox", "tui"]`):
+Optional Cargo features (`default = ["openai", "anthropic", "gemini", "capy-infer", "mcp", "sandbox", "tui", "codeintel", "wasm"]`):
 
 ```sh
-cargo build                                              # full stack (all providers, MCP, OS sandbox, TUI)
-cargo build --no-default-features                        # strictly local-only build (Ollama + plain REPL; omits cloud, MCP, sandbox, TUI)
+cargo build                                              # full stack (all providers, codeintel, WASM, MCP, OS sandbox, TUI)
+cargo build --no-default-features                        # strictly local-only build (Ollama + plain REPL; omits cloud, MCP, sandbox, TUI, codeintel, wasm)
 cargo build --no-default-features --features openai      # Ollama + OpenAI
 cargo build --no-default-features --features anthropic   # Ollama + Anthropic
 cargo build --no-default-features --features gemini      # Ollama + Gemini
+cargo build --no-default-features --features capy-infer  # Ollama + capy-infer client
 cargo build --no-default-features --features mcp         # Ollama + MCP
 cargo build --no-default-features --features sandbox     # Ollama + OS sandbox
+cargo build --no-default-features --features microvm     # Ollama + OS sandbox + Firecracker/VZ microVMs
+cargo build --no-default-features --features codeintel   # Ollama + tree-sitter/LSP code intelligence
+cargo build --no-default-features --features wasm        # Ollama + WebAssembly tools
 cargo build --no-default-features --features tui         # Ollama + capybara TUI
 ```
 

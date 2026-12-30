@@ -24,18 +24,6 @@ pub struct CodeIntel {
 }
 
 impl CodeIntel {
-    /// Initializes code intelligence for `root`:
-    /// 1. Builds the deterministic tree-sitter `CodeIndex` off the async executor
-    /// 2. Optionally starts the debounced `notify` incremental watcher (best-effort)
-    /// 3. Eagerly spawns background LSP servers for detected languages when `config.lsp` is true
-    pub async fn start(
-        root: impl AsRef<Path>,
-        guard: PathGuard,
-        config: CodeIntelConfig,
-    ) -> Result<Arc<Self>, crate::CodeIntelError> {
-        Self::start_with_options(root, guard, config, true).await
-    }
-
     /// Starts code intelligence only when `config.enabled` is true and the repository
     /// contains at least `config.min_files` supported source files (`0` disables size gating).
     ///
@@ -629,14 +617,32 @@ while True:
         std::fs::create_dir_all(&src).unwrap();
         std::fs::create_dir_all(&nm).unwrap();
 
-        // 5 real source files + 30 vendor files inside node_modules (must be ignored).
+        // 5 real source files + 30 vendor files inside node_modules (must be ignored)
+        // + 10 files ignored via `.gitignore` (without `.git/`) + 1 oversized file (>512 KiB).
+        std::fs::write(dir.path().join(".gitignore"), "ignored_gen/\n").unwrap();
+        let ignored = dir.path().join("ignored_gen");
+        std::fs::create_dir_all(&ignored).unwrap();
+        for i in 0..10 {
+            std::fs::write(ignored.join(format!("g{i}.ts")), "export const g = 1;\n").unwrap();
+        }
+        std::fs::write(
+            src.join("huge.ts"),
+            "a".repeat(crate::MAX_INDEX_FILE_BYTES as usize + 10),
+        )
+        .unwrap();
         for i in 0..5 {
-            std::fs::write(src.join(format!("m{i}.ts")), format!("export const v{i} = {i};\n"))
-                .unwrap();
+            std::fs::write(
+                src.join(format!("m{i}.ts")),
+                format!("export const v{i} = {i};\n"),
+            )
+            .unwrap();
         }
         for i in 0..30 {
-            std::fs::write(nm.join(format!("dep{i}.ts")), format!("export const d{i} = {i};\n"))
-                .unwrap();
+            std::fs::write(
+                nm.join(format!("dep{i}.ts")),
+                format!("export const d{i} = {i};\n"),
+            )
+            .unwrap();
         }
 
         let guard = PathGuard::default_for(dir.path()).unwrap();
@@ -650,7 +656,21 @@ while True:
                 .await
                 .unwrap()
                 .is_none(),
-            "5 source files must skip codeintel when min_files = 20 (ignoring node_modules)"
+            "5 source files must skip codeintel when min_files = 20 (ignoring node_modules, .gitignore, oversized)"
+        );
+
+        // enabled = false with min_files = 0 must still stay disabled.
+        let disabled_cfg = CodeIntelConfig {
+            enabled: false,
+            lsp: false,
+            min_files: 0,
+            ..CodeIntelConfig::default()
+        };
+        assert!(
+            CodeIntel::start_if_eligible(dir.path(), guard.clone(), disabled_cfg, false)
+                .await
+                .unwrap()
+                .is_none()
         );
 
         // min_files = 0 forces enable even on tiny repos.
@@ -666,11 +686,27 @@ while True:
                 .is_some()
         );
 
-        // Reaching 20 supported source files enables codeintel automatically.
-        for i in 5..20 {
-            std::fs::write(src.join(format!("m{i}.ts")), format!("export const v{i} = {i};\n"))
-                .unwrap();
+        // Boundary: 19 files still skips (even with symlinks present); 20 activates.
+        for i in 5..19 {
+            std::fs::write(
+                src.join(format!("m{i}.ts")),
+                format!("export const v{i} = {i};\n"),
+            )
+            .unwrap();
         }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src.join("m0.ts"), src.join("link.ts")).unwrap();
+        }
+        assert!(
+            CodeIntel::start_if_eligible(dir.path(), guard.clone(), cfg.clone(), false)
+                .await
+                .unwrap()
+                .is_none(),
+            "19 real files (+ symlink) must still skip when min_files = 20"
+        );
+
+        std::fs::write(src.join("m19.ts"), "export const v19 = 19;\n").unwrap();
         let ci = CodeIntel::start_if_eligible(dir.path(), guard, cfg, false)
             .await
             .unwrap()

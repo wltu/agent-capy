@@ -850,28 +850,7 @@ fn copy_target_into_clipboard<F>(
     }
 }
 
-/// Parses `<provider>:<model>` when the prefix is a known provider (`ollama`, `anthropic`,
-/// `openai`, `gemini`), otherwise treats the whole string as a model name (keeping Ollama tags
-/// like `qwen3:8b` intact!).
-pub fn parse_model_spec(raw: &str) -> (Option<capy_core::config::ProviderKind>, String) {
-    use capy_core::config::ProviderKind;
-    if let Some((prefix, rest)) = raw.split_once(':') {
-        let parsed = match prefix.trim().to_ascii_lowercase().as_str() {
-            "ollama" => Some(ProviderKind::Ollama),
-            "anthropic" | "claude" => Some(ProviderKind::Anthropic),
-            "openai" => Some(ProviderKind::OpenAi),
-            "gemini" | "google" => Some(ProviderKind::Gemini),
-            "capy-infer" | "capy_infer" => Some(ProviderKind::CapyInfer),
-            _ => None,
-        };
-        if let Some(kind) = parsed
-            && !rest.trim().is_empty()
-        {
-            return (Some(kind), rest.trim().to_string());
-        }
-    }
-    (None, raw.trim().to_string())
-}
+pub use capy_core::config::parse_model_spec;
 
 /// Shared single-line editing handler for modals, filters, and field editors.
 /// Returns `true` if `buf` was modified.

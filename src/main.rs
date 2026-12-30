@@ -514,6 +514,36 @@ fn report_and_check_sandbox_status(
     Ok(())
 }
 
+pub(crate) fn resolve_denied_read_paths(
+    project_root: &Path,
+    extra_root: Option<&Path>,
+    deny_paths: &[String],
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in deny_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('*')
+            || trimmed.contains('?')
+            || trimmed.contains('[')
+        {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            out.push(p.to_path_buf());
+        } else {
+            out.push(project_root.join(p));
+            if let Some(other) = extra_root
+                && other != project_root
+            {
+                out.push(other.join(p));
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn init_sandbox_runtime(
     project_root: &Path,
     app_config: &config::AppConfig,
@@ -541,15 +571,20 @@ pub(crate) fn init_sandbox_runtime(
         );
 
     let disable_reason = no_sandbox_flag.then_some("--no-sandbox");
+    let extra_denied =
+        resolve_denied_read_paths(project_root, None, &app_config.permissions.deny_paths);
 
     #[cfg(feature = "sandbox")]
     {
-        let runtime = capy_sandbox::init_sandbox(
+        let mut runtime = capy_sandbox::init_sandbox(
             project_root,
             &app_config.sandbox,
             resolved_lang.as_deref(),
             disable_reason,
         )?;
+        if !extra_denied.is_empty() {
+            runtime = runtime.with_denied_read_paths(&extra_denied);
+        }
         report_and_check_sandbox_status(runtime.status(), fail_closed_on_fallback, verbosity)?;
         Ok(std::sync::Arc::new(runtime))
     }
@@ -580,7 +615,10 @@ pub(crate) fn init_sandbox_runtime(
                 reason: "built without the `sandbox` feature".into(),
             }
         };
-        let runtime = SandboxRuntime::passthrough(project_root, status)?;
+        let mut runtime = SandboxRuntime::passthrough(project_root, status)?;
+        if !extra_denied.is_empty() {
+            runtime = runtime.with_denied_read_paths(&extra_denied);
+        }
         Ok(std::sync::Arc::new(runtime))
     }
 }
@@ -1524,11 +1562,7 @@ pub(crate) fn open_session_writer(
         .with_record_full_requests(record_full_requests))
 }
 
-fn build_headless_policy(
-    app: &AppRuntime,
-    allow_writes: bool,
-    allow_all: bool,
-) -> policy::Policy {
+fn build_headless_policy(app: &AppRuntime, allow_writes: bool, allow_all: bool) -> policy::Policy {
     #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
     let mut policy = policy::Policy::from_config(&app.app_config.permissions)
         .with_headless(true)
@@ -1789,6 +1823,18 @@ async fn run_cli(
                     }
                 }
                 return Ok(exit::EXIT_OK);
+            }
+            HeadlessSlashCommand::Plan(_)
+            | HeadlessSlashCommand::Feature(_)
+            | HeadlessSlashCommand::Run(_)
+                if args.dangerously_allow_all =>
+            {
+                return Err(exit::UsageError::new(
+                    "--dangerously-allow-all is only supported for direct headless prompts \
+                     (and --attempts); use --allow-writes (or `/run --yolo` with verified isolation) \
+                     for project slash commands",
+                )
+                .into());
             }
             HeadlessSlashCommand::Plan(raw) => {
                 if args.output_format.is_json() {
@@ -2058,6 +2104,7 @@ async fn run_cli(
                             output_patch: args.output_patch.clone(),
                             shared_target: args.shared_target,
                             allow_writes: args.allow_writes,
+                            dangerously_allow_all: args.dangerously_allow_all,
                             trust: args.trust,
                             no_sandbox: args.no_sandbox,
                             temperature: args.temperature,
@@ -2621,5 +2668,60 @@ mod tests {
             check_strong_isolation_unsupported(&cfg, None, false).unwrap(),
             "interactive configured microvm warns instead of failing"
         );
+    }
+
+    #[test]
+    fn cli_codeintel_treesitter_and_full_override_min_files_to_zero() {
+        let ts = CliCodeIntelMode::Treesitter.to_partial_config();
+        assert_eq!(ts.enabled, Some(true));
+        assert_eq!(ts.min_files, Some(0));
+        assert_eq!(ts.lsp, Some(false));
+
+        let full = CliCodeIntelMode::Full.to_partial_config();
+        assert_eq!(full.enabled, Some(true));
+        assert_eq!(full.min_files, Some(0));
+        assert_eq!(full.lsp, Some(true));
+
+        let off = CliCodeIntelMode::Off.to_partial_config();
+        assert_eq!(off.enabled, Some(false));
+    }
+
+    #[test]
+    fn dangerously_allow_all_requires_print_and_preserves_explicit_denies() {
+        assert!(Args::try_parse_from(["capy", "--dangerously-allow-all"]).is_err());
+        let parsed = Args::try_parse_from(["capy", "-p", "--dangerously-allow-all", "hi"]).unwrap();
+        assert!(parsed.dangerously_allow_all);
+
+        let perms = config::PermissionsConfig {
+            deny_tools: vec!["write_file".into()],
+            deny_bash: vec!["rm -rf".into()],
+            ..config::PermissionsConfig::default()
+        };
+        let policy = policy::Policy::from_config(&perms)
+            .with_headless(true)
+            .with_allow_writes(true)
+            .with_sandboxed_worktree(true);
+        assert_eq!(
+            policy.decide(
+                "edit_file",
+                &serde_json::json!({"path": "a.rs", "old_string": "a", "new_string": "b"})
+            ),
+            policy::Decision::Allow
+        );
+        assert_eq!(
+            policy.decide("bash", &serde_json::json!({"command": "echo ok"})),
+            policy::Decision::Allow
+        );
+        assert!(matches!(
+            policy.decide(
+                "write_file",
+                &serde_json::json!({"path": "a.rs", "content": "x"})
+            ),
+            policy::Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.decide("bash", &serde_json::json!({"command": "rm -rf /tmp/x"})),
+            policy::Decision::Deny(_)
+        ));
     }
 }

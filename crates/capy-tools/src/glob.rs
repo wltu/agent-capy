@@ -231,7 +231,10 @@ mod tests {
             "{out}"
         );
         assert!(!lines.iter().any(|l| l.starts_with(".venv/")), "{out}");
-        assert!(!lines.iter().any(|l| l.starts_with("__pycache__/")), "{out}");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("__pycache__/")),
+            "{out}"
+        );
         assert!(!lines.iter().any(|l| l.starts_with("target/")), "{out}");
 
         // Explicitly targeting node_modules/pkg still works when requested directly.
