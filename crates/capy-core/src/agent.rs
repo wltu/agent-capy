@@ -204,6 +204,7 @@ impl<T> Future for JoinAllOrdered<'_, T> {
 }
 
 pub const TRUNCATED_EMPTY_NUDGE: &str = "[HARNESS NOTICE] Your previous turn hit the output token limit before emitting a tool call or final response. Stop planning and immediately issue your next tool call or concise final answer.";
+pub const TRUNCATED_REPLY_NUDGE: &str = "[HARNESS NOTICE] Your previous response was cut off at the output token limit before finishing. Continue from where you stopped and issue your next tool call or concise final answer.";
 pub const REASONING_ONLY_NUDGE: &str = "[HARNESS NOTICE] Your previous turn produced only internal reasoning without a visible response or tool call. Immediately issue your next tool call or concise final answer.";
 
 const MAX_PARALLEL_READ_ONLY_TOOLS: usize = 8;
@@ -738,7 +739,7 @@ async fn run_inner(
     let mut stage2_use_reasoning_effort = true;
     let mut min_stage2_middle_tokens: u32 = 150;
     let mut active_reset: Option<(String, u8)> = None;
-    const MAX_TRUNCATED_EMPTY_RETRIES: u8 = 2;
+    const MAX_TRUNCATED_EMPTY_RETRIES: u8 = 4;
     let mut truncated_empty_retries: u8 = 0;
     for turn in 1..=*max_turns {
         if context.strategy() == ContextStrategy::Reset {
@@ -1190,38 +1191,67 @@ async fn run_inner(
 
         // Cloned because the loop below still reads `reply`. Pushing after the
         // tool loop would avoid it; one small copy per turn isn't worth the reorder.
-        let has_content = !reply.tool_calls.is_empty()
-            || reply.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let has_text = reply.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let has_content = !reply.tool_calls.is_empty() || has_text;
         let has_reasoning = reply
             .reasoning
             .as_deref()
             .is_some_and(|r| !r.trim().is_empty());
+        let truncated_without_tools = reply.truncated && reply.tool_calls.is_empty();
+        let recoverable_truncated_text = truncated_without_tools
+            && has_text
+            && truncated_empty_retries < MAX_TRUNCATED_EMPTY_RETRIES
+            && turn < *max_turns;
         let recoverable_empty = !has_content
             && (reply.truncated || has_reasoning)
             && truncated_empty_retries < MAX_TRUNCATED_EMPTY_RETRIES
             && turn < *max_turns;
+
+        // Never persist a truncated reasoning blob (often 65k tokens) into history:
+        // resending it on the retry turn balloons prompt_tokens and triggers compaction.
+        let stored_reasoning = if reply.truncated {
+            None
+        } else {
+            reply.reasoning.clone()
+        };
+
         if (has_content || recoverable_empty)
             && let Some(writer) = session.as_deref_mut()
         {
             writer.append_or_warn(&SessionEvent::AssistantMessage {
                 text: reply.text.clone(),
-                reasoning: reply.reasoning.clone(),
+                reasoning: stored_reasoning.clone(),
                 tool_calls: reply.tool_calls.clone(),
                 ts: session::utc_now_rfc3339(),
             });
         }
         history.push(Message::Assistant {
             text: reply.text.clone(),
-            reasoning: reply.reasoning.clone(),
+            reasoning: stored_reasoning,
             tool_calls: reply.tool_calls.clone(),
         });
-        if has_content {
+        if !truncated_without_tools && has_content {
             truncated_empty_retries = 0;
         }
 
         if reply.tool_calls.is_empty() {
+            if recoverable_truncated_text {
+                truncated_empty_retries += 1;
+                let nudge = TRUNCATED_REPLY_NUDGE.to_string();
+                if let Some(writer) = session.as_deref_mut() {
+                    writer.append_or_warn(&SessionEvent::UserMessage {
+                        text: nudge.clone(),
+                        ts: session::utc_now_rfc3339(),
+                    });
+                }
+                history.push(Message::User(nudge));
+                continue;
+            }
             match reply.text {
                 Some(t) if !t.trim().is_empty() => {
+                    if truncated_without_tools && turn >= *max_turns {
+                        continue;
+                    }
                     if let Some(checker) = hooks.wrap_up_checker.as_deref_mut() {
                         let turns_remaining = max_turns.saturating_sub(turn);
                         let check = checker.on_plain_reply(&t, turns_remaining).await;
@@ -1278,6 +1308,9 @@ async fn run_inner(
                         });
                     }
                     history.push(Message::User(nudge));
+                    continue;
+                }
+                _ if (reply.truncated || has_reasoning) && turn >= *max_turns => {
                     continue;
                 }
                 _ => return TurnOutcome::Completed(Err(AgentError::EmptyReply)),
@@ -3713,12 +3746,13 @@ mod tests {
 
         let seen = provider.seen_histories.lock().unwrap();
         assert_eq!(seen.len(), 2, "expected 2 provider calls");
-        // Second call must receive the preserved reasoning message + harness nudge.
+        // Second call must receive the empty assistant turn (without bloating history
+        // with the huge truncated reasoning blob) + harness nudge.
         assert_eq!(
             seen[1][2],
             Message::Assistant {
                 text: None,
-                reasoning: Some("long architectural plan cut off...".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
             }
         );
@@ -3864,17 +3898,25 @@ mod tests {
             "reasoning-only reply should recover, got {outcome_ro:?}"
         );
 
-        // 3. Three consecutive truncated empty replies exceed the 2-retry cap and abort.
+        // 3. Five consecutive truncated empty replies exceed the 4-retry cap and abort,
+        //    without retaining huge truncated reasoning blobs in history.
         let trunc_reply = provider::Reply {
             text: None,
-            reasoning: Some("still thinking...".into()),
+            reasoning: Some("still thinking...".repeat(100)),
             tool_calls: Vec::new(),
-            usage: Some((100, 16384)),
+            usage: Some((100, 65536)),
             timing: None,
             truncated: true,
         };
         let p_exhausted = QueueProvider(Mutex::new(
-            vec![trunc_reply.clone(), trunc_reply.clone(), trunc_reply].into(),
+            vec![
+                trunc_reply.clone(),
+                trunc_reply.clone(),
+                trunc_reply.clone(),
+                trunc_reply.clone(),
+                trunc_reply,
+            ]
+            .into(),
         ));
         let mut history2 = vec![Message::System("sys".into()), Message::User("go".into())];
         let (tx2, mut rx2) = mpsc::channel(16);
@@ -3902,5 +3944,127 @@ mod tests {
             TurnOutcome::Completed(Err(AgentError::EmptyReply))
         ));
         assert!(p_exhausted.0.lock().unwrap().is_empty());
+        assert!(
+            history2.iter().all(|m| match m {
+                Message::Assistant { reasoning, .. } => reasoning.is_none(),
+                _ => true,
+            }),
+            "truncated reasoning blobs must not be stored in history"
+        );
+
+        // 4. Truncated non-empty reply without tool calls must NOT exit early; it nudges
+        //    to continue and drops the truncated reasoning blob from history.
+        let p_trunc_text = QueueProvider(Mutex::new(
+            vec![
+                provider::Reply {
+                    text: Some("...returns [] because of islice(".into()),
+                    reasoning: Some("huge reasoning blob".repeat(100)),
+                    tool_calls: Vec::new(),
+                    usage: Some((100, 65536)),
+                    timing: None,
+                    truncated: true,
+                },
+                provider::Reply {
+                    text: Some("finished cleanly".into()),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((200, 20)),
+                    timing: None,
+                    truncated: false,
+                },
+            ]
+            .into(),
+        ));
+        let mut history3 = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx3, mut rx3) = mpsc::channel(16);
+        let (outcome3, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &p_trunc_text,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history3,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx3,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx3.recv().await.is_some() {} }
+        );
+        assert!(matches!(outcome3, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            p_trunc_text.0.lock().unwrap().is_empty(),
+            "should have nudged and consumed the follow-up turn"
+        );
+        assert!(history3.iter().any(|m| matches!(
+            m,
+            Message::User(u) if u == TRUNCATED_REPLY_NUDGE
+        )));
+        assert!(
+            history3.iter().all(|m| match m {
+                Message::Assistant { reasoning, .. } => reasoning.is_none(),
+                _ => true,
+            }),
+            "truncated non-empty reply must not store its truncated reasoning blob"
+        );
+
+        // 5. Truncated empty or truncated text on the final turn reports MaxTurns, not EmptyReply/Ok.
+        let cfg_one = Config {
+            max_turns: 1,
+            temperature: None,
+        };
+        for final_reply in [
+            provider::Reply {
+                text: None,
+                reasoning: Some("thinking on last turn".into()),
+                tool_calls: Vec::new(),
+                usage: Some((100, 65536)),
+                timing: None,
+                truncated: true,
+            },
+            provider::Reply {
+                text: Some("cut off mid-sentence".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                usage: Some((100, 65536)),
+                timing: None,
+                truncated: true,
+            },
+        ] {
+            let p_last = QueueProvider(Mutex::new(vec![final_reply].into()));
+            let mut h_last = vec![Message::System("sys".into()), Message::User("go".into())];
+            let (tx_l, mut rx_l) = mpsc::channel(16);
+            let (outcome_l, ()) = tokio::join!(
+                run_cancellable_with_hooks(
+                    Runtime {
+                        provider: &p_last,
+                        config: &cfg_one,
+                        registry: &reg,
+                    },
+                    TurnState {
+                        policy: &mut policy,
+                        history: &mut h_last,
+                        session: None,
+                        context: &mut ctx_mgr,
+                    },
+                    tx_l,
+                    std::future::pending::<()>(),
+                    TurnHooks::default(),
+                ),
+                async move { while rx_l.recv().await.is_some() {} }
+            );
+            assert!(
+                matches!(
+                    outcome_l,
+                    TurnOutcome::Completed(Err(AgentError::MaxTurns(1)))
+                ),
+                "expected MaxTurns(1) on final truncated turn, got {outcome_l:?}"
+            );
+        }
     }
 }

@@ -213,16 +213,23 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
     let mut pending_stage2_req: Option<(u32, RecordedRequest)> = None;
     let mut pending_usage: Option<(u32, u32)> = None;
     let mut pending_tool_calls: VecDeque<(String, String, String)> = VecDeque::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LastAssistantKind {
+        None,
+        Empty,
+        TextOnly,
+    }
+
     let mut step_counter = 0u32;
     let mut initial_temperature: Option<f32> = None;
     let mut has_compaction = false;
-    let mut last_assistant_was_empty = false;
+    let mut last_assistant = LastAssistantKind::None;
 
     for ev in &timeline.events {
         let is_assistant_event = matches!(ev, SessionEvent::AssistantMessage { .. });
         let is_user_event = matches!(ev, SessionEvent::UserMessage { .. });
         if !is_assistant_event && !is_user_event {
-            last_assistant_was_empty = false;
+            last_assistant = LastAssistantKind::None;
         }
         match ev {
             SessionEvent::SessionStarted {
@@ -260,13 +267,16 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                 active_tool_specs = specs.clone();
             }
             SessionEvent::UserMessage { text, .. } => {
-                let is_recovery_nudge = last_assistant_was_empty
+                let is_recovery_nudge = (last_assistant == LastAssistantKind::Empty
                     && (text == agent::TRUNCATED_EMPTY_NUDGE
-                        || text == agent::REASONING_ONLY_NUDGE);
-                last_assistant_was_empty = false;
+                        || text == agent::REASONING_ONLY_NUDGE))
+                    || (last_assistant == LastAssistantKind::TextOnly
+                        && text == agent::TRUNCATED_REPLY_NUDGE);
+                last_assistant = LastAssistantKind::None;
                 if is_recovery_nudge {
                     if let Some(last_call) = main_calls.last_mut() {
-                        last_call.reply.truncated = text == agent::TRUNCATED_EMPTY_NUDGE;
+                        last_call.reply.truncated = text == agent::TRUNCATED_EMPTY_NUDGE
+                            || text == agent::TRUNCATED_REPLY_NUDGE;
                     }
                 } else {
                     prompt_turns.push(text.clone());
@@ -326,8 +336,13 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                         canonical_args_key(&tc.arguments),
                     ));
                 }
-                last_assistant_was_empty =
-                    text.as_deref().is_none_or(|t| t.trim().is_empty()) && tool_calls.is_empty();
+                last_assistant = if !tool_calls.is_empty() {
+                    LastAssistantKind::None
+                } else if text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                    LastAssistantKind::Empty
+                } else {
+                    LastAssistantKind::TextOnly
+                };
                 main_calls.push(RecordedCall {
                     step,
                     kind: RequestKind::Main,
@@ -1432,6 +1447,14 @@ mod tests {
                     truncated: false,
                 },
                 Reply {
+                    reasoning: Some("partial explanation reasoning".into()),
+                    text: Some("Started explaining the fix...".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some((150, 16384)),
+                    timing: None,
+                    truncated: true,
+                },
+                Reply {
                     reasoning: None,
                     text: Some("Final answer.".into()),
                     tool_calls: Vec::new(),
@@ -1493,6 +1516,6 @@ mod tests {
         .await
         .unwrap();
         assert!(report.matched, "{}", report.format_summary());
-        assert_eq!(report.steps_replayed, 3);
+        assert_eq!(report.steps_replayed, 4);
     }
 }
