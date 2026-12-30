@@ -199,6 +199,7 @@ def _run_instance_in_docker(
             "/usr/local/bin/capy",
             "-p",
             "--allow-writes",
+            "--dangerously-allow-all",
             "--no-sandbox",
             "--output-format",
             "stream-json",
@@ -212,6 +213,8 @@ def _run_instance_in_docker(
             str(args.max_turns),
             "--context-window",
             str(args.context_window),
+            "--reserve-output",
+            str(args.reserve_output),
             "--temperature",
             str(args.temperature),
             "--timeout",
@@ -311,8 +314,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Explicit list of instance IDs to run",
     )
-    parser.add_argument("--provider", default="ollama")
-    parser.add_argument("--model", default="qwen3.8-27b:latest")
+    parser.add_argument("--provider", default="capy-infer")
+    parser.add_argument("--model", default="muse-glimmer-1.5-4bit")
     parser.add_argument(
         "--endpoint",
         default=None,
@@ -321,10 +324,11 @@ def parse_args() -> argparse.Namespace:
             "for capy-infer and http://host.docker.internal:11434/v1 for ollama)"
         ),
     )
-    parser.add_argument("--codeintel", default=None, choices=["off", "treesitter", "full"])
+    parser.add_argument("--codeintel", default="treesitter", choices=["off", "treesitter", "full"])
     parser.add_argument("--attempts", type=int, default=1)
-    parser.add_argument("--max-turns", type=int, default=50)
-    parser.add_argument("--context-window", type=int, default=32768)
+    parser.add_argument("--max-turns", type=int, default=100)
+    parser.add_argument("--context-window", type=int, default=65536)
+    parser.add_argument("--reserve-output", type=int, default=16384)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--cmd-timeout", type=int, default=120)
     parser.add_argument("--instance-timeout", type=int, default=1800)

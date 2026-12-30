@@ -3,9 +3,10 @@
 
 provider = "capy-infer"
 model = "muse-glimmer-1.5-4bit"
-max_turns = 50
+max_turns = 100
 timeout_secs = 120
-context_window = 32768
+context_window = 65536
+reserve_output_tokens = 16384
 show_reasoning = false
 
 [providers.capy-infer]

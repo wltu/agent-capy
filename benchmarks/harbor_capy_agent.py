@@ -114,8 +114,9 @@ class CapyAgent(BaseAgent):
         endpoint: str | None = None,
         codeintel: str | None = None,
         attempts: int = 1,
-        max_turns: int = 50,
-        context_window: int = 32768,
+        max_turns: int = 100,
+        context_window: int = 65536,
+        reserve_output: int = 16384,
         temperature: float | None = 0.0,
         timeout_secs: int = 120,
         binary_path: str | None = None,
@@ -130,6 +131,7 @@ class CapyAgent(BaseAgent):
         self._attempts = int(attempts)
         self._max_turns = int(max_turns)
         self._context_window = int(context_window)
+        self._reserve_output = int(reserve_output)
         self._temperature = float(temperature) if temperature is not None else None
         self._timeout_secs = int(timeout_secs)
         self._binary_path = binary_path
@@ -205,6 +207,7 @@ class CapyAgent(BaseAgent):
             _REMOTE_CAPY_BIN,
             "-p",
             "--allow-writes",
+            "--dangerously-allow-all",
             "--no-sandbox",
             "--output-format",
             "stream-json",
@@ -218,6 +221,8 @@ class CapyAgent(BaseAgent):
             str(self._max_turns),
             "--context-window",
             str(self._context_window),
+            "--reserve-output",
+            str(self._reserve_output),
             "--timeout",
             str(self._timeout_secs),
         ]
