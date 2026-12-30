@@ -657,7 +657,7 @@ pub fn trusted_language_caches(language: &str, home: &Path) -> Vec<PathBuf> {
     caches
 }
 
-fn default_denied_read_paths(home: &Path) -> Vec<PathBuf> {
+pub fn default_denied_read_paths(home: &Path) -> Vec<PathBuf> {
     let canonical_home = canonicalize_or_normalize(home).unwrap_or_else(|_| home.to_path_buf());
     let mut paths: Vec<PathBuf> = DEFAULT_DENIED_READ_HOME_SUBPATHS
         .iter()

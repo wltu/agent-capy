@@ -50,6 +50,10 @@ struct Args {
     #[arg(long, requires = "print")]
     dangerously_allow_all: bool,
 
+    /// Allow file tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`) to access paths outside the project root in headless (-p) mode (also implied by `--no-sandbox --dangerously-allow-all`)
+    #[arg(long, requires = "print")]
+    allow_outside_root: bool,
+
     /// Trust project .capy/verify.toml and .capy/features.json non-interactively (headless -p only)
     #[arg(long, requires = "print")]
     trust: bool,
@@ -1254,7 +1258,10 @@ async fn build_runtime(
         }
     }
 
-    let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
+    let allow_outside_root =
+        args.allow_outside_root || (args.no_sandbox && args.dangerously_allow_all);
+    let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?
+        .with_allow_outside_root(allow_outside_root);
 
     #[cfg(not(feature = "codeintel"))]
     if matches!(
