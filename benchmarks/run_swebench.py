@@ -26,13 +26,16 @@ import argparse
 import io
 import json
 import os
+import platform
 import random
 import shlex
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -117,8 +120,16 @@ def _resolve_binary(arch: str, override: str | None) -> Path:
         raise RuntimeError(f"Unsupported container arch: {arch!r}")
 
     if not path.is_file():
+        native = _BENCHMARKS_DIR.parent / "target" / "release" / "capy"
+        host_arch = platform.machine().strip().lower()
+        if (
+            platform.system().lower() == "linux"
+            and native.is_file()
+            and host_arch in (norm, "amd64" if norm == "x86_64" else "arm64")
+        ):
+            return native
         raise FileNotFoundError(
-            f"Missing Linux capy binary at {path}. Build it with cargo zigbuild first."
+            f"Missing Linux capy binary at {path}. Build it first with `cargo build --release --bin capy` or `cargo zigbuild`."
         )
     return path
 
@@ -238,6 +249,12 @@ def _run_instance_in_docker(
             )
             if os.environ.get(k)
         }
+        if (
+            args.provider == "openai"
+            and "OPENAI_API_KEY" not in exec_env
+            and os.environ.get("OPENROUTER_API_KEY")
+        ):
+            exec_env["OPENAI_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
 
         shell_cmd = (
             f"timeout {int(args.instance_timeout)} "
@@ -341,7 +358,13 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Run official swebench.harness.run_evaluation immediately after generating patches",
     )
-    parser.add_argument("--max-workers", type=int, default=2)
+    parser.add_argument("--max-workers", type=int, default=4)
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Number of instances to solve concurrently in Docker (default: 1)",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -388,31 +411,56 @@ def main() -> int:
                 done_ids.add(json.loads(line)["instance_id"])
         print(f"Resuming: {len(done_ids)} instances already recorded in {predictions_path}")
 
+    pending = [inst for inst in selected if inst["instance_id"] not in done_ids]
+    write_lock = threading.Lock()
+    total_selected = len(selected)
+    completed_count = len(done_ids)
+
+    def _run_one(instance: dict[str, Any]) -> dict[str, Any]:
+        iid = instance["instance_id"]
+        print(f"  starting {iid}...", flush=True)
+        try:
+            return _run_instance_in_docker(instance, args, run_dir)
+        except Exception as exc:
+            print(f"  ERROR on {iid}: {exc}", file=sys.stderr, flush=True)
+            return {
+                "instance_id": iid,
+                "model_name_or_path": args.run_id,
+                "model_patch": "",
+                "capy_exit_code": -1,
+                "elapsed_sec": 0.0,
+                "error": str(exc),
+            }
+
     with predictions_path.open("a", encoding="utf-8") as out_f:
-        for i, instance in enumerate(selected, start=1):
-            iid = instance["instance_id"]
-            if iid in done_ids:
-                continue
-            print(f"[{i}/{len(selected)}] Running {iid}...", flush=True)
-            try:
-                record = _run_instance_in_docker(instance, args, run_dir)
-            except Exception as exc:
-                print(f"  ERROR on {iid}: {exc}", file=sys.stderr, flush=True)
-                record = {
-                    "instance_id": iid,
-                    "model_name_or_path": args.run_id,
-                    "model_patch": "",
-                    "capy_exit_code": -1,
-                    "elapsed_sec": 0.0,
-                    "error": str(exc),
-                }
-            out_f.write(json.dumps(record) + "\n")
-            out_f.flush()
-            print(
-                f"  done in {record['elapsed_sec']}s "
-                f"(exit={record['capy_exit_code']}, patch_bytes={len(record['model_patch'])})",
-                flush=True,
-            )
+        workers = max(1, int(args.concurrency))
+        if workers == 1:
+            for instance in pending:
+                record = _run_one(instance)
+                completed_count += 1
+                out_f.write(json.dumps(record) + "\n")
+                out_f.flush()
+                print(
+                    f"[{completed_count}/{total_selected}] {record['instance_id']} "
+                    f"done in {record['elapsed_sec']}s "
+                    f"(exit={record['capy_exit_code']}, patch_bytes={len(record['model_patch'])})",
+                    flush=True,
+                )
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_run_one, inst) for inst in pending]
+                for fut in as_completed(futures):
+                    record = fut.result()
+                    with write_lock:
+                        completed_count += 1
+                        out_f.write(json.dumps(record) + "\n")
+                        out_f.flush()
+                        print(
+                            f"[{completed_count}/{total_selected}] {record['instance_id']} "
+                            f"done in {record['elapsed_sec']}s "
+                            f"(exit={record['capy_exit_code']}, patch_bytes={len(record['model_patch'])})",
+                            flush=True,
+                        )
 
     eval_cmd = [
         sys.executable,

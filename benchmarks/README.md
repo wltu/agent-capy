@@ -1,117 +1,84 @@
-# External Benchmarks Setup (`agent-capy`)
+# External Benchmarks (`agent-capy`)
 
-100% local (`$0` API spend) external benchmark adapters and runners for `agent-capy` (Terminal-Bench via Harbor, SWE-bench Verified & Multilingual).
+External benchmark adapters and runners comparing **`capy`**, **`opencode`**, and **`pi`** across:
+- **Stage 1 (1A/1B/1C):** Terminal-Bench CPU-only (`terminal-bench/terminal-bench-cpu-only`, **63 tasks** — 189 trials)
+- **Stage 2 (2A/2B/2C):** SWE-bench Verified (`swebench-verified@1.0`, **50 stratified tasks, seed 42** in `verified50_ids.txt` — 150 trials)
+- **Stage 3 (3A/3B/3C):** SWE-bench Multilingual (`swebench_multilingual@1.0`, **50 stratified tasks, seed 42** in `multilingual50_ids.txt` — 150 trials)
 
-## Installed tools
+**Total:** 489 trials across 163 unique tasks, all run through Harbor with identical prompts, containers, and verifiers.
 
-- **Harbor (`harbor`)** — official runner for Terminal-Bench (`~/.local/bin/harbor` and `benchmarks/.venv/bin/harbor`)
-- **SWE-bench (`swebench`)** — official Docker fail-to-pass grading harness in `benchmarks/.venv`
-- **Peer harnesses (all local Ollama compatible):**
-  - **OpenCode (`opencode`)** — installed via Homebrew + pre-integrated in Harbor (`-a opencode`)
-  - **Pi (`pi`)** — installed via Homebrew (`pi-coding-agent`) + pre-integrated in Harbor (`-a pi`)
-  - **mini-swe-agent (`mini-swe-agent`)** — installed via `uv tool` + pre-integrated in Harbor (`-a mini-swe-agent`)
-- **Linux `capy` binary** — cross-compiled to `benchmarks/bin/capy-linux-aarch64` (and/or `capy-linux-x86_64`) via `cargo zigbuild`
+## Option A: Single `x86_64` GCP VM + OpenRouter (Recommended)
 
-## Before running any benchmark
-
-1. Start **Docker Desktop** (`open -a Docker`) and verify `docker info` succeeds.
-2. Start **`capy-infer serve`** on your Mac (`127.0.0.1:8080`, reached by containers at `http://host.docker.internal:8080/v1`), or run **Ollama** (`127.0.0.1:11434`, reached at `http://host.docker.internal:11434/v1`):
-   ```sh
-   ./crates/capy-infer/target/release/capy-infer serve \
-     --model "$MODEL_DIR/Muse-Glimmer-1.5-30B-MLX-4bit" \
-     --draft-model "$MODEL_DIR/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit" \
-     --draft-block-size 16 --draft-adaptive false --spec-ngram 0 \
-     --http 127.0.0.1:8080 --socket /tmp/capy-infer.sock \
-     --kv-budget-gb 14 --kv-disk-dir /tmp/capy-infer-kv --kv-disk-budget-gb 8 \
-     --mem-cap-gb 42 --prefill-step-size 2048 --interleave-prefill-chunk 512 \
-     --max-batch-size 8 --eager-load --async-eval true --ff-tokens true \
-     --batched-sdpa true --compile-fusion true
-   ```
-3. Whenever you edit `agent-capy` Rust code, refresh the Linux container binaries (targeting glibc 2.28 for broad Ubuntu/Debian container compatibility):
-   ```sh
-   cargo zigbuild --release --bin capy --target aarch64-unknown-linux-gnu.2.28
-   cp target/aarch64-unknown-linux-gnu/release/capy benchmarks/bin/capy-linux-aarch64
-   cargo zigbuild --release --bin capy --target x86_64-unknown-linux-gnu.2.28
-   cp target/x86_64-unknown-linux-gnu/release/capy benchmarks/bin/capy-linux-x86_64
-   ```
-
-## Stage 1: Terminal-Bench (via Harbor)
-
-Verified official Harbor Hub datasets (no cloud GPU needed):
-- `terminal-bench/terminal-bench-cpu-only` (63 tasks — CPU-only tasks ideal for macOS Docker Desktop)
-- `terminal-bench/terminal-bench-2-1` (89 tasks — latest Terminal-Bench 2.1)
-- `swe-bench/swe-bench-verified` (500 tasks — lets you run `capy`, `pi`, and `opencode` head-to-head on SWE-bench Verified with the exact same Harbor runner!)
-
+### 1. Create the VM (`e2-standard-16`, 16 vCPU / 64 GB RAM / 300 GB SSD)
 ```sh
-# 1. capy (full stack) on local capy-infer (MLX + DFlash2 + Radix KV + grammar)
-PYTHONPATH=. benchmarks/.venv/bin/harbor run \
-  --dataset terminal-bench/terminal-bench-cpu-only \
-  --agent benchmarks.harbor_capy_agent:CapyAgent \
-  --model capy-infer/muse-glimmer-1.5-4bit \
-  --base-url http://host.docker.internal:8080/v1 \
-  --skip-credential-checks \
-  --ak codeintel=treesitter \
-  --ak max_turns=50 \
-  --n-concurrent 1 \
-  --jobs-dir benchmarks/jobs
+gcloud compute instances create capy-bench-vm \
+  --zone=us-central1-a \
+  --machine-type=e2-standard-16 \
+  --image-family=ubuntu-2404-lts-amd64 \
+  --image-project=ubuntu-os-cloud \
+  --boot-disk-size=300GB \
+  --boot-disk-type=pd-balanced \
+  --provisioning-model=SPOT \
+  --instance-termination-action=STOP
+```
+*(Drop the last two `--provisioning-model=SPOT` flags for on-demand if you don't want preemption risk — ~$0.54/hr vs. ~$0.16/hr Spot.)*
 
-# 2. capy v1 baseline (grep only, 1 attempt)
-PYTHONPATH=. benchmarks/.venv/bin/harbor run \
-  --dataset terminal-bench/terminal-bench-cpu-only \
-  --agent benchmarks.harbor_capy_agent:CapyAgent \
-  --model capy-infer/muse-glimmer-1.5-4bit \
-  --base-url http://host.docker.internal:8080/v1 \
-  --skip-credential-checks \
-  --ak codeintel=off \
-  --ak attempts=1 \
-  --ak max_turns=50 \
-  --n-concurrent 1 \
-  --jobs-dir benchmarks/jobs
+### 2. SSH in, clone, and bootstrap
+```sh
+gcloud compute ssh capy-bench-vm --zone=us-central1-a
 
-# 3. Minimalist peer: Pi (same capy-infer server)
-harbor run \
-  --dataset terminal-bench/terminal-bench-cpu-only \
-  --agent pi \
-  --model openai/muse-glimmer-1.5-4bit \
-  --base-url http://host.docker.internal:8080/v1 \
-  --ae OPENAI_API_KEY=capy-local \
-  --skip-credential-checks \
-  --n-concurrent 1 \
-  --jobs-dir benchmarks/jobs
-
-# 4. Full-featured OSS peer: OpenCode (same capy-infer server)
-harbor run \
-  --dataset terminal-bench/terminal-bench-cpu-only \
-  --agent opencode \
-  --model openai/muse-glimmer-1.5-4bit \
-  --base-url http://host.docker.internal:8080/v1 \
-  --ae OPENAI_API_KEY=capy-local \
-  --skip-credential-checks \
-  --n-concurrent 1 \
-  --jobs-dir benchmarks/jobs
+git clone -b benchmark https://github.com/wltu/agent-capy.git
+cd agent-capy
+bash benchmarks/setup_gcp_vm.sh
+newgrp docker
 ```
 
-## Stage 2: SWE-bench Verified & Multilingual
-
+### 3. Smoke-test 1 task, then run the full 489-trial suite in `tmux`
 ```sh
-# Dry-run: verify dataset loading & stratified 50-task ablation slice (no Docker/LLM calls)
-benchmarks/.venv/bin/python benchmarks/run_swebench.py --dataset verified --subset 50 --seed 42 --dry-run
+tmux new -s bench
+export OPENROUTER_API_KEY="sk-or-v1-..."
 
-# Run 50-task ablation slice on local Ollama
-benchmarks/.venv/bin/python benchmarks/run_swebench.py \
+# Optional 1-task smoke test (~2 min, ~$0.04)
+PYTHONPATH=. OPENAI_API_KEY="$OPENROUTER_API_KEY" benchmarks/.venv/bin/harbor run \
+  --dataset terminal-bench/terminal-bench-cpu-only \
+  --include-task-name terminal-bench/react-lead-form \
+  --agent benchmarks.harbor_capy_agent:CapyAgent \
+  --model openai/deepseek/deepseek-v4.1-flash \
+  --base-url https://openrouter.ai/api/v1 \
+  --skip-credential-checks \
+  --ak codeintel=treesitter --ak max_turns=100 --ak context_window=131072 --ak reserve_output=16384 \
+  --jobs-dir benchmarks/jobs --job-name smoke-capy-or --yes
+
+# Full 489-trial suite (Stages 1, 2, 3 across capy, pi, opencode; prunes images between stages)
+CONCURRENCY=8 bash benchmarks/run_all.sh
+```
+
+Useful env overrides for `benchmarks/run_all.sh`:
+- `STAGE=all|1|2|3|1a|1b|1c|2a|2b|2c|3a|3b|3c` — run a single stage or agent
+- `MODEL_ID=deepseek/deepseek-v4.1-flash` — OpenRouter model slug
+- `CONCURRENCY=8` — parallel Docker trials per Harbor job
+- `PRUNE_BETWEEN_STAGES=1` — runs `docker image prune -af` between Stage 1 → 2 → 3 while sharing image layers across `capy`, `pi`, and `opencode` inside each stage
+- `BACKEND=local` — switches back to local `capy-infer` (`http://host.docker.internal:8080/v1`, `CONCURRENCY=1`, `$0` API spend)
+
+### 4. Inspect & copy results back, then delete the VM
+```sh
+# Summarize all finished jobs
+benchmarks/.venv/bin/harbor view benchmarks/jobs
+
+# From your MacBook: pull results & logs
+gcloud compute scp --recurse capy-bench-vm:~/agent-capy/benchmarks/jobs ./benchmarks/jobs-gcp --zone=us-central1-a
+
+# Delete VM when finished so disk/compute billing stops
+gcloud compute instances delete capy-bench-vm --zone=us-central1-a
+```
+
+## Standalone SWE-bench `predictions.jsonl` runner
+
+`benchmarks/run_swebench.py` remains available for standalone SWE-bench runs (supports `--concurrency` and official `swebench.harness.run_evaluation` grading):
+```sh
+OPENROUTER_API_KEY="sk-or-v1-..." benchmarks/.venv/bin/python benchmarks/run_swebench.py \
   --dataset verified --subset 50 --seed 42 \
-  --model qwen3.8-27b:latest --codeintel treesitter \
-  --run-id capy-verified50-qwen38
-
-# Grade generated predictions with the official SWE-bench harness
-benchmarks/.venv/bin/python -m swebench.harness.run_evaluation \
-  --dataset_name SWE-bench/SWE-bench_Verified \
-  --predictions_path benchmarks/results/capy-verified50-qwen38/predictions.jsonl \
-  --max_workers 2 --run_id capy-verified50-qwen38
-
-# Full SWE-bench Multilingual (300 tasks, 9 languages)
-benchmarks/.venv/bin/python benchmarks/run_swebench.py \
-  --dataset multilingual \
-  --model qwen3.8-27b:latest --codeintel treesitter \
-  --run-id capy-multilingual-qwen38
+  --provider openai --endpoint https://openrouter.ai/api/v1 \
+  --model deepseek/deepseek-v4.1-flash --codeintel treesitter \
+  --concurrency 8 --context-window 131072 --run-id capy-v50-ds41f --grade
 ```

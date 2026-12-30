@@ -14,6 +14,8 @@ Usage with Harbor:
 from __future__ import annotations
 
 import json
+import os
+import platform
 import shlex
 from pathlib import Path
 from typing import Any, override
@@ -50,9 +52,18 @@ def _resolve_local_binary(arch: str, override_path: str | None) -> Path:
         raise RuntimeError(f"Unsupported container architecture for capy: {arch!r}")
 
     if not candidate.is_file():
+        native = _BENCHMARKS_DIR.parent / "target" / "release" / "capy"
+        host_arch = platform.machine().strip().lower()
+        if (
+            platform.system().lower() == "linux"
+            and native.is_file()
+            and host_arch in (normalized, "amd64" if normalized == "x86_64" else "arm64")
+        ):
+            return native
         raise FileNotFoundError(
             f"Linux capy binary for {normalized} not found at {candidate}. "
-            "Build it first with `cargo zigbuild --release --target <arch>-unknown-linux-gnu`."
+            "Build it first with `cargo build --release --bin capy` (on Linux) or "
+            "`cargo zigbuild --release --target <arch>-unknown-linux-gnu`."
         )
     return candidate
 
@@ -250,6 +261,15 @@ class CapyAgent(BaseAgent):
         )
 
         env = dict(self._extra_env)
+        for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
+            if key not in env and os.environ.get(key):
+                env[key] = os.environ[key]
+        if (
+            provider == "openai"
+            and "OPENAI_API_KEY" not in env
+            and os.environ.get("OPENROUTER_API_KEY")
+        ):
+            env["OPENAI_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
         exec_result = await environment.exec(cmd, env=env or None)
 
         local_stream = self.logs_dir / "capy-stream.jsonl"

@@ -1,155 +1,218 @@
 #!/usr/bin/env bash
+# Full 3-stage, 3-agent harness benchmark pipeline (489 trials across 163 unique tasks):
+#   Stage 1 (1A/1B/1C): Terminal-Bench CPU-only (63 tasks) — capy, pi, opencode
+#   Stage 2 (2A/2B/2C): SWE-bench Verified (50 stratified tasks, seed 42) — capy, pi, opencode
+#   Stage 3 (3A/3B/3C): SWE-bench Multilingual (50 stratified tasks, seed 42) — capy, pi, opencode
+#
+# Defaults to OpenRouter (deepseek/deepseek-v4.1-flash) with concurrency=8 (Option A: single x86_64 VM).
+#
+# Examples:
+#   # Full suite on OpenRouter (requires OPENROUTER_API_KEY)
+#   OPENROUTER_API_KEY=sk-or-... bash benchmarks/run_all.sh
+#
+#   # Run a single stage or sub-stage
+#   STAGE=1 OPENROUTER_API_KEY=sk-or-... bash benchmarks/run_all.sh
+#   STAGE=2a OPENROUTER_API_KEY=sk-or-... bash benchmarks/run_all.sh
+#
+#   # Local capy-infer fallback ($0, sequential)
+#   BACKEND=local bash benchmarks/run_all.sh
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
 export PYTHONPATH="."
-export OPENAI_API_KEY="capy-local"
 
 HARBOR="benchmarks/.venv/bin/harbor"
-PY="benchmarks/.venv/bin/python"
-ENDPOINT="http://host.docker.internal:8080/v1"
-MODEL_ID="muse-glimmer-1.5-4bit"
 LOG_DIR="benchmarks/results"
 mkdir -p "$LOG_DIR"
+
+BACKEND="${BACKEND:-openrouter}"
+STAGE="${STAGE:-all}"
+PRUNE_BETWEEN_STAGES="${PRUNE_BETWEEN_STAGES:-1}"
+MAX_TURNS="${MAX_TURNS:-100}"
+RESERVE_OUTPUT="${RESERVE_OUTPUT:-16384}"
+CODEINTEL="${CODEINTEL:-treesitter}"
+
+if [ "$BACKEND" = "openrouter" ]; then
+  if [ -z "${OPENROUTER_API_KEY:-}" ]; then
+    echo "ERROR: OPENROUTER_API_KEY is not set (or pass BACKEND=local for capy-infer)." >&2
+    exit 1
+  fi
+  export OPENAI_API_KEY="${OPENAI_API_KEY:-$OPENROUTER_API_KEY}"
+  ENDPOINT="${ENDPOINT:-https://openrouter.ai/api/v1}"
+  MODEL_ID="${MODEL_ID:-deepseek/deepseek-v4.1-flash}"
+  CONCURRENCY="${CONCURRENCY:-8}"
+  CONTEXT_WINDOW="${CONTEXT_WINDOW:-131072}"
+  CAPY_MODEL="openai/$MODEL_ID"
+  PI_MODEL="openai/$MODEL_ID"
+  OPENCODE_MODEL="openrouter/$MODEL_ID"
+  API_KEY_NAME="OPENROUTER_API_KEY"
+  RUN_TAG="${RUN_TAG:-or-ds41f}"
+elif [ "$BACKEND" = "local" ]; then
+  export OPENAI_API_KEY="${OPENAI_API_KEY:-capy-local}"
+  ENDPOINT="${ENDPOINT:-http://host.docker.internal:8080/v1}"
+  MODEL_ID="${MODEL_ID:-muse-glimmer-1.5-4bit}"
+  CONCURRENCY="${CONCURRENCY:-1}"
+  CONTEXT_WINDOW="${CONTEXT_WINDOW:-65536}"
+  CAPY_MODEL="capy-infer/$MODEL_ID"
+  PI_MODEL="openai/$MODEL_ID"
+  OPENCODE_MODEL="capy-infer/$MODEL_ID"
+  API_KEY_NAME="OPENAI_API_KEY"
+  RUN_TAG="${RUN_TAG:-local}"
+else
+  echo "ERROR: unknown BACKEND='$BACKEND' (expected 'openrouter' or 'local')" >&2
+  exit 1
+fi
 
 log() {
   printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG_DIR/pipeline.log"
 }
 
-check_server() {
-  if ! curl -sf http://127.0.0.1:8080/health >/dev/null; then
-    log "ERROR: capy-infer HTTP server on 127.0.0.1:8080 is not reachable!"
-    exit 1
+want_stage() {
+  local id="$1"
+  local group="${id:0:1}"
+  local req
+  req="$(printf '%s' "$STAGE" | tr '[:upper:]' '[:lower:]')"
+  [ "$req" = "all" ] || [ "$req" = "$id" ] || [ "$req" = "$group" ]
+}
+
+check_backend() {
+  if [ "$BACKEND" = "local" ]; then
+    if ! curl -sf http://127.0.0.1:8080/health >/dev/null; then
+      log "ERROR: capy-infer HTTP server on 127.0.0.1:8080 is not reachable!"
+      exit 1
+    fi
   fi
 }
 
-log "=== Benchmark pipeline starting (endpoint=$ENDPOINT, model=$MODEL_ID) ==="
-check_server
+prune_docker_images() {
+  if [ "$PRUNE_BETWEEN_STAGES" = "1" ]; then
+    log "=== Pruning unused Docker images to reclaim disk before next stage ==="
+    docker image prune -af >/dev/null 2>&1 || true
+    df -h / | tail -n 1 | tee -a "$LOG_DIR/pipeline.log"
+  fi
+}
 
-# ------------------------------------------------------------------------------
-# Stage 1: Terminal-Bench CPU-only (63 tasks) — capy -> pi -> opencode
-# ------------------------------------------------------------------------------
-log "=== Stage 1A: Terminal-Bench CPU-only (63 tasks) — capy (full stack) ==="
-"$HARBOR" run \
-  --dataset terminal-bench/terminal-bench-cpu-only \
-  --agent benchmarks.harbor_capy_agent:CapyAgent \
-  --model "capy-infer/$MODEL_ID" \
-  --base-url "$ENDPOINT" \
-  --skip-credential-checks \
-  --ak codeintel=treesitter \
-  --ak max_turns=100 \
-  --ak context_window=65536 \
-  --ak reserve_output=16384 \
-  --n-concurrent 1 \
-  --jobs-dir benchmarks/jobs \
-  --job-name tb-cpu-full-capy \
-  --yes || log "WARN: Stage 1A exited non-zero ($?)"
+run_capy() {
+  local job_name="$1"
+  local dataset="$2"
+  shift 2
+  check_backend
+  log "=== Running capy: job=$job_name dataset=$dataset model=$CAPY_MODEL concurrency=$CONCURRENCY ==="
+  "$HARBOR" run \
+    --dataset "$dataset" \
+    "$@" \
+    --agent benchmarks.harbor_capy_agent:CapyAgent \
+    --model "$CAPY_MODEL" \
+    --base-url "$ENDPOINT" \
+    --skip-credential-checks \
+    --ak "codeintel=$CODEINTEL" \
+    --ak "max_turns=$MAX_TURNS" \
+    --ak "context_window=$CONTEXT_WINDOW" \
+    --ak "reserve_output=$RESERVE_OUTPUT" \
+    --n-concurrent "$CONCURRENCY" \
+    --jobs-dir benchmarks/jobs \
+    --job-name "$job_name" \
+    --yes || log "WARN: $job_name exited non-zero ($?)"
+}
 
-check_server
-log "=== Stage 1B: Terminal-Bench CPU-only (63 tasks) — pi ==="
-"$HARBOR" run \
-  --dataset terminal-bench/terminal-bench-cpu-only \
-  --agent pi \
-  --model "openai/$MODEL_ID" \
-  --base-url "$ENDPOINT" \
-  --api-format openai_chat_completions \
-  --api-key-name OPENAI_API_KEY \
-  --ak max_turns=100 \
-  --ak max_output_tokens=16384 \
-  --ak context_window=65536 \
-  --n-concurrent 1 \
-  --jobs-dir benchmarks/jobs \
-  --job-name tb-cpu-full-pi \
-  --yes || log "WARN: Stage 1B exited non-zero ($?)"
+run_pi() {
+  local job_name="$1"
+  local dataset="$2"
+  shift 2
+  check_backend
+  log "=== Running pi: job=$job_name dataset=$dataset model=$PI_MODEL concurrency=$CONCURRENCY ==="
+  "$HARBOR" run \
+    --dataset "$dataset" \
+    "$@" \
+    --agent pi \
+    --model "$PI_MODEL" \
+    --base-url "$ENDPOINT" \
+    --api-format openai_chat_completions \
+    --api-key-name "$API_KEY_NAME" \
+    --ak "max_turns=$MAX_TURNS" \
+    --ak "max_output_tokens=$RESERVE_OUTPUT" \
+    --ak "context_window=$CONTEXT_WINDOW" \
+    --n-concurrent "$CONCURRENCY" \
+    --jobs-dir benchmarks/jobs \
+    --job-name "$job_name" \
+    --yes || log "WARN: $job_name exited non-zero ($?)"
+}
 
-check_server
-log "=== Stage 1C: Terminal-Bench CPU-only (63 tasks) — opencode ==="
-"$HARBOR" run \
-  --dataset terminal-bench/terminal-bench-cpu-only \
-  --agent opencode \
-  --model "capy-infer/$MODEL_ID" \
-  --base-url "$ENDPOINT" \
-  --api-format openai_chat_completions \
-  --api-key-name OPENAI_API_KEY \
-  --n-concurrent 1 \
-  --jobs-dir benchmarks/jobs \
-  --job-name tb-cpu-full-opencode \
-  --yes || log "WARN: Stage 1C exited non-zero ($?)"
+run_opencode() {
+  local job_name="$1"
+  local dataset="$2"
+  shift 2
+  check_backend
+  log "=== Running opencode: job=$job_name dataset=$dataset model=$OPENCODE_MODEL concurrency=$CONCURRENCY ==="
+  "$HARBOR" run \
+    --dataset "$dataset" \
+    "$@" \
+    --agent opencode \
+    --model "$OPENCODE_MODEL" \
+    --base-url "$ENDPOINT" \
+    --api-format openai_chat_completions \
+    --api-key-name "$API_KEY_NAME" \
+    --n-concurrent "$CONCURRENCY" \
+    --jobs-dir benchmarks/jobs \
+    --job-name "$job_name" \
+    --yes || log "WARN: $job_name exited non-zero ($?)"
+}
 
-# ------------------------------------------------------------------------------
-# Stage 2: SWE-bench Verified (50-task stratified slice, seed 42) — capy -> pi -> opencode
-# ------------------------------------------------------------------------------
-INCLUDE_ARGS=()
+VERIFIED_ARGS=()
 while IFS= read -r iid; do
-  [ -n "$iid" ] && INCLUDE_ARGS+=(--include-task-name "$iid")
+  [ -n "$iid" ] && VERIFIED_ARGS+=(--include-task-name "$iid")
 done < benchmarks/verified50_ids.txt
 
-check_server
-log "=== Stage 2A: SWE-bench Verified (50 tasks) — capy (full stack) ==="
-"$PY" benchmarks/run_swebench.py \
-  --dataset verified \
-  --subset 50 \
-  --seed 42 \
-  --provider capy-infer \
-  --model "$MODEL_ID" \
-  --endpoint "$ENDPOINT" \
-  --codeintel treesitter \
-  --max-turns 100 \
-  --context-window 65536 \
-  --reserve-output 16384 \
-  --run-id swebench-verified50-capy \
-  --grade || log "WARN: Stage 2A exited non-zero ($?)"
+MULTILINGUAL_ARGS=()
+while IFS= read -r iid; do
+  [ -n "$iid" ] && MULTILINGUAL_ARGS+=(--include-task-name "$iid")
+done < benchmarks/multilingual50_ids.txt
 
-check_server
-log "=== Stage 2B: SWE-bench Verified (same 50 tasks via Harbor) — pi ==="
-"$HARBOR" run \
-  --dataset swe-bench/swe-bench-verified \
-  "${INCLUDE_ARGS[@]}" \
-  --agent pi \
-  --model "openai/$MODEL_ID" \
-  --base-url "$ENDPOINT" \
-  --api-format openai_chat_completions \
-  --api-key-name OPENAI_API_KEY \
-  --ak max_turns=100 \
-  --ak max_output_tokens=16384 \
-  --ak context_window=65536 \
-  --n-concurrent 1 \
-  --jobs-dir benchmarks/jobs \
-  --job-name swebench-verified50-pi \
-  --yes || log "WARN: Stage 2B exited non-zero ($?)"
-
-check_server
-log "=== Stage 2C: SWE-bench Verified (same 50 tasks via Harbor) — opencode ==="
-"$HARBOR" run \
-  --dataset swe-bench/swe-bench-verified \
-  "${INCLUDE_ARGS[@]}" \
-  --agent opencode \
-  --model "capy-infer/$MODEL_ID" \
-  --base-url "$ENDPOINT" \
-  --api-format openai_chat_completions \
-  --api-key-name OPENAI_API_KEY \
-  --n-concurrent 1 \
-  --jobs-dir benchmarks/jobs \
-  --job-name swebench-verified50-opencode \
-  --yes || log "WARN: Stage 2C exited non-zero ($?)"
+log "=== Benchmark pipeline starting (backend=$BACKEND endpoint=$ENDPOINT model=$MODEL_ID concurrency=$CONCURRENCY stage=$STAGE) ==="
 
 # ------------------------------------------------------------------------------
-# Stage 3: SWE-bench Multilingual (50-task stratified slice, seed 42) — capy
+# Stage 1: Terminal-Bench CPU-only (63 tasks) — capy -> pi -> opencode (189 trials)
 # ------------------------------------------------------------------------------
-check_server
-log "=== Stage 3: SWE-bench Multilingual (50 tasks) — capy (full stack) ==="
-"$PY" benchmarks/run_swebench.py \
-  --dataset multilingual \
-  --subset 50 \
-  --seed 42 \
-  --provider capy-infer \
-  --model "$MODEL_ID" \
-  --endpoint "$ENDPOINT" \
-  --codeintel treesitter \
-  --max-turns 100 \
-  --context-window 65536 \
-  --reserve-output 16384 \
-  --run-id swebench-multilingual50-capy \
-  --grade || log "WARN: Stage 3 exited non-zero ($?)"
+if want_stage 1a; then
+  run_capy "tb-cpu-${RUN_TAG}-capy" "terminal-bench/terminal-bench-cpu-only"
+fi
+if want_stage 1b; then
+  run_pi "tb-cpu-${RUN_TAG}-pi" "terminal-bench/terminal-bench-cpu-only"
+fi
+if want_stage 1c; then
+  run_opencode "tb-cpu-${RUN_TAG}-opencode" "terminal-bench/terminal-bench-cpu-only"
+fi
+if want_stage 1 && want_stage 2; then
+  prune_docker_images
+fi
+
+# ------------------------------------------------------------------------------
+# Stage 2: SWE-bench Verified (50 stratified tasks, seed 42) — capy -> pi -> opencode (150 trials)
+# ------------------------------------------------------------------------------
+if want_stage 2a; then
+  run_capy "swebench-v50-${RUN_TAG}-capy" "swebench-verified@1.0" "${VERIFIED_ARGS[@]}"
+fi
+if want_stage 2b; then
+  run_pi "swebench-v50-${RUN_TAG}-pi" "swebench-verified@1.0" "${VERIFIED_ARGS[@]}"
+fi
+if want_stage 2c; then
+  run_opencode "swebench-v50-${RUN_TAG}-opencode" "swebench-verified@1.0" "${VERIFIED_ARGS[@]}"
+fi
+if want_stage 2 && want_stage 3; then
+  prune_docker_images
+fi
+
+# ------------------------------------------------------------------------------
+# Stage 3: SWE-bench Multilingual (50 stratified tasks, seed 42) — capy -> pi -> opencode (150 trials)
+# ------------------------------------------------------------------------------
+if want_stage 3a; then
+  run_capy "swebench-m50-${RUN_TAG}-capy" "swebench_multilingual@1.0" "${MULTILINGUAL_ARGS[@]}"
+fi
+if want_stage 3b; then
+  run_pi "swebench-m50-${RUN_TAG}-pi" "swebench_multilingual@1.0" "${MULTILINGUAL_ARGS[@]}"
+fi
+if want_stage 3c; then
+  run_opencode "swebench-m50-${RUN_TAG}-opencode" "swebench_multilingual@1.0" "${MULTILINGUAL_ARGS[@]}"
+fi
 
 log "=== Benchmark pipeline complete ==="
