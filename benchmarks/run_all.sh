@@ -4,7 +4,7 @@
 #   Stage 2 (2A/2B/2C): SWE-bench Verified (50 stratified tasks, seed 42) — capy, pi, opencode
 #   Stage 3 (3A/3B/3C): SWE-bench Multilingual (50 stratified tasks, seed 42) — capy, pi, opencode
 #
-# Defaults to OpenRouter (deepseek/deepseek-v4.1-flash) with concurrency=8 (Option A: single x86_64 VM).
+# Defaults to OpenRouter (deepseek/deepseek-v4.1-flash-1214) with concurrency=8 (Option A: single x86_64 VM).
 #
 # Examples:
 #   # Full suite on OpenRouter (requires OPENROUTER_API_KEY)
@@ -39,14 +39,14 @@ if [ "$BACKEND" = "openrouter" ]; then
   fi
   export OPENAI_API_KEY="${OPENAI_API_KEY:-$OPENROUTER_API_KEY}"
   ENDPOINT="${ENDPOINT:-https://openrouter.ai/api/v1}"
-  MODEL_ID="${MODEL_ID:-deepseek/deepseek-v4.1-flash}"
+  MODEL_ID="${MODEL_ID:-deepseek/deepseek-v4.1-flash-1214}"
   CONCURRENCY="${CONCURRENCY:-8}"
   CONTEXT_WINDOW="${CONTEXT_WINDOW:-131072}"
   CAPY_MODEL="openai/$MODEL_ID"
   PI_MODEL="openai/$MODEL_ID"
   OPENCODE_MODEL="openrouter/$MODEL_ID"
   API_KEY_NAME="OPENROUTER_API_KEY"
-  RUN_TAG="${RUN_TAG:-or-ds41f}"
+  RUN_TAG="${RUN_TAG:-or-ds41f1214}"
 elif [ "$BACKEND" = "local" ]; then
   export OPENAI_API_KEY="${OPENAI_API_KEY:-capy-local}"
   ENDPOINT="${ENDPOINT:-http://host.docker.internal:8080/v1}"

@@ -43,7 +43,7 @@ PYTHONPATH=. OPENAI_API_KEY="$OPENROUTER_API_KEY" benchmarks/.venv/bin/harbor ru
   --dataset terminal-bench/terminal-bench-cpu-only \
   --include-task-name terminal-bench/react-lead-form \
   --agent benchmarks.harbor_capy_agent:CapyAgent \
-  --model openai/deepseek/deepseek-v4.1-flash \
+  --model openai/deepseek/deepseek-v4.1-flash-1214 \
   --base-url https://openrouter.ai/api/v1 \
   --skip-credential-checks \
   --ak codeintel=treesitter --ak max_turns=100 --ak context_window=131072 --ak reserve_output=16384 \
@@ -55,7 +55,7 @@ CONCURRENCY=8 bash benchmarks/run_all.sh
 
 Useful env overrides for `benchmarks/run_all.sh`:
 - `STAGE=all|1|2|3|1a|1b|1c|2a|2b|2c|3a|3b|3c` — run a single stage or agent
-- `MODEL_ID=deepseek/deepseek-v4.1-flash` — OpenRouter model slug
+- `MODEL_ID=deepseek/deepseek-v4.1-flash-1214` — OpenRouter model slug
 - `CONCURRENCY=8` — parallel Docker trials per Harbor job
 - `PRUNE_BETWEEN_STAGES=1` — runs `docker image prune -af` between Stage 1 → 2 → 3 while sharing image layers across `capy`, `pi`, and `opencode` inside each stage
 - `BACKEND=local` — switches back to local `capy-infer` (`http://host.docker.internal:8080/v1`, `CONCURRENCY=1`, `$0` API spend)
@@ -79,6 +79,6 @@ gcloud compute instances delete capy-bench-vm --zone=us-central1-a
 OPENROUTER_API_KEY="sk-or-v1-..." benchmarks/.venv/bin/python benchmarks/run_swebench.py \
   --dataset verified --subset 50 --seed 42 \
   --provider openai --endpoint https://openrouter.ai/api/v1 \
-  --model deepseek/deepseek-v4.1-flash --codeintel treesitter \
-  --concurrency 8 --context-window 131072 --run-id capy-v50-ds41f --grade
+  --model deepseek/deepseek-v4.1-flash-1214 --codeintel treesitter \
+  --concurrency 8 --context-window 131072 --run-id capy-v50-ds41f1214 --grade
 ```
