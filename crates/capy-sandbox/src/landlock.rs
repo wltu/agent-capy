@@ -156,6 +156,12 @@ impl LandlockSandbox {
             }
         };
 
+        let add_read_dir = |created: &mut RulesetCreated, path: &Path| {
+            if let Ok(fd) = PathFd::new(path) {
+                let _ = created.add_rule(PathBeneath::new(fd, AccessFs::ReadDir));
+            }
+        };
+
         // 1. Standard system paths (read-only).
         for sys in SYSTEM_READ_ONLY_PATHS {
             add_path(&mut created, Path::new(sys), read_fs, file_read_fs);
@@ -216,9 +222,7 @@ impl LandlockSandbox {
         let root_has_protected = has_nested_path(&project_root, &protected);
 
         if root_has_denied {
-            if let Ok(fd) = PathFd::new(&project_root) {
-                let _ = created.add_rule(PathBeneath::new(fd, AccessFs::ReadDir));
-            }
+            add_read_dir(&mut created, &project_root);
         } else {
             add_path(&mut created, &project_root, read_fs, file_read_fs);
         }
@@ -244,9 +248,7 @@ impl LandlockSandbox {
                 {
                     if root_has_denied {
                         if has_nested_denied_read(&resolved, &policy.denied_read_paths) {
-                            if let Ok(fd) = PathFd::new(&resolved) {
-                                let _ = created.add_rule(PathBeneath::new(fd, AccessFs::ReadDir));
-                            }
+                            add_read_dir(&mut created, &resolved);
                             add_read_only_excluding_denied(
                                 &mut created,
                                 &resolved,
@@ -263,9 +265,7 @@ impl LandlockSandbox {
                 let has_nested_restricted = has_nested_path(&resolved, &policy.denied_read_paths)
                     || (root_has_protected && has_nested_path(&resolved, &protected));
                 if has_nested_restricted {
-                    if let Ok(fd) = PathFd::new(&resolved) {
-                        let _ = created.add_rule(PathBeneath::new(fd, AccessFs::ReadDir));
-                    }
+                    add_read_dir(&mut created, &resolved);
                     add_writable_excluding_restricted(
                         &mut created,
                         &resolved,

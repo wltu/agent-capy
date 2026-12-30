@@ -1,8 +1,12 @@
 use crate::CodeIntelError;
 use crate::index::{CodeIndex, IndexOptions, is_ignored_dir_name};
 use crate::model::Language;
-use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer};
+#[cfg(not(target_os = "linux"))]
+use notify_debouncer_mini::Debouncer;
+#[cfg(not(target_os = "linux"))]
+use notify_debouncer_mini::notify::RecommendedWatcher;
+use notify_debouncer_mini::notify::{RecursiveMode, Watcher};
+use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, new_debouncer};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
