@@ -1,7 +1,7 @@
 use crate::manifest::WasmManifest;
 use capy_tools::PathGuard;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
@@ -325,13 +325,13 @@ fn ensure_subtree_free_of_denied_paths(
                 reason: format!("failed to stat `{}`: {e}", path.display()),
             })?;
             if ft.is_symlink() {
-                if let Ok(target) = std::fs::canonicalize(&path)
-                    && (!target.starts_with(root) || guard.is_denied(&target))
-                {
+                let allowed = std::fs::canonicalize(&path)
+                    .is_ok_and(|target| target.starts_with(root) && !guard.is_denied(&target));
+                if !allowed {
                     return Err(SandboxError::InvalidPath {
                         path: raw.to_string(),
                         reason: format!(
-                            "directory contains symlink `{}` pointing outside the granted directory or to a denied path",
+                            "directory contains symlink `{}` that is dangling, escapes the granted directory, or targets a denied path",
                             guard.rel_display(&path, &name_str)
                         ),
                     });
@@ -369,46 +369,10 @@ fn normalize_guest_path(rel: &Path) -> Result<String, SandboxError> {
 }
 
 /// Returns `true` iff `ip` is a globally routable public IP (blocking loopback,
-/// RFC1918 private networks, link-local, CGNAT, multicast, unspecified, and IPv4-mapped equivalents).
+/// RFC1918 private networks, link-local, CGNAT, multicast, unspecified, IETF protocol
+/// assignments, documentation ranges, and IPv4-mapped equivalents).
 pub fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
-    let is_cgnat = a == 100 && (64..=127).contains(&b);
-    let is_benchmark = a == 198 && (18..=19).contains(&b);
-    let is_reserved = a >= 240;
-    !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_broadcast()
-        && !ip.is_documentation()
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && a != 0
-        && !is_cgnat
-        && !is_benchmark
-        && !is_reserved
-}
-
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_public_ipv4(v4);
-    }
-    let segs = ip.segments();
-    // Allow only globally routable unicast (2000::/3), excluding special-purpose prefixes:
-    // 2001::/23 (IETF protocol assignments / Teredo), 2001:db8::/32 (documentation),
-    // 2002::/16 (6to4), and 3fff::/20 (RFC 9637 documentation).
-    let is_global_unicast = (segs[0] & 0xe000) == 0x2000;
-    let is_ietf_proto = segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0x0000;
-    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
-    let is_6to4 = segs[0] == 0x2002;
-    let is_doc_3fff = segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000;
-    is_global_unicast && !is_ietf_proto && !is_documentation && !is_6to4 && !is_doc_3fff
+    capy_core::sandbox::is_globally_routable_ip(ip)
 }
 
 #[cfg(test)]

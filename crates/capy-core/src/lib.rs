@@ -24,14 +24,18 @@ use uuid::Uuid;
 
 /// Atomically writes `bytes` to `path` via a unique sibling temp file + `sync_all` + `rename`.
 /// When `mode_0600` is true, creates the temp file with `0o600` on Unix before writing bytes;
-/// otherwise preserves tighter permissions if `path` already exists.
+/// otherwise preserves existing file permissions (unaffected by `umask`) or lets new files
+/// inherit the process `umask`.
 pub fn write_file_atomic(path: &Path, bytes: &[u8], mode_0600: bool) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp_path = parent.join(format!(".{stem}.{}.tmp", Uuid::now_v7()));
 
@@ -54,6 +58,11 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], mode_0600: bool) -> io::Resu
             opts.mode(mode);
         }
         let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        if let Some(mode) = target_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
