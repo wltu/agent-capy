@@ -34,7 +34,12 @@ pub(crate) fn http_client() -> reqwest::Client {
             };
             base()
                 .build()
-                .or_else(|_| base().tls_certs_only(std::iter::empty()).build())
+                .or_else(|_| {
+                    let certs = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                        .iter()
+                        .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok());
+                    base().tls_certs_only(certs).build()
+                })
                 .expect("default reqwest client configuration is valid")
         })
         .clone()
