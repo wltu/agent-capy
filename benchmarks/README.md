@@ -46,7 +46,7 @@ PYTHONPATH=. OPENAI_API_KEY="$OPENROUTER_API_KEY" benchmarks/.venv/bin/harbor ru
   --model openai/deepseek/deepseek-v4.1-flash-1214 \
   --base-url https://openrouter.ai/api/v1 \
   --skip-credential-checks \
-  --ak codeintel=treesitter --ak max_turns=100 --ak context_window=131072 --ak reserve_output=16384 \
+  --ak max_turns=100 --ak context_window=262144 --ak reserve_output=65536 \
   --jobs-dir benchmarks/jobs --job-name smoke-capy-or --yes
 
 # Full 489-trial suite (Stages 1, 2, 3 across capy, pi, opencode; prunes images between stages)
@@ -79,6 +79,6 @@ gcloud compute instances delete capy-bench-vm --zone=us-central1-a
 OPENROUTER_API_KEY="sk-or-v1-..." benchmarks/.venv/bin/python benchmarks/run_swebench.py \
   --dataset verified --subset 50 --seed 42 \
   --provider openai --endpoint https://openrouter.ai/api/v1 \
-  --model deepseek/deepseek-v4.1-flash-1214 --codeintel treesitter \
-  --concurrency 8 --context-window 131072 --run-id capy-v50-ds41f1214 --grade
+  --model deepseek/deepseek-v4.1-flash-1214 \
+  --concurrency 8 --context-window 262144 --reserve-output 65536 --run-id capy-v50-ds41f1214 --grade
 ```
