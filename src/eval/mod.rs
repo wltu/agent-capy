@@ -2094,6 +2094,23 @@ async fn run_check_command(
             )),
             stderr_tail: None,
         }),
+        Err(capy_core::tool::ToolError::TimeoutWithOutput { stdout, stderr, .. }) => {
+            let combined = if stderr.trim().is_empty() {
+                stdout
+            } else if stdout.trim().is_empty() {
+                stderr
+            } else {
+                format!("{stderr}\n{stdout}")
+            };
+            let tail = tail_chars(&combined, 1_500);
+            Ok(CheckCommandOutcome {
+                passed: false,
+                failure_msg: Some(format!(
+                    "check command timed out after {CHECK_CMD_TIMEOUT_SECS}s"
+                )),
+                stderr_tail: (!tail.is_empty()).then_some(tail),
+            })
+        }
         Err(e) => Err(anyhow::anyhow!("failed to run check command `{prog}`: {e}")),
     }
 }

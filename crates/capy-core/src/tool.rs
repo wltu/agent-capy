@@ -52,10 +52,16 @@ pub enum ToolError {
     EditFailed(String),
     #[error(
         "command timed out and was killed after {0:?}. It may have partly run \
-         (check for changes it made); its output is not shown. Try a faster command, \
+         (check for changes it made); no output was captured. Try a faster command, \
          limit its work (e.g. one test, `head`), or run it in the background."
     )]
     Timeout(Duration),
+    #[error("{}", format_timeout_with_output(*.timeout, stdout, stderr))]
+    TimeoutWithOutput {
+        timeout: Duration,
+        stdout: String,
+        stderr: String,
+    },
     #[error("denied by policy: {0}")]
     Denied(String),
     #[error("{0}")]
@@ -84,6 +90,39 @@ impl ToolError {
             root: root.to_path_buf(),
         }
     }
+
+    pub fn timeout_with_output(timeout: Duration, stdout: String, stderr: String) -> Self {
+        if stdout.trim_end().is_empty() && stderr.trim_end().is_empty() {
+            Self::Timeout(timeout)
+        } else {
+            Self::TimeoutWithOutput {
+                timeout,
+                stdout,
+                stderr,
+            }
+        }
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_) | Self::TimeoutWithOutput { .. })
+    }
+}
+
+fn format_timeout_with_output(timeout: Duration, stdout: &str, stderr: &str) -> String {
+    let mut text = format!(
+        "command timed out and was killed after {timeout:?}. It may have partly run \
+         (check for changes it made). Partial output before timeout:\n"
+    );
+    for (label, stream) in [("stdout", stdout), ("stderr", stderr)] {
+        let s = stream.trim_end();
+        if !s.is_empty() {
+            text.push_str(&format!("{label}:\n{s}\n"));
+        }
+    }
+    text.push_str(
+        "Try a faster command, limit its work (e.g. one test, `head`), or run it in the background.",
+    );
+    text
 }
 
 /// Classifies whether a tool's effects can be undone by restoring workspace files.
@@ -512,5 +551,23 @@ mod tests {
         let addl = &schema["properties"]["meta"]["additionalProperties"];
         assert_eq!(addl["type"], "string");
         assert!(addl.get("format").is_none());
+    }
+
+    #[test]
+    fn timeout_with_output_falls_back_on_blank_and_formats_partial_streams() {
+        let plain =
+            ToolError::timeout_with_output(Duration::from_secs(5), "   \n".into(), "\t".into());
+        assert!(matches!(plain, ToolError::Timeout(d) if d == Duration::from_secs(5)));
+        assert!(plain.is_timeout());
+
+        let with_out = ToolError::timeout_with_output(
+            Duration::from_secs(10),
+            "step 1 ok\n".into(),
+            "waiting on lock\n".into(),
+        );
+        assert!(with_out.is_timeout());
+        let rendered = with_out.to_string();
+        assert!(rendered.contains("stdout:\nstep 1 ok"), "{rendered}");
+        assert!(rendered.contains("stderr:\nwaiting on lock"), "{rendered}");
     }
 }
