@@ -46,6 +46,10 @@ struct Args {
     #[arg(long)]
     allow_writes: bool,
 
+    /// Auto-allow writes, `run`, and `bash` in headless (-p) mode (deny rules still win; use only inside disposable containers/sandboxes)
+    #[arg(long, requires = "print")]
+    dangerously_allow_all: bool,
+
     /// Trust project .capy/verify.toml and .capy/features.json non-interactively (headless -p only)
     #[arg(long, requires = "print")]
     trust: bool,
@@ -1502,11 +1506,16 @@ pub(crate) fn open_session_writer(
         .with_record_full_requests(record_full_requests))
 }
 
-fn build_headless_policy(app: &AppRuntime, allow_writes: bool) -> policy::Policy {
+fn build_headless_policy(
+    app: &AppRuntime,
+    allow_writes: bool,
+    allow_all: bool,
+) -> policy::Policy {
     #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
     let mut policy = policy::Policy::from_config(&app.app_config.permissions)
         .with_headless(true)
-        .with_allow_writes(allow_writes);
+        .with_allow_writes(allow_writes || allow_all)
+        .with_sandboxed_worktree(allow_all);
     #[cfg(feature = "wasm")]
     if let Some(ref wasm_mgr) = app.wasm_manager {
         for full_name in wasm_mgr.cli_trusted_loaded_tools() {
@@ -1529,6 +1538,7 @@ async fn run_headless(
     task: String,
     output_format: headless::OutputFormat,
     allow_writes: bool,
+    allow_all: bool,
     emitted_json: &mut bool,
 ) -> anyhow::Result<u8> {
     let active_provider = app
@@ -1547,7 +1557,7 @@ async fn run_headless(
         ts: session::utc_now_rfc3339(),
     });
 
-    let mut policy = build_headless_policy(app, allow_writes);
+    let mut policy = build_headless_policy(app, allow_writes, allow_all);
     let rt = agent::Runtime {
         provider: active_provider,
         config: &app.agent_config,
@@ -1995,7 +2005,8 @@ async fn run_cli(
                             active_provider.endpoint_display()
                         );
                     }
-                    let policy = build_headless_policy(&app, args.allow_writes);
+                    let policy =
+                        build_headless_policy(&app, args.allow_writes, args.dangerously_allow_all);
                     let specs = app.registry.specs_for_policy(&policy);
                     let payload = active_provider.dry_run_request(&app.messages, &specs);
                     println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -2043,6 +2054,7 @@ async fn run_cli(
                         task,
                         args.output_format,
                         args.allow_writes,
+                        args.dangerously_allow_all,
                         emitted_json,
                     )
                     .await
