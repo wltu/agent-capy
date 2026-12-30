@@ -207,7 +207,11 @@ where
 // field's `["integer", "null"]` reduced to `"integer"`, and no `format` (uint64
 // and the like) on properties.
 pub fn flat_schema<T: JsonSchema>() -> Value {
-    let mut schema = serde_json::to_value(schemars::schema_for!(T)).expect("a schema is JSON");
+    let generator = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|s| s.inline_subschemas = true)
+        .into_generator();
+    let mut schema =
+        serde_json::to_value(generator.into_root_schema_for::<T>()).expect("a schema is JSON");
     sanitize_object_schema(&mut schema);
     schema
 }
