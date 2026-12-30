@@ -242,6 +242,8 @@ enum UdsEvent {
         usage: UdsUsage,
         #[serde(default)]
         decode_ms: Option<f64>,
+        #[serde(default)]
+        finish_reason: Option<String>,
     },
     Error {
         message: String,
@@ -486,12 +488,21 @@ impl Provider for CapyInferProvider {
                                 break;
                             }
                         }
-                        UdsEvent::Done { usage, decode_ms } => {
+                        UdsEvent::Done {
+                            usage,
+                            decode_ms,
+                            finish_reason,
+                        } => {
                             let total_ms = started.elapsed().as_millis() as u64;
                             let ttft_ms = first_token_ms.unwrap_or(total_ms);
                             let decode_ms = decode_ms
                                 .filter(|ms| ms.is_finite() && *ms > 0.0)
                                 .map(|ms| ms.round() as u64);
+                            let truncated = finish_reason.as_deref() == Some("length")
+                                || (finish_reason.is_none()
+                                    && self
+                                        .max_tokens
+                                        .is_some_and(|m| m > 0 && usage.completion_tokens >= m));
                             return Ok(Reply {
                                 text: (!text.is_empty()).then_some(text),
                                 reasoning: (!reasoning.is_empty()).then_some(reasoning),
@@ -503,6 +514,7 @@ impl Provider for CapyInferProvider {
                                     total_ms,
                                     decode_ms,
                                 }),
+                                truncated,
                             });
                         }
                         UdsEvent::Error { message } => {
@@ -523,6 +535,7 @@ impl Provider for CapyInferProvider {
                         tool_calls,
                         usage: None,
                         timing: None,
+                        truncated: false,
                     });
                 }
 
@@ -810,6 +823,69 @@ mod tests {
                 progress: StreamProgress { text_bytes: 3, .. }
             }
         ));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uds_done_event_sets_truncated_from_finish_reason_and_max_tokens_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("capy-infer-trunc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let frames = [
+                r#"{"type":"done","usage":{"prompt_tokens":10,"completion_tokens":64},"finish_reason":"length"}"#,
+                r#"{"type":"done","usage":{"prompt_tokens":10,"completion_tokens":128},"finish_reason":"stop"}"#,
+                r#"{"type":"done","usage":{"prompt_tokens":10,"completion_tokens":128}}"#,
+                r#"{"type":"done","usage":{"prompt_tokens":10,"completion_tokens":127}}"#,
+            ];
+            for frame in frames {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let _ = lines.next_line().await;
+                writer.write_all(frame.as_bytes()).await.unwrap();
+                writer.write_all(b"\n").await.unwrap();
+                writer.flush().await.unwrap();
+            }
+        });
+
+        let provider = CapyInferProvider::new(sock.to_str().unwrap(), "m", Some(128));
+        let msgs = [Message::User("hi".into())];
+
+        let r1 = provider
+            .chat_stream(&msgs, &[], ChatOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(r1.truncated, "finish_reason=length must set truncated");
+
+        let r2 = provider
+            .chat_stream(&msgs, &[], ChatOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(
+            !r2.truncated,
+            "finish_reason=stop must not set truncated even at max_tokens"
+        );
+
+        let r3 = provider
+            .chat_stream(&msgs, &[], ChatOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(
+            r3.truncated,
+            "missing finish_reason at completion_tokens >= max_tokens must fall back to truncated"
+        );
+
+        let r4 = provider
+            .chat_stream(&msgs, &[], ChatOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(
+            !r4.truncated,
+            "missing finish_reason below max_tokens must not set truncated"
+        );
 
         server.await.unwrap();
     }

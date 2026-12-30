@@ -81,6 +81,7 @@ impl Provider for ScriptedProvider {
             tool_calls: Vec::new(),
             usage: Some((20, 10)),
             timing: None,
+            truncated: false,
         });
         Box::pin(async move { Ok(next) })
     }
@@ -144,6 +145,7 @@ async fn role_registries_block_forbidden_tools_with_unknown_tool_at_runtime() {
                 ],
                 usage: Some((10, 5)),
                 timing: None,
+                truncated: false,
             },
             Reply {
                 reasoning: None,
@@ -151,6 +153,7 @@ async fn role_registries_block_forbidden_tools_with_unknown_tool_at_runtime() {
                 tool_calls: vec![],
                 usage: Some((10, 5)),
                 timing: None,
+                truncated: false,
             },
         ],
     );
@@ -233,6 +236,7 @@ async fn role_registries_block_forbidden_tools_with_unknown_tool_at_runtime() {
                 ],
                 usage: Some((10, 5)),
                 timing: None,
+                truncated: false,
             },
             Reply {
                 reasoning: None,
@@ -240,6 +244,7 @@ async fn role_registries_block_forbidden_tools_with_unknown_tool_at_runtime() {
                 tool_calls: vec![],
                 usage: Some((10, 5)),
                 timing: None,
+                truncated: false,
             },
         ],
     );
@@ -351,6 +356,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
             )],
             usage: Some((15, 10)),
             timing: None,
+            truncated: false,
         }],
     );
     let mut pol = Policy::default().with_override("propose_contract", Decision::Allow);
@@ -423,6 +429,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
             )],
             usage: Some((15, 10)),
             timing: None,
+            truncated: false,
         }],
     );
     let mut epol = Policy::default().with_override("review_contract", Decision::Allow);
@@ -493,6 +500,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
             )],
             usage: Some((15, 10)),
             timing: None,
+            truncated: false,
         }],
     );
     let (tx3, mut rx3) = mpsc::channel(32);
@@ -562,6 +570,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
             )],
             usage: Some((15, 10)),
             timing: None,
+            truncated: false,
         }],
     );
     let (tx4, mut rx4) = mpsc::channel(32);
@@ -765,6 +774,7 @@ async fn seeded_stubbed_feature_is_gated_flagged_and_caught_by_evaluator() {
                 )],
                 usage: Some((20, 10)),
                 timing: None,
+                truncated: false,
             },
             Reply {
                 reasoning: None,
@@ -793,6 +803,7 @@ async fn seeded_stubbed_feature_is_gated_flagged_and_caught_by_evaluator() {
                 )],
                 usage: Some((20, 10)),
                 timing: None,
+                truncated: false,
             },
         ],
     );

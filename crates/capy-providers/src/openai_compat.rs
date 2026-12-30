@@ -463,7 +463,7 @@ impl OpenAiCompatClient {
             }
         }
 
-        if !acc.stopped_early && !(acc.saw_done || acc.saw_finish_reason) {
+        if !acc.stopped_early && !(acc.saw_done || acc.finish_reason.is_some()) {
             return Err(ProviderError::StreamDropped {
                 progress: acc.progress(),
             });
@@ -499,6 +499,7 @@ impl OpenAiCompatClient {
                 total_ms,
                 decode_ms: None,
             }),
+            truncated: acc.finish_reason.as_deref() == Some("length"),
         })
     }
 }
@@ -548,7 +549,7 @@ struct OpenAiStreamAcc {
     tool_calls: std::collections::BTreeMap<usize, PartialToolCall>,
     usage: Option<Usage>,
     saw_done: bool,
-    saw_finish_reason: bool,
+    finish_reason: Option<String>,
     stopped_early: bool,
 }
 
@@ -606,8 +607,8 @@ async fn process_openai_sse_data<S: EventSink>(
         acc.usage = Some(u);
     }
     if let Some(choice) = parsed.choices.into_iter().next() {
-        if choice.finish_reason.is_some() {
-            acc.saw_finish_reason = true;
+        if let Some(reason) = choice.finish_reason.filter(|r| !r.is_empty()) {
+            acc.finish_reason = Some(reason);
         }
         let reasoning = choice
             .delta
@@ -1748,5 +1749,41 @@ mod tests {
         assert_eq!(chunks, vec!["step 1", " step 2"]);
         assert_eq!(acc.reasoning, "step 1 step 2");
         assert_eq!(acc.progress().reasoning_bytes, "step 1 step 2".len());
+    }
+
+    #[tokio::test]
+    async fn process_openai_sse_data_preserves_length_finish_reason_across_usage_chunk() {
+        let mut acc = OpenAiStreamAcc::default();
+        let mut sink: Option<mpsc::Sender<StreamEvent>> = None;
+
+        process_openai_sse_data(
+            "OpenAI",
+            r#"{"choices":[{"delta":{"reasoning_content":"planning..."},"finish_reason":"length"}]}"#,
+            &mut acc,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        // Trailing usage chunk with empty choices or null finish_reason must not clear `"length"`.
+        process_openai_sse_data(
+            "OpenAI",
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":16384}}"#,
+            &mut acc,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        process_openai_sse_data(
+            "OpenAI",
+            r#"{"choices":[{"delta":{},"finish_reason":null}]}"#,
+            &mut acc,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(acc.finish_reason.as_deref(), Some("length"));
+        assert_eq!(acc.reasoning, "planning...");
+        assert!(acc.text.is_empty());
     }
 }

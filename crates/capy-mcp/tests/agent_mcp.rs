@@ -150,6 +150,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 }],
                 usage: None,
                 timing: None,
+                truncated: false,
             },
             Reply {
                 reasoning: None,
@@ -157,6 +158,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 tool_calls: Vec::new(),
                 usage: None,
                 timing: None,
+                truncated: false,
             },
         ]);
         let mut policy = Policy::default();
@@ -224,6 +226,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 }],
                 usage: None,
                 timing: None,
+                truncated: false,
             },
             Reply {
                 reasoning: None,
@@ -231,6 +234,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 tool_calls: Vec::new(),
                 usage: None,
                 timing: None,
+                truncated: false,
             },
         ]);
         let mut policy = Policy::default();
@@ -286,6 +290,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 }],
                 usage: None,
                 timing: None,
+                truncated: false,
             },
             Reply {
                 reasoning: None,
@@ -293,6 +298,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 tool_calls: Vec::new(),
                 usage: None,
                 timing: None,
+                truncated: false,
             },
         ]);
         let mut policy = Policy::from_config(&PermissionsConfig {
@@ -358,6 +364,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 }],
                 usage: None,
                 timing: None,
+                truncated: false,
             },
             Reply {
                 reasoning: None,
@@ -365,6 +372,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 tool_calls: Vec::new(),
                 usage: None,
                 timing: None,
+                truncated: false,
             },
         ]);
         let mut policy = Policy::default();

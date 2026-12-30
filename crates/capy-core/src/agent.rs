@@ -203,6 +203,9 @@ impl<T> Future for JoinAllOrdered<'_, T> {
     }
 }
 
+pub const TRUNCATED_EMPTY_NUDGE: &str = "[HARNESS NOTICE] Your previous turn hit the output token limit before emitting a tool call or final response. Stop planning and immediately issue your next tool call or concise final answer.";
+pub const REASONING_ONLY_NUDGE: &str = "[HARNESS NOTICE] Your previous turn produced only internal reasoning without a visible response or tool call. Immediately issue your next tool call or concise final answer.";
+
 const MAX_PARALLEL_READ_ONLY_TOOLS: usize = 8;
 
 fn join_all_ordered<'a, T>(
@@ -735,6 +738,8 @@ async fn run_inner(
     let mut stage2_use_reasoning_effort = true;
     let mut min_stage2_middle_tokens: u32 = 150;
     let mut active_reset: Option<(String, u8)> = None;
+    const MAX_TRUNCATED_EMPTY_RETRIES: u8 = 2;
+    let mut truncated_empty_retries: u8 = 0;
     for turn in 1..=*max_turns {
         if context.strategy() == ContextStrategy::Reset {
             // Under ContextStrategy::Reset, skip both Stage 1 eliding and Stage 2
@@ -1187,7 +1192,17 @@ async fn run_inner(
         // tool loop would avoid it; one small copy per turn isn't worth the reorder.
         let has_content = !reply.tool_calls.is_empty()
             || reply.text.as_deref().is_some_and(|t| !t.trim().is_empty());
-        if has_content && let Some(writer) = session.as_deref_mut() {
+        let has_reasoning = reply
+            .reasoning
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty());
+        let recoverable_empty = !has_content
+            && (reply.truncated || has_reasoning)
+            && truncated_empty_retries < MAX_TRUNCATED_EMPTY_RETRIES
+            && turn < *max_turns;
+        if (has_content || recoverable_empty)
+            && let Some(writer) = session.as_deref_mut()
+        {
             writer.append_or_warn(&SessionEvent::AssistantMessage {
                 text: reply.text.clone(),
                 reasoning: reply.reasoning.clone(),
@@ -1200,6 +1215,9 @@ async fn run_inner(
             reasoning: reply.reasoning.clone(),
             tool_calls: reply.tool_calls.clone(),
         });
+        if has_content {
+            truncated_empty_retries = 0;
+        }
 
         if reply.tool_calls.is_empty() {
             match reply.text {
@@ -1244,6 +1262,23 @@ async fn run_inner(
                     }
                     let _ = emit(&events, AgentEvent::TurnDone).await;
                     return TurnOutcome::Completed(Ok(()));
+                }
+                _ if recoverable_empty => {
+                    truncated_empty_retries += 1;
+                    let nudge = if reply.truncated {
+                        TRUNCATED_EMPTY_NUDGE
+                    } else {
+                        REASONING_ONLY_NUDGE
+                    }
+                    .to_string();
+                    if let Some(writer) = session.as_deref_mut() {
+                        writer.append_or_warn(&SessionEvent::UserMessage {
+                            text: nudge.clone(),
+                            ts: session::utc_now_rfc3339(),
+                        });
+                    }
+                    history.push(Message::User(nudge));
+                    continue;
                 }
                 _ => return TurnOutcome::Completed(Err(AgentError::EmptyReply)),
             }
@@ -2225,6 +2260,7 @@ mod tests {
                         tool_calls: Vec::new(),
                         usage: None,
                         timing: None,
+                        truncated: false,
                     })
                 })
             }
@@ -2288,6 +2324,7 @@ mod tests {
                             tool_calls: Vec::new(),
                             usage: None,
                             timing: None,
+                            truncated: false,
                         })
                     }
                 })
@@ -2405,6 +2442,7 @@ mod tests {
                     }],
                     usage: Some((10, 5)),
                     timing: None,
+                    truncated: false,
                 },
             ),
             (
@@ -2418,6 +2456,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: Some((20, 8)),
                     timing: None,
+                    truncated: false,
                 },
             ),
         ]);
@@ -2516,6 +2555,7 @@ mod tests {
                 ],
                 usage: Some((10, 5)),
                 timing: None,
+                truncated: false,
             },
         )]);
 
@@ -2640,6 +2680,7 @@ mod tests {
                         // Push past 60% of usable window (2000 usable -> 1200 threshold).
                         usage: Some((1500, 50)),
                         timing: None,
+                        truncated: false,
                     })
                 })
             }
@@ -2776,6 +2817,7 @@ mod tests {
                         tool_calls: Vec::new(),
                         usage: Some((10, 5)),
                         timing: None,
+                        truncated: false,
                     })
                 })
             }
@@ -2944,6 +2986,7 @@ mod tests {
                         tool_calls: self.calls.clone(),
                         usage: Some((10, 5)),
                         timing: None,
+                        truncated: false,
                     }
                 } else {
                     provider::Reply {
@@ -2952,6 +2995,7 @@ mod tests {
                         tool_calls: Vec::new(),
                         usage: Some((10, 5)),
                         timing: None,
+                        truncated: false,
                     }
                 };
                 Box::pin(async move { Ok(reply) })
@@ -3217,6 +3261,7 @@ mod tests {
                             }],
                             usage: None,
                             timing: None,
+                            truncated: false,
                         })
                     } else {
                         Ok(provider::Reply {
@@ -3225,6 +3270,7 @@ mod tests {
                             tool_calls: Vec::new(),
                             usage: None,
                             timing: None,
+                            truncated: false,
                         })
                     }
                 })
@@ -3409,6 +3455,7 @@ mod tests {
                             }],
                             usage: Some((100, 50)),
                             timing: None,
+                            truncated: false,
                         })
                     } else {
                         Ok(provider::Reply {
@@ -3417,6 +3464,7 @@ mod tests {
                             tool_calls: Vec::new(),
                             usage: Some((160, 10)),
                             timing: None,
+                            truncated: false,
                         })
                     }
                 })
@@ -3503,6 +3551,7 @@ mod tests {
                         tool_calls: Vec::new(),
                         usage: Some((10, 5)),
                         timing: None,
+                        truncated: false,
                     })
                 })
             }
@@ -3559,5 +3608,299 @@ mod tests {
                 tool_calls: Vec::new(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn recovers_from_truncated_reasoning_only_reply_and_persists_session() {
+        use std::sync::Mutex;
+
+        struct ScriptedProvider {
+            replies: Mutex<std::collections::VecDeque<provider::Reply>>,
+            seen_histories: Mutex<Vec<Vec<Message>>>,
+        }
+        impl Provider for ScriptedProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                self.seen_histories.lock().unwrap().push(messages.to_vec());
+                let next = self.replies.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { Ok(next) })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        let provider = ScriptedProvider {
+            replies: Mutex::new(
+                vec![
+                    provider::Reply {
+                        text: None,
+                        reasoning: Some("long architectural plan cut off...".into()),
+                        tool_calls: Vec::new(),
+                        usage: Some((500, 16384)),
+                        timing: None,
+                        truncated: true,
+                    },
+                    provider::Reply {
+                        text: Some("implemented the fix".into()),
+                        reasoning: Some("executing now".into()),
+                        tool_calls: Vec::new(),
+                        usage: Some((1000, 50)),
+                        timing: None,
+                        truncated: false,
+                    },
+                ]
+                .into(),
+            ),
+            seen_histories: Mutex::new(Vec::new()),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer =
+            session::SessionWriter::create_in(tmp.path(), tmp.path(), "fake-model").unwrap();
+        let session_path = writer.path().to_path_buf();
+
+        let reg = tools::Registry::new();
+        let mut policy = policy::Policy::default();
+        let mut ctx_mgr = ContextManager::new(crate::context::ContextBudget::default());
+        let cfg = Config {
+            max_turns: 5,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(16);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &provider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: Some(&mut writer),
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(
+            matches!(outcome, TurnOutcome::Completed(Ok(()))),
+            "truncated reasoning-only reply should recover via nudge, got {outcome:?}"
+        );
+
+        let seen = provider.seen_histories.lock().unwrap();
+        assert_eq!(seen.len(), 2, "expected 2 provider calls");
+        // Second call must receive the preserved reasoning message + harness nudge.
+        assert_eq!(
+            seen[1][2],
+            Message::Assistant {
+                text: None,
+                reasoning: Some("long architectural plan cut off...".into()),
+                tool_calls: Vec::new(),
+            }
+        );
+        match &seen[1][3] {
+            Message::User(nudge) => assert!(nudge.contains("output token limit"), "{nudge}"),
+            other => panic!("expected User nudge, got {other:?}"),
+        }
+
+        // Session transcript must persist the truncated AssistantMessage so replay stays in sync.
+        let (events, _, _) = session::read_raw_events(&session_path).unwrap();
+        let assistant_msgs: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::AssistantMessage { .. }))
+            .collect();
+        assert_eq!(assistant_msgs.len(), 2, "both turns must be persisted");
+    }
+
+    #[tokio::test]
+    async fn aborts_with_empty_reply_when_untruncated_or_retries_exhausted() {
+        use std::sync::Mutex;
+
+        struct QueueProvider(Mutex<std::collections::VecDeque<provider::Reply>>);
+        impl Provider for QueueProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                let next = self.0.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { Ok(next) })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        let reg = tools::Registry::new();
+        let cfg = Config {
+            max_turns: 10,
+            temperature: None,
+        };
+
+        // 1. Completely empty untruncated reply (no reasoning, no text, no tool calls) aborts immediately.
+        let p_empty = QueueProvider(Mutex::new(
+            vec![provider::Reply {
+                text: Some("   ".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                usage: Some((100, 2)),
+                timing: None,
+                truncated: false,
+            }]
+            .into(),
+        ));
+        let mut policy = policy::Policy::default();
+        let mut ctx_mgr = ContextManager::new(crate::context::ContextBudget::default());
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(16);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &p_empty,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed(Err(AgentError::EmptyReply))
+        ));
+
+        // 2. Untruncated reasoning-only reply recovers with a nudge on the next turn.
+        let p_reasoning_only = QueueProvider(Mutex::new(
+            vec![
+                provider::Reply {
+                    text: None,
+                    reasoning: Some("accidental reasoning-only turn".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some((100, 40)),
+                    timing: None,
+                    truncated: false,
+                },
+                provider::Reply {
+                    text: Some("recovered after reasoning-only turn".into()),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((150, 10)),
+                    timing: None,
+                    truncated: false,
+                },
+            ]
+            .into(),
+        ));
+        let mut history_ro = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx_ro, mut rx_ro) = mpsc::channel(16);
+        let (outcome_ro, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &p_reasoning_only,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history_ro,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx_ro,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx_ro.recv().await.is_some() {} }
+        );
+        assert!(
+            matches!(outcome_ro, TurnOutcome::Completed(Ok(()))),
+            "reasoning-only reply should recover, got {outcome_ro:?}"
+        );
+
+        // 3. Three consecutive truncated empty replies exceed the 2-retry cap and abort.
+        let trunc_reply = provider::Reply {
+            text: None,
+            reasoning: Some("still thinking...".into()),
+            tool_calls: Vec::new(),
+            usage: Some((100, 16384)),
+            timing: None,
+            truncated: true,
+        };
+        let p_exhausted = QueueProvider(Mutex::new(
+            vec![trunc_reply.clone(), trunc_reply.clone(), trunc_reply].into(),
+        ));
+        let mut history2 = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx2, mut rx2) = mpsc::channel(16);
+        let (outcome2, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &p_exhausted,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history2,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx2,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx2.recv().await.is_some() {} }
+        );
+        assert!(matches!(
+            outcome2,
+            TurnOutcome::Completed(Err(AgentError::EmptyReply))
+        ));
+        assert!(p_exhausted.0.lock().unwrap().is_empty());
     }
 }

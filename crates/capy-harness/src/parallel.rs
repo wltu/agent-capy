@@ -1296,6 +1296,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: Some((100, 20)),
                     timing: None,
+                    truncated: false,
                 });
             let delay = self.delay;
             let in_flight = self.in_flight.clone();
@@ -1372,6 +1373,7 @@ mod tests {
                 total_ms: 100,
                 decode_ms: None,
             }),
+            truncated: false,
         }
     }
 
@@ -1442,6 +1444,7 @@ mod tests {
                                 tool_calls: vec![],
                                 usage: Some((150, 10)),
                                 timing: None,
+                                truncated: false,
                             },
                         ]
                         .into(),
@@ -1460,6 +1463,7 @@ mod tests {
                                 tool_calls: vec![],
                                 usage: Some((150, 10)),
                                 timing: None,
+                                truncated: false,
                             },
                         ]
                         .into(),
@@ -1478,6 +1482,7 @@ mod tests {
                                 tool_calls: vec![],
                                 usage: Some((150, 10)),
                                 timing: None,
+                                truncated: false,
                             },
                         ]
                         .into(),
@@ -1545,6 +1550,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: Some((50, 10)),
                         timing: None,
+                        truncated: false,
                     }]
                     .into(),
                 ),
@@ -1601,6 +1607,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: Some((90, 10)),
                         timing: None,
+                        truncated: false,
                     },
                 ]
                 .into(),
@@ -1618,6 +1625,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: Some((80, 10)),
                         timing: None,
+                        truncated: false,
                     }]
                     .into(),
                 ),

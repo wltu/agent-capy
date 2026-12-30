@@ -216,8 +216,14 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
     let mut step_counter = 0u32;
     let mut initial_temperature: Option<f32> = None;
     let mut has_compaction = false;
+    let mut last_assistant_was_empty = false;
 
     for ev in &timeline.events {
+        let is_assistant_event = matches!(ev, SessionEvent::AssistantMessage { .. });
+        let is_user_event = matches!(ev, SessionEvent::UserMessage { .. });
+        if !is_assistant_event && !is_user_event {
+            last_assistant_was_empty = false;
+        }
         match ev {
             SessionEvent::SessionStarted {
                 id,
@@ -254,7 +260,17 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                 active_tool_specs = specs.clone();
             }
             SessionEvent::UserMessage { text, .. } => {
-                prompt_turns.push(text.clone());
+                let is_recovery_nudge = last_assistant_was_empty
+                    && (text == agent::TRUNCATED_EMPTY_NUDGE
+                        || text == agent::REASONING_ONLY_NUDGE);
+                last_assistant_was_empty = false;
+                if is_recovery_nudge {
+                    if let Some(last_call) = main_calls.last_mut() {
+                        last_call.reply.truncated = text == agent::TRUNCATED_EMPTY_NUDGE;
+                    }
+                } else {
+                    prompt_turns.push(text.clone());
+                }
                 history_sim.push(Message::User(text.clone()));
             }
             SessionEvent::RequestSent {
@@ -310,6 +326,8 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                         canonical_args_key(&tc.arguments),
                     ));
                 }
+                last_assistant_was_empty =
+                    text.as_deref().is_none_or(|t| t.trim().is_empty()) && tool_calls.is_empty();
                 main_calls.push(RecordedCall {
                     step,
                     kind: RequestKind::Main,
@@ -322,6 +340,7 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                         tool_calls: tool_calls.clone(),
                         usage,
                         timing: None,
+                        truncated: false,
                     },
                 });
                 history_sim.push(Message::Assistant {
@@ -418,6 +437,7 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                             tool_calls: Vec::new(),
                             usage,
                             timing: None,
+                            truncated: false,
                         },
                     });
                 }
@@ -605,6 +625,7 @@ impl Provider for ReplayProvider {
                         tool_calls: Vec::new(),
                         usage: None,
                         timing: None,
+                        truncated: false,
                     });
                 };
 
@@ -1129,6 +1150,7 @@ mod tests {
                     }],
                     usage: Some((100, 20)),
                     timing: None,
+                    truncated: false,
                 },
                 Reply {
                     reasoning: None,
@@ -1136,6 +1158,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: Some((150, 15)),
                     timing: None,
+                    truncated: false,
                 },
             ])),
         };
@@ -1301,6 +1324,7 @@ mod tests {
                     ],
                     usage: Some((30, 10)),
                     timing: None,
+                    truncated: false,
                 },
                 Reply {
                     reasoning: None,
@@ -1308,6 +1332,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: Some((40, 12)),
                     timing: None,
+                    truncated: false,
                 },
             ])),
         };
@@ -1378,5 +1403,96 @@ mod tests {
         .unwrap();
         assert!(report.matched, "{}", report.format_summary());
         assert_eq!(report.steps_replayed, 2);
+    }
+
+    #[tokio::test]
+    async fn strict_replay_matches_truncated_and_reasoning_only_recovery_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let registry = Registry::new();
+        let provider = ScriptedProvider {
+            replies: Mutex::new(VecDeque::from([
+                Reply {
+                    reasoning: Some("cut off mid-plan".into()),
+                    text: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((50, 16384)),
+                    timing: None,
+                    truncated: true,
+                },
+                Reply {
+                    reasoning: Some("still thinking without text".into()),
+                    text: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((120, 40)),
+                    timing: None,
+                    truncated: false,
+                },
+                Reply {
+                    reasoning: None,
+                    text: Some("Final answer.".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some((180, 10)),
+                    timing: None,
+                    truncated: false,
+                },
+            ])),
+        };
+
+        let mut writer = SessionWriter::create_in(&data_dir, &repo, "or-model").unwrap();
+        let session_path = writer.path().to_path_buf();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "solve the issue".into(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let mut history = vec![
+            Message::System("sys prompt".into()),
+            Message::User("solve the issue".into()),
+        ];
+        let mut policy = Policy::default();
+        let mut context = ContextManager::default();
+        let cfg = agent::Config {
+            max_turns: 8,
+            temperature: None,
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let outcome = agent::run_cancellable(
+            agent::Runtime {
+                provider: &provider,
+                config: &cfg,
+                registry: &registry,
+            },
+            agent::TurnState {
+                policy: &mut policy,
+                history: &mut history,
+                session: Some(&mut writer),
+                context: &mut context,
+            },
+            tx,
+            std::future::pending::<()>(),
+        )
+        .await;
+        let _ = drain.await;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        drop(writer);
+
+        let report = replay_transcript(
+            &session_path,
+            ReplayOptions {
+                strict: true,
+                overrides: ReplayOverrides::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.matched, "{}", report.format_summary());
+        assert_eq!(report.steps_replayed, 3);
     }
 }

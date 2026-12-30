@@ -82,6 +82,7 @@ impl Provider for FakeProvider {
             tool_calls: Vec::new(),
             usage: Some((10, 5)),
             timing: None,
+            truncated: false,
         });
         Box::pin(async move { Ok(reply) })
     }
@@ -186,6 +187,7 @@ async fn ng7_rust_word_count_runs_through_wasm_tool_agent_and_policy() {
             }],
             usage: Some((20, 10)),
             timing: None,
+            truncated: false,
         },
         Reply {
             reasoning: None,
@@ -193,6 +195,7 @@ async fn ng7_rust_word_count_runs_through_wasm_tool_agent_and_policy() {
             tool_calls: Vec::new(),
             usage: Some((30, 10)),
             timing: None,
+            truncated: false,
         },
     ]);
 

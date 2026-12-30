@@ -1159,6 +1159,7 @@ pub fn boot() -> bool {
                             ],
                             usage: None,
                             timing: None,
+                            truncated: false,
                         })
                     } else {
                         Ok(Reply {
@@ -1167,6 +1168,7 @@ pub fn boot() -> bool {
                             tool_calls: Vec::new(),
                             usage: None,
                             timing: None,
+                            truncated: false,
                         })
                     }
                 })

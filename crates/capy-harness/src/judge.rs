@@ -671,6 +671,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: Some((50, 20)),
                     timing: None,
+                    truncated: false,
                 })
             })
         }

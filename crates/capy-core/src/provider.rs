@@ -133,6 +133,9 @@ pub struct Reply {
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<(u32, u32)>, // (prompt, completion)
     pub timing: Option<RequestTiming>,
+    /// True when the provider stopped generation because the output token limit was hit
+    /// (e.g. OpenAI `"length"`, Anthropic `"max_tokens"`, Gemini `"MAX_TOKENS"`).
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

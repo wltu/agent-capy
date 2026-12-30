@@ -107,6 +107,7 @@ struct AnthropicStreamAcc {
     tool_calls: BTreeMap<usize, PartialToolCall>,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
+    stop_reason: Option<String>,
     saw_done: bool,
     stopped_early: bool,
 }
@@ -226,6 +227,13 @@ async fn process_anthropic_sse_data(
             }
         }
         "message_delta" => {
+            if let Some(sr) = raw
+                .pointer("/delta/stop_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                acc.stop_reason = Some(sr.to_string());
+            }
             // Cumulative output_tokens: overwrite rather than add.
             if let Some(out) = raw.pointer("/usage/output_tokens").and_then(Value::as_u64) {
                 acc.output_tokens = Some(out as u32);
@@ -359,6 +367,7 @@ impl AnthropicProvider {
                 total_ms,
                 decode_ms: None,
             }),
+            truncated: acc.stop_reason.as_deref() == Some("max_tokens"),
         })
     }
 }
@@ -1055,5 +1064,30 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn process_anthropic_sse_data_tracks_max_tokens_stop_reason() {
+        let mut truncated_acc = AnthropicStreamAcc::default();
+        process_anthropic_sse_data(
+            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":16384}}"#,
+            &mut truncated_acc,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(truncated_acc.stop_reason.as_deref(), Some("max_tokens"));
+        assert_eq!(truncated_acc.output_tokens, Some(16384));
+
+        let mut normal_acc = AnthropicStreamAcc::default();
+        process_anthropic_sse_data(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}"#,
+            &mut normal_acc,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(normal_acc.stop_reason.as_deref(), Some("end_turn"));
+        assert_ne!(normal_acc.stop_reason.as_deref(), Some("max_tokens"));
     }
 }
