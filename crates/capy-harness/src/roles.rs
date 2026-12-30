@@ -14,7 +14,8 @@ use capy_core::sandbox::SandboxRuntime;
 use capy_core::session::{SessionEvent, SessionWriter, utc_now_rfc3339};
 use capy_core::tool::{Registry, Tool};
 use capy_tools::{
-    BashTool, EditFileTool, GlobTool, GrepTool, PathGuard, ReadFileTool, RunTool, WriteFileTool,
+    BashTool, EditFileTool, GlobTool, GrepTool, PathGuard, ReadFileTool, RunTool, TodoWriteTool,
+    WriteFileTool,
 };
 use std::fs;
 use std::future::Future;
@@ -116,6 +117,9 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
             registry.register(EditFileTool::boxed_with_description(
                 spec.path_guard.clone(),
                 spec.prompts.tool("edit_file", spec.timeout_secs),
+            ));
+            registry.register(TodoWriteTool::boxed_with_description(
+                spec.prompts.tool("todo_write", spec.timeout_secs),
             ));
             let (run_tool, bash_tool) = build_command_tools(
                 root,

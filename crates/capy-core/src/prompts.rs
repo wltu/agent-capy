@@ -58,6 +58,7 @@ const TOOL_DEFAULTS: &[(&str, &str)] = &[
         "find_references",
         include_str!("../prompts/tools/find_references.md"),
     ),
+    ("todo_write", include_str!("../prompts/tools/todo_write.md")),
 ];
 
 pub fn render_default_tool(name: &str, timeout_secs: u64) -> String {

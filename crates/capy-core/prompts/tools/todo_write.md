@@ -1,0 +1,1 @@
+Create or replace the structured checklist for the current task. Use this early on any multi-step or multi-requirement task to list every stated requirement, edge case, and verification step, keep one item `in_progress`, and mark items `completed` only after verifying actual program or test outputs. Pass the full updated list on each call.

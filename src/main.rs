@@ -598,9 +598,10 @@ pub(crate) fn register_builtin_tools(
     registry: &mut tool::Registry,
     cfg: BuiltinToolsConfig<'_>,
     wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
-) {
+) -> tools::TodoState {
     let timeout = Duration::from_secs(cfg.timeout_secs);
     let root = cfg.guard.root().to_path_buf();
+    let todo_state = tools::TodoState::new();
     registry.replace(tools::ReadFileTool::boxed_with_description(
         cfg.guard.clone(),
         cfg.prompts.tool("read_file", cfg.timeout_secs),
@@ -637,6 +638,11 @@ pub(crate) fn register_builtin_tools(
         cfg.prompts.tool("edit_file", cfg.timeout_secs),
         cfg.post_edit,
     ));
+    registry.replace(tools::TodoWriteTool::boxed_with_state(
+        cfg.prompts.tool("todo_write", cfg.timeout_secs),
+        todo_state.clone(),
+    ));
+    todo_state
 }
 
 #[cfg(feature = "codeintel")]
@@ -829,6 +835,7 @@ pub(crate) struct HeadlessTurnOptions<'a> {
     pub format: headless::OutputFormat,
     pub price: Option<config::ModelPrice>,
     pub stop_flag: Option<Arc<AtomicBool>>,
+    pub wrap_up_checker: Option<&'a mut dyn agent::WrapUpChecker>,
     pub checkpoint_hook: Option<&'a mut dyn agent::CheckpointHook>,
 }
 
@@ -841,6 +848,7 @@ pub(crate) async fn run_headless_turn(
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let hooks = agent::TurnHooks {
         stop_flag: opts.stop_flag,
+        wrap_up_checker: opts.wrap_up_checker,
         checkpoint_hook: opts.checkpoint_hook,
         ..agent::TurnHooks::default()
     };
@@ -1042,6 +1050,7 @@ struct AppRuntime {
     app_config: config::AppConfig,
     loaded_prompts: prompts::Prompts,
     registry: tool::Registry,
+    todo_state: tools::TodoState,
     provider: Option<Box<dyn provider::Provider>>,
     agent_config: agent::Config,
     system_prompt: String,
@@ -1255,7 +1264,7 @@ async fn build_runtime(
     let post_edit_hook: Option<Arc<dyn tool::PostEditHook>> = None;
 
     let mut registry = tool::Registry::new();
-    register_builtin_tools(
+    let todo_state = register_builtin_tools(
         &mut registry,
         BuiltinToolsConfig {
             guard: &guard,
@@ -1468,6 +1477,7 @@ async fn build_runtime(
         app_config,
         loaded_prompts,
         registry,
+        todo_state,
         provider,
         agent_config,
         system_prompt,
@@ -1575,6 +1585,7 @@ async fn run_headless(
         provider: active_provider.name().to_string(),
         model: active_provider.model().to_string(),
     };
+    let mut todo_checker = tools::TodoWrapUpChecker::new(app.todo_state.clone());
     let mut cp_hook = capy_replay::AgentCheckpointHook::new(time_travel::checkpoint_manager_for(
         &app.cwd_path,
         &app.app_config,
@@ -1587,6 +1598,7 @@ async fn run_headless(
             format: output_format,
             price: app.price,
             stop_flag: None,
+            wrap_up_checker: Some(&mut todo_checker),
             checkpoint_hook: Some(&mut cp_hook),
         },
     )

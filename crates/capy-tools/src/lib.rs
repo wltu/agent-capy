@@ -9,6 +9,7 @@ mod grep;
 mod path_guard;
 mod read_file;
 mod run;
+mod todo_write;
 mod write_file;
 
 pub use agents_md::{LoadedAgentsMd, MAX_AGENTS_MD_BYTES, load_agents_md};
@@ -34,6 +35,10 @@ pub use path_guard::PathGuard;
 pub use read_file::ReadFileTool;
 pub use run::RunTool;
 use std::path::{Path, PathBuf};
+pub use todo_write::{
+    DEFAULT_MAX_TODO_NUDGES, TodoItem, TodoPriority, TodoState, TodoStatus, TodoWrapUpChecker,
+    TodoWriteTool,
+};
 pub use write_file::WriteFileTool;
 
 // Regular files under `start`, respecting `.gitignore`, skipping `.git/`, denied paths, and symlinks.
