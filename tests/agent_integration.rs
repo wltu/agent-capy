@@ -1770,7 +1770,9 @@ async fn cancel_while_awaiting_approval_skips_tool_and_records_phase() {
             },
             Message::Assistant {
                 text: Some(stub),
-                tool_calls, .. },
+                tool_calls,
+                ..
+            },
         ] => {
             assert_eq!(id1, "b1");
             assert!(c1.contains("first"), "{c1}");
@@ -2553,7 +2555,9 @@ async fn stage2_compaction_summarizes_tool_lessly_persists_checkpoint_and_replay
                     ts: session::utc_now_rfc3339(),
                 })
                 .unwrap(),
-            Message::Assistant { text, tool_calls, .. } => writer
+            Message::Assistant {
+                text, tool_calls, ..
+            } => writer
                 .append(&SessionEvent::AssistantMessage {
                     reasoning: None,
                     text: text.clone(),

@@ -75,13 +75,6 @@ impl TodoState {
         }
     }
 
-    pub fn snapshot(&self) -> Vec<TodoItem> {
-        self.items
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
-    }
-
     pub fn open_items(&self) -> Vec<TodoItem> {
         self.items
             .lock()
@@ -114,7 +107,11 @@ impl TodoWriteTool {
     }
 
     pub fn boxed_with_state(description: impl Into<String>, state: TodoState) -> Box<dyn Tool> {
-        Box::new(Typed::new("todo_write", description, TodoWriteTool { state }))
+        Box::new(Typed::new(
+            "todo_write",
+            description,
+            TodoWriteTool { state },
+        ))
     }
 }
 
@@ -211,9 +208,9 @@ impl TodoWrapUpChecker {
         self
     }
 
-    fn check(&mut self) -> WrapUpCheckResult {
+    fn check(&mut self, turns_remaining: u32) -> WrapUpCheckResult {
         let open = self.state.open_items();
-        if open.is_empty() || self.nudges_sent >= self.max_nudges {
+        if open.is_empty() || turns_remaining == 0 || self.nudges_sent >= self.max_nudges {
             return WrapUpCheckResult {
                 action: WrapUpAction::Allow,
                 session_event: None,
@@ -251,8 +248,12 @@ impl TodoWrapUpChecker {
 }
 
 impl WrapUpChecker for TodoWrapUpChecker {
-    fn on_plain_reply<'a>(&'a mut self, _reply_text: &'a str) -> WrapUpFuture<'a> {
-        let result = self.check();
+    fn on_plain_reply<'a>(
+        &'a mut self,
+        _reply_text: &'a str,
+        turns_remaining: u32,
+    ) -> WrapUpFuture<'a> {
+        let result = self.check(turns_remaining);
         Box::pin(async move { result })
     }
 }
@@ -333,7 +334,7 @@ mod tests {
 
         // No checklist yet -> allow wrap-up immediately.
         assert_eq!(
-            checker.on_plain_reply("done").await.action,
+            checker.on_plain_reply("done", 5).await.action,
             WrapUpAction::Allow
         );
 
@@ -348,7 +349,13 @@ mod tests {
         .await
         .unwrap();
 
-        let first = checker.on_plain_reply("all set").await;
+        // On the final turn (turns_remaining == 0), never push an unreachable nudge.
+        assert_eq!(
+            checker.on_plain_reply("final answer", 0).await.action,
+            WrapUpAction::Allow
+        );
+
+        let first = checker.on_plain_reply("all set", 5).await;
         match first.action {
             WrapUpAction::ContinueWithFeedback(msg) => {
                 assert!(msg.contains("2 unfinished item(s)"), "{msg}");
@@ -364,7 +371,7 @@ mod tests {
         }
 
         // Second nudge before hitting the cap.
-        let second = checker.on_plain_reply("still done").await;
+        let second = checker.on_plain_reply("still done", 4).await;
         assert!(
             matches!(second.action, WrapUpAction::ContinueWithFeedback(ref m) if m.contains("nudge 2/2")),
             "{:?}",
@@ -373,7 +380,7 @@ mod tests {
 
         // Third attempt -> cap reached, allow wrap-up gracefully.
         assert_eq!(
-            checker.on_plain_reply("really done").await.action,
+            checker.on_plain_reply("really done", 3).await.action,
             WrapUpAction::Allow
         );
 
@@ -388,7 +395,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            fresh_checker.on_plain_reply("done").await.action,
+            fresh_checker.on_plain_reply("done", 5).await.action,
             WrapUpAction::Allow
         );
     }

@@ -256,7 +256,11 @@ pub type WrapUpFuture<'a> = Pin<Box<dyn Future<Output = WrapUpCheckResult> + Sen
 /// (no tool calls), allowing `capy-harness` to detect early wrap-ups without
 /// coupling `capy-core` to feature verification.
 pub trait WrapUpChecker: Send {
-    fn on_plain_reply<'a>(&'a mut self, reply_text: &'a str) -> WrapUpFuture<'a>;
+    fn on_plain_reply<'a>(
+        &'a mut self,
+        reply_text: &'a str,
+        turns_remaining: u32,
+    ) -> WrapUpFuture<'a>;
 }
 
 pub type CheckpointFuture<'a> = Pin<Box<dyn Future<Output = Option<SessionEvent>> + Send + 'a>>;
@@ -1201,7 +1205,8 @@ async fn run_inner(
             match reply.text {
                 Some(t) if !t.trim().is_empty() => {
                     if let Some(checker) = hooks.wrap_up_checker.as_deref_mut() {
-                        let check = checker.on_plain_reply(&t).await;
+                        let turns_remaining = max_turns.saturating_sub(turn);
+                        let check = checker.on_plain_reply(&t, turns_remaining).await;
                         if let Some(sev) = check.session_event
                             && let Some(writer) = session.as_deref_mut()
                         {
@@ -1218,6 +1223,10 @@ async fn run_inner(
                                 return TurnOutcome::Completed(Ok(()));
                             }
                             WrapUpAction::ContinueWithFeedback(feedback) => {
+                                if turns_remaining == 0 {
+                                    let _ = emit(&events, AgentEvent::TurnDone).await;
+                                    return TurnOutcome::Completed(Ok(()));
+                                }
                                 if let Some(writer) = session.as_deref_mut() {
                                     writer.append_or_warn(&SessionEvent::UserMessage {
                                         text: feedback.clone(),
@@ -2775,7 +2784,11 @@ mod tests {
             attempts: u8,
         }
         impl WrapUpChecker for StrictChecker {
-            fn on_plain_reply<'a>(&'a mut self, _reply_text: &'a str) -> WrapUpFuture<'a> {
+            fn on_plain_reply<'a>(
+                &'a mut self,
+                _reply_text: &'a str,
+                _turns_remaining: u32,
+            ) -> WrapUpFuture<'a> {
                 self.attempts += 1;
                 let attempt = self.attempts;
                 Box::pin(async move {
@@ -3444,5 +3457,107 @@ mod tests {
                 ..
             } if r == "full architecture plan and edge cases"
         ));
+    }
+
+    #[tokio::test]
+    async fn wrap_up_nudge_on_final_turn_completes_cleanly_instead_of_max_turns() {
+        struct AlwaysNudgeChecker;
+        impl WrapUpChecker for AlwaysNudgeChecker {
+            fn on_plain_reply<'a>(
+                &'a mut self,
+                _reply_text: &'a str,
+                _turns_remaining: u32,
+            ) -> WrapUpFuture<'a> {
+                Box::pin(async {
+                    WrapUpCheckResult {
+                        action: WrapUpAction::ContinueWithFeedback("unfinished checklist".into()),
+                        session_event: None,
+                        agent_event: None,
+                    }
+                })
+            }
+        }
+
+        struct FinalAnswerProvider;
+        impl Provider for FinalAnswerProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                Box::pin(async {
+                    Ok(provider::Reply {
+                        text: Some("final answer".into()),
+                        reasoning: None,
+                        tool_calls: Vec::new(),
+                        usage: Some((10, 5)),
+                        timing: None,
+                    })
+                })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        let reg = tools::Registry::new();
+        let mut policy = policy::Policy::default();
+        let mut ctx_mgr = ContextManager::new(crate::context::ContextBudget::default());
+        let cfg = Config {
+            max_turns: 1,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let mut checker = AlwaysNudgeChecker;
+        let (tx, mut rx) = mpsc::channel(16);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &FinalAnswerProvider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks {
+                    wrap_up_checker: Some(&mut checker),
+                    ..TurnHooks::default()
+                },
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(
+            matches!(outcome, TurnOutcome::Completed(Ok(()))),
+            "final turn with plain answer must complete cleanly, got {outcome:?}"
+        );
+        assert_eq!(
+            history.last(),
+            Some(&Message::Assistant {
+                text: Some("final answer".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            })
+        );
     }
 }
