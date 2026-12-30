@@ -540,13 +540,62 @@ pub fn apply_saved_manifest(
 /// `.git/` paths, `..` traversal, absolute paths, `120000` symlinks, and (unless
 /// `allow_capy` is true) `.capy/` paths.
 pub fn validate_patch_content(patch: &str, allow_capy: bool) -> Result<(), SandboxError> {
+    let mut old_rem: usize = 0;
+    let mut new_rem: usize = 0;
+    let mut seen_diff_header = false;
+
     for line in patch.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("new file mode 120000")
-            || trimmed.starts_with("old mode 120000")
-            || trimmed.starts_with("new mode 120000")
-            || trimmed.starts_with("deleted file mode 120000")
-            || (trimmed.starts_with("index ") && trimmed.ends_with(" 120000"))
+        // Inside a unified diff hunk, only advance remaining line counters so added/deleted/
+        // context lines (such as SQL `-- ../x` or documentation mentioning `120000`) are
+        // never misparsed as patch headers.
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with(' ') {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('-') {
+                old_rem = old_rem.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('+') {
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('\\') {
+                continue;
+            }
+            // Empty context line (trailing whitespace stripped) counts as context when inside a hunk.
+            if line.is_empty() {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            }
+            old_rem = 0;
+            new_rem = 0;
+        }
+
+        if let Some((old_c, new_c)) = parse_unified_hunk_counts(line) {
+            old_rem = old_c;
+            new_rem = new_c;
+            continue;
+        }
+
+        // Ignore git format-patch preamble / commit message text before the first diff header,
+        // unless a bare `--- ` / `+++ ` unified diff starts directly.
+        if !seen_diff_header {
+            if line.starts_with("diff --git ") || line.starts_with("--- ") {
+                seen_diff_header = true;
+            } else {
+                continue;
+            }
+        }
+
+        if line.starts_with("new file mode 120000")
+            || line.starts_with("old mode 120000")
+            || line.starts_with("new mode 120000")
+            || line.starts_with("deleted file mode 120000")
+            || (line.starts_with("index ") && line.trim_end().ends_with(" 120000"))
         {
             return Err(SandboxError::InvalidPolicy(
                 "patch contains a symlink mode (`120000`), which is refused for safety".into(),
@@ -554,7 +603,7 @@ pub fn validate_patch_content(patch: &str, allow_capy: bool) -> Result<(), Sandb
         }
 
         let mut candidate_paths: Vec<String> = Vec::new();
-        if let Some(rest) = trimmed.strip_prefix("diff --git ") {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
             for tok in split_git_diff_header_paths(rest)? {
                 let decoded = decode_git_patch_path(&tok)?;
                 let p = decoded
@@ -563,11 +612,11 @@ pub fn validate_patch_content(patch: &str, allow_capy: bool) -> Result<(), Sandb
                     .unwrap_or(&decoded);
                 candidate_paths.push(p.to_string());
             }
-        } else if let Some(rest) = trimmed
+        } else if let Some(rest) = line
             .strip_prefix("--- ")
-            .or_else(|| trimmed.strip_prefix("+++ "))
+            .or_else(|| line.strip_prefix("+++ "))
         {
-            let tok = rest.split('\t').next().unwrap_or(rest).trim();
+            let tok = rest.split('\t').next().unwrap_or(rest).trim_end();
             if tok != "/dev/null" {
                 let decoded = decode_git_patch_path(tok)?;
                 let p = decoded
@@ -576,13 +625,13 @@ pub fn validate_patch_content(patch: &str, allow_capy: bool) -> Result<(), Sandb
                     .unwrap_or(&decoded);
                 candidate_paths.push(p.to_string());
             }
-        } else if let Some(rest) = trimmed
+        } else if let Some(rest) = line
             .strip_prefix("rename from ")
-            .or_else(|| trimmed.strip_prefix("rename to "))
-            .or_else(|| trimmed.strip_prefix("copy from "))
-            .or_else(|| trimmed.strip_prefix("copy to "))
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
         {
-            candidate_paths.push(decode_git_patch_path(rest.trim())?);
+            candidate_paths.push(decode_git_patch_path(rest.trim_end())?);
         }
 
         for unquoted in candidate_paths {
@@ -603,49 +652,118 @@ pub fn validate_patch_content(patch: &str, allow_capy: bool) -> Result<(), Sandb
     Ok(())
 }
 
-/// Splits the two path tokens after `diff --git `, keeping C-quoted `"..."` paths intact.
+/// Parses `@@ -a[,b] +c[,d] @@` unified hunk header into `(old_lines, new_lines)`.
+fn parse_unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (header, _) = rest.split_once(" @@")?;
+    let (old_part, new_part) = header.split_once(" +")?;
+    let parse_count = |spec: &str| -> Option<usize> {
+        match spec.split_once(',') {
+            Some((start, count)) => {
+                start.parse::<usize>().ok()?;
+                count.parse::<usize>().ok()
+            }
+            None => {
+                spec.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((parse_count(old_part)?, parse_count(new_part)?))
+}
+
+/// Splits the two path tokens after `diff --git `, supporting both C-quoted `"..."` paths
+/// and unquoted paths containing spaces (`a/dir with spaces/f b/dir with spaces/f`).
 fn split_git_diff_header_paths(rest: &str) -> Result<Vec<String>, SandboxError> {
-    let mut out = Vec::new();
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && out.len() < 2 {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err(SandboxError::InvalidPolicy(
+            "patch contains empty `diff --git` header".into(),
+        ));
+    }
+
+    // Fast path when either side is C-quoted: parse the two tokens cleanly.
+    if trimmed.starts_with('"') || trimmed.contains(" \"") {
+        let mut out = Vec::new();
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'"' {
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
                     i += 1;
-                    closed = true;
+                }
+                if !closed {
+                    return Err(SandboxError::InvalidPolicy(
+                        "patch contains unterminated quoted path".into(),
+                    ));
+                }
+                out.push(trimmed[start..i].to_string());
+            } else {
+                // Unquoted token up to the next quoted token or end-of-line.
+                let start = i;
+                if let Some(rel) = trimmed[start..].find(" \"") {
+                    out.push(trimmed[start..start + rel].to_string());
+                    i = start + rel + 1;
+                } else {
+                    out.push(trimmed[start..].to_string());
                     break;
                 }
-                i += 1;
             }
-            if !closed {
-                return Err(SandboxError::InvalidPolicy(
-                    "patch contains unterminated quoted path".into(),
-                ));
+        }
+        if out.len() != 2 {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "malformed `diff --git` header: `{trimmed}`"
+            )));
+        }
+        return Ok(out);
+    }
+
+    // Unquoted paths: prefer exact symmetric `a/<p> b/<p>` split (handles arbitrary spaces).
+    if let Some(after_a) = trimmed.strip_prefix("a/") {
+        for (idx, _) in after_a.match_indices(" b/") {
+            let left = &after_a[..idx];
+            let right = &after_a[idx + 3..];
+            if left == right && !left.is_empty() {
+                return Ok(vec![format!("a/{left}"), format!("b/{right}")]);
             }
-            out.push(rest[start..i].to_string());
-        } else {
-            let start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
+        }
+        // Asymmetric rename with unquoted spaces: accept only when there is a single unambiguous ` b/` split.
+        let mut splits = after_a.match_indices(" b/");
+        if let (Some((idx, _)), None) = (splits.next(), splits.next()) {
+            let left = &after_a[..idx];
+            let right = &after_a[idx + 3..];
+            if !left.is_empty() && !right.is_empty() {
+                return Ok(vec![format!("a/{left}"), format!("b/{right}")]);
             }
-            out.push(rest[start..i].to_string());
         }
     }
-    Ok(out)
+
+    // Fallback for non-`a/`/`b/` headers without spaces.
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 2 {
+        return Ok(parts.into_iter().map(String::from).collect());
+    }
+    Err(SandboxError::InvalidPolicy(format!(
+        "ambiguous or malformed `diff --git` header: `{trimmed}`"
+    )))
 }
 
 /// Decodes a Git patch path, unquoting C-style octal and backslash escapes (`"a/\056capy/..."`)
@@ -1838,5 +1956,34 @@ mod tests {
         let err = validate_commit_range(repo.path(), &base, false).unwrap_err();
         assert!(err.to_string().contains(".capy/"), "{err}");
         assert!(validate_commit_range(repo.path(), &base, true).is_ok());
+    }
+
+    #[test]
+    fn validate_patch_content_blocks_space_paths_and_ignores_hunk_bodies() {
+        // Unquoted path with multiple spaces targeting `.capy/` in an empty/binary diff must be blocked.
+        let space_capy = "diff --git a/x y z/.capy/verify.toml b/x y z/.capy/verify.toml\n\
+                          new file mode 100644\n\
+                          index 0000000..e69de29\n";
+        let err = validate_patch_content(space_capy, false).unwrap_err();
+        assert!(err.to_string().contains(".capy/"), "{err}");
+
+        let space_traversal = "diff --git a/x y z/../../escape b/x y z/../../escape\n\
+                               GIT binary patch\nliteral 0\nHcmV?d00001\n";
+        assert!(validate_patch_content(space_traversal, false).is_err());
+
+        // Valid diff deleting SQL comment `-- ../old.sql` and showing context ` new file mode 120000`
+        // inside a hunk body must pass cleanly.
+        let legitimate = "From deadbeef Mon Sep 17 00:00:00 2001\n\
+                          Subject: [PATCH] mention new file mode 120000 in commit body\n\n\
+                          diff --git a/queries/app.sql b/queries/app.sql\n\
+                          index 1111111..2222222 100644\n\
+                          --- a/queries/app.sql\n\
+                          +++ b/queries/app.sql\n\
+                          @@ -1,3 +1,3 @@\n\
+                           -- keep\n\
+                          --- ../old.sql\n\
+                          +  new file mode 120000\n\
+                           SELECT 1;\n";
+        validate_patch_content(legitimate, false).unwrap();
     }
 }

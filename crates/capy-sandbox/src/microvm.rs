@@ -520,7 +520,12 @@ pub async fn boot_native_microvm(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match sandbox.ping().await {
-            Ok(_) => break,
+            Ok(true) => break,
+            Ok(false) => {
+                return Err(SandboxError::Unavailable(
+                    "microVM guest agent booted but `/workspace` is not mounted; refusing to sync against an empty workspace".into(),
+                ));
+            }
             Err(err) => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(SandboxError::Unavailable(format!(

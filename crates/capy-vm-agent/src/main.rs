@@ -413,6 +413,33 @@ fn ensure_no_symlink(base: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(cur)
 }
 
+fn lchown_path_if_root(path: &Path) {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    if let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+        unsafe {
+            libc::lchown(c_path.as_ptr(), 65534, 65534);
+        }
+    }
+}
+
+fn create_dirs_owned(workspace: &Path, parent: &Path) -> Result<(), String> {
+    let Ok(rel) = parent.strip_prefix(workspace) else {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        return Ok(());
+    };
+    let mut cur = workspace.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if fs::symlink_metadata(&cur).is_err() {
+            fs::create_dir(&cur).map_err(|e| e.to_string())?;
+            lchown_path_if_root(&cur);
+        }
+    }
+    Ok(())
+}
+
 fn apply_sync_push(workspace: &Path, files: &[FileDelta]) -> Result<(), String> {
     for delta in files {
         if !is_safe_sync_rel_path(&delta.rel_path) {
@@ -422,12 +449,13 @@ fn apply_sync_push(workspace: &Path, files: &[FileDelta]) -> Result<(), String> 
         match &delta.content {
             Some(bytes) => {
                 if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    create_dirs_owned(workspace, parent)?;
                 }
                 fs::write(&dst, bytes).map_err(|e| e.to_string())?;
                 if let Some(mode) = delta.mode {
                     let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode & 0o777));
                 }
+                lchown_path_if_root(&dst);
             }
             None => {
                 if dst.exists() {
@@ -654,10 +682,14 @@ mod linux_guest {
             chown_recursive(workspace, 65534, 65534);
         }
 
-        // Enforce `.git` and `.capy` read-only inside the guest via ro bind mounts!
+        // Enforce `.git` and `.capy` read-only inside the guest via ro bind mounts
+        // (never following symlinks so a repo with `.capy -> /etc` cannot redirect mounts).
         for protected in [".git", ".capy"] {
             let sub = workspace.join(protected);
-            if sub.exists() {
+            if let Ok(meta) = fs::symlink_metadata(&sub)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
                 bind_mount_readonly(&sub);
             }
         }
@@ -813,10 +845,37 @@ mod linux_guest {
         });
     }
 
+    fn set_fd_io_timeout(fd: libc::c_int, secs: libc::time_t) {
+        let tv = libc::timeval {
+            tv_sec: secs,
+            tv_usec: 0,
+        };
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&tv as *const libc::timeval).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDTIMEO,
+                (&tv as *const libc::timeval).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+    }
+
     fn bridge_tcp_to_vsock(tcp: TcpStream) {
+        const PROXY_IO_TIMEOUT_SECS: u64 = 120;
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(PROXY_IO_TIMEOUT_SECS)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(PROXY_IO_TIMEOUT_SECS)));
         let Ok(vsock) = connect_host_vsock(VM_EGRESS_PROXY_VSOCK_PORT) else {
             return;
         };
+        set_fd_io_timeout(vsock.as_raw_fd(), PROXY_IO_TIMEOUT_SECS as libc::time_t);
         let Ok(mut tcp_r) = tcp.try_clone() else {
             return;
         };
@@ -836,7 +895,7 @@ mod linux_guest {
             });
         if let Ok(handle) = t1 {
             let _ = io::copy(&mut vs_r, &mut tcp_w);
-            let _ = tcp_w.shutdown(std::net::Shutdown::Write);
+            let _ = tcp_w.shutdown(std::net::Shutdown::Both);
             let _ = handle.join();
         }
     }

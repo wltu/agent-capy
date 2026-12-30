@@ -112,9 +112,7 @@ pub use linux_impl::{
 mod linux_impl {
     use super::*;
     use crate::landlock::{DetectedLandlockAbi, LandlockSandbox};
-    use crate::proxy::proxy_env_vars;
-    use capy_core::sandbox::Sandbox;
-    use nix::sched::{CloneFlags, unshare};
+    use capy_core::sandbox::{Sandbox, proxy_env_vars};
     use std::io;
     use std::net::TcpListener;
     use std::os::fd::AsRawFd;
@@ -167,7 +165,7 @@ mod linux_impl {
             )));
         }
         if pid == 0 {
-            let ok = unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET).is_ok() && {
+            let ok = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } == 0 && {
                 // Denying setgroups may fail on older kernels; ignore its return value
                 // just like `write_user_ns_id_maps`, then require uid_map & gid_map writes.
                 let _ = raw_write_proc(c"/proc/self/setgroups", deny);
@@ -343,8 +341,12 @@ mod linux_impl {
         let orig_gid = unsafe { libc::getegid() };
 
         if spec.isolate_network {
-            let flags = CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET;
-            unshare(flags).map_err(|e| format!("unshare({flags:?}) failed: {e}"))?;
+            if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
+                return Err(format!(
+                    "unshare(CLONE_NEWUSER | CLONE_NEWNET) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
             write_user_ns_id_maps(orig_uid, orig_gid)?;
             bring_up_loopback()?;
         }
@@ -440,6 +442,14 @@ mod linux_impl {
         unsafe {
             cmd.pre_exec(move || {
                 apply_rlimits(&limits)?;
+                // When running as UID 0 (e.g. inside Docker/CI), drop root capabilities across
+                // `execve` via `SECBIT_NOROOT | SECBIT_NOROOT_LOCKED` (0x3) so the Landlock-confined
+                // child never retains `CAP_SYS_PTRACE` to attach to the unconfined trampoline parent.
+                if libc::geteuid() == 0 {
+                    const SECBIT_NOROOT_LOCKED_MASK: libc::c_ulong = 0x3;
+                    let _ =
+                        libc::prctl(libc::PR_SET_SECUREBITS, SECBIT_NOROOT_LOCKED_MASK, 0, 0, 0);
+                }
                 if let Some(ref fd) = ruleset_fd {
                     let raw_fd = fd.as_raw_fd();
                     if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {

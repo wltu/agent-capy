@@ -322,7 +322,9 @@ pub fn try_build_workspace_ext4(
             "failed to build Firecracker workspace ext4 image: {err}"
         )));
     }
-    Ok(false)
+    Err(SandboxError::Unavailable(
+        "neither `mke2fs` nor `mkfs.ext4` (e2fsprogs) is available to build the Firecracker workspace ext4 image".into(),
+    ))
 }
 
 /// Probes whether `/dev/kvm` is read/write accessible and `firecracker` is installed.
@@ -424,8 +426,11 @@ impl FirecrackerMicroVm {
                     tokio::spawn(async move {
                         let _permit = permit;
                         if let Ok(mut host_proxy) = UnixStream::connect(&target).await {
-                            let _ =
-                                tokio::io::copy_bidirectional(&mut guest, &mut host_proxy).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(120),
+                                tokio::io::copy_bidirectional(&mut guest, &mut host_proxy),
+                            )
+                            .await;
                         }
                     });
                 }

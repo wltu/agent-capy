@@ -206,13 +206,22 @@ impl LandlockSandbox {
             let _ = std::fs::create_dir(project_root.join("target"));
         }
 
-        add_path(&mut created, &project_root, read_fs, file_read_fs);
-
         let protected: Vec<PathBuf> = policy
             .read_only_subpaths
             .iter()
             .map(|p| canonicalize_or_normalize(p).unwrap_or_else(|_| p.clone()))
             .collect();
+
+        let root_has_denied = has_nested_denied_read(&project_root, &policy.denied_read_paths);
+        let root_has_protected = has_nested_path(&project_root, &protected);
+
+        if root_has_denied {
+            if let Ok(fd) = PathFd::new(&project_root) {
+                let _ = created.add_rule(PathBeneath::new(fd, AccessFs::ReadDir));
+            }
+        } else {
+            add_path(&mut created, &project_root, read_fs, file_read_fs);
+        }
 
         if let Ok(entries) = std::fs::read_dir(&project_root) {
             for entry in entries.flatten() {
@@ -226,10 +235,45 @@ impl LandlockSandbox {
                     continue;
                 }
                 let resolved = canonicalize_or_normalize(&path).unwrap_or_else(|_| path.clone());
+                if is_denied_read(&resolved, &policy.denied_read_paths, &home_for_extra) {
+                    continue;
+                }
                 if protected
                     .iter()
                     .any(|p| resolved == *p || resolved.starts_with(p))
                 {
+                    if root_has_denied {
+                        if has_nested_denied_read(&resolved, &policy.denied_read_paths) {
+                            if let Ok(fd) = PathFd::new(&resolved) {
+                                let _ = created.add_rule(PathBeneath::new(fd, AccessFs::ReadDir));
+                            }
+                            add_read_only_excluding_denied(
+                                &mut created,
+                                &resolved,
+                                policy,
+                                &home_for_extra,
+                                abi,
+                            );
+                        } else {
+                            add_path(&mut created, &resolved, read_fs, file_read_fs);
+                        }
+                    }
+                    continue;
+                }
+                let has_nested_restricted = has_nested_path(&resolved, &policy.denied_read_paths)
+                    || (root_has_protected && has_nested_path(&resolved, &protected));
+                if has_nested_restricted {
+                    if let Ok(fd) = PathFd::new(&resolved) {
+                        let _ = created.add_rule(PathBeneath::new(fd, AccessFs::ReadDir));
+                    }
+                    add_writable_excluding_restricted(
+                        &mut created,
+                        &resolved,
+                        policy,
+                        &protected,
+                        &home_for_extra,
+                        abi,
+                    );
                     continue;
                 }
                 add_path(&mut created, &resolved, all_fs, file_write_fs);
