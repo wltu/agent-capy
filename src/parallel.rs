@@ -624,7 +624,7 @@ impl AttemptEnvFactory for CliAttemptFactory {
                 // Per-worktree attempts stay lightweight (tree-sitter index + synchronous
                 // post-edit refresh) without spawning N parallel language servers or watchers.
                 ci_cfg.lsp = false;
-                capy_codeintel::CodeIntel::start_with_options(
+                capy_codeintel::CodeIntel::start_if_eligible(
                     &worktree_path,
                     guard.clone(),
                     ci_cfg,
@@ -632,6 +632,7 @@ impl AttemptEnvFactory for CliAttemptFactory {
                 )
                 .await
                 .ok()
+                .flatten()
             } else {
                 None
             };

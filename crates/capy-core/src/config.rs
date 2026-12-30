@@ -178,6 +178,7 @@ impl PermissionsConfig {
     }
 }
 
+pub const DEFAULT_CODEINTEL_MIN_FILES: usize = 20;
 pub const DEFAULT_REPO_MAP_TOKENS: u32 = 1_500;
 pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 1_500;
 pub const DEFAULT_MAX_DIAGNOSTICS: usize = 10;
@@ -206,6 +207,8 @@ impl DiagnosticSeverityFilter {
 pub struct CodeIntelConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_codeintel_min_files")]
+    pub min_files: usize,
     #[serde(default = "default_true")]
     pub repo_map: bool,
     #[serde(default = "default_repo_map_tokens")]
@@ -218,6 +221,10 @@ pub struct CodeIntelConfig {
     pub diagnostic_severity: DiagnosticSeverityFilter,
     #[serde(default = "default_max_diagnostics")]
     pub max_diagnostics: usize,
+}
+
+fn default_codeintel_min_files() -> usize {
+    DEFAULT_CODEINTEL_MIN_FILES
 }
 
 fn default_repo_map_tokens() -> u32 {
@@ -236,6 +243,7 @@ impl Default for CodeIntelConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            min_files: DEFAULT_CODEINTEL_MIN_FILES,
             repo_map: true,
             repo_map_tokens: DEFAULT_REPO_MAP_TOKENS,
             lsp: true,
@@ -251,6 +259,7 @@ impl Default for CodeIntelConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct PartialCodeIntelConfig {
     pub enabled: Option<bool>,
+    pub min_files: Option<usize>,
     pub repo_map: Option<bool>,
     pub repo_map_tokens: Option<u32>,
     pub lsp: Option<bool>,
@@ -263,6 +272,9 @@ impl CodeIntelConfig {
     pub fn merge(&mut self, other: PartialCodeIntelConfig) {
         if let Some(enabled) = other.enabled {
             self.enabled = enabled;
+        }
+        if let Some(min_files) = other.min_files {
+            self.min_files = min_files;
         }
         if let Some(repo_map) = other.repo_map {
             self.repo_map = repo_map;

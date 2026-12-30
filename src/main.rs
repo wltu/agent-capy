@@ -1239,12 +1239,20 @@ async fn build_runtime(
         if args.dry_run {
             ci_cfg.lsp = false;
         }
-        match capy_codeintel::CodeIntel::start_with_options(&cwd_path, guard.clone(), ci_cfg, watch)
+        let min_files = ci_cfg.min_files;
+        match capy_codeintel::CodeIntel::start_if_eligible(&cwd_path, guard.clone(), ci_cfg, watch)
             .await
         {
-            Ok(ci) => {
+            Ok(Some(ci)) => {
                 emit_notice(&mut startup_notices, ci.startup_summary());
                 Some(ci)
+            }
+            Ok(None) => {
+                emit_notice(
+                    &mut startup_notices,
+                    format!("codeintel: skipped (< {min_files} source files)"),
+                );
+                None
             }
             Err(err) => {
                 emit_warning(

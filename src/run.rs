@@ -1505,10 +1505,15 @@ impl ProjectRunExecutor {
             if self.yolo {
                 ci_cfg.lsp = false;
             }
-            match capy_codeintel::CodeIntel::start(&self.project_root, path_guard.clone(), ci_cfg)
-                .await
+            match capy_codeintel::CodeIntel::start_if_eligible(
+                &self.project_root,
+                path_guard.clone(),
+                ci_cfg,
+                true,
+            )
+            .await
             {
-                Ok(ci) => {
+                Ok(Some(ci)) => {
                     crate::attach_codeintel_to_registry(
                         &ci,
                         &mut registry,
@@ -1520,6 +1525,7 @@ impl ProjectRunExecutor {
                     *self.slots.codeintel.lock().await = Some(Arc::clone(&ci));
                     self.codeintel = Some(ci);
                 }
+                Ok(None) => {}
                 Err(err) => {
                     let msg = format!("warning: code intelligence unavailable: {err}");
                     #[cfg(feature = "tui")]

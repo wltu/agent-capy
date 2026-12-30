@@ -1887,11 +1887,12 @@ pub async fn run_repl_tui(
                                             }
                                             crate::remove_codeintel_tools(&mut registry);
                                             if effective.codeintel.enabled
-                                                && let Ok(new_ci) =
-                                                    capy_codeintel::CodeIntel::start(
+                                                && let Ok(Some(new_ci)) =
+                                                    capy_codeintel::CodeIntel::start_if_eligible(
                                                         cwd,
                                                         new_guard.clone(),
                                                         effective.codeintel.clone(),
+                                                        true,
                                                     )
                                                     .await
                                             {

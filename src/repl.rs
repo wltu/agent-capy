@@ -448,11 +448,12 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                                             }
                                             crate::remove_codeintel_tools(&mut env.registry);
                                             if effective.codeintel.enabled
-                                                && let Ok(new_ci) =
-                                                    capy_codeintel::CodeIntel::start(
+                                                && let Ok(Some(new_ci)) =
+                                                    capy_codeintel::CodeIntel::start_if_eligible(
                                                         cwd,
                                                         guard.clone(),
                                                         effective.codeintel.clone(),
+                                                        true,
                                                     )
                                                     .await
                                             {

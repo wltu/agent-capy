@@ -1,4 +1,4 @@
-use crate::index::{CodeIndex, IndexOptions, IndexStats};
+use crate::index::{CodeIndex, IndexOptions, IndexStats, count_supported_files_up_to};
 use crate::lsp::{LspManager, LspStatusEntry};
 use crate::model::Language;
 use crate::repomap::{RepoMap, RepoMapOptions, build_repo_map};
@@ -34,6 +34,40 @@ impl CodeIntel {
         config: CodeIntelConfig,
     ) -> Result<Arc<Self>, crate::CodeIntelError> {
         Self::start_with_options(root, guard, config, true).await
+    }
+
+    /// Starts code intelligence only when `config.enabled` is true and the repository
+    /// contains at least `config.min_files` supported source files (`0` disables size gating).
+    ///
+    /// Returns `Ok(None)` without parsing or spawning watchers/LSP servers for small repos.
+    pub async fn start_if_eligible(
+        root: impl AsRef<Path>,
+        guard: PathGuard,
+        config: CodeIntelConfig,
+        watch: bool,
+    ) -> Result<Option<Arc<Self>>, crate::CodeIntelError> {
+        if !config.enabled {
+            return Ok(None);
+        }
+        if config.min_files > 0 {
+            let root_in = root.as_ref().to_path_buf();
+            let guard_bg = guard.clone();
+            let min_files = config.min_files;
+            let found = tokio::task::spawn_blocking(move || {
+                count_supported_files_up_to(&root_in, Some(&guard_bg), min_files)
+            })
+            .await
+            .map_err(|err| crate::CodeIntelError::Io {
+                path: root.as_ref().to_path_buf(),
+                source: std::io::Error::other(err.to_string()),
+            })?;
+            if found < min_files {
+                return Ok(None);
+            }
+        }
+        Self::start_with_options(root, guard, config, watch)
+            .await
+            .map(Some)
     }
 
     /// Initializes code intelligence with explicit control over filesystem watching
@@ -584,6 +618,64 @@ while True:
             "expected live rust-analyzer type mismatch diagnostic in edit_file result: {result}"
         );
 
+        ci.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn start_if_eligible_gates_on_min_files_and_ignores_vendor_dirs() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        let nm = dir.path().join("node_modules/pkg");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&nm).unwrap();
+
+        // 5 real source files + 30 vendor files inside node_modules (must be ignored).
+        for i in 0..5 {
+            std::fs::write(src.join(format!("m{i}.ts")), format!("export const v{i} = {i};\n"))
+                .unwrap();
+        }
+        for i in 0..30 {
+            std::fs::write(nm.join(format!("dep{i}.ts")), format!("export const d{i} = {i};\n"))
+                .unwrap();
+        }
+
+        let guard = PathGuard::default_for(dir.path()).unwrap();
+        let cfg = CodeIntelConfig {
+            lsp: false,
+            min_files: 20,
+            ..CodeIntelConfig::default()
+        };
+        assert!(
+            CodeIntel::start_if_eligible(dir.path(), guard.clone(), cfg.clone(), false)
+                .await
+                .unwrap()
+                .is_none(),
+            "5 source files must skip codeintel when min_files = 20 (ignoring node_modules)"
+        );
+
+        // min_files = 0 forces enable even on tiny repos.
+        let force_cfg = CodeIntelConfig {
+            lsp: false,
+            min_files: 0,
+            ..CodeIntelConfig::default()
+        };
+        assert!(
+            CodeIntel::start_if_eligible(dir.path(), guard.clone(), force_cfg, false)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Reaching 20 supported source files enables codeintel automatically.
+        for i in 5..20 {
+            std::fs::write(src.join(format!("m{i}.ts")), format!("export const v{i} = {i};\n"))
+                .unwrap();
+        }
+        let ci = CodeIntel::start_if_eligible(dir.path(), guard, cfg, false)
+            .await
+            .unwrap()
+            .expect("20 source files must activate codeintel");
+        assert_eq!(ci.stats().0.files_indexed, 20);
         ci.shutdown().await;
     }
 }
