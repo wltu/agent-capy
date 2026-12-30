@@ -28,7 +28,7 @@ mkdir -p "$LOG_DIR"
 BACKEND="${BACKEND:-openrouter}"
 STAGE="${STAGE:-all}"
 PRUNE_BETWEEN_STAGES="${PRUNE_BETWEEN_STAGES:-1}"
-MAX_TURNS="${MAX_TURNS:-100}"
+MAX_TURNS="${MAX_TURNS:-200}"
 CODEINTEL="${CODEINTEL:-}"
 
 if [ "$BACKEND" = "openrouter" ]; then

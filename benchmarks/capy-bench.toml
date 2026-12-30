@@ -4,7 +4,7 @@
 
 provider = "capy-infer"
 model = "muse-glimmer-1.5-4bit"
-max_turns = 100
+max_turns = 200
 timeout_secs = 120
 context_window = 65536
 reserve_output_tokens = 16384

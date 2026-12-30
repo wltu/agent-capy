@@ -358,7 +358,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--codeintel", default="treesitter", choices=["off", "treesitter", "full"])
     parser.add_argument("--attempts", type=int, default=1)
-    parser.add_argument("--max-turns", type=int, default=100)
+    parser.add_argument("--max-turns", type=int, default=200)
     parser.add_argument("--context-window", type=int, default=65536)
     parser.add_argument("--reserve-output", type=int, default=16384)
     parser.add_argument("--temperature", type=float, default=0.0)

@@ -49,7 +49,9 @@ def _load_harbor_agent():
             self.logs_dir = logs_dir
             self.model_name = model_name
             self._base_url = None
-            self._extra_env: dict[str, str] = {}
+            self._extra_env: dict[str, str] = dict(kw.get("extra_env") or {})
+            self.mcp_servers = kw.get("mcp_servers") or []
+            self.skills_dir = kw.get("skills_dir")
             self.model_connection = None
             self.environment_logs_dir = None
             self.logger = types.SimpleNamespace(warning=lambda *a, **k: None)
@@ -145,9 +147,137 @@ class BenchmarkTests(unittest.TestCase):
 
             self.assertEqual(seen["env"]["ANTHROPIC_API_KEY"], "sk-test-conn")
             self.assertIn("--endpoint https://proxy.example/v1", str(seen["cmd"]))
+            self.assertIn("--allow-outside-root", str(seen["cmd"]))
             self.assertEqual(ctx.n_input_tokens, 120)
             self.assertEqual(ctx.n_output_tokens, 45)
             self.assertEqual(ctx.metadata["return_code"], -1)
+
+    def test_harbor_agent_wires_skills_and_mcp_servers(self) -> None:
+        mod = _load_harbor_agent()
+        caps = mod.CapyAgent.capabilities
+        self.assertTrue(caps["base_url"])
+        self.assertTrue(caps["skills"])
+        self.assertTrue(caps["mcp_servers"])
+        self.assertTrue(caps["mcp_http_headers"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            mcp_srv = types.SimpleNamespace(
+                name="playwright",
+                transport="sse",
+                url="http://playwright-mcp:3080/sse",
+                command=None,
+                args=[],
+                headers={"Authorization": "Bearer ${MCP_TOKEN}"},
+            )
+            agent = mod.CapyAgent(
+                logs_dir=logs_dir,
+                model_name="openai/deepseek/deepseek-v4.1-flash-1214",
+                mcp_servers=[mcp_srv],
+                skills_dir="/app/site/.agents/skills",
+                extra_env={"MCP_TOKEN": "tok-123"},
+            )
+            self.assertEqual(agent._max_turns, 200)
+
+            uploads: dict[str, str] = {}
+
+            class _FakeEnv:
+                async def upload_file(self, src: Path, dst: str) -> None:
+                    uploads[dst] = src.read_text(encoding="utf-8")
+
+                async def exec(self, cmd: str, env=None, timeout_sec=None):
+                    if "===SKILL_PATH:" in cmd:
+                        return types.SimpleNamespace(
+                            return_code=0,
+                            stdout=(
+                                "===SKILL_PATH:/app/site/.agents/skills/cls/SKILL.md===\n"
+                                "---\n"
+                                "name: fix-cls\n"
+                                "description: Diagnose and fix cumulative layout shift\n"
+                                "---\n"
+                                "# Instructions\n"
+                            ),
+                            stderr="",
+                        )
+                    return types.SimpleNamespace(return_code=0, stdout="", stderr="")
+
+                async def download_file(self, src: str, dst: Path) -> None:
+                    dst.write_text("", encoding="utf-8")
+
+            ctx = types.SimpleNamespace(
+                n_input_tokens=0, n_output_tokens=0, cost_usd=None, metadata=None
+            )
+            asyncio.run(agent.run("fix layout shift", _FakeEnv(), ctx))
+
+            cfg_text = uploads[mod._REMOTE_CONFIG_PATH]
+            self.assertIn("[mcp_servers.playwright]", cfg_text)
+            self.assertIn('transport = "sse"', cfg_text)
+            self.assertIn('url = "http://playwright-mcp:3080/sse"', cfg_text)
+            self.assertIn('"Authorization" = "Bearer tok-123"', cfg_text)
+            # Plaintext MCP headers must never be persisted inside logs_dir.
+            self.assertFalse((logs_dir / "capy-bench.toml").exists())
+
+            prompt_text = uploads[mod._REMOTE_INSTRUCTION_PATH]
+            self.assertIn("## Available Skills", prompt_text)
+            self.assertIn("**fix-cls**", prompt_text)
+            self.assertIn("/app/site/.agents/skills/cls/SKILL.md", prompt_text)
+            self.assertIn("Diagnose and fix cumulative layout shift", prompt_text)
+
+    def test_render_mcp_servers_toml_and_parse_skills_edge_cases(self) -> None:
+        mod = _load_harbor_agent()
+        servers = [
+            types.SimpleNamespace(
+                name="foo.bar",
+                transport="http",
+                url="https://api.example/mcp",
+                headers={
+                    "X-Env": "${APP_ENV:-prod}",
+                    "Authorization": "Bearer ${MISSING_TOK:-}",
+                },
+            ),
+            types.SimpleNamespace(
+                name="foo_bar",
+                transport="stdio",
+                command="npx",
+                args=["-y", "mcp-server"],
+                headers={},
+            ),
+        ]
+        rendered = mod._render_mcp_servers_toml(servers, {})
+        self.assertIn("[mcp_servers.foo_bar]", rendered)
+        self.assertIn("[mcp_servers.foo_bar_2]", rendered)
+        self.assertIn('transport = "streamable-http"', rendered)
+        self.assertIn('"X-Env" = "prod"', rendered)
+        self.assertIn('"Authorization" = "Bearer "', rendered)
+        self.assertIn('command = "npx"', rendered)
+        self.assertIn('args = ["-y", "mcp-server"]', rendered)
+
+        # Multi-line YAML block-scalar description and frontmatter-without-description fallback.
+        raw_skills = (
+            "===SKILL_PATH:/skills/my skill/SKILL.md===\n"
+            "---\n"
+            "name: folded-skill\n"
+            "description: >\n"
+            "  First line of folded\n"
+            "  description text.\n"
+            "---\n"
+            "# Heading\n"
+            "===SKILL_PATH:/skills/nodesc/SKILL.md===\n"
+            "---\n"
+            "name: no-desc-skill\n"
+            "---\n"
+            "# Heading\n"
+            "Actual body summary line.\n"
+        )
+        catalog = mod._parse_skills_output("/skills", raw_skills)
+        self.assertIn("**folded-skill** (`/skills/my skill/SKILL.md`): First line of folded description text.", catalog)
+        self.assertIn("**no-desc-skill** (`/skills/nodesc/SKILL.md`): Actual body summary line.", catalog)
+        self.assertNotIn(": >", catalog)
+        self.assertNotIn(": name: no-desc-skill", catalog)
+
+        # Empty skills output falls back to directory inspection guidance.
+        empty_catalog = mod._parse_skills_output("/skills", "")
+        self.assertIn("installed in `/skills`", empty_catalog)
 
     def test_extract_git_diff_demuxes_stderr_warnings(self) -> None:
         mod = _load_swebench()

@@ -46,7 +46,7 @@ PYTHONPATH=. OPENAI_API_KEY="$OPENROUTER_API_KEY" benchmarks/.venv/bin/harbor ru
   --model openai/deepseek/deepseek-v4.1-flash-1214 \
   --base-url https://openrouter.ai/api/v1 \
   --skip-credential-checks \
-  --ak max_turns=100 --ak context_window=262144 --ak reserve_output=65536 \
+  --ak max_turns=200 --ak context_window=262144 --ak reserve_output=65536 \
   --jobs-dir benchmarks/jobs --job-name smoke-capy-or --yes
 
 # Full 489-trial suite (Stages 1, 2, 3 across capy, pi, opencode; prunes images between stages)
