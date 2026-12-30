@@ -458,10 +458,6 @@ impl TwoStageGrammar {
         toks
     }
 
-    pub fn consume_ff_tokens(&mut self) -> Vec<u32> {
-        self.consume_ff_tokens_bounded(usize::MAX)
-    }
-
     /// Compute the allowed-token bitmask for the current step if Stage B is active.
     pub fn compute_mask(&mut self) -> Result<Option<SimpleVob>> {
         let Some(matcher) = self.active.as_mut() else {
