@@ -35,6 +35,10 @@ fi
 # benchmark containers (not just the host Ubuntu 24.04 glibc 2.39).
 if ! command -v zig >/dev/null 2>&1; then
   uv tool install ziglang
+  mkdir -p "$HOME/.local/bin"
+  if [ -x "$HOME/.local/bin/python-zig" ]; then
+    ln -sf "$HOME/.local/bin/python-zig" "$HOME/.local/bin/zig"
+  fi
 fi
 if ! cargo zigbuild --version >/dev/null 2>&1; then
   cargo install --locked cargo-zigbuild
