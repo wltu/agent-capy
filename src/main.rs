@@ -1060,6 +1060,30 @@ struct AppRuntime {
     wasm_manager: Option<capy_wasm::WasmManager>,
 }
 
+fn check_strong_isolation_unsupported(
+    app_config: &config::AppConfig,
+    cli_isolation: Option<config::IsolationMode>,
+    is_headless: bool,
+) -> anyhow::Result<bool> {
+    let explicit = matches!(
+        cli_isolation,
+        Some(config::IsolationMode::Cow | config::IsolationMode::MicroVm)
+    );
+    let configured = matches!(
+        app_config.sandbox.isolation_mode,
+        config::IsolationMode::Cow | config::IsolationMode::MicroVm
+    );
+    if explicit || (is_headless && configured) {
+        return Err(exit::UsageError::new(
+            "`--isolation cow|microvm` is currently supported for `/run` sessions \
+             (e.g. `capy -p \"/run --isolation microvm ...\"`); use `--isolation sandbox` \
+             or `--isolation auto` for interactive or single-turn sessions",
+        )
+        .into());
+    }
+    Ok(configured)
+}
+
 async fn build_runtime(
     args: &Args,
     cwd_path: PathBuf,
@@ -1099,22 +1123,8 @@ async fn build_runtime(
         app_config.validate()?;
     }
 
-    let explicit_strong_isolation = matches!(
-        args.isolation,
-        Some(config::IsolationMode::Cow | config::IsolationMode::MicroVm)
-    );
-    let configured_strong_isolation = matches!(
-        app_config.sandbox.isolation_mode,
-        config::IsolationMode::Cow | config::IsolationMode::MicroVm
-    );
-    if explicit_strong_isolation || (args.print && configured_strong_isolation) {
-        return Err(exit::UsageError::new(
-            "`--isolation cow|microvm` is currently supported for `/run` sessions \
-             (e.g. `capy -p \"/run --isolation microvm ...\"`); use `--isolation sandbox` \
-             or `--isolation auto` for interactive or single-turn sessions",
-        )
-        .into());
-    }
+    let configured_strong_isolation =
+        check_strong_isolation_unsupported(&app_config, args.isolation, args.print)?;
     if configured_strong_isolation {
         emit_warning(
             &mut startup_notices,
@@ -1210,6 +1220,8 @@ async fn build_runtime(
     #[cfg(feature = "codeintel")]
     let codeintel = if app_config.codeintel.enabled && !(args.print && args.attempts > 1) {
         let mut ci_cfg = app_config.codeintel.clone();
+        // Keep the filesystem watcher active whenever not in `--dry-run` so multi-turn
+        // headless `-p` sessions stay fresh after `bash`/`run` file edits, creations, or deletes.
         let watch = !args.dry_run;
         if args.dry_run {
             ci_cfg.lsp = false;
@@ -1784,6 +1796,8 @@ async fn run_cli(
                     )
                     .into());
                 }
+                let plan_cfg = config::load(&cwd_path, args.config.as_deref())?.config;
+                check_strong_isolation_unsupported(&plan_cfg, args.isolation, true)?;
                 let init_args = project::InitArgs {
                     description: goal,
                     force,
@@ -1822,6 +1836,7 @@ async fn run_cli(
                     *fallback_model = m.to_string();
                 }
                 app_config.validate()?;
+                check_strong_isolation_unsupported(&app_config, args.isolation, true)?;
                 let mut loaded_prompts =
                     prompts::Prompts::load(config::user_config_dir().as_deref())?;
                 if let Some(path) = &args.overlay {
@@ -2548,5 +2563,31 @@ mod tests {
 
         let no_mouse = Args::try_parse_from(["capy", "--no-mouse"]).unwrap();
         assert!(no_mouse.no_mouse);
+    }
+
+    #[test]
+    fn strong_isolation_check_rejects_cow_and_microvm_outside_run() {
+        let mut cfg = config::AppConfig::default();
+        assert!(
+            !check_strong_isolation_unsupported(&cfg, None, true).unwrap(),
+            "auto mode should be allowed"
+        );
+        assert!(
+            check_strong_isolation_unsupported(&cfg, Some(config::IsolationMode::Cow), true)
+                .is_err()
+        );
+        assert!(
+            check_strong_isolation_unsupported(&cfg, Some(config::IsolationMode::MicroVm), false)
+                .is_err()
+        );
+        cfg.sandbox.isolation_mode = config::IsolationMode::MicroVm;
+        assert!(
+            check_strong_isolation_unsupported(&cfg, None, true).is_err(),
+            "headless configured microvm must fail closed outside /run"
+        );
+        assert!(
+            check_strong_isolation_unsupported(&cfg, None, false).unwrap(),
+            "interactive configured microvm warns instead of failing"
+        );
     }
 }

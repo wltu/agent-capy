@@ -166,11 +166,9 @@ where
         #[cfg(target_os = "linux")]
         {
             if detected.capabilities.egress_enforced {
-                let short_id = &uuid::Uuid::now_v7().simple().to_string()[..16];
-                let sock_path = std::path::PathBuf::from(format!("/tmp/capy-p-{short_id}.sock"));
-                match proxy::EgressProxy::start_uds_sync(sock_path.clone(), proxy_cfg) {
+                match proxy::EgressProxy::start_uds_ephemeral_sync(proxy_cfg) {
                     Ok(p) => {
-                        policy.proxy_uds_path = Some(sock_path);
+                        policy.proxy_uds_path = p.uds_path().map(std::path::Path::to_path_buf);
                         detected.sandbox = Arc::new(ProxyBackedSandbox {
                             inner: detected.sandbox,
                             _proxy: Arc::new(p),

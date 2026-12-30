@@ -198,11 +198,18 @@ impl Drop for CancelOnDrop {
     }
 }
 
+struct DiskSaveJob {
+    session_id: String,
+    tokens: Vec<u32>,
+    tensors: crate::kv_store::PreparedKvTensors,
+}
+
 struct WorkerRuntime {
     engine: Engine,
     draft_model: Option<DFlash2DraftModel>,
     radix: RadixCache,
-    disk_store: Option<KvDiskStore>,
+    disk_store: Option<std::sync::Arc<KvDiskStore>>,
+    disk_save_tx: Option<std::sync::mpsc::SyncSender<DiskSaveJob>>,
     default_prefill_step: usize,
     use_async_eval: bool,
     use_ff_tokens: bool,
@@ -321,13 +328,47 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                     }
                 };
                 match KvDiskStore::new(&dir, kv_disk_budget_bytes, hash, &engine.model.config) {
-                    Ok(ds) => Some(ds),
+                    Ok(ds) => Some(std::sync::Arc::new(ds)),
                     Err(e) => {
                         tracing::warn!(
                             error = %e,
                             dir = %dir.display(),
                             "failed to initialize KV disk store; continuing without disk persistence"
                         );
+                        None
+                    }
+                }
+            });
+            // Dedicated background I/O thread so 155+ MB `.safetensors` writes and directory
+            // pruning never stall `capy-infer-gpu` or freeze concurrent decode streams.
+            // Keep the JoinHandle so clean server shutdown drains in-flight disk saves.
+            let mut disk_save_handle: Option<std::thread::JoinHandle<()>> = None;
+            let disk_save_tx = disk_store.as_ref().and_then(|ds| {
+                let ds_bg = std::sync::Arc::clone(ds);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<DiskSaveJob>(4);
+                match std::thread::Builder::new()
+                    .name("capy-infer-disk-kv".into())
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            if let Err(e) = ds_bg.write_prepared_tensors(
+                                &job.session_id,
+                                &job.tokens,
+                                &job.tensors,
+                            ) {
+                                tracing::warn!(
+                                    session_id = %job.session_id,
+                                    error = %e,
+                                    "failed to persist KV cache to disk"
+                                );
+                            }
+                        }
+                    }) {
+                    Ok(handle) => {
+                        disk_save_handle = Some(handle);
+                        Some(tx)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to spawn disk KV writer thread");
                         None
                     }
                 }
@@ -342,6 +383,7 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
                 draft_model,
                 radix,
                 disk_store,
+                disk_save_tx,
                 default_prefill_step,
                 use_async_eval,
                 use_ff_tokens,
@@ -449,6 +491,12 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
 
                 rt.step_active_batch(&mut active, &mut lookahead);
             }
+            // Drop `rt` first to close `disk_save_tx`, then join the background I/O thread so
+            // any in-flight `.safetensors` save finishes cleanly before daemon exit.
+            drop(rt);
+            if let Some(handle) = disk_save_handle {
+                let _ = handle.join();
+            }
         })
         .context("spawning GPU worker thread")?;
 
@@ -491,22 +539,47 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
     }
 
     if let Some(sock_path) = cfg.socket_path.clone() {
-        if sock_path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to remove or bind symlink Unix socket {}",
+                    sock_path.display()
+                );
+            }
             let _ = std::fs::remove_file(&sock_path);
         }
-        if let Some(parent) = sock_path.parent() {
+        if let Some(parent) = sock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if parent != std::path::Path::new("/tmp") && parent != std::env::temp_dir() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let listener = UnixListener::bind(&sock_path)
             .with_context(|| format!("binding Unix socket {}", sock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 0600 on Unix socket {}", sock_path.display()))?;
+        }
         tracing::info!(socket = %sock_path.display(), "listening on Unix domain socket (NDJSON)");
         let uds_state = state.clone();
+        let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UDS_CLIENTS));
         handles.push(tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let st = uds_state.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(e) = handle_uds_client(stream, st).await {
                                 tracing::debug!(error = %e, "UDS client closed");
                             }
@@ -566,6 +639,7 @@ struct PrefillingSeq {
     tools: Option<Vec<JsonValue>>,
     cache: ModelCache,
     cache_hit_tokens: usize,
+    last_radix_checkpoint: usize,
     pos: usize,
     step_size: usize,
     draft_keep_start: usize,
@@ -702,6 +776,7 @@ impl WorkerRuntime {
             tools,
             cache,
             cache_hit_tokens,
+            last_radix_checkpoint: cache_hit_tokens,
             pos: 0,
             step_size,
             draft_keep_start,
@@ -776,6 +851,15 @@ impl WorkerRuntime {
             if !to_eval.is_empty() {
                 mlx_rs::transforms::eval(to_eval.iter())?;
             }
+            // Checkpoint intermediate prefill chunk boundaries into RadixCache spaced by `sw / 2`
+            // so prompts diverging inside a long shared prefix (> sliding_window) retain full
+            // sliding-window coverage without thrashing on every small interleaved chunk.
+            let so_far = pf.cache_hit_tokens + end;
+            let sw = self.engine.model.config.sliding_window;
+            if sw > 0 && so_far.saturating_sub(pf.last_radix_checkpoint) >= sw / 2 {
+                let _ = self.radix.insert(&pf.prompt_ids[..so_far], &pf.cache);
+                pf.last_radix_checkpoint = so_far;
+            }
             return Ok(PrefillStep::InProgress);
         }
 
@@ -801,10 +885,8 @@ impl WorkerRuntime {
             _ => (None, None),
         };
 
-        // Immediately insert the full prompt KV into RadixCache so concurrent sibling attempts
-        // waiting behind us in the batch get a 100% shared prefix hit right away!
-        let _ = self.radix.insert(&pf.prompt_ids, &pf.cache);
-
+        // Sample & emit token 0 BEFORE compacting RadixCache so TTFT is never inflated by
+        // 52-layer KV slice copies; `seq.cache` still has exact offset == prompt_ids.len().
         let first_id = sample_with_optional_grammar(
             &first_logits,
             pf.gen_params.temperature,
@@ -864,6 +946,10 @@ impl WorkerRuntime {
         let keep_going = emit_step(&self.engine, &mut seq, first_id, true)?;
         let hit_stop = seq.stop_ids.contains(&first_id);
         let reached_max = seq.generated_ids.len() >= seq.max_tokens;
+
+        // Now that token 0 is already on the wire, insert the full prompt KV into RadixCache
+        // so concurrent sibling attempts waiting behind us get a 100% shared prefix hit.
+        let _ = self.radix.insert(&seq.prompt_ids, &seq.cache);
 
         if hit_stop || reached_max || !keep_going || seq.cancel.load(Ordering::Relaxed) {
             let reason = if hit_stop {
@@ -1107,7 +1193,7 @@ impl WorkerRuntime {
 
         let seq = &mut active[0];
         let k = proposal.tokens.len();
-        let prev_cache = seq.cache.clone();
+        let prev_offset = seq.cache.offset();
         let mut x_in = Vec::with_capacity(k + 1);
         x_in.push(*seq.generated_ids.last().unwrap() as i32);
         for &tok in &proposal.tokens {
@@ -1217,9 +1303,9 @@ impl WorkerRuntime {
                 }
 
                 let keep_new = emitted_count as i32;
-                if let Err(e) = seq
-                    .cache
-                    .rollback_speculative(prev_cache, (k + 1) as i32, keep_new)
+                if let Err(e) =
+                    seq.cache
+                        .rollback_speculative_in_place(prev_offset, (k + 1) as i32, keep_new)
                 {
                     let msg = format!("speculative rollback error: {e:#}");
                     let s = active.remove(0);
@@ -1266,7 +1352,6 @@ impl WorkerRuntime {
                 true
             }
             Err(e) => {
-                seq.cache = prev_cache;
                 let msg = format!("speculative verify error: {e:#}");
                 let s = active.remove(0);
                 let _ = s.tx.send(WorkerEvent::Error(msg));
@@ -1322,12 +1407,11 @@ impl WorkerRuntime {
                 chunk_in.push(t as i32);
             }
         }
-        let prev_cache = seq.cache.clone();
+        let prev_offset = seq.cache.offset();
         let x = Array::from_slice(&chunk_in, &[1, chunk_in.len() as i32]);
         let logits = match self.engine.model.forward(&x, &mut seq.cache) {
             Ok(l) => l,
             Err(e) => {
-                seq.cache = prev_cache;
                 let msg = format!("fast-forward error: {e:#}");
                 let s = active.remove(idx);
                 let _ = s.tx.send(WorkerEvent::Error(msg));
@@ -1390,8 +1474,8 @@ impl WorkerRuntime {
                     }
                 }
                 Err(e) => {
-                    let _ = seq.cache.rollback_speculative(
-                        prev_cache,
+                    let _ = seq.cache.rollback_speculative_in_place(
+                        prev_offset,
                         chunk_in.len() as i32,
                         emitted_count as i32,
                     );
@@ -1405,8 +1489,8 @@ impl WorkerRuntime {
         }
 
         if emitted_count < chunk_in.len()
-            && let Err(e) = seq.cache.rollback_speculative(
-                prev_cache,
+            && let Err(e) = seq.cache.rollback_speculative_in_place(
+                prev_offset,
                 chunk_in.len() as i32,
                 emitted_count as i32,
             )
@@ -1479,7 +1563,10 @@ impl WorkerRuntime {
                     .iter()
                     .all(|s| s.generated_ids.len() + 1 < s.max_tokens);
             if can_pipeline {
-                let prev_caches: Vec<ModelCache> = active.iter().map(|s| s.cache.clone()).collect();
+                let prev_snapshots: Vec<crate::kv_cache::LookaheadSnapshot> = active
+                    .iter()
+                    .map(|s| s.cache.capture_lookahead_snapshot())
+                    .collect();
                 let b = active.len() as i32;
                 let next_in = cur_tokens_gpu
                     .as_dtype(Dtype::Int32)
@@ -1496,11 +1583,11 @@ impl WorkerRuntime {
                         let _ = mlx_rs::transforms::async_eval([&next_toks]);
                         *lookahead = Some(PendingLookahead {
                             next_tokens: next_toks,
-                            prev_caches,
+                            prev_snapshots,
                         });
                     } else {
-                        for (seq, prev) in active.iter_mut().zip(prev_caches) {
-                            seq.cache = prev;
+                        for (seq, snap) in active.iter_mut().zip(prev_snapshots) {
+                            seq.cache.restore_lookahead_snapshot(snap);
                         }
                     }
                 }
@@ -1669,18 +1756,6 @@ impl WorkerRuntime {
         if seq.generated_ids.len() > 1 {
             cached_tokens.extend_from_slice(&seq.generated_ids[..seq.generated_ids.len() - 1]);
         }
-        if cached_tokens.len() == seq.cache.offset() as usize {
-            let _ = self.radix.insert(&cached_tokens, &seq.cache);
-            if let (Some(ds), Some(sid)) = (self.disk_store.as_ref(), seq.session_id.as_deref())
-                && let Err(e) = ds.save(sid, &cached_tokens, &seq.cache)
-            {
-                tracing::warn!(
-                    session_id = sid,
-                    error = %e,
-                    "failed to persist KV cache to disk"
-                );
-            }
-        }
 
         let uncached = seq
             .prompt_ids
@@ -1707,12 +1782,18 @@ impl WorkerRuntime {
             None => (0, 0.0, 0),
         };
 
+        // Emit `WorkerEvent::Done` IMMEDIATELY so the client never waits behind Radix compaction
+        // or 155+ MB disk `.safetensors` persistence.
+        let prompt_tokens = seq.prompt_ids.len();
+        let completion_tokens = seq.generated_ids.len();
+        let generated_ids = std::mem::take(&mut seq.generated_ids);
+        let text = seq.decoder.into_text();
         let _ = seq.tx.send(WorkerEvent::Done(GenerateResult {
-            prompt_tokens: seq.prompt_ids.len(),
-            completion_tokens: seq.generated_ids.len(),
+            prompt_tokens,
+            completion_tokens,
             cache_hit_tokens: seq.cache_hit_tokens,
-            generated_ids: seq.generated_ids,
-            text: seq.decoder.into_text(),
+            generated_ids,
+            text,
             prefill_ms: seq.prefill_ms,
             decode_ms,
             prefill_tok_s,
@@ -1725,21 +1806,62 @@ impl WorkerRuntime {
             spec_drafted: seq.spec_drafted,
             spec_accepted: seq.spec_accepted,
         }));
+
+        if cached_tokens.len() == seq.cache.offset() as usize {
+            let _ = self.radix.insert(&cached_tokens, &seq.cache);
+            if let (Some(ds), Some(sid)) = (self.disk_store.as_ref(), seq.session_id.as_deref()) {
+                match ds.prepare_save_tensors(sid, &cached_tokens, &seq.cache) {
+                    Ok(Some(tensors)) => {
+                        if let Some(tx) = self.disk_save_tx.as_ref() {
+                            if tx
+                                .try_send(DiskSaveJob {
+                                    session_id: sid.to_string(),
+                                    tokens: cached_tokens,
+                                    tensors,
+                                })
+                                .is_err()
+                            {
+                                tracing::debug!(
+                                    session_id = sid,
+                                    "disk KV writer queue full; skipping persistence for this turn"
+                                );
+                            }
+                        } else if let Err(e) =
+                            ds.write_prepared_tensors(sid, &cached_tokens, &tensors)
+                        {
+                            tracing::warn!(
+                                session_id = sid,
+                                error = %e,
+                                "failed to persist KV cache to disk"
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            session_id = sid,
+                            error = %e,
+                            "failed to prepare KV cache tensors for disk persistence"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
 struct PendingLookahead {
     /// Sampled GPU token IDs `[B]` for the already-queued next decode step.
     next_tokens: Array,
-    /// Copy-on-write O(1) cache snapshots from BEFORE the lookahead step ran,
-    /// used to cleanly roll back if any sequence hits EOS/cancel/admission/Stage B.
-    prev_caches: Vec<ModelCache>,
+    /// Lightweight rollback snapshots from BEFORE the lookahead step ran (zero-copy for
+    /// `FullKvCache` and non-wrapped `SlidingKvCache` layers so MLX donates KV buffers in place).
+    prev_snapshots: Vec<crate::kv_cache::LookaheadSnapshot>,
 }
 
 impl PendingLookahead {
     fn rollback(self, active: &mut [ActiveSeq]) {
-        for (seq, prev) in active.iter_mut().zip(self.prev_caches) {
-            seq.cache = prev;
+        for (seq, snap) in active.iter_mut().zip(self.prev_snapshots) {
+            seq.cache.restore_lookahead_snapshot(snap);
         }
     }
 }
@@ -1821,6 +1943,9 @@ async fn compile_request_grammar(
     response_format: Option<JsonValue>,
     prefilled_user: bool,
 ) -> Result<Option<TwoStageGrammar>, String> {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
     if let Some(ref t) = tools
         && !t.is_empty()
     {
@@ -1831,6 +1956,8 @@ async fn compile_request_grammar(
                 bytes.len()
             ));
         }
+        hasher.update(b"tools:");
+        hasher.update(&bytes);
     }
     if let Some(ref rf) = response_format {
         let bytes =
@@ -1841,6 +1968,8 @@ async fn compile_request_grammar(
                 bytes.len()
             ));
         }
+        hasher.update(b"|rf:");
+        hasher.update(&bytes);
     }
     let Some(gf) = factory else {
         return Ok(None);
@@ -1850,9 +1979,16 @@ async fn compile_request_grammar(
         return Ok(None);
     }
 
-    tokio::task::spawn_blocking(move || {
+    let key: [u8; 32] = hasher.finalize().into();
+
+    if let Some(cached) = gf.get_cached_grammar(&key, prefilled_user) {
+        return Ok(Some(cached));
+    }
+
+    let gf_bg = Arc::clone(&gf);
+    let compiled = tokio::task::spawn_blocking(move || {
         TwoStageGrammar::new(
-            &gf,
+            &gf_bg,
             tools.as_deref(),
             response_format.as_ref(),
             prefilled_user,
@@ -1860,7 +1996,12 @@ async fn compile_request_grammar(
         .map_err(|e| format!("invalid tool or response_format schema: {e:#}"))
     })
     .await
-    .map_err(|e| format!("grammar compilation task failed: {e}"))?
+    .map_err(|e| format!("grammar compilation task failed: {e}"))??;
+
+    if let Some(ref g) = compiled {
+        gf.insert_cached_grammar(key, g);
+    }
+    Ok(compiled)
 }
 
 // ============================================================================
@@ -2303,11 +2444,62 @@ struct UdsUsage {
     completion_tokens: usize,
 }
 
+const MAX_CONCURRENT_UDS_CLIENTS: usize = 64;
+const MAX_UDS_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const UDS_REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn read_uds_request_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<Option<String>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut raw = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = tokio::time::timeout(timeout, limited.read_until(b'\n', &mut raw))
+        .await
+        .map_err(|_| anyhow::anyhow!("UDS request read timed out"))??;
+    if n == 0 {
+        return Ok(None);
+    }
+    if raw.len() > max_bytes {
+        anyhow::bail!("UDS request line exceeds maximum allowed size ({max_bytes} bytes)");
+    }
+    if raw.ends_with(b"\n") {
+        raw.pop();
+    }
+    if raw.ends_with(b"\r") {
+        raw.pop();
+    }
+    let line = String::from_utf8(raw).context("UDS request line is not valid UTF-8")?;
+    Ok(Some(line))
+}
+
 async fn handle_uds_client(stream: tokio::net::UnixStream, state: AppState) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
-    let Some(line) = lines.next_line().await? else {
-        return Ok(());
+    let mut buf_reader = BufReader::new(reader);
+    let line = match read_uds_request_line_bounded(
+        &mut buf_reader,
+        MAX_UDS_REQUEST_BYTES,
+        UDS_REQUEST_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            let _ = write_ndjson(
+                &mut writer,
+                &UdsEvent::Error {
+                    message: e.to_string(),
+                },
+            )
+            .await;
+            return Ok(());
+        }
     };
     let req: UdsRequest = match serde_json::from_str(&line) {
         Ok(r) => r,
@@ -2375,16 +2567,17 @@ async fn handle_uds_client(stream: tokio::net::UnixStream, state: AppState) -> R
     }
 
     let mut emitted_tools = false;
+    let mut discard = [0u8; 64];
     loop {
         let ev = tokio::select! {
             biased;
-            read_res = lines.next_line() => {
+            read_res = buf_reader.read(&mut discard) => {
                 match read_res {
-                    Ok(None) | Err(_) => {
+                    Ok(0) | Err(_) => {
                         cancel.store(true, Ordering::Relaxed);
                         break;
                     }
-                    Ok(Some(_)) => continue,
+                    Ok(_) => continue,
                 }
             }
             maybe_ev = rx.recv() => match maybe_ev {
@@ -2532,5 +2725,24 @@ mod tests {
         let sampled = sample_batch_with_temps(&sub, &[0.0, 0.0])?;
         assert_eq!(read_u32_vec(&sampled)?, vec![1, 3]);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_uds_request_line_bounded_rejects_oversized_and_reads_valid() {
+        let ok_data = b"{\"messages\":[]}\n";
+        let mut cur = BufReader::new(&ok_data[..]);
+        let line = read_uds_request_line_bounded(&mut cur, 64, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, "{\"messages\":[]}");
+
+        let huge = [b'a'; 128];
+        let mut cur_huge = BufReader::new(&huge[..]);
+        let err =
+            read_uds_request_line_bounded(&mut cur_huge, 64, std::time::Duration::from_secs(1))
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"), "{err}");
     }
 }

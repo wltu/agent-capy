@@ -10,9 +10,25 @@ pub enum Language {
     Python,
     Go,
     TypeScript,
+    JavaScript,
+    Java,
+    C,
+    Cpp,
 }
 
 impl Language {
+    /// All supported languages in deterministic display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Rust,
+        Self::Python,
+        Self::Go,
+        Self::TypeScript,
+        Self::JavaScript,
+        Self::Java,
+        Self::C,
+        Self::Cpp,
+    ];
+
     /// Detects a supported language from a file path's extension.
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
@@ -21,6 +37,12 @@ impl Language {
             "py" | "pyi" => Some(Self::Python),
             "go" => Some(Self::Go),
             "ts" | "tsx" | "mts" | "cts" => Some(Self::TypeScript),
+            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "java" => Some(Self::Java),
+            "c" | "h" => Some(Self::C),
+            "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "tpp" => {
+                Some(Self::Cpp)
+            }
             _ => None,
         }
     }
@@ -31,6 +53,10 @@ impl Language {
             Self::Python => "python",
             Self::Go => "go",
             Self::TypeScript => "typescript",
+            Self::JavaScript => "javascript",
+            Self::Java => "java",
+            Self::C => "c",
+            Self::Cpp => "cpp",
         }
     }
 }

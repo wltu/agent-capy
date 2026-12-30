@@ -27,9 +27,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 const STRIPPED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"];
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-const EXIT_FLUSH_GRACE: Duration = Duration::from_millis(150);
+const NAV_REQUEST_TIMEOUT: Duration = Duration::from_millis(1_500);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(150);
+const EXIT_FLUSH_GRACE: Duration = Duration::from_millis(40);
+const CLEAN_DIAGNOSTICS_GRACE: Duration = Duration::from_millis(500);
 const MAX_RPC_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RPC_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_RPC_HEADERS: usize = 64;
@@ -74,6 +75,10 @@ pub fn detect_server_for(language: Language) -> Option<ServerSpec> {
         ],
         Language::Go => &[("gopls", &[], "go")],
         Language::TypeScript => &[("typescript-language-server", &["--stdio"], "typescript")],
+        Language::JavaScript => &[("typescript-language-server", &["--stdio"], "javascript")],
+        Language::Java => &[("jdtls", &[], "java")],
+        Language::C => &[("clangd", &[], "c")],
+        Language::Cpp => &[("clangd", &[], "cpp")],
     };
     for &(program, args, language_id) in candidates {
         if find_in_path(program).is_some() {
@@ -160,17 +165,24 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-/// Returns the LSP `languageId` for `path`, mapping `.tsx` to `"typescriptreact"`.
+/// Returns the LSP `languageId` for `path` (handling `.tsx`, `.jsx`, `.js`, and C/C++ variants
+/// even when multiple languages share one server process like `typescript-language-server` or `clangd`).
 pub fn language_id_for(spec: &ServerSpec, path: &Path) -> &'static str {
-    if spec.language == Language::TypeScript
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("tsx"))
-    {
-        "typescriptreact"
-    } else {
-        spec.language_id
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match (spec.language, ext.as_deref()) {
+        (Language::TypeScript | Language::JavaScript, Some("tsx")) => "typescriptreact",
+        (Language::TypeScript | Language::JavaScript, Some("ts" | "mts" | "cts")) => "typescript",
+        (Language::TypeScript | Language::JavaScript, Some("jsx")) => "javascriptreact",
+        (Language::TypeScript | Language::JavaScript, Some("js" | "mjs" | "cjs")) => "javascript",
+        (Language::C | Language::Cpp, Some("c" | "h")) => "c",
+        (
+            Language::C | Language::Cpp,
+            Some("cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "tpp"),
+        ) => "cpp",
+        _ => spec.language_id,
     }
 }
 
@@ -219,7 +231,32 @@ pub struct LspClient {
     ready: Arc<Mutex<ServerState>>,
     child: Arc<Mutex<Option<Child>>>,
     pgid_guard: Mutex<ProcessGroupGuard>,
+    _ephemeral_data_dir: Option<tempfile::TempDir>,
     _tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+fn prepare_jdtls_data_dir(spec: &ServerSpec) -> Result<Option<tempfile::TempDir>, LspError> {
+    if spec.language != Language::Java {
+        return Ok(None);
+    }
+    let bin = Path::new(&spec.program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !bin.eq_ignore_ascii_case("jdtls") && !bin.eq_ignore_ascii_case("jdtls.exe") {
+        return Ok(None);
+    }
+    if spec.args.iter().any(|a| a == "-data") {
+        return Ok(None);
+    }
+    tempfile::Builder::new()
+        .prefix("capy-jdtls-")
+        .tempdir()
+        .map(Some)
+        .map_err(|source| LspError::Spawn {
+            program: spec.program.clone(),
+            source,
+        })
 }
 
 impl LspClient {
@@ -230,9 +267,13 @@ impl LspClient {
             .canonicalize()
             .unwrap_or_else(|_| root.as_ref().to_path_buf());
 
+        let ephemeral_data_dir = prepare_jdtls_data_dir(&spec)?;
         let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .current_dir(&root)
+        cmd.args(&spec.args);
+        if let Some(ref data_dir) = ephemeral_data_dir {
+            cmd.arg("-data").arg(data_dir.path());
+        }
+        cmd.current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -285,7 +326,8 @@ impl LspClient {
         });
         tasks.push(writer_handle);
 
-        // Stderr drain task: read raw bytes so non-UTF-8 output never closes the pipe (SIGPIPE).
+        // Stderr drain task: read raw bytes and discard bytes past `MAX_STDERR_LINE_BYTES`
+        // until `\n` so long server logs or non-UTF-8 output never close the pipe (SIGPIPE).
         if let Some(stderr) = stderr {
             let prog = spec.program.clone();
             tasks.push(tokio::spawn(async move {
@@ -293,8 +335,13 @@ impl LspClient {
                 let mut buf = Vec::with_capacity(256);
                 loop {
                     buf.clear();
-                    match read_line_bytes_bounded(&mut reader, &mut buf, MAX_STDERR_LINE_BYTES)
-                        .await
+                    match read_line_bytes_bounded(
+                        &mut reader,
+                        &mut buf,
+                        MAX_STDERR_LINE_BYTES,
+                        false,
+                    )
+                    .await
                     {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
@@ -428,6 +475,7 @@ impl LspClient {
             ready,
             child: child_slot,
             pgid_guard: Mutex::new(pgid_guard),
+            _ephemeral_data_dir: ephemeral_data_dir,
             _tasks: Mutex::new(tasks),
         });
 
@@ -504,6 +552,7 @@ impl LspClient {
             Ok(Err(_)) => Err(LspError::Closed),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
+                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
                 Err(LspError::Timeout {
                     method: method.to_string(),
                     timeout,
@@ -686,9 +735,9 @@ impl LspClient {
                     return Ok(DiagnosticsWait::Received(stored.diagnostics));
                 }
                 // If an empty diagnostic notification arrives (e.g. rust-analyzer flushing prior
-                // state on `didChange`/`didSave` right before flycheck finishes), wait up to 500ms
+                // state on `didChange`/`didSave` right before flycheck finishes), wait briefly
                 // (bounded by deadline) for any follow-up non-empty notification for THIS document.
-                let grace_deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+                let grace_deadline = deadline.min(Instant::now() + CLEAN_DIAGNOSTICS_GRACE);
                 let mut empty_seq = stored.seq;
                 loop {
                     if matches!(self.state(), ServerState::Stopped) {
@@ -765,7 +814,7 @@ impl LspClient {
             .request(
                 "textDocument/definition",
                 serde_json::to_value(params)?,
-                REQUEST_TIMEOUT,
+                NAV_REQUEST_TIMEOUT,
             )
             .await?;
         if val.is_null() {
@@ -831,7 +880,7 @@ impl LspClient {
             .request(
                 "textDocument/references",
                 serde_json::to_value(params)?,
-                REQUEST_TIMEOUT,
+                NAV_REQUEST_TIMEOUT,
             )
             .await?;
         if val.is_null() {
@@ -920,6 +969,26 @@ impl LspManager {
         severity_filter: DiagnosticSeverityFilter,
         max_diagnostics: usize,
     ) -> Arc<Self> {
+        let resolved: Vec<(Language, Option<ServerSpec>)> = languages
+            .into_iter()
+            .map(|lang| (lang, detect_server_for(lang)))
+            .collect();
+        Self::start_background_resolved(
+            root,
+            resolved,
+            timeout_ms,
+            severity_filter,
+            max_diagnostics,
+        )
+    }
+
+    fn start_background_resolved(
+        root: impl AsRef<Path>,
+        resolved: Vec<(Language, Option<ServerSpec>)>,
+        timeout_ms: u64,
+        severity_filter: DiagnosticSeverityFilter,
+        max_diagnostics: usize,
+    ) -> Arc<Self> {
         let root = root
             .as_ref()
             .canonicalize()
@@ -937,8 +1006,11 @@ impl LspManager {
             max_diagnostics,
         });
 
-        for lang in languages {
-            if let Some(spec) = detect_server_for(lang) {
+        // Deduplicate shared LSP binaries across languages (e.g. `typescript-language-server`
+        // for TS+JS, `clangd` for C+C++) so a single process serves the whole workspace.
+        let mut grouped: Vec<(ServerSpec, Vec<Language>)> = Vec::new();
+        for (lang, maybe_spec) in resolved {
+            if let Some(spec) = maybe_spec {
                 let prog = spec.program.clone();
                 clients.lock().unwrap().insert(
                     lang,
@@ -946,48 +1018,16 @@ impl LspManager {
                         program: prog.clone(),
                     },
                 );
-                let clients_bg = Arc::clone(&clients);
-                let shutting_bg = Arc::clone(&shutting_down);
-                let root_bg = root.clone();
-                let handle = tokio::spawn(async move {
-                    match LspClient::start(&root_bg, spec).await {
-                        Ok(client) => {
-                            if shutting_bg.load(Ordering::SeqCst) {
-                                client.shutdown().await;
-                                return;
-                            }
-                            tracing::debug!(
-                                target: "capy_codeintel::lsp",
-                                %lang,
-                                server = %prog,
-                                "LSP server ready"
-                            );
-                            clients_bg
-                                .lock()
-                                .unwrap()
-                                .insert(lang, LspSlot::Ready(client));
-                        }
-                        Err(err) => {
-                            if shutting_bg.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            tracing::debug!(
-                                target: "capy_codeintel::lsp",
-                                %lang,
-                                server = %prog,
-                                %err,
-                                "LSP server failed to start; falling back to tree-sitter"
-                            );
-                            clients_bg.lock().unwrap().insert(
-                                lang,
-                                LspSlot::Unavailable {
-                                    reason: format!("{prog}: {err}"),
-                                },
-                            );
-                        }
+                if let Some((_, langs)) = grouped
+                    .iter_mut()
+                    .find(|(s, _)| s.program == spec.program && s.args == spec.args)
+                {
+                    if !langs.contains(&lang) {
+                        langs.push(lang);
                     }
-                });
-                start_tasks.lock().unwrap().push(handle);
+                } else {
+                    grouped.push((spec, vec![lang]));
+                }
             } else {
                 clients.lock().unwrap().insert(
                     lang,
@@ -996,6 +1036,55 @@ impl LspManager {
                     },
                 );
             }
+        }
+
+        for (spec, langs) in grouped {
+            let prog = spec.program.clone();
+            let clients_bg = Arc::clone(&clients);
+            let shutting_bg = Arc::clone(&shutting_down);
+            let root_bg = root.clone();
+            let handle = tokio::spawn(async move {
+                match LspClient::start(&root_bg, spec).await {
+                    Ok(client) => {
+                        if shutting_bg.load(Ordering::SeqCst) {
+                            client.shutdown().await;
+                            return;
+                        }
+                        tracing::debug!(
+                            target: "capy_codeintel::lsp",
+                            languages = ?langs,
+                            server = %prog,
+                            "LSP server ready"
+                        );
+                        let mut guard = clients_bg.lock().unwrap();
+                        for lang in langs {
+                            guard.insert(lang, LspSlot::Ready(Arc::clone(&client)));
+                        }
+                    }
+                    Err(err) => {
+                        if shutting_bg.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        tracing::debug!(
+                            target: "capy_codeintel::lsp",
+                            languages = ?langs,
+                            server = %prog,
+                            %err,
+                            "LSP server failed to start; falling back to tree-sitter"
+                        );
+                        let mut guard = clients_bg.lock().unwrap();
+                        for lang in langs {
+                            guard.insert(
+                                lang,
+                                LspSlot::Unavailable {
+                                    reason: format!("{prog}: {err}"),
+                                },
+                            );
+                        }
+                    }
+                }
+            });
+            start_tasks.lock().unwrap().push(handle);
         }
 
         manager
@@ -1095,12 +1184,14 @@ impl LspManager {
         }
         let ready_clients: Vec<Arc<LspClient>> = {
             let mut guard = self.clients.lock().unwrap();
-            let mut out = Vec::new();
+            let mut out: Vec<Arc<LspClient>> = Vec::new();
             for slot in guard.values_mut() {
                 match slot {
                     LspSlot::Ready(c) => {
                         let prog = c.spec().program.clone();
-                        out.push(Arc::clone(c));
+                        if !out.iter().any(|existing| Arc::ptr_eq(existing, c)) {
+                            out.push(Arc::clone(c));
+                        }
                         *slot = LspSlot::Stopped { program: prog };
                     }
                     LspSlot::Starting { program } => {
@@ -1112,9 +1203,13 @@ impl LspManager {
             }
             out
         };
+        let mut set = tokio::task::JoinSet::new();
         for c in ready_clients {
-            c.shutdown().await;
+            set.spawn(async move {
+                c.shutdown().await;
+            });
         }
+        while set.join_next().await.is_some() {}
     }
 }
 
@@ -1127,9 +1222,14 @@ impl Drop for LspManager {
             }
         }
         if let Ok(guard) = self.clients.lock() {
+            let mut seen: Vec<*const LspClient> = Vec::new();
             for slot in guard.values() {
                 if let LspSlot::Ready(c) = slot {
-                    c.terminate_now();
+                    let ptr = Arc::as_ptr(c);
+                    if !seen.contains(&ptr) {
+                        seen.push(ptr);
+                        c.terminate_now();
+                    }
                 }
             }
         }
@@ -1248,6 +1348,7 @@ async fn read_line_bytes_bounded<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     out: &mut Vec<u8>,
     max_bytes: usize,
+    error_on_overflow: bool,
 ) -> std::io::Result<usize> {
     let mut total = 0usize;
     loop {
@@ -1268,7 +1369,7 @@ async fn read_line_bytes_bounded<R: tokio::io::AsyncBufRead + Unpin>(
         out.extend_from_slice(&avail[..keep]);
         reader.consume(len);
         total += len;
-        if total > max_bytes {
+        if error_on_overflow && total > max_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "header/line exceeded maximum allowed bytes",
@@ -1284,7 +1385,7 @@ async fn read_rpc_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) ->
 
     loop {
         raw_line.clear();
-        let n = read_line_bytes_bounded(reader, &mut raw_line, MAX_RPC_HEADER_LINE_BYTES)
+        let n = read_line_bytes_bounded(reader, &mut raw_line, MAX_RPC_HEADER_LINE_BYTES, true)
             .await
             .ok()?;
         if n == 0 {
@@ -1546,6 +1647,53 @@ while True:
             "typescriptreact"
         );
         assert_eq!(language_id_for(&ts_spec, Path::new("api.ts")), "typescript");
+        assert_eq!(
+            language_id_for(&ts_spec, Path::new("App.jsx")),
+            "javascriptreact"
+        );
+        assert_eq!(
+            language_id_for(&ts_spec, Path::new("index.mjs")),
+            "javascript"
+        );
+
+        let c_spec = ServerSpec {
+            language: Language::C,
+            program: "clangd".into(),
+            args: vec![],
+            language_id: "c",
+        };
+        assert_eq!(language_id_for(&c_spec, Path::new("main.c")), "c");
+        assert_eq!(language_id_for(&c_spec, Path::new("engine.h")), "c");
+        assert_eq!(language_id_for(&c_spec, Path::new("router.cpp")), "cpp");
+        assert_eq!(language_id_for(&c_spec, Path::new("router.hpp")), "cpp");
+
+        // jdtls gets a unique private `-data` workspace directory that cleans up on drop.
+        let jdtls_spec = ServerSpec {
+            language: Language::Java,
+            program: "jdtls".into(),
+            args: vec![],
+            language_id: "java",
+        };
+        let d1 = prepare_jdtls_data_dir(&jdtls_spec)
+            .unwrap()
+            .expect("jdtls temp data dir");
+        let d2 = prepare_jdtls_data_dir(&jdtls_spec)
+            .unwrap()
+            .expect("second unique jdtls dir");
+        assert_ne!(d1.path(), d2.path());
+        assert!(d1.path().is_dir());
+        let p1 = d1.path().to_path_buf();
+        drop(d1);
+        assert!(!p1.exists(), "TempDir should clean up on drop");
+        drop(d2);
+
+        let explicit_jdtls = ServerSpec {
+            language: Language::Java,
+            program: "jdtls".into(),
+            args: vec!["-data".into(), "/custom".into()],
+            language_id: "java",
+        };
+        assert!(prepare_jdtls_data_dir(&explicit_jdtls).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1558,6 +1706,24 @@ while True:
         let mut cursor2 = tokio::io::BufReader::new(&valid_lf[..]);
         let msg = read_rpc_message(&mut cursor2).await.unwrap();
         assert_eq!(msg["ok"], true);
+
+        // Stderr drain mode (`error_on_overflow = false`) discards excess bytes past
+        // MAX_STDERR_LINE_BYTES without failing or dropping subsequent lines.
+        let mut big_stderr = vec![b'x'; MAX_STDERR_LINE_BYTES * 3];
+        big_stderr.extend_from_slice(b"\nsecond line\n");
+        let mut cursor3 = tokio::io::BufReader::with_capacity(512, &big_stderr[..]);
+        let mut line = Vec::new();
+        let n1 = read_line_bytes_bounded(&mut cursor3, &mut line, MAX_STDERR_LINE_BYTES, false)
+            .await
+            .unwrap();
+        assert_eq!(n1, MAX_STDERR_LINE_BYTES * 3 + 1);
+        assert_eq!(line.len(), MAX_STDERR_LINE_BYTES);
+        line.clear();
+        let n2 = read_line_bytes_bounded(&mut cursor3, &mut line, MAX_STDERR_LINE_BYTES, false)
+            .await
+            .unwrap();
+        assert_eq!(n2, "second line\n".len());
+        assert_eq!(line, b"second line\n");
     }
 
     #[test]
@@ -1691,5 +1857,200 @@ while True:
                 "expected LSP child pid {pid} to be terminated on drop"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn shared_lsp_server_deduplicates_startup_and_shutdown_across_languages() {
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("mock_shared_lsp.py");
+        let pid_log = dir.path().join("pids.log");
+        let ts_file = dir.path().join("src/app.ts");
+        let js_file = dir.path().join("src/widget.jsx");
+        fs::create_dir_all(ts_file.parent().unwrap()).unwrap();
+        // Append each spawned process PID to `pids.log` so duplicate spawns are caught.
+        let shared_script = MOCK_LSP_PY.replace(
+            "open(sys.argv[1], \"w\").write(str(os.getpid()))",
+            "open(sys.argv[1], \"a\").write(f\"{os.getpid()}\\n\")",
+        );
+        fs::write(&script, shared_script).unwrap();
+        fs::write(&ts_file, "export const x: number = 1;\n").unwrap();
+        fs::write(&js_file, "export function Widget() { return <div/>; }\n").unwrap();
+
+        let shared_args = vec![
+            "-u".into(),
+            script.to_string_lossy().into_owned(),
+            pid_log.to_string_lossy().into_owned(),
+        ];
+        let ts_spec = ServerSpec {
+            language: Language::TypeScript,
+            program: "python3".into(),
+            args: shared_args.clone(),
+            language_id: "typescript",
+        };
+        let js_spec = ServerSpec {
+            language: Language::JavaScript,
+            program: "python3".into(),
+            args: shared_args,
+            language_id: "javascript",
+        };
+
+        let mgr = LspManager::start_background_resolved(
+            dir.path(),
+            vec![
+                (Language::TypeScript, Some(ts_spec)),
+                (Language::JavaScript, Some(js_spec)),
+            ],
+            1500,
+            DiagnosticSeverityFilter::ErrorsOnly,
+            10,
+        );
+
+        // Wait until both languages transition to Ready.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let statuses = mgr.statuses();
+            if statuses.len() == 2 && statuses.iter().all(|s| s.state.starts_with("ready (")) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shared LSP did not become ready: {statuses:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Only ONE child process was spawned and both slots share the same Arc<LspClient>.
+        let pids: Vec<i32> = fs::read_to_string(&pid_log)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert_eq!(
+            pids.len(),
+            1,
+            "expected 1 shared server process, got {pids:?}"
+        );
+        {
+            let guard = mgr.clients.lock().unwrap();
+            let LspSlot::Ready(ts_client) = guard.get(&Language::TypeScript).unwrap() else {
+                panic!("expected Ready slot for TypeScript");
+            };
+            let LspSlot::Ready(js_client) = guard.get(&Language::JavaScript).unwrap() else {
+                panic!("expected Ready slot for JavaScript");
+            };
+            assert!(
+                Arc::ptr_eq(ts_client, js_client),
+                "expected TS and JS to share one LspClient instance"
+            );
+        }
+
+        // Post-edit diagnostics work for both TS and JSX through the single shared client.
+        let js_diag = mgr
+            .post_edit_diagnostics(&js_file, "src/widget.jsx", "BROKEN_TYPE\n")
+            .await
+            .expect("expected JSX diagnostics from shared server");
+        assert!(js_diag.contains("error[E0308]"), "{js_diag}");
+
+        // shutdown_all cleanly stops both slots and terminates the single server process.
+        mgr.shutdown_all().await;
+        let stopped = mgr.statuses();
+        assert!(
+            stopped.iter().all(|s| s.state.starts_with("stopped (")),
+            "expected all slots stopped: {stopped:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        #[cfg(unix)]
+        {
+            let alive = unsafe { libc::kill(pids[0], 0) == 0 };
+            assert!(
+                !alive,
+                "expected shared LSP child pid {} to be terminated on shutdown_all",
+                pids[0]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_and_wait_diagnostics_waits_past_empty_flush_for_delayed_flycheck() {
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("mock_delayed_diag_lsp.py");
+        let src_file = dir.path().join("src/lib.rs");
+        fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+        fs::write(&src_file, "pub fn ok() -> u32 { 1 }\n").unwrap();
+        // On didChange/didOpen, immediately flush empty diagnostics (like rust-analyzer),
+        // then emit the real flycheck error 100ms later.
+        let delayed_script = r#"import json, sys, time
+
+def read_msg():
+    content_length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line_s = line.decode("utf-8", errors="replace").strip()
+        if not line_s:
+            if content_length is not None:
+                break
+            continue
+        if line_s.lower().startswith("content-length:"):
+            content_length = int(line_s.split(":", 1)[1].strip())
+    body = sys.stdin.buffer.read(content_length)
+    return json.loads(body.decode("utf-8"))
+
+def send(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {}}})
+    elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        td = params["textDocument"]
+        uri = td["uri"]
+        ver = td.get("version")
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+              "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        time.sleep(0.10)
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+              "params": {"uri": uri, "version": ver, "diagnostics": [{
+                  "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                  "severity": 1, "code": "E0308", "message": "delayed flycheck error"
+              }]}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": req_id, "result": None})
+    elif method == "exit":
+        break
+"#;
+        fs::write(&script, delayed_script).unwrap();
+
+        let spec = ServerSpec {
+            language: Language::Rust,
+            program: "python3".into(),
+            args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+            language_id: "rust",
+        };
+        let client = LspClient::start(dir.path(), spec).await.unwrap();
+        let wait = client
+            .sync_and_wait_diagnostics(
+                &src_file,
+                "pub fn broken() -> u32 { \"nope\" }\n",
+                Duration::from_millis(1500),
+            )
+            .await
+            .unwrap();
+        let DiagnosticsWait::Received(diags) = wait else {
+            panic!("expected delayed diagnostics after empty flush");
+        };
+        assert_eq!(diags.len(), 1, "delayed flycheck error must not be dropped");
+        assert!(diags[0].message.contains("delayed flycheck error"));
     }
 }

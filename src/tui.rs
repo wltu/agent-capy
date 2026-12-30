@@ -337,7 +337,6 @@ pub async fn run_repl_tui(
 
     let channels = TuiChannels {
         agent_rx,
-        run_rx: None,
         driver_rx,
         cmd_tx,
     };

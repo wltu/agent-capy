@@ -19,16 +19,21 @@ const ERROR_BODY_READ_LIMIT: usize = 4_096;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Builds a shared `reqwest::Client` with bounded connect and per-chunk read timeouts
+/// Returns a process-shared `reqwest::Client` with bounded connect and per-chunk read timeouts
 /// and redirects disabled so custom API key headers (`x-api-key`, `x-goog-api-key`)
 /// can never be forwarded to another host or downgraded to HTTP.
 pub(crate) fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("default reqwest client configuration is valid")
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("default reqwest client configuration is valid")
+        })
+        .clone()
 }
 
 /// Reads at most `ERROR_BODY_READ_LIMIT` bytes from an error response so huge

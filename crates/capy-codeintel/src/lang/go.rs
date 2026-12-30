@@ -13,9 +13,8 @@ fn go_selector_expr_id() -> u16 {
     })
 }
 
-fn is_go_selector_field(node: Node<'_>) -> bool {
-    let selector_id = go_selector_expr_id();
-    node.parent().is_some_and(|p| p.kind_id() == selector_id)
+fn is_go_selector_field(_field_id: u16, ancestors: &[u16]) -> bool {
+    ancestors.last().copied() == Some(go_selector_expr_id())
 }
 
 fn go_ref_table() -> &'static RefKindTable {

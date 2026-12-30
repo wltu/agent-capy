@@ -10,13 +10,13 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 const HEAD_BYTES: usize = 4_000;
 const TAIL_BYTES: usize = 6_000;
 
-struct ProcessGroupGuard {
+pub(crate) struct ProcessGroupGuard {
     #[cfg(unix)]
     pgid: Option<libc::pid_t>,
 }
 
 impl ProcessGroupGuard {
-    fn new(#[cfg_attr(not(unix), allow(unused_variables))] pid: Option<u32>) -> Self {
+    pub(crate) fn new(#[cfg_attr(not(unix), allow(unused_variables))] pid: Option<u32>) -> Self {
         #[cfg(unix)]
         let pgid = pid
             .and_then(|p| libc::pid_t::try_from(p).ok())
@@ -27,7 +27,7 @@ impl ProcessGroupGuard {
         }
     }
 
-    fn kill_now(&mut self) {
+    pub(crate) fn kill_now(&mut self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid.take() {
             // Double-check `pgid > 1`: kill(0) hits our own group and kill(-1) hits all user procs.
@@ -40,7 +40,7 @@ impl ProcessGroupGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         #[cfg(unix)]
         {
             self.pgid = None;
@@ -56,7 +56,7 @@ impl Drop for ProcessGroupGuard {
 
 /// Cloud LLM API keys and host agent sockets stripped from tool subprocesses so
 /// commands run in untrusted repositories cannot read credentials exported for `capy`.
-const STRIPPED_ENV_VARS: &[&str] = &[
+pub(crate) const STRIPPED_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",

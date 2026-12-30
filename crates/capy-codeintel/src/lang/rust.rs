@@ -205,26 +205,20 @@ fn extract_items(container: Node<'_>, parent: Option<ParentScope<'_>>, ctx: &mut
     }
 }
 
-fn is_method_call_field(node: Node<'_>) -> bool {
+fn is_method_call_field(field_id: u16, ancestors: &[u16]) -> bool {
     let ids = rust_member_ids();
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    if parent.kind_id() != ids.field_expression {
+    if field_id != ids.field_field_id {
         return false;
     }
-    if parent.child_by_field_id(ids.field_field_id).map(|n| n.id()) != Some(node.id()) {
+    let len = ancestors.len();
+    if len < 2 || ancestors[len - 1] != ids.field_expression {
         return false;
     }
-    let Some(gp) = parent.parent() else {
-        return false;
-    };
-    let gp_kind = gp.kind_id();
+    let gp_kind = ancestors[len - 2];
     gp_kind == ids.call_expression
         || (gp_kind == ids.generic_function
-            && gp
-                .parent()
-                .is_some_and(|ggp| ggp.kind_id() == ids.call_expression))
+            && len >= 3
+            && ancestors[len - 3] == ids.call_expression)
 }
 
 fn is_noise_ident(name: &str) -> bool {

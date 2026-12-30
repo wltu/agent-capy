@@ -355,7 +355,7 @@ pub fn probe_firecracker(firecracker_bin: &Path) -> Result<(), SandboxError> {
 
 /// Live Linux Firecracker microVM session implementing [`MicroVmTransport`].
 pub struct FirecrackerMicroVm {
-    runtime_dir: PathBuf,
+    _runtime_dir: tempfile::TempDir,
     vsock_uds: PathBuf,
     child: std::sync::Mutex<Option<std::process::Child>>,
     proxy_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -366,35 +366,27 @@ impl FirecrackerMicroVm {
         probe_firecracker(&spec.firecracker_bin)?;
         spec.images.verify_present()?;
 
-        // Short `/tmp/capy-fc-<16-hex>` dir with mode 0700 keeps `vsock.sock_5001` well under
-        // Linux's 107-byte `sun_path` limit and prevents other local users from accessing sockets.
-        let short_id = &uuid::Uuid::now_v7().simple().to_string()[..16];
-        let runtime_dir = PathBuf::from(format!("/tmp/capy-fc-{short_id}"));
+        // Atomic private (`0o700`) tempdir under `/tmp` keeps `vsock.sock_5001` well under
+        // Linux's 107-byte `sun_path` limit and prevents other local users from squatting or
+        // accessing sockets.
+        let mut dir_builder = tempfile::Builder::new();
+        dir_builder.prefix("capy-fc-");
         #[cfg(unix)]
         {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&runtime_dir)
-                .map_err(|e| {
-                    SandboxError::Unavailable(format!(
-                        "failed to create Firecracker runtime dir: {e}"
-                    ))
-                })?;
+            use std::os::unix::fs::PermissionsExt;
+            dir_builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        #[cfg(not(unix))]
-        fs::create_dir_all(&runtime_dir).map_err(|e| {
+        let runtime_dir = dir_builder.tempdir_in("/tmp").map_err(|e| {
             SandboxError::Unavailable(format!("failed to create Firecracker runtime dir: {e}"))
         })?;
 
-        let api_sock = runtime_dir.join("api.sock");
-        let vsock_uds = runtime_dir.join("vsock.sock");
+        let api_sock = runtime_dir.path().join("api.sock");
+        let vsock_uds = runtime_dir.path().join("vsock.sock");
 
-        // Construct `vm` early so `Drop` guarantees cleanup of `runtime_dir`, `proxy_task`,
-        // and `child` even if any subsequent setup or Firecracker API call fails!
+        // Construct `vm` early so `Drop` guarantees cleanup of `proxy_task`, `child`, and
+        // `_runtime_dir` even if any subsequent setup or Firecracker API call fails!
         let vm = Self {
-            runtime_dir: runtime_dir.clone(),
+            _runtime_dir: runtime_dir,
             vsock_uds: vsock_uds.clone(),
             child: std::sync::Mutex::new(None),
             proxy_task: std::sync::Mutex::new(None),
@@ -442,7 +434,7 @@ impl FirecrackerMicroVm {
         }
 
         // Build scratch ext4 workspace image (rootless via mke2fs -d).
-        let ws_img = runtime_dir.join("workspace.ext4");
+        let ws_img = vm._runtime_dir.path().join("workspace.ext4");
         let has_ws_img = try_build_workspace_ext4(&spec.workspace_dir, &ws_img, 256)?;
 
         let child = Command::new(&spec.firecracker_bin)
@@ -547,7 +539,7 @@ impl MicroVmTransport for FirecrackerMicroVm {
             let _ = c.kill();
             let _ = c.wait();
         }
-        let _ = fs::remove_dir_all(&self.runtime_dir);
+        // Drop cleans up `_runtime_dir` automatically after `shutdown()` stops the child.
     }
 }
 

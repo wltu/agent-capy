@@ -9,6 +9,8 @@ const MAX_SYMLINK_DEPTH: usize = 40;
 pub const DEFAULT_DENY_PATTERNS: &[&str] = &[
     ".git",
     ".git/**",
+    "**/.git",
+    "**/.git/**",
     ".env",
     ".env.*",
     "**/.env",
@@ -447,6 +449,8 @@ mod tests {
         tree.write("certs/server.key", "KEY\n");
         tree.write("certs/ca.pem", "PEM\n");
         tree.write("src/env.rs", "fn env() {}\n");
+        tree.write("vendor/sub/.git/config", "[core]\n");
+        tree.write("vendor/sub/.git/hooks/post-checkout", "#!/bin/sh\n");
         tree.write("Cargo.toml", "[package]\n");
         let guard = PathGuard::default_for(&tree.root).unwrap();
 
@@ -454,6 +458,8 @@ mod tests {
             ".env",
             "sub/.env.local",
             ".git/config",
+            "vendor/sub/.git/config",
+            "vendor/sub/.git/hooks/post-checkout",
             "certs/server.key",
             "certs/ca.pem",
         ] {

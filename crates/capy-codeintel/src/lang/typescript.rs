@@ -25,22 +25,20 @@ fn ts_member_ids(is_tsx: bool) -> &'static TsMemberIds {
     }
 }
 
-fn is_ts_call_property(node: Node<'_>) -> bool {
+fn is_ts_call_property(_field_id: u16, ancestors: &[u16]) -> bool {
     let ids = ts_member_ids(false);
-    node.parent().is_some_and(|p| {
-        p.kind_id() == ids.member_expression
-            && p.parent()
-                .is_some_and(|gp| gp.kind_id() == ids.call_expression)
-    })
+    let len = ancestors.len();
+    len >= 2
+        && ancestors[len - 1] == ids.member_expression
+        && ancestors[len - 2] == ids.call_expression
 }
 
-fn is_tsx_call_property(node: Node<'_>) -> bool {
+fn is_tsx_call_property(_field_id: u16, ancestors: &[u16]) -> bool {
     let ids = ts_member_ids(true);
-    node.parent().is_some_and(|p| {
-        p.kind_id() == ids.member_expression
-            && p.parent()
-                .is_some_and(|gp| gp.kind_id() == ids.call_expression)
-    })
+    let len = ancestors.len();
+    len >= 2
+        && ancestors[len - 1] == ids.member_expression
+        && ancestors[len - 2] == ids.call_expression
 }
 
 fn is_ts_noise(text: &str) -> bool {
@@ -93,6 +91,14 @@ impl LanguageAdapter for TypeScriptAdapter {
         } else {
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
         }
+    }
+
+    fn grammar_key(&self, path: &Path) -> u8 {
+        u8::from(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("tsx")),
+        )
     }
 
     fn extract(&self, source: &str, tree: &Tree) -> ExtractedFile {
@@ -168,72 +174,83 @@ fn extract_decl(span_node: Node<'_>, decl: Node<'_>, ctx: &mut ExtractCtx<'_>) {
             }
         }
         "lexical_declaration" | "variable_declaration" => {
-            let mut cursor = decl.walk();
-            let declarators: Vec<Node<'_>> = decl
-                .children(&mut cursor)
-                .filter(|c| c.kind() == "variable_declarator")
-                .collect();
-            let multi = declarators.len() > 1;
-            let prefix = declarators
-                .first()
-                .and_then(|first| ctx.source.get(span_node.start_byte()..first.start_byte()))
-                .map(str::trim)
-                .unwrap_or("const");
-
-            for child in declarators {
-                if let Some(name_node) = child.child_by_field_name("name")
-                    && name_node.kind() == "identifier"
-                {
-                    let value = child.child_by_field_name("value");
-                    let is_fn = value.is_some_and(|v| {
-                        matches!(v.kind(), "arrow_function" | "function_expression")
-                    });
-                    let kind = if is_fn {
-                        SymbolKind::Function
-                    } else {
-                        SymbolKind::Const
-                    };
-                    let raw_start = if multi {
-                        child.start_byte()
-                    } else {
-                        span_node.start_byte()
-                    };
-                    let body_sig = match value {
-                        Some(v) if is_fn => {
-                            let end = v
-                                .child_by_field_name("body")
-                                .map_or(v.end_byte(), |b| b.start_byte());
-                            ctx.source[raw_start..end]
-                                .trim_end()
-                                .trim_end_matches("=>")
-                                .trim_end()
-                        }
-                        Some(v) => ctx.source[raw_start..v.start_byte()]
-                            .trim_end()
-                            .trim_end_matches('=')
-                            .trim_end(),
-                        None => {
-                            let end = if multi {
-                                child.end_byte()
-                            } else {
-                                span_node.end_byte()
-                            };
-                            ctx.source[raw_start..end].trim().trim_end_matches(';')
-                        }
-                    };
-                    let owned;
-                    let sig = if multi {
-                        owned = format!("{prefix} {body_sig}");
-                        owned.as_str()
-                    } else {
-                        body_sig
-                    };
-                    let item_node = if multi { child } else { span_node };
-                    ctx.push_symbol(item_node, name_node, kind, sig, None);
-                }
-            }
+            extract_js_ts_var_decl(span_node, decl, ctx);
         }
         _ => {}
+    }
+}
+
+pub(crate) fn extract_js_ts_var_decl(
+    span_node: Node<'_>,
+    decl: Node<'_>,
+    ctx: &mut ExtractCtx<'_>,
+) {
+    let mut cursor = decl.walk();
+    let declarators: Vec<Node<'_>> = decl
+        .children(&mut cursor)
+        .filter(|c| c.kind() == "variable_declarator")
+        .collect();
+    let multi = declarators.len() > 1;
+    let prefix = declarators
+        .first()
+        .and_then(|first| ctx.source.get(span_node.start_byte()..first.start_byte()))
+        .map(str::trim)
+        .unwrap_or("const");
+
+    for child in declarators {
+        if let Some(name_node) = child.child_by_field_name("name")
+            && name_node.kind() == "identifier"
+        {
+            let value = child.child_by_field_name("value");
+            let is_fn = value.is_some_and(|v| {
+                matches!(
+                    v.kind(),
+                    "arrow_function" | "function_expression" | "generator_function"
+                )
+            });
+            let kind = if is_fn {
+                SymbolKind::Function
+            } else {
+                SymbolKind::Const
+            };
+            let raw_start = if multi {
+                child.start_byte()
+            } else {
+                span_node.start_byte()
+            };
+            let body_sig = match value {
+                Some(v) if is_fn => {
+                    let end = v
+                        .child_by_field_name("body")
+                        .map_or(v.end_byte(), |b| b.start_byte());
+                    ctx.source[raw_start..end]
+                        .trim_end()
+                        .trim_end_matches("=>")
+                        .trim_end()
+                }
+                Some(v) => ctx.source[raw_start..v.start_byte()]
+                    .trim_end()
+                    .trim_end_matches('=')
+                    .trim_end(),
+                None => {
+                    let end = if multi {
+                        child.end_byte()
+                    } else {
+                        span_node.end_byte()
+                    };
+                    ctx.source[raw_start..end].trim().trim_end_matches(';')
+                }
+            };
+            let owned;
+            let sig = if multi {
+                owned = format!("{prefix} {body_sig}");
+                owned.as_str()
+            } else {
+                body_sig
+            };
+            let item_node = if multi { child } else { span_node };
+            ctx.push_symbol(item_node, name_node, kind, sig, None);
+        }
     }
 }
 

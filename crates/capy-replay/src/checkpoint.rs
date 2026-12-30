@@ -14,13 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
-pub const EPHEMERAL_CAPY_REL_PATHS: &[&str] = &[
-    ".capy/handoff.json",
-    ".capy/sprints",
-    ".capy/run.json",
-    ".capy/reports",
-    ".capy/checkpoints",
-];
+pub use capy_tools::git::EPHEMERAL_CAPY_REL_PATHS;
 
 const COW_SKIPPED_DIRS: &[&str] = &[
     ".git",
@@ -251,39 +245,30 @@ pub async fn untracked_bytes_in_git_repo(repo_root: &Path) -> Result<u64, Replay
 /// and returns its git tree OID. Seeds the temporary index from the repo's real index when
 /// present so tracked-but-ignored files are preserved and git's stat-cache avoids re-hashing
 /// unchanged files on every checkpoint.
-async fn write_working_tree_oid(repo_root: &Path) -> Result<String, ReplayError> {
+async fn write_working_tree_oid(
+    repo_root: &Path,
+    cached_real_index: Option<&Path>,
+) -> Result<String, ReplayError> {
     let tmp = TempDir::new().map_err(|e| ReplayError::io(repo_root, e))?;
     // Point GIT_INDEX_FILE inside the temp dir; seed from the real index if it exists.
     let index_path = tmp.path().join("index");
-    if let Ok(idx_out) = run_git_untruncated(
-        repo_root,
-        &["rev-parse", "--git-path", "index"],
-        DEFAULT_GIT_TIMEOUT,
-    )
-    .await
-        && idx_out.success()
+    let resolved_real_index = match cached_real_index {
+        Some(p) => Some(p.to_path_buf()),
+        None => resolve_git_index_path(repo_root).await,
+    };
+    let mut seeded = false;
+    if let Some(real_index) = resolved_real_index
+        && real_index.is_file()
+        && fs::copy(&real_index, &index_path).is_ok()
     {
-        let raw = idx_out.stdout_lossy();
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let real_index = {
-                let p = PathBuf::from(trimmed);
-                if p.is_absolute() {
-                    p
-                } else {
-                    repo_root.join(p)
-                }
-            };
-            if real_index.is_file() && fs::copy(&real_index, &index_path).is_ok() {
-                // Backdate the copied temp index mtime to epoch + 1s (non-zero so Git's
-                // `is_racy_timestamp` triggers for every entry). Without this, `fs::copy`
-                // gives `index_path` a newer mtime than a same-size edit made within the
-                // same coarse filesystem tick as the original commit, causing `git add -A`
-                // to skip re-hashing the modified file.
-                if let Ok(f) = fs::OpenOptions::new().write(true).open(&index_path) {
-                    let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1));
-                }
-            }
+        seeded = true;
+        // Backdate the copied temp index mtime to epoch + 1s (non-zero so Git's
+        // `is_racy_timestamp` triggers for every entry). Without this, `fs::copy`
+        // gives `index_path` a newer mtime than a same-size edit made within the
+        // same coarse filesystem tick as the original commit, causing `git add -A`
+        // to skip re-hashing the modified file.
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(&index_path) {
+            let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1));
         }
     }
     let envs = [("GIT_INDEX_FILE", index_path.as_os_str())];
@@ -300,10 +285,21 @@ async fn write_working_tree_oid(repo_root: &Path) -> Result<String, ReplayError>
             add.stderr
         )));
     }
-    // Remove ephemeral `.capy/*` entries in case the seeded index tracked any.
-    let mut rm_args: Vec<&str> = vec!["rm", "--cached", "-q", "-r", "--ignore-unmatch", "--"];
-    rm_args.extend_from_slice(EPHEMERAL_CAPY_REL_PATHS);
-    let _ = run_git_with_env(repo_root, &rm_args, &envs, DEFAULT_GIT_TIMEOUT).await;
+    // Remove any tracked ephemeral `.capy/*` entries copied from the real index.
+    // `-f` is required so git removes staged entries even when their working-tree content
+    // differs from both `HEAD` and the copied index (temp index only; never touches worktree).
+    if seeded {
+        let mut rm_args: Vec<&str> =
+            vec!["rm", "--cached", "-f", "-q", "-r", "--ignore-unmatch", "--"];
+        rm_args.extend_from_slice(EPHEMERAL_CAPY_REL_PATHS);
+        let rm = run_git_with_env(repo_root, &rm_args, &envs, DEFAULT_GIT_TIMEOUT).await?;
+        if !rm.success() {
+            return Err(ReplayError::Git(format!(
+                "git rm --cached (temp index) failed: {}",
+                rm.stderr
+            )));
+        }
+    }
 
     let write_tree =
         run_git_with_env(repo_root, &["write-tree"], &envs, DEFAULT_GIT_TIMEOUT).await?;
@@ -318,6 +314,30 @@ async fn write_working_tree_oid(repo_root: &Path) -> Result<String, ReplayError>
         return Err(ReplayError::Git("git write-tree returned empty OID".into()));
     }
     Ok(tree_oid)
+}
+
+async fn resolve_git_index_path(repo_root: &Path) -> Option<PathBuf> {
+    let idx_out = run_git_untruncated(
+        repo_root,
+        &["rev-parse", "--git-path", "index"],
+        DEFAULT_GIT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    if !idx_out.success() {
+        return None;
+    }
+    let raw = idx_out.stdout_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    Some(if p.is_absolute() {
+        p
+    } else {
+        repo_root.join(p)
+    })
 }
 
 /// Parses `git ls-tree -r -z <tree>` output into `(is_gitlink, raw_path_bytes)` entries.
@@ -347,6 +367,7 @@ fn is_gitignore_bytes(path: &[u8]) -> bool {
 pub struct GitCheckpointStore {
     repo_root: PathBuf,
     max_untracked_mb: u64,
+    cached_index_path: std::sync::Arc<std::sync::OnceLock<PathBuf>>,
 }
 
 impl GitCheckpointStore {
@@ -354,7 +375,32 @@ impl GitCheckpointStore {
         Self {
             repo_root: repo_root.into(),
             max_untracked_mb,
+            cached_index_path: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    fn with_cached_index(
+        repo_root: impl Into<PathBuf>,
+        max_untracked_mb: u64,
+        cached_index_path: std::sync::Arc<std::sync::OnceLock<PathBuf>>,
+    ) -> Self {
+        Self {
+            repo_root: repo_root.into(),
+            max_untracked_mb,
+            cached_index_path,
+        }
+    }
+
+    async fn write_tree_oid_cached(&self) -> Result<String, ReplayError> {
+        let index_path = if let Some(p) = self.cached_index_path.get() {
+            Some(p.as_path())
+        } else if let Some(resolved) = resolve_git_index_path(&self.repo_root).await {
+            let _ = self.cached_index_path.set(resolved);
+            self.cached_index_path.get().map(PathBuf::as_path)
+        } else {
+            None
+        };
+        write_working_tree_oid(&self.repo_root, index_path).await
     }
 
     pub fn ref_name(session_id: &str, label: &str) -> String {
@@ -379,7 +425,7 @@ impl GitCheckpointStore {
             }
         }
 
-        let tree_oid = write_working_tree_oid(&self.repo_root).await?;
+        let tree_oid = self.write_tree_oid_cached().await?;
         let msg = format!("capy checkpoint {session_id} {label}");
         let commit_envs = [
             ("GIT_AUTHOR_NAME", OsStr::new("capy")),
@@ -440,7 +486,7 @@ impl GitCheckpointStore {
             )));
         }
         let expected_tree = rev.stdout_lossy().trim().to_string();
-        let current_tree = write_working_tree_oid(&self.repo_root).await?;
+        let current_tree = self.write_tree_oid_cached().await?;
         Ok(expected_tree == current_tree)
     }
 
@@ -530,7 +576,7 @@ impl GitCheckpointStore {
         }
 
         // 2. Collect non-ignored paths currently present in the working tree via temp index.
-        let current_tree_oid = write_working_tree_oid(&self.repo_root).await?;
+        let current_tree_oid = self.write_tree_oid_cached().await?;
         let current_tree_out = run_git_untruncated(
             &self.repo_root,
             &["ls-tree", "-r", "-z", &current_tree_oid],
@@ -1296,6 +1342,8 @@ pub struct CheckpointManager {
     project_root: PathBuf,
     data_dir: PathBuf,
     config: CheckpointsConfig,
+    cached_backend: std::sync::Arc<std::sync::OnceLock<Option<CheckpointKind>>>,
+    cached_git_index: std::sync::Arc<std::sync::OnceLock<PathBuf>>,
 }
 
 impl CheckpointManager {
@@ -1308,6 +1356,8 @@ impl CheckpointManager {
             project_root: project_root.into(),
             data_dir: data_dir.into(),
             config,
+            cached_backend: std::sync::Arc::new(std::sync::OnceLock::new()),
+            cached_git_index: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -1316,24 +1366,29 @@ impl CheckpointManager {
     }
 
     async fn resolve_backend(&self) -> Result<Option<CheckpointKind>, ReplayError> {
-        match self.config.backend {
-            CheckpointBackend::Off => Ok(None),
+        if let Some(&cached) = self.cached_backend.get() {
+            return Ok(cached);
+        }
+        let resolved = match self.config.backend {
+            CheckpointBackend::Off => None,
             CheckpointBackend::Git => {
                 if is_git_repo(&self.project_root).await? {
-                    Ok(Some(CheckpointKind::GitRef))
+                    Some(CheckpointKind::GitRef)
                 } else {
-                    Ok(None)
+                    None
                 }
             }
-            CheckpointBackend::Cow => Ok(Some(CheckpointKind::Cow)),
+            CheckpointBackend::Cow => Some(CheckpointKind::Cow),
             CheckpointBackend::Auto => {
                 if is_git_repo(&self.project_root).await? {
-                    Ok(Some(CheckpointKind::GitRef))
+                    Some(CheckpointKind::GitRef)
                 } else {
-                    Ok(Some(CheckpointKind::Cow))
+                    Some(CheckpointKind::Cow)
                 }
             }
-        }
+        };
+        let _ = self.cached_backend.set(resolved);
+        Ok(resolved)
     }
 
     pub async fn create_checkpoint(
@@ -1346,8 +1401,11 @@ impl CheckpointManager {
         };
         match kind {
             CheckpointKind::GitRef => {
-                let store =
-                    GitCheckpointStore::new(&self.project_root, self.config.max_untracked_mb);
+                let store = GitCheckpointStore::with_cached_index(
+                    &self.project_root,
+                    self.config.max_untracked_mb,
+                    std::sync::Arc::clone(&self.cached_git_index),
+                );
                 store.create(session_id, label).await
             }
             CheckpointKind::Cow => {
@@ -1485,6 +1543,19 @@ impl AgentCheckpointHook {
     }
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static STEP_LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_step_label(step: u32) -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = STEP_LABEL_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{step}-{ms}-{seq}")
+}
+
 impl CheckpointHook for AgentCheckpointHook {
     fn before_mutating_tool<'a>(&'a mut self, session_id: &'a str) -> CheckpointFuture<'a> {
         Box::pin(async move {
@@ -1512,13 +1583,29 @@ impl CheckpointHook for AgentCheckpointHook {
                         untracked_bytes / (1024 * 1024),
                         cap_bytes / (1024 * 1024)
                     ));
-                    None
+                    // Record a Skipped step-0 marker so later turns cannot record post-mutation
+                    // workspace state as the step-0 baseline.
+                    Some(SessionEvent::Checkpoint {
+                        step: 0,
+                        kind: CheckpointKind::Skipped,
+                        git_ref: None,
+                        cow_path: None,
+                        external_tools: Vec::new(),
+                        ts: session::utc_now_rfc3339(),
+                    })
                 }
                 Ok(CheckpointCreateOutcome::Disabled) => None,
                 Err(err) => {
                     self.warnings
                         .push(format!("warning: step 0 checkpoint failed: {err}"));
-                    None
+                    Some(SessionEvent::Checkpoint {
+                        step: 0,
+                        kind: CheckpointKind::Skipped,
+                        git_ref: None,
+                        cow_path: None,
+                        external_tools: Vec::new(),
+                        ts: session::utc_now_rfc3339(),
+                    })
                 }
             }
         })
@@ -1531,7 +1618,7 @@ impl CheckpointHook for AgentCheckpointHook {
         external_tools: &'a [String],
     ) -> CheckpointFuture<'a> {
         Box::pin(async move {
-            let label = step.to_string();
+            let label = unique_step_label(step);
             match self.manager.create_checkpoint(session_id, &label).await {
                 Ok(CheckpointCreateOutcome::Created { target, .. }) => {
                     let (kind, git_ref, cow_path) = match target {
@@ -1889,5 +1976,59 @@ mod tests {
         assert!(store.working_tree_matches(&outside).is_err());
         assert!(store.create("../evil", "0").is_err());
         assert!(store.create("ok", "-bad").is_err());
+    }
+
+    #[tokio::test]
+    async fn git_checkpoint_excludes_ephemeral_capy_staged_mid_session() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path();
+        init_git_repo(repo);
+
+        let store = GitCheckpointStore::new(repo, 500);
+
+        // Step 0: `.capy/run.json` does not exist yet and is not tracked.
+        let _cp0 = match store.create("sess-eph", "0").await.unwrap() {
+            CheckpointCreateOutcome::Created {
+                target: CheckpointTarget::GitRef(r),
+                ..
+            } => r,
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        // Mid-session: a tool/user stages `.capy/run.json` into the real git index.
+        fs::create_dir_all(repo.join(".capy")).unwrap();
+        fs::write(repo.join(".capy/run.json"), "{\"state\":\"v1\"}\n").unwrap();
+        assert!(
+            StdCommand::new("git")
+                .current_dir(repo)
+                .args(["add", "-f", ".capy/run.json"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Step 1 on the SAME store instance must still exclude `.capy/run.json` from the tree.
+        let cp1 = match store.create("sess-eph", "1").await.unwrap() {
+            CheckpointCreateOutcome::Created {
+                target: CheckpointTarget::GitRef(r),
+                ..
+            } => r,
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        let listed = git_out(repo, &["ls-tree", "-r", "--name-only", &cp1]);
+        assert!(
+            !listed.lines().any(|line| line == ".capy/run.json"),
+            "ephemeral .capy/run.json leaked into checkpoint tree: {listed}"
+        );
+
+        // Updating `.capy/run.json` must not break `working_tree_matches` or get overwritten on restore.
+        fs::write(repo.join(".capy/run.json"), "{\"state\":\"v2\"}\n").unwrap();
+        assert!(store.working_tree_matches(&cp1).await.unwrap());
+        store.restore(&cp1).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(repo.join(".capy/run.json")).unwrap(),
+            "{\"state\":\"v2\"}\n"
+        );
     }
 }

@@ -183,13 +183,32 @@ fn apply_patch_file(
 
     capy_sandbox::workspace::validate_patch_content(&content, allow_capy)?;
 
+    // Pipe the already-validated bytes to `git apply` over stdin so the file on disk
+    // cannot be swapped between validation and apply (TOCTOU).
     let mut cmd = Command::new("git");
-    cmd.arg("apply");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "apply",
+    ]);
     if dry_run {
         cmd.arg("--check");
     }
-    cmd.arg("--").arg(path);
-    let out = cmd.output().context("failed to invoke `git apply`")?;
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().context("failed to invoke `git apply`")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(content.as_bytes())
+            .context("failed to write validated patch to `git apply`")?;
+    }
+    let out = child
+        .wait_with_output()
+        .context("failed to wait for `git apply`")?;
     if !out.status.success() {
         bail!(
             "`git apply` failed: {}",

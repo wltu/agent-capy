@@ -393,8 +393,7 @@ impl IsolatedWorkspace {
 
     fn cleanup_inner(&mut self) {
         if self.is_registered_worktree {
-            let _ = Command::new("git")
-                .current_dir(&self.original_root)
+            let _ = safe_git_command(&self.original_root)
                 .args([
                     "worktree",
                     "remove",
@@ -547,20 +546,22 @@ pub fn validate_patch_content(patch: &str, allow_capy: bool) -> Result<(), Sandb
             || trimmed.starts_with("old mode 120000")
             || trimmed.starts_with("new mode 120000")
             || trimmed.starts_with("deleted file mode 120000")
+            || (trimmed.starts_with("index ") && trimmed.ends_with(" 120000"))
         {
             return Err(SandboxError::InvalidPolicy(
                 "patch contains a symlink mode (`120000`), which is refused for safety".into(),
             ));
         }
 
-        let mut candidate_paths: Vec<&str> = Vec::new();
+        let mut candidate_paths: Vec<String> = Vec::new();
         if let Some(rest) = trimmed.strip_prefix("diff --git ") {
-            for tok in rest.split_whitespace().take(2) {
-                let p = tok
+            for tok in split_git_diff_header_paths(rest)? {
+                let decoded = decode_git_patch_path(&tok)?;
+                let p = decoded
                     .strip_prefix("a/")
-                    .or_else(|| tok.strip_prefix("b/"))
-                    .unwrap_or(tok);
-                candidate_paths.push(p);
+                    .or_else(|| decoded.strip_prefix("b/"))
+                    .unwrap_or(&decoded);
+                candidate_paths.push(p.to_string());
             }
         } else if let Some(rest) = trimmed
             .strip_prefix("--- ")
@@ -568,11 +569,12 @@ pub fn validate_patch_content(patch: &str, allow_capy: bool) -> Result<(), Sandb
         {
             let tok = rest.split('\t').next().unwrap_or(rest).trim();
             if tok != "/dev/null" {
-                let p = tok
+                let decoded = decode_git_patch_path(tok)?;
+                let p = decoded
                     .strip_prefix("a/")
-                    .or_else(|| tok.strip_prefix("b/"))
-                    .unwrap_or(tok);
-                candidate_paths.push(p);
+                    .or_else(|| decoded.strip_prefix("b/"))
+                    .unwrap_or(&decoded);
+                candidate_paths.push(p.to_string());
             }
         } else if let Some(rest) = trimmed
             .strip_prefix("rename from ")
@@ -580,12 +582,11 @@ pub fn validate_patch_content(patch: &str, allow_capy: bool) -> Result<(), Sandb
             .or_else(|| trimmed.strip_prefix("copy from "))
             .or_else(|| trimmed.strip_prefix("copy to "))
         {
-            candidate_paths.push(rest.trim());
+            candidate_paths.push(decode_git_patch_path(rest.trim())?);
         }
 
-        for raw_p in candidate_paths {
-            let unquoted = raw_p.trim_matches('"');
-            let p = Path::new(unquoted);
+        for unquoted in candidate_paths {
+            let p = Path::new(&unquoted);
             validate_safe_rel_path(p)?;
             if has_path_component_ci(p, ".git") {
                 return Err(SandboxError::InvalidPolicy(format!(
@@ -600,6 +601,152 @@ pub fn validate_patch_content(patch: &str, allow_capy: bool) -> Result<(), Sandb
         }
     }
     Ok(())
+}
+
+/// Splits the two path tokens after `diff --git `, keeping C-quoted `"..."` paths intact.
+fn split_git_diff_header_paths(rest: &str) -> Result<Vec<String>, SandboxError> {
+    let mut out = Vec::new();
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && out.len() < 2 {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(SandboxError::InvalidPolicy(
+                    "patch contains unterminated quoted path".into(),
+                ));
+            }
+            out.push(rest[start..i].to_string());
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push(rest[start..i].to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a Git patch path, unquoting C-style octal and backslash escapes (`"a/\056capy/..."`)
+/// so path checks see the exact path `git apply` will write.
+fn decode_git_patch_path(raw: &str) -> Result<String, SandboxError> {
+    if !raw.starts_with('"') {
+        if raw.contains('"') || raw.contains('\\') {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "patch contains unexpected escape or quote in path `{raw}`"
+            )));
+        }
+        return Ok(raw.to_string());
+    }
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(|| {
+            SandboxError::InvalidPolicy(format!("patch contains malformed quoted path `{raw}`"))
+        })?;
+    let bytes = inner.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            decoded.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "patch contains trailing backslash in path `{raw}`"
+            )));
+        }
+        match bytes[i] {
+            b'\\' => {
+                decoded.push(b'\\');
+                i += 1;
+            }
+            b'"' => {
+                decoded.push(b'"');
+                i += 1;
+            }
+            b't' => {
+                decoded.push(b'\t');
+                i += 1;
+            }
+            b'n' => {
+                decoded.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                decoded.push(b'\r');
+                i += 1;
+            }
+            b'a' => {
+                decoded.push(0x07);
+                i += 1;
+            }
+            b'b' => {
+                decoded.push(0x08);
+                i += 1;
+            }
+            b'f' => {
+                decoded.push(0x0c);
+                i += 1;
+            }
+            b'v' => {
+                decoded.push(0x0b);
+                i += 1;
+            }
+            b'0'..=b'7' => {
+                if i + 2 >= bytes.len()
+                    || !matches!(bytes[i + 1], b'0'..=b'7')
+                    || !matches!(bytes[i + 2], b'0'..=b'7')
+                {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "patch contains invalid octal escape in path `{raw}`"
+                    )));
+                }
+                let val = ((bytes[i] - b'0') as u16) * 64
+                    + ((bytes[i + 1] - b'0') as u16) * 8
+                    + ((bytes[i + 2] - b'0') as u16);
+                if val == 0 || val > 255 {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "patch contains invalid byte escape in path `{raw}`"
+                    )));
+                }
+                decoded.push(val as u8);
+                i += 3;
+            }
+            _ => {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "patch contains unsupported escape sequence in path `{raw}`"
+                )));
+            }
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| {
+        SandboxError::InvalidPolicy(format!("patch contains non-UTF-8 escaped path `{raw}`"))
+    })
 }
 
 /// Applies changes from `isolated_root` back onto `original_root`.
@@ -1272,31 +1419,36 @@ fn validate_commit_range(
     allow_capy: bool,
 ) -> Result<(), SandboxError> {
     let range = format!("{base}..HEAD");
+    // Use `git log --raw` (not `diff-tree`) so EVERY intermediate commit in `base..HEAD`
+    // is inspected, even if a later commit reverts a `.capy/` or symlink modification.
     let out = safe_git_command(isolated_root)
         .args([
-            "diff-tree",
+            "log",
             "--raw",
             "-r",
             "--no-commit-id",
+            "--format=",
             "-z",
             &range,
             "--",
         ])
         .output()
-        .map_err(|e| SandboxError::Unavailable(format!("git diff-tree failed: {e}")))?;
+        .map_err(|e| SandboxError::Unavailable(format!("git log failed: {e}")))?;
     if !out.status.success() {
         return Err(SandboxError::Unavailable(format!(
-            "git diff-tree failed: {}",
+            "git log failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    // Format with `-z`: `:oldmode newmode oldsha newsha status\0path\0` (and second path on R/C).
+    // Format with `-z`: optional leading `\n`, then `:oldmode newmode oldsha newsha status\0path\0`
+    // (and second path on R/C).
     let mut iter = out.stdout.split(|&b| b == 0);
     while let Some(meta_raw) = iter.next() {
-        if meta_raw.is_empty() {
+        let meta_cow = String::from_utf8_lossy(meta_raw);
+        let meta = meta_cow.trim();
+        if meta.is_empty() {
             continue;
         }
-        let meta = String::from_utf8_lossy(meta_raw);
         let parts: Vec<&str> = meta.split_whitespace().collect();
         let old_mode = parts.first().copied().unwrap_or("").trim_start_matches(':');
         let new_mode = parts.get(1).copied().unwrap_or("");
@@ -1624,5 +1776,67 @@ mod tests {
             .current_dir(repo.path())
             .args(["worktree", "remove", "--force", &dst.to_string_lossy()])
             .status();
+    }
+
+    #[test]
+    fn validate_patch_blocks_c_quoted_capy_and_retargeted_symlinks() {
+        let c_quoted_capy = concat!(
+            "diff --git \"a/\\056capy/verify.toml\" \"b/\\056capy/verify.toml\"\n",
+            "--- /dev/null\n",
+            "+++ \"b/\\056capy/verify.toml\"\n",
+        );
+        let err = validate_patch_content(c_quoted_capy, false).unwrap_err();
+        assert!(err.to_string().contains(".capy/"), "{err}");
+
+        let c_quoted_git = concat!(
+            "diff --git \"a/\\056git/hooks/post-checkout\" \"b/\\056git/hooks/post-checkout\"\n",
+            "--- /dev/null\n",
+            "+++ \"b/\\056git/hooks/post-checkout\"\n",
+        );
+        let err = validate_patch_content(c_quoted_git, true).unwrap_err();
+        assert!(err.to_string().contains(".git"), "{err}");
+
+        let retargeted_symlink = concat!(
+            "diff --git a/link b/link\n",
+            "index 1111111..2222222 120000\n",
+            "--- a/link\n",
+            "+++ b/link\n",
+        );
+        let err = validate_patch_content(retargeted_symlink, true).unwrap_err();
+        assert!(err.to_string().contains("120000"), "{err}");
+    }
+
+    #[test]
+    fn validate_commit_range_catches_reverted_intermediate_capy_commit() {
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let base_out = Command::new("git")
+            .current_dir(repo.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(base_out.status.success());
+        let base = String::from_utf8_lossy(&base_out.stdout).trim().to_string();
+
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        // Intermediate commit creates `.capy/verify.toml`, then a second commit removes it.
+        fs::create_dir_all(repo.path().join(".capy")).unwrap();
+        fs::write(repo.path().join(".capy/verify.toml"), "test = [\"true\"]\n").unwrap();
+        run(&["add", ".capy/verify.toml"]);
+        run(&["commit", "-q", "-m", "touch capy"]);
+        run(&["rm", "-q", ".capy/verify.toml"]);
+        run(&["commit", "-q", "-m", "revert capy"]);
+
+        let err = validate_commit_range(repo.path(), &base, false).unwrap_err();
+        assert!(err.to_string().contains(".capy/"), "{err}");
+        assert!(validate_commit_range(repo.path(), &base, true).is_ok());
     }
 }

@@ -1094,12 +1094,8 @@ async fn propose_valid_candidates(
 }
 
 fn write_text_atomic(path: &Path, content: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content)
-        .with_context(|| format!("failed to write temporary file {}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("failed to atomically replace {}", path.display()))?;
-    Ok(())
+    capy_core::write_file_atomic(path, content.as_bytes(), false)
+        .with_context(|| format!("failed to atomically replace {}", path.display()))
 }
 
 fn resolve_path(base: &Path, p: &Path) -> PathBuf {

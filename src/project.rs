@@ -42,6 +42,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Merges trusted `.capy/verify.toml` commands and the active feature's check command
+/// into the Generator's `allow_run` list so both `/feature` and `/run` apply the same policy.
+pub(crate) fn generator_permissions(
+    base: &config::PermissionsConfig,
+    verify: &capy_harness::verify::VerifyConfig,
+    feature: &capy_harness::features::Feature,
+) -> config::PermissionsConfig {
+    let mut perms = base.clone();
+    for cmd in [&verify.build, &verify.test, &verify.smoke, &feature.check] {
+        if !cmd.is_empty() && !perms.allow_run.contains(cmd) {
+            perms.allow_run.push(cmd.clone());
+        }
+    }
+    perms
+}
+
 #[derive(Debug, Default)]
 pub struct InitArgs {
     /// One-paragraph description of the project to initialize
@@ -2163,7 +2179,12 @@ async fn run_chain_attempt(
         max_turns: env.role_config.max_turns,
         temperature: env.opts.temperature.or(env.role_config.temperature),
     };
-    let mut policy = policy::Policy::from_config(&env.app_config.permissions)
+    let gen_perms = generator_permissions(
+        &env.app_config.permissions,
+        &ctx.verify,
+        &ctx.picked_feature,
+    );
+    let mut policy = policy::Policy::from_config(&gen_perms)
         .with_headless(env.opts.print)
         .with_allow_writes(env.opts.allow_writes)
         .with_override("features", policy::Decision::Allow)

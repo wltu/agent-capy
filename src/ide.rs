@@ -603,30 +603,8 @@ pub fn pick_instance_for_file<'a>(
 
 #[cfg(all(unix, any(feature = "tui", test)))]
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing parent directory for {}", path.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("record");
-    let tmp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("failed to open temp file {}", tmp.display()))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path)
-        .with_context(|| format!("failed to rename {} to {}", tmp.display(), path.display()))?;
-    Ok(())
+    capy_core::write_file_atomic(path, bytes, true)
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 /// Lifecycle guard for an active interactive `capy` IDE Unix socket bridge.

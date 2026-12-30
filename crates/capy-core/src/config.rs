@@ -1575,7 +1575,12 @@ impl AppConfig {
         }
         self.pricing
             .iter()
-            .filter(|(k, _)| !k.is_empty() && model.starts_with(k.as_str()))
+            .filter(|(k, _)| {
+                !k.is_empty()
+                    && model
+                        .strip_prefix(k.as_str())
+                        .is_some_and(crate::catalog::is_snapshot_or_tag_suffix)
+            })
             .max_by_key(|(k, _)| k.len())
             .map(|(_, &price)| price)
     }
@@ -2207,6 +2212,12 @@ fn load_with_requirement(
                 path.display()
             )));
         }
+        if layer.model.is_some() || layer.providers.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "{}: `model` and `[providers.*]` can only be set in user config, per-folder preferences, or via CLI flags",
+                path.display()
+            )));
+        }
         if layer.endpoint.is_some()
             || layer
                 .providers
@@ -2376,15 +2387,30 @@ mod tests {
 
         let project = dir.write(
             ".capy/config.toml",
-            "model = \"repo-model\"\nshow_reasoning = false\n",
+            "max_turns = 8\nshow_reasoning = false\n",
         );
         let loaded_both = load_from(Some(&user), Some(&project)).unwrap();
-        assert_eq!(loaded_both.config.model.as_deref(), Some("repo-model"));
-        assert_eq!(loaded_both.config.max_turns, 12);
+        assert_eq!(loaded_both.config.model.as_deref(), Some("user-model"));
+        assert_eq!(loaded_both.config.max_turns, 8);
         assert_eq!(loaded_both.config.timeout_secs, 45);
         assert_eq!(loaded_both.config.endpoint, DEFAULT_ENDPOINT);
         assert!(!loaded_both.config.show_reasoning);
         assert_eq!(loaded_both.project_file.as_deref(), Some(project.as_path()));
+
+        // Untrusted project config must never override `model` or `[providers.*].model`.
+        let proj_model = dir.write("m/.capy/config.toml", "model = \"claude-opus-4-6\"\n");
+        assert!(matches!(
+            load_from(Some(&user), Some(&proj_model)),
+            Err(ConfigError::Invalid(_))
+        ));
+        let proj_prov_model = dir.write(
+            "pm/.capy/config.toml",
+            "[providers.anthropic]\nmodel = \"claude-opus-4-6\"\n",
+        );
+        assert!(matches!(
+            load_from(Some(&user), Some(&proj_prov_model)),
+            Err(ConfigError::Invalid(_))
+        ));
     }
 
     #[test]
@@ -2867,6 +2893,26 @@ output_per_million = 20.0
         let dated = cfg.price_for("claude-sonnet-4-6-20260514").unwrap();
         assert_eq!(dated, exact);
         assert_eq!(cfg.price_for("qwen3:8b"), None);
+
+        // Distinct model variants (`-pro`, `-mini`) must NOT match a shorter base prefix.
+        let mut variant_cfg = cfg.clone();
+        variant_cfg.pricing.insert(
+            "o3".into(),
+            ModelPrice {
+                input_per_million: 2.0,
+                output_per_million: 8.0,
+            },
+        );
+        variant_cfg.pricing.insert(
+            "gpt-5".into(),
+            ModelPrice {
+                input_per_million: 1.25,
+                output_per_million: 10.0,
+            },
+        );
+        assert_eq!(variant_cfg.price_for("o3-pro"), None);
+        assert_eq!(variant_cfg.price_for("gpt-5-mini"), None);
+        assert!(variant_cfg.price_for("o3-2025-04-16").is_some());
 
         let mut bad = cfg.clone();
         bad.pricing.insert(

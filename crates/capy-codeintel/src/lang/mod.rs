@@ -1,4 +1,7 @@
+pub mod c_cpp;
 pub mod go;
+pub mod java;
+pub mod javascript;
 pub mod python;
 pub mod rust;
 pub mod typescript;
@@ -24,12 +27,12 @@ pub(crate) enum KindAction {
     SkipSubtree = 3,
 }
 
-type NodePred = fn(Node<'_>) -> bool;
+type MemberPred = fn(u16, &[u16]) -> bool;
 
 /// Precomputed per-language lookup table mapping `node.kind_id()` to [`KindAction`].
 pub(crate) struct RefKindTable {
     actions: Box<[KindAction]>,
-    member_pred: Option<NodePred>,
+    member_pred: Option<MemberPred>,
     is_noise: fn(&str) -> bool,
 }
 
@@ -37,7 +40,7 @@ impl RefKindTable {
     pub fn build(
         lang: &tree_sitter::Language,
         emit_kinds: &[&str],
-        member_kind: Option<(&str, NodePred)>,
+        member_kind: Option<(&str, MemberPred)>,
         skip_kinds: &[&str],
         is_noise: fn(&str) -> bool,
     ) -> Self {
@@ -98,9 +101,13 @@ pub struct ExtractedFile {
 /// Language-specific tree-sitter grammar and symbol/reference extractor.
 pub trait LanguageAdapter: Send + Sync {
     fn ts_language(&self) -> tree_sitter::Language;
-    /// Optional path-sensitive grammar selection (e.g. `.ts` vs `.tsx`).
+    /// Optional path-sensitive grammar selection (e.g. `.ts` vs `.tsx`, `.c` vs `.h`).
     fn ts_language_for_path(&self, _path: &Path) -> tree_sitter::Language {
         self.ts_language()
+    }
+    /// Cache key distinguishing path-sensitive grammar variants for parser reuse.
+    fn grammar_key(&self, _path: &Path) -> u8 {
+        0
     }
     fn extract(&self, source: &str, tree: &tree_sitter::Tree) -> ExtractedFile;
 }
@@ -109,6 +116,10 @@ static RUST_ADAPTER: rust::RustAdapter = rust::RustAdapter;
 static PYTHON_ADAPTER: python::PythonAdapter = python::PythonAdapter;
 static GO_ADAPTER: go::GoAdapter = go::GoAdapter;
 static TS_ADAPTER: typescript::TypeScriptAdapter = typescript::TypeScriptAdapter;
+static JS_ADAPTER: javascript::JavaScriptAdapter = javascript::JavaScriptAdapter;
+static JAVA_ADAPTER: java::JavaAdapter = java::JavaAdapter;
+static C_ADAPTER: c_cpp::CAdapter = c_cpp::CAdapter;
+static CPP_ADAPTER: c_cpp::CppAdapter = c_cpp::CppAdapter;
 
 /// Returns the static adapter for a supported language.
 pub fn adapter_for(language: Language) -> &'static dyn LanguageAdapter {
@@ -117,6 +128,10 @@ pub fn adapter_for(language: Language) -> &'static dyn LanguageAdapter {
         Language::Python => &PYTHON_ADAPTER,
         Language::Go => &GO_ADAPTER,
         Language::TypeScript => &TS_ADAPTER,
+        Language::JavaScript => &JS_ADAPTER,
+        Language::Java => &JAVA_ADAPTER,
+        Language::C => &C_ADAPTER,
+        Language::Cpp => &CPP_ADAPTER,
     }
 }
 
@@ -208,13 +223,18 @@ pub(crate) fn collect_references(
     let mut reached_root = false;
     let is_noise = table.is_noise;
     let mut def_idx = 0usize;
+    let mut ancestors: Vec<u16> = Vec::with_capacity(32);
 
     while !reached_root {
         let node = cursor.node();
-        let action = table.action(node.kind_id());
+        let kind_id = node.kind_id();
+        let action = table.action(kind_id);
         let should_emit = match action {
             KindAction::Emit => true,
-            KindAction::CheckMember => table.member_pred.is_some_and(|pred| pred(node)),
+            KindAction::CheckMember => table.member_pred.is_some_and(|pred| {
+                let field_id = cursor.field_id().map_or(0, std::num::NonZeroU16::get);
+                pred(field_id, &ancestors)
+            }),
             KindAction::Descend | KindAction::SkipSubtree => false,
         };
 
@@ -239,6 +259,7 @@ pub(crate) fn collect_references(
         }
 
         if action == KindAction::Descend && cursor.goto_first_child() {
+            ancestors.push(kind_id);
             continue;
         }
         if cursor.goto_next_sibling() {
@@ -249,6 +270,7 @@ pub(crate) fn collect_references(
                 reached_root = true;
                 break;
             }
+            ancestors.pop();
             if cursor.goto_next_sibling() {
                 break;
             }
@@ -304,6 +326,44 @@ mod tests {
                 .references
                 .iter()
                 .any(|r| r.name(ts_src) == "plain_str")
+        );
+
+        // JavaScript template string interpolation captures `jsExpr`, skips plain string & comments.
+        let js_src = "// js_comment\nconst s = \"js_plain\";\nconst t = `v=${jsExpr}`;\n";
+        let js = adapter_for(Language::JavaScript);
+        parser.set_language(&js.ts_language()).unwrap();
+        let tree = parser.parse(js_src, None).unwrap();
+        let extracted = js.extract(js_src, &tree);
+        assert!(
+            extracted
+                .references
+                .iter()
+                .any(|r| r.name(js_src) == "jsExpr")
+        );
+        assert!(
+            !extracted
+                .references
+                .iter()
+                .any(|r| matches!(r.name(js_src), "js_comment" | "js_plain"))
+        );
+
+        // C++ skips raw string literals and comments while capturing identifiers.
+        let cpp_src = "/* cpp_comment */\nconst char* s = R\"(raw_ident)\";\nint y = real_val;\n";
+        let cpp = adapter_for(Language::Cpp);
+        parser.set_language(&cpp.ts_language()).unwrap();
+        let tree = parser.parse(cpp_src, None).unwrap();
+        let extracted = cpp.extract(cpp_src, &tree);
+        assert!(
+            extracted
+                .references
+                .iter()
+                .any(|r| r.name(cpp_src) == "real_val")
+        );
+        assert!(
+            !extracted
+                .references
+                .iter()
+                .any(|r| matches!(r.name(cpp_src), "cpp_comment" | "raw_ident"))
         );
     }
 }

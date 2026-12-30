@@ -285,18 +285,14 @@ fn format_doctor_codeintel(app_config: &AppConfig) -> String {
         if !app_config.codeintel.enabled {
             return "disabled (`[codeintel] enabled = false`)".into();
         }
-        let detected: Vec<String> = [
-            capy_codeintel::Language::Rust,
-            capy_codeintel::Language::Python,
-            capy_codeintel::Language::Go,
-            capy_codeintel::Language::TypeScript,
-        ]
-        .into_iter()
-        .filter_map(|lang| {
-            capy_codeintel::detect_server_for(lang)
-                .map(|spec| format!("{}: {}", lang.as_str(), spec.program))
-        })
-        .collect();
+        let detected: Vec<String> = capy_codeintel::Language::ALL
+            .iter()
+            .copied()
+            .filter_map(|lang| {
+                capy_codeintel::detect_server_for(lang)
+                    .map(|spec| format!("{}: {}", lang.as_str(), spec.program))
+            })
+            .collect();
         if !app_config.codeintel.lsp {
             return "enabled (tree-sitter only; lsp off)".into();
         }
