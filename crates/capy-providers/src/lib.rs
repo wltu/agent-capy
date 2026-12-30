@@ -26,11 +26,15 @@ pub(crate) fn http_client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(READ_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
+            let base = || {
+                reqwest::Client::builder()
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .read_timeout(READ_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+            };
+            base()
                 .build()
+                .or_else(|_| base().tls_certs_only(std::iter::empty()).build())
                 .expect("default reqwest client configuration is valid")
         })
         .clone()
