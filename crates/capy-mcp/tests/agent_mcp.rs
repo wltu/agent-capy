@@ -88,8 +88,7 @@ fn mcp_servers_map(include_broken: bool) -> BTreeMap<String, McpServerConfig> {
         "test".into(),
         McpServerConfig {
             command: env!("CARGO_BIN_EXE_capy-test-mcp-server").into(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
+            ..McpServerConfig::default()
         },
     );
     if include_broken {
@@ -97,8 +96,7 @@ fn mcp_servers_map(include_broken: bool) -> BTreeMap<String, McpServerConfig> {
             "broken".into(),
             McpServerConfig {
                 command: "capy_nonexistent_mcp_binary_xyz".into(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
+                ..McpServerConfig::default()
             },
         );
     }

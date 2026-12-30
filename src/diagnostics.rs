@@ -306,7 +306,9 @@ pub fn format_mcp_report(app_config: &AppConfig, tool_names: &[String]) -> Strin
             .filter(|t| t.starts_with(&prefix))
             .map(String::as_str)
             .collect();
-        let cmd = if srv.args.is_empty() {
+        let cmd = if let Some(url) = srv.trimmed_url() {
+            url.to_string()
+        } else if srv.args.is_empty() {
             srv.command.clone()
         } else {
             format!("{} {}", srv.command, srv.args.join(" "))

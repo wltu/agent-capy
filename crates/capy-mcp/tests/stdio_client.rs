@@ -1,7 +1,6 @@
 use capy_core::tool::ToolError;
 use capy_mcp::{McpError, McpServerSpec, McpSession};
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -20,8 +19,7 @@ fn test_server_spec(name: &str) -> McpServerSpec {
     McpServerSpec {
         name: name.into(),
         command: bin.into(),
-        args: Vec::new(),
-        env: BTreeMap::new(),
+        ..McpServerSpec::default()
     }
 }
 
@@ -134,8 +132,7 @@ async fn bad_command_and_startup_timeout_return_typed_mcp_errors() {
     let bad = McpServerSpec {
         name: "missing".into(),
         command: "capy_no_such_mcp_binary_xyz".into(),
-        args: Vec::new(),
-        env: BTreeMap::new(),
+        ..McpServerSpec::default()
     };
     let err = McpSession::connect(&bad, log_path.clone(), Duration::from_secs(5))
         .await
@@ -150,8 +147,7 @@ async fn bad_command_and_startup_timeout_return_typed_mcp_errors() {
     let hanging = McpServerSpec {
         name: "hanger".into(),
         command: "cat".into(),
-        args: Vec::new(),
-        env: BTreeMap::new(),
+        ..McpServerSpec::default()
     };
     let err = McpSession::connect(&hanging, hang_log.clone(), Duration::from_millis(200))
         .await

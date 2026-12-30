@@ -560,6 +560,13 @@ impl SetupState {
         if let Some(name) = existing_name
             && let Some(srv) = self.config.mcp_servers.get(&name)
         {
+            if srv.trimmed_url().is_some() {
+                self.error_message = None;
+                self.status_message = Some(format!(
+                    "URL MCP server `{name}` cannot be edited in the stdio modal; edit it in config.toml (or press d to delete)"
+                ));
+                return;
+            }
             self.mcp_modal = Some(McpModalState {
                 original_name: Some(name.clone()),
                 name,
@@ -1324,6 +1331,7 @@ impl SetupState {
                             command,
                             args: modal.args,
                             env: modal.env,
+                            ..McpServerConfig::default()
                         },
                     );
                     self.dirty = true;

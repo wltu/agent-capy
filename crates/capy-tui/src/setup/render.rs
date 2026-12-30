@@ -680,17 +680,31 @@ fn build_display_rows(setup: &SetupState) -> Vec<(String, String, Option<String>
                 .mcp_servers
                 .iter()
                 .map(|(name, srv)| {
-                    let cmd = if srv.args.is_empty() {
-                        srv.command.clone()
+                    if let Some(url) = srv.trimmed_url() {
+                        let tr = srv.transport.as_deref().unwrap_or("sse");
+                        let value = format!("{tr} · {url}");
+                        let hint = if srv.headers.is_empty() {
+                            "edit in config.toml · d delete".into()
+                        } else {
+                            format!(
+                                "{} header(s) · edit in config.toml · d delete",
+                                srv.headers.len()
+                            )
+                        };
+                        (name.clone(), value, Some(hint))
                     } else {
-                        format!("{} {}", srv.command, srv.args.join(" "))
-                    };
-                    let env_hint = if srv.env.is_empty() {
-                        "Enter edit · d delete".into()
-                    } else {
-                        format!("{} env · Enter edit · d delete", srv.env.len())
-                    };
-                    (name.clone(), cmd, Some(env_hint))
+                        let cmd = if srv.args.is_empty() {
+                            srv.command.clone()
+                        } else {
+                            format!("{} {}", srv.command, srv.args.join(" "))
+                        };
+                        let env_hint = if srv.env.is_empty() {
+                            "Enter edit · d delete".into()
+                        } else {
+                            format!("{} env · Enter edit · d delete", srv.env.len())
+                        };
+                        (name.clone(), cmd, Some(env_hint))
+                    }
                 })
                 .collect();
             rows.push((
