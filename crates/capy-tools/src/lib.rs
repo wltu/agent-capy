@@ -41,7 +41,17 @@ pub use todo_write::{
 };
 pub use write_file::WriteFileTool;
 
-// Regular files under `start`, respecting `.gitignore`, skipping `.git/`, denied paths, and symlinks.
+fn is_default_ignored_dir(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(".git")
+        || name == "node_modules"
+        || name == "target"
+        || name == ".venv"
+        || name == "__pycache__"
+        || name == ".worktrees"
+}
+
+// Regular files under `start`, respecting `.gitignore` (even without `.git/`),
+// skipping `.git/`, common dependency/build directories, denied paths, and symlinks.
 pub(crate) fn walk_files<'a>(
     start: &Path,
     guard: &'a PathGuard,
@@ -49,11 +59,24 @@ pub(crate) fn walk_files<'a>(
     let filter_guard = guard.clone();
     WalkBuilder::new(start)
         .hidden(false)
+        .require_git(false)
         .follow_links(false)
         .sort_by_file_path(Ord::cmp)
         .filter_entry(move |e| {
-            !e.file_name().eq_ignore_ascii_case(".git")
-                && (e.depth() == 0 || !filter_guard.is_denied(e.path()))
+            if e.file_name().eq_ignore_ascii_case(".git") {
+                return false;
+            }
+            if e.depth() > 0 {
+                if e.file_type().is_some_and(|ft| ft.is_dir())
+                    && is_default_ignored_dir(e.file_name())
+                {
+                    return false;
+                }
+                if filter_guard.is_denied(e.path()) {
+                    return false;
+                }
+            }
+            true
         })
         .build()
         .filter_map(Result::ok)

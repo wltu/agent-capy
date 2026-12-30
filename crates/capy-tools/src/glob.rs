@@ -211,6 +211,34 @@ mod tests {
         assert!(!lines.iter().any(|l| l.starts_with(".git/")), "{out}");
     }
 
+    #[test]
+    fn respects_gitignore_and_skips_vendor_dirs_without_git_dir() {
+        let tree = TempTree::new("no_git_ignore");
+        tree.write(".gitignore", "dist/\n");
+        tree.write("src/app.ts", "");
+        tree.write("dist/bundle.js", "");
+        tree.write("node_modules/pkg/index.js", "");
+        tree.write(".venv/lib/site.py", "");
+        tree.write("__pycache__/mod.pyc", "");
+        tree.write("target/debug/bin", "");
+
+        let out = glob_in(&tree.root, &tree.root, "**/*").unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.contains(&"src/app.ts"), "{out}");
+        assert!(!lines.iter().any(|l| l.starts_with("dist/")), "{out}");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("node_modules/")),
+            "{out}"
+        );
+        assert!(!lines.iter().any(|l| l.starts_with(".venv/")), "{out}");
+        assert!(!lines.iter().any(|l| l.starts_with("__pycache__/")), "{out}");
+        assert!(!lines.iter().any(|l| l.starts_with("target/")), "{out}");
+
+        // Explicitly targeting node_modules/pkg still works when requested directly.
+        let direct = glob_in(&tree.root, &tree.root.join("node_modules"), "**/*.js").unwrap();
+        assert_eq!(direct, "node_modules/pkg/index.js\n");
+    }
+
     #[cfg(unix)]
     #[test]
     fn does_not_follow_symlinks_pointing_outside_project() {
