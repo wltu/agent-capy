@@ -24,6 +24,7 @@ const HTTP_PROFILE: CompatProfile = CompatProfile {
     unreachable_hint: " Is `capy-infer serve --http ...` running?",
     status_hint: http_status_hint,
     send_session_id: true,
+    retry_transient: false,
 };
 
 fn http_status_hint(status: reqwest::StatusCode) -> &'static str {

@@ -12,6 +12,7 @@ const PROFILE: CompatProfile = CompatProfile {
     unreachable_hint: " Check your network connection and API endpoint.",
     status_hint,
     send_session_id: false,
+    retry_transient: true,
 };
 
 fn status_hint(status: reqwest::StatusCode) -> &'static str {

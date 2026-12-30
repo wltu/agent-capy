@@ -7,7 +7,12 @@ use capy_core::provider::{
 use capy_core::tool::ToolSpec;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::time::Duration;
 use tokio::sync::mpsc;
+
+const MAX_TRANSIENT_RETRIES: u32 = 4;
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub(crate) struct CompatProfile {
@@ -16,6 +21,7 @@ pub(crate) struct CompatProfile {
     pub(crate) unreachable_hint: &'static str,
     pub(crate) status_hint: fn(reqwest::StatusCode) -> &'static str,
     pub(crate) send_session_id: bool,
+    pub(crate) retry_transient: bool,
 }
 
 #[derive(Clone)]
@@ -26,6 +32,8 @@ pub(crate) struct OpenAiCompatClient {
     model: String,
     api_key: Option<String>,
     max_completion_tokens: Option<u32>,
+    max_transient_retries: u32,
+    retry_base_delay: Duration,
 }
 
 impl fmt::Debug for OpenAiCompatClient {
@@ -59,6 +67,12 @@ impl OpenAiCompatClient {
             model: model.into(),
             api_key,
             max_completion_tokens,
+            max_transient_retries: if profile.retry_transient {
+                MAX_TRANSIENT_RETRIES
+            } else {
+                0
+            },
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
         }
     }
 }
@@ -178,34 +192,155 @@ fn build_request_full<'a>(
     }
 }
 
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_RETRY_DELAY))
+}
+
+fn has_no_stream_progress(progress: StreamProgress) -> bool {
+    progress.text_bytes == 0 && progress.reasoning_bytes == 0 && progress.tool_calls == 0
+}
+
+fn is_loopback_endpoint(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn has_connection_refused(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn is_transient_error(err: &ProviderError, url: &str) -> bool {
+    match err {
+        ProviderError::Unreachable { source, .. } => {
+            if let Some(req_err) = source.downcast_ref::<reqwest::Error>() {
+                if req_err.is_builder() {
+                    return false;
+                }
+                if is_loopback_endpoint(url) && has_connection_refused(req_err) {
+                    return false;
+                }
+            }
+            true
+        }
+        ProviderError::StreamRead { progress, .. } | ProviderError::StreamDropped { progress } => {
+            has_no_stream_progress(*progress)
+        }
+        ProviderError::HttpStatus { status, .. } => {
+            *status == 408 || *status == 429 || (500..=599).contains(status)
+        }
+        ProviderError::StreamApiError { kind, progress, .. } => {
+            if !has_no_stream_progress(*progress) {
+                return false;
+            }
+            let low = kind.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "408"
+                    | "429"
+                    | "500"
+                    | "502"
+                    | "503"
+                    | "504"
+                    | "529"
+                    | "rate_limit"
+                    | "rate_limit_exceeded"
+                    | "server_error"
+                    | "overloaded"
+                    | "overloaded_error"
+                    | "timeout"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn extract_error_kind_field(val: Option<&serde_json::Value>) -> Option<String> {
+    let v = val?;
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| v.as_i64().map(|n| n.to_string()))
+        .or_else(|| v.as_u64().map(|n| n.to_string()))
+}
+
+fn backoff_delay(base: Duration, attempt: u32, retry_after: Option<Duration>) -> Duration {
+    let exp = base.saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX));
+    let capped = exp.min(MAX_RETRY_DELAY);
+    let jitter_max_ms = (capped.as_millis() / 4) as u64;
+    let jitter_ms = if jitter_max_ms > 0 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos() as u64);
+        nanos % (jitter_max_ms + 1)
+    } else {
+        0
+    };
+    let with_jitter = (capped + Duration::from_millis(jitter_ms)).min(MAX_RETRY_DELAY);
+    retry_after.map_or(with_jitter, |ra| ra.max(with_jitter).min(MAX_RETRY_DELAY))
+}
+
 async fn send_request(
     profile: CompatProfile,
     client: &reqwest::Client,
     url: &str,
     api_key: Option<&str>,
     payload: &PostData<'_>,
-) -> Result<reqwest::Response, ProviderError> {
+) -> Result<reqwest::Response, (ProviderError, Option<Duration>)> {
     let mut req = client.post(url).json(payload);
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
-    let response = req
-        .send()
-        .await
-        .map_err(|source| ProviderError::Unreachable {
-            provider: profile.display_name,
-            url: url.to_string(),
-            hint: profile.unreachable_hint,
-            source: Box::new(source),
-        })?;
+    let response = req.send().await.map_err(|source| {
+        (
+            ProviderError::Unreachable {
+                provider: profile.display_name,
+                url: url.to_string(),
+                hint: profile.unreachable_hint,
+                source: Box::new(source),
+            },
+            None,
+        )
+    })?;
     let status = response.status();
     if !status.is_success() {
+        let retry_after = parse_retry_after(response.headers());
         let snippet = crate::read_error_snippet(response).await;
-        return Err(ProviderError::HttpStatus {
-            status: status.as_u16(),
-            snippet,
-            hint: (profile.status_hint)(status),
-        });
+        return Err((
+            ProviderError::HttpStatus {
+                status: status.as_u16(),
+                snippet,
+                hint: (profile.status_hint)(status),
+            },
+            retry_after,
+        ));
     }
     Ok(response)
 }
@@ -311,6 +446,8 @@ async fn chat_stream_with_reasoning(
         model: model.to_string(),
         api_key: None,
         max_completion_tokens: None,
+        max_transient_retries: MAX_TRANSIENT_RETRIES,
+        retry_base_delay: Duration::from_millis(1),
     };
     compat
         .chat_stream_inner(
@@ -328,82 +465,13 @@ async fn chat_stream_with_reasoning(
 }
 
 impl OpenAiCompatClient {
-    async fn chat_stream_inner(
+    async fn read_sse_stream(
         &self,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        options: ChatOptions<'_>,
-        mut sink: impl EventSink,
+        mut response: reqwest::Response,
+        started: std::time::Instant,
+        sink: &mut impl EventSink,
     ) -> Result<Reply, ProviderError> {
-        let send_reasoning_content = !crate::is_official_openai_host(&self.url);
-        let payload = build_request_full(
-            &self.model,
-            messages,
-            tools,
-            options,
-            self.max_completion_tokens,
-            self.profile.send_session_id,
-            send_reasoning_content,
-        );
-        let started = std::time::Instant::now();
         let mut first_token_ms: Option<u64> = None;
-        let mut response = match send_request(
-            self.profile,
-            &self.client,
-            &self.url,
-            self.api_key.as_deref(),
-            &payload,
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(ProviderError::HttpStatus {
-                status: 400,
-                ref snippet,
-                ..
-            }) if {
-                let lower = snippet.to_ascii_lowercase();
-                let drop_sampling = (payload.temperature.is_some() || payload.seed.is_some())
-                    && (lower.contains("temperature") || lower.contains("seed"));
-                let drop_reasoning = send_reasoning_content && lower.contains("reasoning_content");
-                drop_sampling || drop_reasoning
-            } =>
-            {
-                let lower = snippet.to_ascii_lowercase();
-                let drop_sampling = (payload.temperature.is_some() || payload.seed.is_some())
-                    && (lower.contains("temperature") || lower.contains("seed"));
-                let retry_reasoning =
-                    send_reasoning_content && !lower.contains("reasoning_content");
-                let fallback_opts = if drop_sampling {
-                    ChatOptions {
-                        temperature: None,
-                        seed: None,
-                        ..options
-                    }
-                } else {
-                    options
-                };
-                let retry_payload = build_request_full(
-                    &self.model,
-                    messages,
-                    tools,
-                    fallback_opts,
-                    self.max_completion_tokens,
-                    self.profile.send_session_id,
-                    retry_reasoning,
-                );
-                send_request(
-                    self.profile,
-                    &self.client,
-                    &self.url,
-                    self.api_key.as_deref(),
-                    &retry_payload,
-                )
-                .await?
-            }
-            Err(err) => return Err(err),
-        };
-
         let mut parser = SseParser::new();
         let mut acc = OpenAiStreamAcc::default();
 
@@ -420,13 +488,9 @@ impl OpenAiCompatClient {
             parser.push_bytes(&bytes, acc.progress())?;
 
             while let Some(ev) = parser.next_event(acc.progress())? {
-                let control = process_openai_sse_data(
-                    self.profile.display_name,
-                    &ev.data,
-                    &mut acc,
-                    &mut sink,
-                )
-                .await?;
+                let control =
+                    process_openai_sse_data(self.profile.display_name, &ev.data, &mut acc, sink)
+                        .await?;
                 if first_token_ms.is_none() && acc.has_first_output() {
                     first_token_ms = Some(started.elapsed().as_millis() as u64);
                 }
@@ -451,7 +515,7 @@ impl OpenAiCompatClient {
             && let Some(ev) = parser.finish(acc.progress())?
         {
             let control =
-                process_openai_sse_data(self.profile.display_name, &ev.data, &mut acc, &mut sink)
+                process_openai_sse_data(self.profile.display_name, &ev.data, &mut acc, sink)
                     .await?;
             if first_token_ms.is_none() && acc.has_first_output() {
                 first_token_ms = Some(started.elapsed().as_millis() as u64);
@@ -501,6 +565,86 @@ impl OpenAiCompatClient {
             }),
             truncated: acc.finish_reason.as_deref() == Some("length"),
         })
+    }
+
+    async fn chat_stream_inner(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        options: ChatOptions<'_>,
+        mut sink: impl EventSink,
+    ) -> Result<Reply, ProviderError> {
+        let mut send_reasoning_content = !crate::is_official_openai_host(&self.url);
+        let mut drop_sampling = false;
+        let mut transient_attempt: u32 = 0;
+
+        loop {
+            let effective_opts = if drop_sampling {
+                ChatOptions {
+                    temperature: None,
+                    seed: None,
+                    ..options
+                }
+            } else {
+                options
+            };
+            let payload = build_request_full(
+                &self.model,
+                messages,
+                tools,
+                effective_opts,
+                self.max_completion_tokens,
+                self.profile.send_session_id,
+                send_reasoning_content,
+            );
+            let started = std::time::Instant::now();
+
+            let (err, retry_after) = match send_request(
+                self.profile,
+                &self.client,
+                &self.url,
+                self.api_key.as_deref(),
+                &payload,
+            )
+            .await
+            {
+                Ok(response) => match self.read_sse_stream(response, started, &mut sink).await {
+                    Ok(reply) => return Ok(reply),
+                    Err(err) => (err, None),
+                },
+                Err((err @ ProviderError::HttpStatus { status: 400, .. }, _)) => {
+                    let ProviderError::HttpStatus { ref snippet, .. } = err else {
+                        unreachable!();
+                    };
+                    let lower = snippet.to_ascii_lowercase();
+                    let can_drop_sampling = !drop_sampling
+                        && (payload.temperature.is_some() || payload.seed.is_some())
+                        && (lower.contains("temperature") || lower.contains("seed"));
+                    let can_drop_reasoning =
+                        send_reasoning_content && lower.contains("reasoning_content");
+                    if can_drop_sampling || can_drop_reasoning {
+                        if can_drop_sampling {
+                            drop_sampling = true;
+                        }
+                        if can_drop_reasoning {
+                            send_reasoning_content = false;
+                        }
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(pair) => pair,
+            };
+
+            if is_transient_error(&err, &self.url) && transient_attempt < self.max_transient_retries
+            {
+                let delay = backoff_delay(self.retry_base_delay, transient_attempt, retry_after);
+                transient_attempt += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(err);
+        }
     }
 }
 
@@ -585,12 +729,9 @@ async fn process_openai_sse_data<S: EventSink>(
             source,
         })?;
     if let Some(err_val) = parsed.error {
-        let kind = err_val
-            .get("type")
-            .or_else(|| err_val.get("code"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("api_error")
-            .to_string();
+        let kind = extract_error_kind_field(err_val.get("type"))
+            .or_else(|| extract_error_kind_field(err_val.get("code")))
+            .unwrap_or_else(|| "api_error".to_string());
         let message = err_val
             .get("message")
             .and_then(serde_json::Value::as_str)
@@ -1307,20 +1448,29 @@ mod tests {
         .await;
 
         let mut events = Vec::new();
-        let err = chat_stream(
-            &reqwest::Client::new(),
-            &url,
-            "fake",
-            &[Message::User("write".into())],
-            &[],
-            async |ev| {
-                events.push(ev);
-                true
-            },
-        )
-        .await
-        .err()
-        .unwrap();
+        let compat = OpenAiCompatClient {
+            profile: crate::ollama::PROFILE,
+            client: reqwest::Client::new(),
+            url,
+            model: "fake".into(),
+            api_key: None,
+            max_completion_tokens: None,
+            max_transient_retries: 0,
+            retry_base_delay: Duration::from_millis(1),
+        };
+        let err = compat
+            .chat_stream_inner(
+                &[Message::User("write".into())],
+                &[],
+                ChatOptions::default(),
+                ClosureSink(async |ev| {
+                    events.push(ev);
+                    true
+                }),
+            )
+            .await
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("1 tool call(s)"), "{err}");
         assert_eq!(
             events,
@@ -1785,5 +1935,166 @@ mod tests {
         assert_eq!(acc.finish_reason.as_deref(), Some("length"));
         assert_eq!(acc.reasoning, "planning...");
         assert!(acc.text.is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_stream_retries_transient_http_and_pre_token_stream_drops_without_duplicating_output()
+     {
+        let pre_token_drop = ": keepalive\n\n";
+        let ok_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (url, seen) = crate::testutil::fake_ollama_stream(vec![
+            (
+                502,
+                "application/json",
+                vec![b"{\"error\":\"bad gateway\"}".to_vec()],
+            ),
+            (
+                429,
+                "application/json",
+                vec![b"{\"error\":\"rate limited\"}".to_vec()],
+            ),
+            (
+                200,
+                "text/event-stream",
+                vec![pre_token_drop.as_bytes().to_vec()],
+            ),
+            (200, "text/event-stream", vec![ok_sse.as_bytes().to_vec()]),
+        ])
+        .await;
+
+        let mut emitted = Vec::new();
+        let reply = chat_stream(
+            &reqwest::Client::new(),
+            &url,
+            "fake",
+            &[Message::User("hi".into())],
+            &[],
+            async |ev| {
+                emitted.push(ev);
+                true
+            },
+        )
+        .await
+        .expect("transient 502/429/pre-token StreamDropped should recover");
+
+        assert_eq!(reply.text.as_deref(), Some("recovered"));
+        assert_eq!(emitted, vec![StreamEvent::Text("recovered".into())]);
+        assert_eq!(seen.lock().unwrap().len(), 4);
+
+        // Mid-stream drop AFTER emitting text must NOT retry (prevents duplicated output).
+        let mid_drop = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+        let (url2, seen2) = crate::testutil::fake_ollama_stream(vec![
+            (200, "text/event-stream", vec![mid_drop.as_bytes().to_vec()]),
+            (200, "text/event-stream", vec![ok_sse.as_bytes().to_vec()]),
+        ])
+        .await;
+        let mut emitted2 = Vec::new();
+        let err = chat_stream(
+            &reqwest::Client::new(),
+            &url2,
+            "fake",
+            &[Message::User("hi".into())],
+            &[],
+            async |ev| {
+                emitted2.push(ev);
+                true
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ProviderError::StreamDropped { .. }));
+        assert_eq!(emitted2, vec![StreamEvent::Text("partial".into())]);
+        assert_eq!(seen2.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_does_not_retry_non_transient_client_errors() {
+        let (url, seen) = crate::testutil::fake_ollama_stream(vec![(
+            401,
+            "application/json",
+            vec![b"{\"error\":\"unauthorized\"}".to_vec()],
+        )])
+        .await;
+
+        let err = chat_stream(
+            &reqwest::Client::new(),
+            &url,
+            "fake",
+            &[Message::User("hi".into())],
+            &[],
+            async |_| true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ProviderError::HttpStatus { status: 401, .. }));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_retries_transient_stream_api_error_numeric_code_and_caps_exhaustion() {
+        // Proxy sending `"type": null` must still fall back to numeric `"code": 502`.
+        let transient_err =
+            "data: {\"error\":{\"type\":null,\"code\":502,\"message\":\"upstream error\"}}\n\n";
+        let ok_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (url, seen) = crate::testutil::fake_ollama_stream(vec![
+            (
+                200,
+                "text/event-stream",
+                vec![transient_err.as_bytes().to_vec()],
+            ),
+            (200, "text/event-stream", vec![ok_sse.as_bytes().to_vec()]),
+        ])
+        .await;
+
+        let reply = chat_stream(
+            &reqwest::Client::new(),
+            &url,
+            "fake",
+            &[Message::User("hi".into())],
+            &[],
+            async |_| true,
+        )
+        .await
+        .expect("pre-token 502 error with null type should retry");
+        assert_eq!(reply.text.as_deref(), Some("ok"));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // Retry-After parsing and capping at MAX_RETRY_DELAY.
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert(reqwest::header::RETRY_AFTER, "5".parse().unwrap());
+        assert_eq!(parse_retry_after(&hdrs), Some(Duration::from_secs(5)));
+        hdrs.insert(reqwest::header::RETRY_AFTER, "999".parse().unwrap());
+        assert_eq!(parse_retry_after(&hdrs), Some(MAX_RETRY_DELAY));
+        hdrs.insert(reqwest::header::RETRY_AFTER, "not-a-num".parse().unwrap());
+        assert_eq!(parse_retry_after(&hdrs), None);
+
+        // Exhaustion runs exactly `max_transient_retries + 1` attempts.
+        let (url_ex, seen_ex) = crate::testutil::fake_ollama_stream(vec![
+            (503, "application/json", vec![b"busy".to_vec()]),
+            (503, "application/json", vec![b"busy".to_vec()]),
+            (503, "application/json", vec![b"busy".to_vec()]),
+        ])
+        .await;
+        let compat = OpenAiCompatClient {
+            profile: crate::ollama::PROFILE,
+            client: reqwest::Client::new(),
+            url: url_ex,
+            model: "fake".into(),
+            api_key: None,
+            max_completion_tokens: None,
+            max_transient_retries: 2,
+            retry_base_delay: Duration::from_millis(1),
+        };
+        let err = compat
+            .chat_stream_inner(
+                &[Message::User("hi".into())],
+                &[],
+                ChatOptions::default(),
+                ClosureSink(async |_| true),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::HttpStatus { status: 503, .. }));
+        assert_eq!(seen_ex.lock().unwrap().len(), 3);
     }
 }
