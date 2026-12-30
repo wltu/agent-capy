@@ -147,13 +147,6 @@ struct GenerationConfig {
     seed: Option<i32>,
 }
 
-fn parse_args_object(raw: &str) -> Value {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(map)) => Value::Object(map),
-        _ => json!({}),
-    }
-}
-
 fn push_parts(contents: &mut Vec<Content>, role: &'static str, parts: Vec<Value>) {
     if parts.is_empty() {
         return;
@@ -206,7 +199,10 @@ fn build_request<'a>(
                         fc.insert("id".into(), Value::String(tc.id.clone()));
                     }
                     fc.insert("name".into(), Value::String(tc.name.clone()));
-                    fc.insert("args".into(), parse_args_object(&tc.arguments));
+                    fc.insert(
+                        "args".into(),
+                        crate::parse_json_object_or_empty(&tc.arguments),
+                    );
 
                     let mut part = serde_json::Map::new();
                     part.insert("functionCall".into(), Value::Object(fc));

@@ -94,7 +94,7 @@ impl Provider for OpenAiCompatClient {
             ChatOptions::default(),
             self.max_completion_tokens,
             self.profile.send_session_id,
-            !is_official_openai_url(&self.url),
+            !crate::is_official_openai_host(&self.url),
         );
         serde_json::to_value(payload).expect("PostData serialization should not fail")
     }
@@ -143,11 +143,6 @@ pub fn build_request_with_reasoning<'a>(
 fn is_openai_reasoning_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.starts_with("gpt-5")
-}
-
-fn is_official_openai_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.contains("://api.openai.com/") || lower.ends_with("://api.openai.com")
 }
 
 fn build_request_full<'a>(
@@ -340,7 +335,7 @@ impl OpenAiCompatClient {
         options: ChatOptions<'_>,
         mut sink: impl EventSink,
     ) -> Result<Reply, ProviderError> {
-        let send_reasoning_content = !is_official_openai_url(&self.url);
+        let send_reasoning_content = !crate::is_official_openai_host(&self.url);
         let payload = build_request_full(
             &self.model,
             messages,
@@ -366,15 +361,27 @@ impl OpenAiCompatClient {
                 status: 400,
                 ref snippet,
                 ..
-            }) if (payload.temperature.is_some() || payload.seed.is_some()) && {
+            }) if {
                 let lower = snippet.to_ascii_lowercase();
-                lower.contains("temperature") || lower.contains("seed")
+                let drop_sampling = (payload.temperature.is_some() || payload.seed.is_some())
+                    && (lower.contains("temperature") || lower.contains("seed"));
+                let drop_reasoning = send_reasoning_content && lower.contains("reasoning_content");
+                drop_sampling || drop_reasoning
             } =>
             {
-                let fallback_opts = ChatOptions {
-                    temperature: None,
-                    seed: None,
-                    ..options
+                let lower = snippet.to_ascii_lowercase();
+                let drop_sampling = (payload.temperature.is_some() || payload.seed.is_some())
+                    && (lower.contains("temperature") || lower.contains("seed"));
+                let retry_reasoning =
+                    send_reasoning_content && !lower.contains("reasoning_content");
+                let fallback_opts = if drop_sampling {
+                    ChatOptions {
+                        temperature: None,
+                        seed: None,
+                        ..options
+                    }
+                } else {
+                    options
                 };
                 let retry_payload = build_request_full(
                     &self.model,
@@ -383,7 +390,7 @@ impl OpenAiCompatClient {
                     fallback_opts,
                     self.max_completion_tokens,
                     self.profile.send_session_id,
-                    send_reasoning_content,
+                    retry_reasoning,
                 );
                 send_request(
                     self.profile,
@@ -1269,11 +1276,14 @@ mod tests {
         // Verify streamed tool call round-trips back to wire JSON in the expected shape.
         let expected_fixture: serde_json::Value = serde_json::from_str(json_raw).unwrap();
         let expected_call = &expected_fixture["choices"][0]["message"]["tool_calls"][0];
-        let back = serde_json::to_value(to_wire(&Message::Assistant {
-            reasoning: None,
-            text: whole_reply.text.clone(),
-            tool_calls: whole_reply.tool_calls.clone(),
-        }, true))
+        let back = serde_json::to_value(to_wire(
+            &Message::Assistant {
+                reasoning: None,
+                text: whole_reply.text.clone(),
+                tool_calls: whole_reply.tool_calls.clone(),
+            },
+            true,
+        ))
         .unwrap();
         assert_eq!(back["tool_calls"][0]["type"], expected_call["type"]);
         assert_eq!(back["tool_calls"][0]["function"], expected_call["function"]);
@@ -1670,13 +1680,13 @@ mod tests {
 
     #[test]
     fn reasoning_content_is_forwarded_for_compat_endpoints_and_omitted_for_official_openai() {
-        assert!(is_official_openai_url(
+        assert!(crate::is_official_openai_host(
             "https://api.openai.com/v1/chat/completions"
         ));
-        assert!(!is_official_openai_url(
+        assert!(!crate::is_official_openai_host(
             "http://host.docker.internal:8080/v1/chat/completions"
         ));
-        assert!(!is_official_openai_url(
+        assert!(!crate::is_official_openai_host(
             "http://127.0.0.1:11434/v1/chat/completions"
         ));
 

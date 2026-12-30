@@ -121,13 +121,6 @@ impl CapyInferProvider {
         }
     }
 
-    pub fn socket_path(&self) -> &str {
-        match &self.transport {
-            Transport::Unix(path) => path,
-            Transport::Http(client) => client.endpoint_display(),
-        }
-    }
-
     fn build_request_payload(
         &self,
         messages: &[Message],
@@ -641,6 +634,7 @@ mod tests {
         server.await.unwrap();
         let reply = reply.unwrap();
         assert_eq!(reply.text.as_deref(), Some("Checking now."));
+        assert_eq!(reply.reasoning.as_deref(), Some("Need to inspect main.rs."));
         assert_eq!(reply.tool_calls.len(), 1);
         assert_eq!(reply.tool_calls[0].name, "read_file");
         assert_eq!(reply.tool_calls[0].arguments, r#"{"path":"src/main.rs"}"#);
@@ -691,7 +685,7 @@ mod tests {
     #[test]
     fn empty_endpoint_defaults_and_dry_run_serializes_multi_turn_messages() {
         let provider = CapyInferProvider::new("unix://", "muse-glimmer-1.5-4bit", Some(512));
-        assert_eq!(provider.socket_path(), DEFAULT_SOCKET_PATH);
+        assert_eq!(provider.endpoint_display(), DEFAULT_SOCKET_PATH);
 
         let msgs = [
             Message::System("sys".into()),

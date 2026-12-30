@@ -27,14 +27,8 @@ pub struct DiscoveredModel {
 
 fn shared_discovery_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(DISCOVERY_CONNECT_TIMEOUT)
-            .read_timeout(DISCOVERY_READ_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("discovery reqwest client config must be valid")
-    })
+    CLIENT
+        .get_or_init(|| crate::build_http_client(DISCOVERY_CONNECT_TIMEOUT, DISCOVERY_READ_TIMEOUT))
 }
 
 async fn read_bounded_string(
@@ -385,7 +379,7 @@ async fn discover_openai_models(
     let body = read_bounded_string(resp, MAX_DISCOVERY_BYTES).await?;
     let json: Value =
         serde_json::from_str(&body).map_err(|e| format!("invalid OpenAI /models JSON: {e}"))?;
-    let official_openai = is_official_openai_endpoint(endpoint);
+    let official_openai = crate::is_official_openai_host(endpoint);
     let mut out = Vec::new();
     if let Some(arr) = json.get("data").and_then(Value::as_array) {
         for item in arr {
@@ -410,22 +404,6 @@ async fn discover_openai_models(
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
-}
-
-#[cfg(feature = "openai")]
-fn is_official_openai_endpoint(endpoint: &str) -> bool {
-    let host = endpoint
-        .trim()
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(endpoint)
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
-    host.eq_ignore_ascii_case("api.openai.com")
 }
 
 #[cfg(feature = "openai")]
@@ -576,8 +554,16 @@ mod tests {
     #[cfg(feature = "openai")]
     #[test]
     fn openai_filter_keeps_compatible_endpoints_and_excludes_non_chat() {
-        assert!(is_official_openai_endpoint("https://api.openai.com/v1"));
-        assert!(!is_official_openai_endpoint("https://openrouter.ai/api/v1"));
+        assert!(crate::is_official_openai_host("https://api.openai.com/v1"));
+        assert!(crate::is_official_openai_host(
+            "https://api.openai.com:443/v1/chat/completions"
+        ));
+        assert!(!crate::is_official_openai_host(
+            "https://openrouter.ai/api/v1"
+        ));
+        assert!(!crate::is_official_openai_host(
+            "http://proxy.local/v1?ref=https://api.openai.com/"
+        ));
 
         // Official OpenAI keeps chat & fine-tunes, drops embeddings/whisper/arbitrary IDs.
         assert!(is_likely_openai_chat_model("gpt-4o", true));

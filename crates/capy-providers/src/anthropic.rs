@@ -6,7 +6,9 @@ use capy_core::provider::{
 };
 use capy_core::tool::ToolSpec;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt;
 use tokio::sync::mpsc;
@@ -445,13 +447,6 @@ enum ContentBlock {
     },
 }
 
-fn parse_tool_input_object(raw: &str) -> Value {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(map)) => Value::Object(map),
-        _ => json!({}),
-    }
-}
-
 fn push_blocks(out: &mut Vec<WireMessage>, role: &'static str, blocks: Vec<ContentBlock>) {
     if blocks.is_empty() {
         return;
@@ -508,7 +503,7 @@ pub(crate) fn build_request<'a>(
                     blocks.push(ContentBlock::ToolUse {
                         id: tc.id.clone(),
                         name: tc.name.clone(),
-                        input: parse_tool_input_object(&tc.arguments),
+                        input: crate::parse_json_object_or_empty(&tc.arguments),
                     });
                 }
                 push_blocks(&mut wire_messages, "assistant", blocks);
