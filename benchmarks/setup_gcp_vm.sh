@@ -9,7 +9,8 @@ cd "$(dirname "$0")/.."
 echo "=== 1/5 Installing system packages (Docker, build tools, tmux, curl, git) ==="
 sudo apt-get update -y
 sudo apt-get install -y \
-  build-essential pkg-config libssl-dev ca-certificates curl git tmux jq docker.io
+  build-essential pkg-config libssl-dev ca-certificates curl git tmux jq \
+  docker.io docker-compose-v2 docker-buildx
 
 sudo systemctl enable --now docker
 if ! id -nG "$USER" | grep -qw docker; then
@@ -59,6 +60,7 @@ echo "Disk space:"
 df -h /
 echo "Docker:"
 sudo docker info --format '{{.ServerVersion}} ({{.Architecture}})' || true
+docker compose version || true
 echo ""
 echo "Setup complete! Next:"
 echo "  1. If you were just added to the docker group, run: newgrp docker"
