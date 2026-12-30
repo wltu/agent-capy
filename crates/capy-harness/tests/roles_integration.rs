@@ -76,6 +76,7 @@ impl Provider for ScriptedProvider {
             self.seen_prompts.lock().unwrap().push(u.clone());
         }
         let next = self.replies.lock().unwrap().pop_front().unwrap_or(Reply {
+            reasoning: None,
             text: Some("done".into()),
             tool_calls: Vec::new(),
             usage: Some((20, 10)),
@@ -131,6 +132,7 @@ async fn role_registries_block_forbidden_tools_with_unknown_tool_at_runtime() {
         "planner-model",
         vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     tc("p1", "bash", json!({"command": "echo hacked"})),
@@ -144,6 +146,7 @@ async fn role_registries_block_forbidden_tools_with_unknown_tool_at_runtime() {
                 timing: None,
             },
             Reply {
+                reasoning: None,
                 text: Some("acknowledged".into()),
                 tool_calls: vec![],
                 usage: Some((10, 5)),
@@ -214,6 +217,7 @@ async fn role_registries_block_forbidden_tools_with_unknown_tool_at_runtime() {
         "eval-model",
         vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     tc(
@@ -231,6 +235,7 @@ async fn role_registries_block_forbidden_tools_with_unknown_tool_at_runtime() {
                 timing: None,
             },
             Reply {
+                reasoning: None,
                 text: Some("ok".into()),
                 tool_calls: vec![],
                 usage: Some((10, 5)),
@@ -330,6 +335,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
     let gen_prov1 = ScriptedProvider::new(
         "gen-local",
         vec![Reply {
+            reasoning: None,
             text: None,
             tool_calls: vec![tc(
                 "c1",
@@ -404,6 +410,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
     let eval_prov1 = ScriptedProvider::new(
         "eval-strong",
         vec![Reply {
+            reasoning: None,
             text: None,
             tool_calls: vec![tc(
                 "r1",
@@ -471,6 +478,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
     let gen_prov2 = ScriptedProvider::new(
         "gen-local",
         vec![Reply {
+            reasoning: None,
             text: None,
             tool_calls: vec![tc(
                 "c2",
@@ -542,6 +550,7 @@ async fn sprint_contract_negotiation_supports_amendment_and_round2_agreement() {
     let eval_prov2 = ScriptedProvider::new(
         "eval-strong",
         vec![Reply {
+            reasoning: None,
             text: None,
             tool_calls: vec![tc(
                 "r2",
@@ -747,6 +756,7 @@ async fn seeded_stubbed_feature_is_gated_flagged_and_caught_by_evaluator() {
         "claude-sonnet-evaluator",
         vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc(
                     "ev1",
@@ -757,6 +767,7 @@ async fn seeded_stubbed_feature_is_gated_flagged_and_caught_by_evaluator() {
                 timing: None,
             },
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc(
                     "ev2",

@@ -1291,6 +1291,7 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| Reply {
+                    reasoning: None,
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: Some((100, 20)),
@@ -1356,6 +1357,7 @@ mod tests {
 
     fn write_reply(path: &str, content: &str, prompt_tokens: u32) -> Reply {
         Reply {
+            reasoning: None,
             text: None,
             tool_calls: vec![ToolCall {
                 id: "c1".into(),
@@ -1435,6 +1437,7 @@ mod tests {
                         vec![
                             write_reply("answer.txt", "still wrong\n", 120),
                             Reply {
+                                reasoning: None,
                                 text: Some("attempted 0".into()),
                                 tool_calls: vec![],
                                 usage: Some((150, 10)),
@@ -1452,6 +1455,7 @@ mod tests {
                         vec![
                             write_reply("answer.txt", "ok\nline2\nline3\nline4\n", 120),
                             Reply {
+                                reasoning: None,
                                 text: Some("attempted 1".into()),
                                 tool_calls: vec![],
                                 usage: Some((150, 10)),
@@ -1469,6 +1473,7 @@ mod tests {
                         vec![
                             write_reply("answer.txt", "ok\n", 120),
                             Reply {
+                                reasoning: None,
                                 text: Some("attempted 2".into()),
                                 tool_calls: vec![],
                                 usage: Some((150, 10)),
@@ -1535,6 +1540,7 @@ mod tests {
             Arc::new(ScriptedAttemptProvider {
                 turns: Mutex::new(
                     vec![Reply {
+                        reasoning: None,
                         text: Some("done".into()),
                         tool_calls: vec![],
                         usage: Some((50, 10)),
@@ -1590,6 +1596,7 @@ mod tests {
                 vec![
                     write_reply("answer.txt", "ok\n", 80),
                     Reply {
+                        reasoning: None,
                         text: Some("fast pass".into()),
                         tool_calls: vec![],
                         usage: Some((90, 10)),
@@ -1606,6 +1613,7 @@ mod tests {
             providers.push(Arc::new(ScriptedAttemptProvider {
                 turns: Mutex::new(
                     vec![Reply {
+                        reasoning: None,
                         text: Some("slow".into()),
                         tool_calls: vec![],
                         usage: Some((80, 10)),

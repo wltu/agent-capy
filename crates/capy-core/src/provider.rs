@@ -129,6 +129,7 @@ pub fn decode_tok_s(completion_tokens: u32, decode_ms: u64) -> Option<f64> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reply {
     pub text: Option<String>,
+    pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<(u32, u32)>, // (prompt, completion)
     pub timing: Option<RequestTiming>,

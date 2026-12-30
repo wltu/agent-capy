@@ -332,12 +332,14 @@ async fn gate_ng1_end_to_end_20_step_replay_fork_undo_redo_and_git_hygiene() {
             }
         };
         replies.push(Reply {
+            reasoning: None,
             text: None,
             tool_calls: vec![tc],
             usage: Some((100 + i * 10, 20)),
             timing: None,
         });
         replies.push(Reply {
+            reasoning: None,
             text: Some(format!("Completed prompt {i}.")),
             tool_calls: Vec::new(),
             usage: Some((130 + i * 10, 15)),
@@ -478,6 +480,7 @@ async fn gate_ng1_end_to_end_20_step_replay_fork_undo_redo_and_git_hygiene() {
         "claude-sonnet-4-6",
         vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "alt_1".into(),
@@ -493,6 +496,7 @@ async fn gate_ng1_end_to_end_20_step_replay_fork_undo_redo_and_git_hygiene() {
                 timing: None,
             },
             Reply {
+                reasoning: None,
                 text: Some("Wrote fork_branch.txt on alternate branch.".into()),
                 tool_calls: Vec::new(),
                 usage: Some((240, 20)),

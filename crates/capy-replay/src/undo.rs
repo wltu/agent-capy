@@ -419,6 +419,7 @@ mod tests {
                 .unwrap();
             writer
                 .append(&SessionEvent::AssistantMessage {
+                    reasoning: None,
                     text: Some(format!("done {turn}")),
                     tool_calls: Vec::new(),
                     ts: session::utc_now_rfc3339(),
@@ -537,6 +538,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("done".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
@@ -627,6 +629,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![capy_core::message::ToolCall {
                     id: "c1".into(),
@@ -647,6 +650,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("Done".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),

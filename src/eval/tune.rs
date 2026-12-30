@@ -1078,6 +1078,7 @@ async fn propose_valid_candidates(
         if attempt < MAX_PROPOSER_REPAIR_RETRIES {
             messages.push(Message::Assistant {
                 text: Some(raw),
+                reasoning: None,
                 tool_calls: Vec::new(),
             });
             messages.push(Message::User(build_repair_prompt(&last_err)));

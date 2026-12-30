@@ -309,27 +309,35 @@ pub fn elide_old_tool_outputs(history: &mut [Message], keep_recent_groups: usize
         }
     }
 
-    // Pass 2: elide bulky old ToolResult contents in place.
+    // Pass 2: elide bulky old ToolResult contents and strip old assistant reasoning in place.
     let mut report = ElideReport::default();
     for msg in &mut history[..protected_start] {
-        if let Message::ToolResult {
-            call_id, content, ..
-        } = msg
-        {
-            if content.len() < MIN_ELIDE_BYTES || content.starts_with(ELIDED_PREFIX) {
-                continue;
+        match msg {
+            Message::Assistant { reasoning, .. } => {
+                if let Some(r) = reasoning.take() {
+                    report.elided_count += 1;
+                    report.bytes_freed += r.len();
+                }
             }
-            let lines = content.lines().count();
-            let bytes = content.len();
-            let label = call_labels
-                .get(call_id.as_str())
-                .map(String::as_str)
-                .unwrap_or("tool");
-            let stub = format!("{ELIDED_PREFIX}{label} elided: {lines} lines, {bytes} bytes]");
-            let freed = bytes.saturating_sub(stub.len());
-            *content = stub;
-            report.elided_count += 1;
-            report.bytes_freed += freed;
+            Message::ToolResult {
+                call_id, content, ..
+            } => {
+                if content.len() < MIN_ELIDE_BYTES || content.starts_with(ELIDED_PREFIX) {
+                    continue;
+                }
+                let lines = content.lines().count();
+                let bytes = content.len();
+                let label = call_labels
+                    .get(call_id.as_str())
+                    .map(String::as_str)
+                    .unwrap_or("tool");
+                let stub = format!("{ELIDED_PREFIX}{label} elided: {lines} lines, {bytes} bytes]");
+                let freed = bytes.saturating_sub(stub.len());
+                *content = stub;
+                report.elided_count += 1;
+                report.bytes_freed += freed;
+            }
+            _ => {}
         }
     }
     report
@@ -400,6 +408,7 @@ fn is_summary_or_bridge(msg: &Message) -> bool {
         Message::Assistant {
             text: Some(text),
             tool_calls,
+            ..
         } => tool_calls.is_empty() && text.starts_with(SUMMARY_HEADER),
         Message::User(text) => text == CONTINUE_BRIDGE,
         _ => false,
@@ -497,7 +506,9 @@ pub fn format_for_summary(messages: &[Message], max_bytes: usize) -> String {
                 out.push_str(text);
                 out.push_str("\n\n");
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 out.push_str("ASSISTANT:\n");
                 if let Some(t) = text
                     && !t.trim().is_empty()
@@ -558,6 +569,7 @@ pub fn apply_compaction_to_messages(messages: &mut Vec<Message>, kept_tail: usiz
     let summary_text = format!("{SUMMARY_HEADER}\n{}", summary.trim());
     let mut replacement = vec![Message::Assistant {
         text: Some(summary_text),
+        reasoning: None,
         tool_calls: Vec::new(),
     }];
     if matches!(messages.get(tail_start), Some(Message::Assistant { .. })) {
@@ -576,8 +588,13 @@ pub fn estimate_message_tokens(msg: &Message) -> u32 {
         Message::System(text) | Message::User(text) => {
             estimate_str_tokens(text).max(1) + MESSAGE_OVERHEAD_TOKENS
         }
-        Message::Assistant { text, tool_calls } => {
+        Message::Assistant {
+            text,
+            reasoning,
+            tool_calls,
+        } => {
             let text_tokens = text.as_deref().map_or(0, estimate_str_tokens);
+            let reasoning_tokens = reasoning.as_deref().map_or(0, estimate_str_tokens);
             let calls_tokens: u32 = tool_calls
                 .iter()
                 .map(|c| {
@@ -588,6 +605,7 @@ pub fn estimate_message_tokens(msg: &Message) -> u32 {
                 })
                 .fold(0u32, u32::saturating_add);
             text_tokens
+                .saturating_add(reasoning_tokens)
                 .saturating_add(calls_tokens)
                 .max(1)
                 .saturating_add(MESSAGE_OVERHEAD_TOKENS)
@@ -672,6 +690,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("task".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("ok".into()),
                 tool_calls: vec![],
             },
@@ -716,6 +735,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("hi".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("hello".into()),
                 tool_calls: vec![],
             },
@@ -727,6 +747,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("first".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1"), tc("c2")],
             },
@@ -741,11 +762,13 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("done 1".into()),
                 tool_calls: vec![],
             },
             Message::User("second".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("done 2".into()),
                 tool_calls: vec![],
             },
@@ -765,6 +788,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("big task".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -774,6 +798,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c2")],
             },
@@ -783,6 +808,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("final".into()),
                 tool_calls: vec![],
             },
@@ -804,6 +830,7 @@ mod tests {
             Message::User("fix bug".into()),
             // Old step 1: bulky read_file + short edit_file confirmation.
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     ToolCall {
@@ -832,6 +859,7 @@ mod tests {
             },
             // Old step 2: bulky run output + malformed JSON args.
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     ToolCall {
@@ -860,6 +888,7 @@ mod tests {
             },
             // Protected recent step 1.
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c5")],
             },
@@ -870,6 +899,7 @@ mod tests {
             },
             // Protected recent step 2.
             Message::Assistant {
+                reasoning: None,
                 text: Some("all done".into()),
                 tool_calls: vec![],
             },
@@ -995,6 +1025,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("fix parse_duration".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -1004,11 +1035,13 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("fixed line 25".into()),
                 tool_calls: vec![],
             },
             Message::User("add a test".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("added test".into()),
                 tool_calls: vec![],
             },
@@ -1025,13 +1058,14 @@ mod tests {
         assert_eq!(history[1], Message::User("fix parse_duration".into()));
         assert!(matches!(
             &history[2],
-            Message::Assistant { text: Some(t), tool_calls }
+            Message::Assistant { text: Some(t), tool_calls, .. }
                 if tool_calls.is_empty() && t.contains("Edited src/parse.rs line 25.")
         ));
         assert_eq!(history[3], Message::User("add a test".into()));
         assert_eq!(
             history[4],
             Message::Assistant {
+                reasoning: None,
                 text: Some("added test".into()),
                 tool_calls: vec![],
             }
@@ -1047,6 +1081,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("big single-turn task".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -1056,6 +1091,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c2")],
             },
@@ -1086,6 +1122,7 @@ mod tests {
         // Appending more tool steps in the same turn must still allow a SECOND Stage 2
         // compaction (the synthetic CONTINUE_BRIDGE must not mask later step boundaries).
         history.push(Message::Assistant {
+            reasoning: None,
             text: None,
             tool_calls: vec![tc("c3")],
         });
@@ -1095,6 +1132,7 @@ mod tests {
             is_error: false,
         });
         history.push(Message::Assistant {
+            reasoning: None,
             text: None,
             tool_calls: vec![tc("c4")],
         });
@@ -1121,11 +1159,13 @@ mod tests {
             Message::System("sys".into()),
             Message::User("turn 1".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("done 1".into()),
                 tool_calls: vec![],
             },
             Message::User("big refactor".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -1135,6 +1175,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c2")],
             },
@@ -1240,6 +1281,52 @@ mod tests {
                 threshold_tokens: 1800,
                 context_window: 4000
             })
+        ));
+    }
+
+    #[test]
+    fn reasoning_counts_toward_tokens_and_stage1_strips_only_older_reasoning() {
+        let old_reasoning = "r".repeat(400);
+        let recent_reasoning = "k".repeat(200);
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("task".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: Some(old_reasoning.clone()),
+                tool_calls: Vec::new(),
+            },
+            Message::Assistant {
+                text: None,
+                reasoning: Some(recent_reasoning.clone()),
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        let with_old = estimate_message_tokens(&history[2]);
+        let without_old = estimate_message_tokens(&Message::Assistant {
+            text: None,
+            reasoning: None,
+            tool_calls: Vec::new(),
+        });
+        assert!(with_old >= without_old + 95, "{with_old} vs {without_old}");
+
+        let report = elide_old_tool_outputs(&mut history, 1);
+        assert_eq!(report.elided_count, 1);
+        assert_eq!(report.bytes_freed, old_reasoning.len());
+        assert!(matches!(
+            &history[2],
+            Message::Assistant {
+                reasoning: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &history[3],
+            Message::Assistant {
+                reasoning: Some(r),
+                ..
+            } if r == &recent_reasoning
         ));
     }
 }

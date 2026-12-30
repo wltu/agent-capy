@@ -348,6 +348,7 @@ impl AnthropicProvider {
 
         Ok(Reply {
             text: (!acc.text.is_empty()).then_some(acc.text),
+            reasoning: None,
             tool_calls,
             usage,
             timing: Some(RequestTiming {
@@ -494,7 +495,9 @@ pub(crate) fn build_request<'a>(
                     );
                 }
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut blocks = Vec::new();
                 if let Some(t) = text
                     && !t.is_empty()
@@ -656,6 +659,7 @@ mod tests {
             Message::System("be terse".into()),
             Message::User("check both files".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("".into()), // empty text block must be omitted!
                 tool_calls: vec![
                     ToolCall {
@@ -723,6 +727,7 @@ mod tests {
         let msgs = [
             Message::User("first".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),

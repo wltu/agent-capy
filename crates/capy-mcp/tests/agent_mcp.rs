@@ -140,6 +140,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
     {
         let provider = ScriptedProvider::new(vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
@@ -151,6 +152,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 timing: None,
             },
             Reply {
+                reasoning: None,
                 text: Some("understood, skipped".into()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -212,6 +214,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
     {
         let provider = ScriptedProvider::new(vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c2".into(),
@@ -223,6 +226,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 timing: None,
             },
             Reply {
+                reasoning: None,
                 text: Some("got hello mcp".into()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -272,6 +276,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
     {
         let provider = ScriptedProvider::new(vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c3".into(),
@@ -283,6 +288,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 timing: None,
             },
             Reply {
+                reasoning: None,
                 text: Some("ok, denied".into()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -342,6 +348,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
     {
         let provider = ScriptedProvider::new(vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c4".into(),
@@ -353,6 +360,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                 timing: None,
             },
             Reply {
+                reasoning: None,
                 text: Some("server crashed, continuing safely".into()),
                 tool_calls: Vec::new(),
                 usage: None,

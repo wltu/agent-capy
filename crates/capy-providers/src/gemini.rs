@@ -190,7 +190,9 @@ fn build_request<'a>(
                     push_parts(&mut contents, "user", vec![json!({ "text": text })]);
                 }
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut parts = Vec::new();
                 if let Some(t) = text
                     && !t.is_empty()
@@ -578,6 +580,7 @@ impl GeminiProvider {
 
         Ok(Reply {
             text: (!text.is_empty()).then_some(text),
+            reasoning: None,
             tool_calls,
             usage,
             timing: Some(RequestTiming {
@@ -653,6 +656,7 @@ mod tests {
             Message::System("be concise".into()),
             Message::User("read two files".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     ToolCall {

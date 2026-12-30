@@ -122,6 +122,8 @@ pub enum SessionEvent {
     },
     AssistantMessage {
         text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
         tool_calls: Vec<ToolCall>,
         ts: String,
     },
@@ -1066,9 +1068,16 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
                 messages.push(Message::User(text));
             }
             SessionEvent::AssistantMessage {
-                text, tool_calls, ..
+                text,
+                reasoning,
+                tool_calls,
+                ..
             } => {
-                messages.push(Message::Assistant { text, tool_calls });
+                messages.push(Message::Assistant {
+                    text,
+                    reasoning,
+                    tool_calls,
+                });
             }
             SessionEvent::ToolResult {
                 call_id,
@@ -1853,6 +1862,7 @@ mod tests {
                 ts: utc_now_rfc3339(),
             },
             SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("checking\nfile".into()),
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
@@ -2016,6 +2026,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![call.clone()],
                 ts: utc_now_rfc3339(),
@@ -2038,6 +2049,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("It is agent-capy.".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2053,6 +2065,7 @@ mod tests {
             vec![
                 Message::User("check Cargo.toml".into()),
                 Message::Assistant {
+                    reasoning: None,
                     text: None,
                     tool_calls: vec![call.clone()],
                 },
@@ -2062,6 +2075,7 @@ mod tests {
                     is_error: false,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("It is agent-capy.".into()),
                     tool_calls: vec![],
                 },
@@ -2081,6 +2095,7 @@ mod tests {
             .unwrap();
         resumed
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("you're welcome".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2093,6 +2108,7 @@ mod tests {
         assert_eq!(
             reloaded.messages[5],
             Message::Assistant {
+                reasoning: None,
                 text: Some("you're welcome".into()),
                 tool_calls: vec![],
             }
@@ -2115,6 +2131,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("world".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2149,6 +2166,7 @@ mod tests {
             .unwrap();
         resumed
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("back online".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2177,6 +2195,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("yo".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2198,6 +2217,7 @@ mod tests {
             .unwrap();
         resumed
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("ok".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2256,6 +2276,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     ToolCall {
@@ -2305,6 +2326,7 @@ mod tests {
         assert_eq!(
             loaded.messages[4],
             Message::Assistant {
+                reasoning: None,
                 text: Some("[interrupted]".into()),
                 tool_calls: vec![],
             }
@@ -2323,6 +2345,7 @@ mod tests {
             .unwrap();
         resumed
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("all fixed".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2349,6 +2372,7 @@ mod tests {
         assert_eq!(
             second_resume.messages[4],
             Message::Assistant {
+                reasoning: None,
                 text: Some("[interrupted]".into()),
                 tool_calls: vec![],
             }
@@ -2371,6 +2395,7 @@ mod tests {
             vec![
                 Message::User("unanswered".into()),
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[interrupted]".into()),
                     tool_calls: vec![],
                 },
@@ -2394,6 +2419,7 @@ mod tests {
             .unwrap();
         resumed2
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("done".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2510,6 +2536,7 @@ mod tests {
                 .unwrap();
             writer
                 .append(&SessionEvent::AssistantMessage {
+                    reasoning: None,
                     text: Some(format!("turn {i} answer")),
                     tool_calls: vec![],
                     ts: utc_now_rfc3339(),
@@ -2533,6 +2560,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("turn 5 answer".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2547,7 +2575,7 @@ mod tests {
         assert_eq!(loaded.messages[0], Message::User("turn 1 prompt".into()));
         assert!(matches!(
             &loaded.messages[1],
-            Message::Assistant { text: Some(t), tool_calls }
+            Message::Assistant { text: Some(t), tool_calls, .. }
                 if tool_calls.is_empty() && t.contains("edited src/parse.rs.")
         ));
         assert_eq!(loaded.messages[2], Message::User("turn 4 prompt".into()));
@@ -2579,6 +2607,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("hi".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2787,6 +2816,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("hi".into()),
                 tool_calls: Vec::new(),
                 ts: utc_now_rfc3339(),
@@ -2827,6 +2857,7 @@ mod tests {
         })
         .unwrap();
         w.append(&SessionEvent::AssistantMessage {
+            reasoning: None,
             text: Some("a1".into()),
             tool_calls: Vec::new(),
             ts: utc_now_rfc3339(),
@@ -2838,6 +2869,7 @@ mod tests {
         })
         .unwrap();
         w.append(&SessionEvent::AssistantMessage {
+            reasoning: None,
             text: Some("a2".into()),
             tool_calls: Vec::new(),
             ts: utc_now_rfc3339(),
@@ -2893,6 +2925,7 @@ mod tests {
         })
         .unwrap();
         w.append(&SessionEvent::AssistantMessage {
+            reasoning: None,
             text: Some("a3".into()),
             tool_calls: Vec::new(),
             ts: utc_now_rfc3339(),
@@ -2933,6 +2966,7 @@ mod tests {
                 ts: utc_now_rfc3339(),
             },
             SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2949,6 +2983,7 @@ mod tests {
                 ts: utc_now_rfc3339(),
             },
             SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("done".into()),
                 tool_calls: vec![],
                 ts: utc_now_rfc3339(),
@@ -2966,6 +3001,7 @@ mod tests {
         })
         .unwrap();
         w.append(&SessionEvent::AssistantMessage {
+            reasoning: None,
             text: Some("a1".into()),
             tool_calls: vec![],
             ts: utc_now_rfc3339(),

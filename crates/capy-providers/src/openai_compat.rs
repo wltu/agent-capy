@@ -94,6 +94,7 @@ impl Provider for OpenAiCompatClient {
             ChatOptions::default(),
             self.max_completion_tokens,
             self.profile.send_session_id,
+            !is_official_openai_url(&self.url),
         );
         serde_json::to_value(payload).expect("PostData serialization should not fail")
     }
@@ -105,7 +106,15 @@ pub fn build_request<'a>(
     messages: &'a [Message],
     tools: &'a [ToolSpec],
 ) -> PostData<'a> {
-    build_request_full(model, messages, tools, ChatOptions::default(), None, false)
+    build_request_full(
+        model,
+        messages,
+        tools,
+        ChatOptions::default(),
+        None,
+        false,
+        true,
+    )
 }
 
 #[cfg(test)]
@@ -127,12 +136,18 @@ pub fn build_request_with_reasoning<'a>(
         },
         None,
         false,
+        true,
     )
 }
 
 fn is_openai_reasoning_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.starts_with("gpt-5")
+}
+
+fn is_official_openai_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("://api.openai.com/") || lower.ends_with("://api.openai.com")
 }
 
 fn build_request_full<'a>(
@@ -142,6 +157,7 @@ fn build_request_full<'a>(
     options: ChatOptions<'a>,
     max_completion_tokens: Option<u32>,
     send_session_id: bool,
+    send_reasoning_content: bool,
 ) -> PostData<'a> {
     let temperature = if is_openai_reasoning_model(model) {
         None
@@ -150,7 +166,10 @@ fn build_request_full<'a>(
     };
     PostData {
         model,
-        messages: messages.iter().map(to_wire).collect(),
+        messages: messages
+            .iter()
+            .map(|m| to_wire(m, send_reasoning_content))
+            .collect(),
         tools: tools.iter().map(WireTool::from).collect(),
         stream: true,
         stream_options: StreamOptions {
@@ -321,6 +340,7 @@ impl OpenAiCompatClient {
         options: ChatOptions<'_>,
         mut sink: impl EventSink,
     ) -> Result<Reply, ProviderError> {
+        let send_reasoning_content = !is_official_openai_url(&self.url);
         let payload = build_request_full(
             &self.model,
             messages,
@@ -328,6 +348,7 @@ impl OpenAiCompatClient {
             options,
             self.max_completion_tokens,
             self.profile.send_session_id,
+            send_reasoning_content,
         );
         let started = std::time::Instant::now();
         let mut first_token_ms: Option<u64> = None;
@@ -362,6 +383,7 @@ impl OpenAiCompatClient {
                     fallback_opts,
                     self.max_completion_tokens,
                     self.profile.send_session_id,
+                    send_reasoning_content,
                 );
                 send_request(
                     self.profile,
@@ -461,6 +483,7 @@ impl OpenAiCompatClient {
 
         Ok(Reply {
             text: (!acc.text.is_empty()).then_some(acc.text),
+            reasoning: (!acc.reasoning.is_empty()).then_some(acc.reasoning),
             tool_calls,
             usage,
             timing: Some(RequestTiming {
@@ -478,6 +501,8 @@ struct WireRequestMessage<'a> {
     role: &'static str, // "system" | "user" | "assistant" | "tool"
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<WireToolCall<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -512,7 +537,7 @@ pub struct PostData<'a> {
 #[derive(Default)]
 struct OpenAiStreamAcc {
     text: String,
-    reasoning_bytes: usize,
+    reasoning: String,
     tool_calls: std::collections::BTreeMap<usize, PartialToolCall>,
     usage: Option<Usage>,
     saw_done: bool,
@@ -524,13 +549,13 @@ impl OpenAiStreamAcc {
     fn progress(&self) -> StreamProgress {
         StreamProgress {
             text_bytes: self.text.len(),
-            reasoning_bytes: self.reasoning_bytes,
+            reasoning_bytes: self.reasoning.len(),
             tool_calls: self.tool_calls.len(),
         }
     }
 
     fn has_first_output(&self) -> bool {
-        !self.text.is_empty() || self.reasoning_bytes > 0 || !self.tool_calls.is_empty()
+        !self.text.is_empty() || !self.reasoning.is_empty() || !self.tool_calls.is_empty()
     }
 }
 
@@ -583,7 +608,7 @@ async fn process_openai_sse_data<S: EventSink>(
             .filter(|s| !s.is_empty())
             .or_else(|| choice.delta.reasoning_content.filter(|s| !s.is_empty()));
         if let Some(reason) = reasoning {
-            acc.reasoning_bytes += reason.len();
+            acc.reasoning.push_str(&reason);
             if !sink.emit(StreamEvent::Reasoning(reason)).await {
                 return Ok(OpenAiEventControl::StoppedEarly);
             }
@@ -669,26 +694,35 @@ struct WireFunction<'a> {
     arguments: &'a str,
 }
 
-fn to_wire(m: &Message) -> WireRequestMessage<'_> {
+fn to_wire(m: &Message, send_reasoning_content: bool) -> WireRequestMessage<'_> {
     match m {
         Message::System(text) => WireRequestMessage {
             role: "system",
             content: Some(text.as_str()),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
         },
         Message::User(text) => WireRequestMessage {
             role: "user",
             content: Some(text.as_str()),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
         },
-        Message::Assistant { text, tool_calls } => WireRequestMessage {
+        Message::Assistant {
+            text,
+            reasoning,
+            tool_calls,
+        } => WireRequestMessage {
             role: "assistant",
             // strict servers reject an assistant message with neither content nor tool_calls
             content: text
                 .as_deref()
                 .or_else(|| tool_calls.is_empty().then_some("")),
+            reasoning_content: send_reasoning_content
+                .then(|| reasoning.as_deref().filter(|s| !s.is_empty()))
+                .flatten(),
             tool_calls: (!tool_calls.is_empty()).then(|| {
                 tool_calls
                     .iter()
@@ -709,6 +743,7 @@ fn to_wire(m: &Message) -> WireRequestMessage<'_> {
         } => WireRequestMessage {
             role: "tool",
             content: Some(content.as_str()),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: Some(call_id.as_str()),
         },
@@ -744,7 +779,7 @@ mod tests {
             is_error: false,
         };
         assert_eq!(
-            serde_json::to_value(to_wire(&m)).unwrap(),
+            serde_json::to_value(to_wire(&m, true)).unwrap(),
             serde_json::json!({"role": "tool", "content": "ok", "tool_call_id": "abc"})
         );
     }
@@ -753,7 +788,7 @@ mod tests {
     fn system_message_serializes() {
         let m = Message::System("hello world".into());
         assert_eq!(
-            serde_json::to_value(to_wire(&m)).unwrap(),
+            serde_json::to_value(to_wire(&m, true)).unwrap(),
             serde_json::json!({"role": "system", "content": "hello world"})
         );
     }
@@ -761,6 +796,7 @@ mod tests {
     #[test]
     fn assistant_tool_call_serializes_nested() {
         let m = Message::Assistant {
+            reasoning: None,
             text: None,
             tool_calls: vec![ToolCall {
                 id: "call_1".into(),
@@ -769,7 +805,7 @@ mod tests {
                 opaque_metadata: None,
             }],
         };
-        let v = serde_json::to_value(to_wire(&m)).unwrap();
+        let v = serde_json::to_value(to_wire(&m, true)).unwrap();
         let call = &v["tool_calls"][0];
         assert_eq!(v["role"], "assistant");
         assert_eq!(call["id"], "call_1");
@@ -783,10 +819,11 @@ mod tests {
     #[test]
     fn assistant_without_tool_calls_omits_the_key() {
         let m = Message::Assistant {
+            reasoning: None,
             text: Some("hi".into()),
             tool_calls: vec![],
         };
-        let v = serde_json::to_value(to_wire(&m)).unwrap();
+        let v = serde_json::to_value(to_wire(&m, true)).unwrap();
         assert!(v.get("tool_calls").is_none());
         assert_eq!(v["content"], "hi");
     }
@@ -794,11 +831,12 @@ mod tests {
     #[test]
     fn empty_assistant_still_sends_content() {
         let m = Message::Assistant {
+            reasoning: None,
             text: None,
             tool_calls: vec![],
         };
         assert_eq!(
-            serde_json::to_value(to_wire(&m)).unwrap(),
+            serde_json::to_value(to_wire(&m, true)).unwrap(),
             serde_json::json!({"role": "assistant", "content": ""})
         );
     }
@@ -1232,9 +1270,10 @@ mod tests {
         let expected_fixture: serde_json::Value = serde_json::from_str(json_raw).unwrap();
         let expected_call = &expected_fixture["choices"][0]["message"]["tool_calls"][0];
         let back = serde_json::to_value(to_wire(&Message::Assistant {
+            reasoning: None,
             text: whole_reply.text.clone(),
             tool_calls: whole_reply.tool_calls.clone(),
-        }))
+        }, true))
         .unwrap();
         assert_eq!(back["tool_calls"][0]["type"], expected_call["type"]);
         assert_eq!(back["tool_calls"][0]["function"], expected_call["function"]);
@@ -1579,6 +1618,7 @@ mod tests {
             },
             None,
             false,
+            false,
         ))
         .unwrap();
         assert!(
@@ -1598,6 +1638,7 @@ mod tests {
                 session_id: Some("sess-ignored"),
             },
             None,
+            false,
             false,
         ))
         .unwrap();
@@ -1620,10 +1661,47 @@ mod tests {
             },
             Some(4096),
             true,
+            true,
         ))
         .unwrap();
         assert_eq!(session_req["session_id"], "sess-kept");
         assert_eq!(session_req["max_completion_tokens"], 4096);
+    }
+
+    #[test]
+    fn reasoning_content_is_forwarded_for_compat_endpoints_and_omitted_for_official_openai() {
+        assert!(is_official_openai_url(
+            "https://api.openai.com/v1/chat/completions"
+        ));
+        assert!(!is_official_openai_url(
+            "http://host.docker.internal:8080/v1/chat/completions"
+        ));
+        assert!(!is_official_openai_url(
+            "http://127.0.0.1:11434/v1/chat/completions"
+        ));
+
+        let msg = Message::Assistant {
+            text: None,
+            reasoning: Some("plan: inspect spec, then write pipeline".into()),
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "todo_write".into(),
+                arguments: r#"{"todos":[]}"#.into(),
+                opaque_metadata: None,
+            }],
+        };
+
+        let compat = serde_json::to_value(to_wire(&msg, true)).unwrap();
+        assert_eq!(
+            compat["reasoning_content"],
+            "plan: inspect spec, then write pipeline"
+        );
+
+        let official = serde_json::to_value(to_wire(&msg, false)).unwrap();
+        assert!(
+            official.get("reasoning_content").is_none(),
+            "official OpenAI endpoint must not receive reasoning_content: {official}"
+        );
     }
 
     #[tokio::test]
@@ -1658,6 +1736,7 @@ mod tests {
             }
         }
         assert_eq!(chunks, vec!["step 1", " step 2"]);
-        assert_eq!(acc.reasoning_bytes, "step 1 step 2".len());
+        assert_eq!(acc.reasoning, "step 1 step 2");
+        assert_eq!(acc.progress().reasoning_bytes, "step 1 step 2".len());
     }
 }

@@ -666,6 +666,7 @@ mod tests {
             let text = self.0.clone();
             Box::pin(async move {
                 Ok(Reply {
+                    reasoning: None,
                     text: Some(text),
                     tool_calls: vec![],
                     usage: Some((50, 20)),

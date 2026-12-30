@@ -465,11 +465,13 @@ pub fn repair_resumed_history(history: &mut Vec<Message>) -> ResumedRepair {
         Some(Message::ToolResult { .. }) => {
             events.push(SessionEvent::AssistantMessage {
                 text: Some("[interrupted]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
             });
             history.push(Message::Assistant {
                 text: Some("[interrupted]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
             });
             warnings.push("closed interrupted tool turn before resuming".into());
@@ -477,11 +479,13 @@ pub fn repair_resumed_history(history: &mut Vec<Message>) -> ResumedRepair {
         Some(Message::User(_)) => {
             events.push(SessionEvent::AssistantMessage {
                 text: Some("[interrupted]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
             });
             history.push(Message::Assistant {
                 text: Some("[interrupted]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
             });
             warnings.push("previous prompt was interrupted before a reply".into());
@@ -495,8 +499,9 @@ pub fn repair_resumed_history(history: &mut Vec<Message>) -> ResumedRepair {
 fn drop_trailing_empty_assistant(history: &mut Vec<Message>) -> bool {
     if matches!(
         history.last(),
-        Some(Message::Assistant { text, tool_calls })
-            if tool_calls.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty())
+        Some(Message::Assistant {
+            text, tool_calls, ..
+        }) if tool_calls.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty())
     ) {
         history.pop();
         true
@@ -611,12 +616,14 @@ fn repair_history_with_session(
             if let Some(writer) = session {
                 writer.append_or_warn(&SessionEvent::AssistantMessage {
                     text: Some("[cancelled]".into()),
+                    reasoning: None,
                     tool_calls: Vec::new(),
                     ts: session::utc_now_rfc3339(),
                 });
             }
             history.push(Message::Assistant {
                 text: Some("[cancelled]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
             });
         }
@@ -624,12 +631,14 @@ fn repair_history_with_session(
             if let Some(writer) = session {
                 writer.append_or_warn(&SessionEvent::AssistantMessage {
                     text: Some("[failed]".into()),
+                    reasoning: None,
                     tool_calls: Vec::new(),
                     ts: session::utc_now_rfc3339(),
                 });
             }
             history.push(Message::Assistant {
                 text: Some("[failed]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
             });
         }
@@ -639,11 +648,13 @@ fn repair_history_with_session(
                 // the turn on disk and in memory to keep transcript replay in sync.
                 writer.append_or_warn(&SessionEvent::AssistantMessage {
                     text: Some("[failed]".into()),
+                    reasoning: None,
                     tool_calls: Vec::new(),
                     ts: session::utc_now_rfc3339(),
                 });
                 history.push(Message::Assistant {
                     text: Some("[failed]".into()),
+                    reasoning: None,
                     tool_calls: Vec::new(),
                 });
             } else {
@@ -737,12 +748,14 @@ async fn run_inner(
                     if let Some(writer) = session.as_deref_mut() {
                         writer.append_or_warn(&SessionEvent::AssistantMessage {
                             text: Some(closing.clone()),
+                            reasoning: None,
                             tool_calls: Vec::new(),
                             ts: session::utc_now_rfc3339(),
                         });
                     }
                     history.push(Message::Assistant {
                         text: Some(closing),
+                        reasoning: None,
                         tool_calls: Vec::new(),
                     });
                     let _ = emit(&events, AgentEvent::TurnDone).await;
@@ -794,12 +807,14 @@ async fn run_inner(
                     if let Some(writer) = session.as_deref_mut() {
                         writer.append_or_warn(&SessionEvent::AssistantMessage {
                             text: Some(closing.clone()),
+                            reasoning: None,
                             tool_calls: Vec::new(),
                             ts: session::utc_now_rfc3339(),
                         });
                     }
                     history.push(Message::Assistant {
                         text: Some(closing),
+                        reasoning: None,
                         tool_calls: Vec::new(),
                     });
                     let _ = emit(&events, AgentEvent::TurnDone).await;
@@ -974,6 +989,7 @@ async fn run_inner(
                                     let summary_tokens =
                                         context::estimate_message_tokens(&Message::Assistant {
                                             text: Some(summary_text.clone()),
+                                            reasoning: None,
                                             tool_calls: Vec::new(),
                                         });
                                     if summary_tokens >= middle_tokens {
@@ -1170,12 +1186,14 @@ async fn run_inner(
         if has_content && let Some(writer) = session.as_deref_mut() {
             writer.append_or_warn(&SessionEvent::AssistantMessage {
                 text: reply.text.clone(),
+                reasoning: reply.reasoning.clone(),
                 tool_calls: reply.tool_calls.clone(),
                 ts: session::utc_now_rfc3339(),
             });
         }
         history.push(Message::Assistant {
             text: reply.text.clone(),
+            reasoning: reply.reasoning.clone(),
             tool_calls: reply.tool_calls.clone(),
         });
 
@@ -1620,12 +1638,14 @@ async fn finish_on_stop_flag(
     if let Some(writer) = session {
         writer.append_or_warn(&SessionEvent::AssistantMessage {
             text: Some(final_content.clone()),
+            reasoning: None,
             tool_calls: Vec::new(),
             ts: session::utc_now_rfc3339(),
         });
     }
     history.push(Message::Assistant {
         text: Some(final_content.clone()),
+        reasoning: None,
         tool_calls: Vec::new(),
     });
     if !emit(events, AgentEvent::TextDelta(final_content)).await {
@@ -1787,6 +1807,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("hi".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("hello".into()),
                 tool_calls: vec![],
             },
@@ -1806,6 +1827,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("q1".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("a1".into()),
                 tool_calls: vec![],
             },
@@ -1820,6 +1842,7 @@ mod tests {
         assert_eq!(
             h.last(),
             Some(&Message::Assistant {
+                reasoning: None,
                 text: Some("[cancelled]".into()),
                 tool_calls: vec![],
             })
@@ -1838,6 +1861,7 @@ mod tests {
         let mut h = completed.clone();
         h.push(Message::User("q2".into()));
         h.push(Message::Assistant {
+            reasoning: None,
             text: Some("   ".into()),
             tool_calls: vec![],
         });
@@ -1848,6 +1872,7 @@ mod tests {
         let mut h = completed.clone();
         h.push(Message::User("q2".into()));
         h.push(Message::Assistant {
+            reasoning: None,
             text: None,
             tool_calls: vec![],
         });
@@ -1856,6 +1881,7 @@ mod tests {
         assert_eq!(
             h.last(),
             Some(&Message::Assistant {
+                reasoning: None,
                 text: Some("[cancelled]".into()),
                 tool_calls: vec![],
             })
@@ -1865,6 +1891,7 @@ mod tests {
         let with_tool = vec![
             Message::User("q".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -1876,6 +1903,7 @@ mod tests {
         ];
         let mut h = with_tool.clone();
         h.push(Message::Assistant {
+            reasoning: None,
             text: Some("".into()),
             tool_calls: vec![],
         });
@@ -1884,6 +1912,7 @@ mod tests {
         assert_eq!(
             h.last(),
             Some(&Message::Assistant {
+                reasoning: None,
                 text: Some("[failed]".into()),
                 tool_calls: vec![],
             })
@@ -1894,6 +1923,7 @@ mod tests {
 
         let mut h = with_tool.clone();
         h.push(Message::Assistant {
+            reasoning: None,
             text: None,
             tool_calls: vec![],
         });
@@ -1902,6 +1932,7 @@ mod tests {
         assert_eq!(
             h.last(),
             Some(&Message::Assistant {
+                reasoning: None,
                 text: Some("[cancelled]".into()),
                 tool_calls: vec![],
             })
@@ -1914,6 +1945,7 @@ mod tests {
         let mut h = vec![
             Message::User("run".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
             },
@@ -1943,6 +1975,7 @@ mod tests {
                     is_error: true,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[cancelled]".into()),
                     tool_calls: vec![],
                 },
@@ -1956,6 +1989,7 @@ mod tests {
         let mut h = vec![
             Message::User("run".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
             },
@@ -1989,6 +2023,7 @@ mod tests {
                     is_error: true,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[cancelled]".into()),
                     tool_calls: vec![],
                 },
@@ -1999,6 +2034,7 @@ mod tests {
         let mut h = vec![
             Message::User("run".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
             },
@@ -2027,6 +2063,7 @@ mod tests {
                     is_error: true,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[failed]".into()),
                     tool_calls: vec![],
                 },
@@ -2036,6 +2073,7 @@ mod tests {
         let mut h = vec![
             Message::User("run".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -2054,6 +2092,7 @@ mod tests {
                     is_error: true,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[failed]".into()),
                     tool_calls: vec![],
                 },
@@ -2064,6 +2103,7 @@ mod tests {
         let mut h = vec![
             Message::User("run".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc(""), tc("")],
             },
@@ -2092,6 +2132,7 @@ mod tests {
                     is_error: true,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[cancelled]".into()),
                     tool_calls: vec![],
                 },
@@ -2127,6 +2168,7 @@ mod tests {
         assert_eq!(
             history.last(),
             Some(&Message::Assistant {
+                reasoning: None,
                 text: Some("[failed]".into()),
                 tool_calls: vec![],
             })
@@ -2169,6 +2211,7 @@ mod tests {
                 Box::pin(async {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     Ok(provider::Reply {
+                        reasoning: None,
                         text: Some("late".into()),
                         tool_calls: Vec::new(),
                         usage: None,
@@ -2231,6 +2274,7 @@ mod tests {
                         })
                     } else {
                         Ok(provider::Reply {
+                            reasoning: None,
                             text: Some("compact summary".into()),
                             tool_calls: Vec::new(),
                             usage: None,
@@ -2342,6 +2386,7 @@ mod tests {
                     },
                 ],
                 provider::Reply {
+                    reasoning: None,
                     text: None,
                     tool_calls: vec![crate::message::ToolCall {
                         id: "c1".into(),
@@ -2359,6 +2404,7 @@ mod tests {
                     StreamEvent::Text("hello from fake".into()),
                 ],
                 provider::Reply {
+                    reasoning: None,
                     text: Some("echoed: hello from fake".into()),
                     tool_calls: Vec::new(),
                     usage: Some((20, 8)),
@@ -2443,6 +2489,7 @@ mod tests {
         let provider = FakeProvider::new(vec![(
             vec![],
             provider::Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     crate::message::ToolCall {
@@ -2535,8 +2582,7 @@ mod tests {
             history.last(),
             Some(Message::Assistant {
                 text: Some(t),
-                tool_calls,
-            }) if t == "feature verified" && tool_calls.is_empty()
+                tool_calls, .. }) if t == "feature verified" && tool_calls.is_empty()
         ));
     }
 
@@ -2574,6 +2620,7 @@ mod tests {
                 let id = format!("c{}", *n);
                 Box::pin(async move {
                     Ok(provider::Reply {
+                        reasoning: None,
                         text: None,
                         tool_calls: vec![crate::message::ToolCall {
                             id,
@@ -2715,6 +2762,7 @@ mod tests {
                 *self.calls.lock().unwrap() += 1;
                 Box::pin(async {
                     Ok(provider::Reply {
+                        reasoning: None,
                         text: Some("All done!".into()),
                         tool_calls: Vec::new(),
                         usage: Some((10, 5)),
@@ -2878,6 +2926,7 @@ mod tests {
                 *t += 1;
                 let reply = if *t == 1 {
                     provider::Reply {
+                        reasoning: None,
                         text: None,
                         tool_calls: self.calls.clone(),
                         usage: Some((10, 5)),
@@ -2885,6 +2934,7 @@ mod tests {
                     }
                 } else {
                     provider::Reply {
+                        reasoning: None,
                         text: Some("done".into()),
                         tool_calls: Vec::new(),
                         usage: Some((10, 5)),
@@ -3144,6 +3194,7 @@ mod tests {
                 Box::pin(async move {
                     if turn == 1 {
                         Ok(provider::Reply {
+                            reasoning: None,
                             text: None,
                             tool_calls: vec![crate::message::ToolCall {
                                 id: "w1".into(),
@@ -3156,6 +3207,7 @@ mod tests {
                         })
                     } else {
                         Ok(provider::Reply {
+                            reasoning: None,
                             text: Some("done".into()),
                             tool_calls: Vec::new(),
                             usage: None,
@@ -3183,6 +3235,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("old".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![crate::message::ToolCall {
                     id: "old1".into(),
@@ -3197,6 +3250,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![crate::message::ToolCall {
                     id: "old2".into(),
@@ -3211,6 +3265,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("ok".into()),
                 tool_calls: Vec::new(),
             },
@@ -3278,5 +3333,116 @@ mod tests {
             cp1_pos < split,
             "Checkpoint(step: 1) at {cp1_pos} must remain before step_split_index ({split})"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_preserves_assistant_reasoning_across_tool_calls() {
+        struct EchoTool;
+        impl tools::Tool for EchoTool {
+            fn name(&self) -> &str {
+                "echo"
+            }
+            fn spec(&self) -> tools::ToolSpec {
+                tools::ToolSpec {
+                    name: "echo".into(),
+                    description: "echo".into(),
+                    parameters: serde_json::json!({"type": "object", "properties": {}}),
+                }
+            }
+            fn run<'a>(&'a self, _input: serde_json::Value) -> tools::ToolFuture<'a> {
+                Box::pin(async { Ok("ok".into()) })
+            }
+            fn preview(&self, _input: &serde_json::Value) -> Result<String, tools::ToolError> {
+                Ok("echo".into())
+            }
+            fn is_read_only(&self) -> bool {
+                true
+            }
+        }
+
+        struct CapturingProvider {
+            seen: std::sync::Mutex<Vec<Vec<Message>>>,
+        }
+        impl Provider for CapturingProvider {
+            fn name(&self) -> &str {
+                "test"
+            }
+            fn model(&self) -> &str {
+                "test-model"
+            }
+            fn endpoint_display(&self) -> &str {
+                "test"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: provider::ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<provider::StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(messages.to_vec());
+                let step = seen.len();
+                Box::pin(async move {
+                    if step == 1 {
+                        Ok(provider::Reply {
+                            text: None,
+                            reasoning: Some("full architecture plan and edge cases".into()),
+                            tool_calls: vec![crate::message::ToolCall {
+                                id: "c1".into(),
+                                name: "echo".into(),
+                                arguments: "{}".into(),
+                                opaque_metadata: None,
+                            }],
+                            usage: Some((100, 50)),
+                            timing: None,
+                        })
+                    } else {
+                        Ok(provider::Reply {
+                            text: Some("done".into()),
+                            reasoning: Some("short follow-up".into()),
+                            tool_calls: Vec::new(),
+                            usage: Some((160, 10)),
+                            timing: None,
+                        })
+                    }
+                })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        let mut reg = tools::Registry::new();
+        reg.register(Box::new(EchoTool));
+        let mut policy = policy::Policy::default().with_override("echo", policy::Decision::Allow);
+        let provider = CapturingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let cfg = Config {
+            max_turns: 4,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+        let (res, ()) = tokio::join!(
+            run(&provider, &cfg, &reg, &mut policy, &mut history, tx),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        res.unwrap();
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(matches!(
+            &seen[1][2],
+            Message::Assistant {
+                reasoning: Some(r),
+                ..
+            } if r == "full architecture plan and edge cases"
+        ));
     }
 }

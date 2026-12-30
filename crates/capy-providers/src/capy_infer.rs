@@ -139,7 +139,11 @@ impl CapyInferProvider {
             .map(|msg| match msg {
                 Message::System(content) => json!({ "role": "system", "content": content }),
                 Message::User(content) => json!({ "role": "user", "content": content }),
-                Message::Assistant { text, tool_calls } => {
+                Message::Assistant {
+                    text,
+                    reasoning,
+                    tool_calls,
+                } => {
                     let mut obj = serde_json::Map::new();
                     obj.insert("role".into(), json!("assistant"));
                     if let Some(t) = text {
@@ -148,6 +152,9 @@ impl CapyInferProvider {
                         obj.insert("content".into(), json!(""));
                     } else {
                         obj.insert("content".into(), Value::Null);
+                    }
+                    if let Some(r) = reasoning.as_deref().filter(|s| !s.is_empty()) {
+                        obj.insert("reasoning_content".into(), json!(r));
                     }
                     if !tool_calls.is_empty() {
                         let calls: Vec<Value> = tool_calls
@@ -386,6 +393,7 @@ impl Provider for CapyInferProvider {
                 let mut reader = BufReader::new(reader);
                 let mut line_buf = Vec::new();
                 let mut text = String::new();
+                let mut reasoning = String::new();
                 let mut tool_calls = Vec::new();
                 let mut first_token_ms: Option<u64> = None;
                 let mut stopped_early = false;
@@ -447,6 +455,7 @@ impl Provider for CapyInferProvider {
                                 first_token_ms = Some(started.elapsed().as_millis() as u64);
                             }
                             progress.reasoning_bytes += delta.len();
+                            reasoning.push_str(&delta);
                             if !crate::emit_sink(&sink, StreamEvent::Reasoning(delta)).await {
                                 stopped_early = true;
                                 break;
@@ -492,6 +501,7 @@ impl Provider for CapyInferProvider {
                                 .map(|ms| ms.round() as u64);
                             return Ok(Reply {
                                 text: (!text.is_empty()).then_some(text),
+                                reasoning: (!reasoning.is_empty()).then_some(reasoning),
                                 tool_calls,
                                 usage: Some((usage.prompt_tokens, usage.completion_tokens)),
                                 timing: Some(RequestTiming {
@@ -516,6 +526,7 @@ impl Provider for CapyInferProvider {
                 if stopped_early {
                     return Ok(Reply {
                         text: (!text.is_empty()).then_some(text),
+                        reasoning: (!reasoning.is_empty()).then_some(reasoning),
                         tool_calls,
                         usage: None,
                         timing: None,
@@ -686,6 +697,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("hi".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
@@ -866,5 +878,31 @@ mod http_tests {
         assert_eq!(reqs[0]["max_completion_tokens"], 4096);
         assert_eq!(reqs[0]["session_id"], "sess-http-99");
         assert_eq!(reqs[0]["model"], "muse-glimmer-1.5-4bit");
+    }
+
+    #[test]
+    fn capy_infer_dry_run_forwards_reasoning_content_on_both_transports() {
+        let msgs = [
+            Message::User("task".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: Some("full design plan".into()),
+                tool_calls: vec![capy_core::message::ToolCall {
+                    id: "call_1".into(),
+                    name: "todo_write".into(),
+                    arguments: r#"{"todos":[]}"#.into(),
+                    opaque_metadata: None,
+                }],
+            },
+        ];
+
+        for endpoint in ["http://127.0.0.1:8080/v1", "/tmp/capy-infer.sock"] {
+            let provider = CapyInferProvider::new(endpoint, "muse-glimmer-1.5-4bit", Some(4096));
+            let payload = provider.dry_run_request(&msgs, &[]);
+            assert_eq!(
+                payload["messages"][1]["reasoning_content"], "full design plan",
+                "endpoint={endpoint} payload={payload}"
+            );
+        }
     }
 }

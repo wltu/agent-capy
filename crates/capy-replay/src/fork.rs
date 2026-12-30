@@ -345,6 +345,7 @@ mod tests {
             .unwrap();
         parent
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("wrote v1".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
@@ -379,6 +380,7 @@ mod tests {
             .unwrap();
         parent
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("wrote v2".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
@@ -447,6 +449,7 @@ mod tests {
             .unwrap();
         broken
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
@@ -503,6 +506,7 @@ mod tests {
             .unwrap();
         parent
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("a1".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
@@ -539,6 +543,7 @@ mod tests {
             .unwrap();
         parent
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("a2".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),

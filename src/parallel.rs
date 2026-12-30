@@ -1102,6 +1102,7 @@ pub fn append_parallel_summary_to_session(
     history.push(Message::User(user_msg.clone()));
     history.push(Message::Assistant {
         text: Some(assistant_msg.clone()),
+        reasoning: None,
         tool_calls: Vec::new(),
     });
     if let Some(writer) = session {
@@ -1111,6 +1112,7 @@ pub fn append_parallel_summary_to_session(
         });
         writer.append_or_warn(&SessionEvent::AssistantMessage {
             text: Some(assistant_msg),
+            reasoning: None,
             tool_calls: Vec::new(),
             ts: session::utc_now_rfc3339(),
         });

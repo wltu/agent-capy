@@ -77,6 +77,7 @@ impl Provider for FakeProvider {
     ) -> ChatFuture<'a> {
         self.seen_tools.lock().unwrap().push(tools.to_vec());
         let reply = self.replies.lock().unwrap().pop_front().unwrap_or(Reply {
+            reasoning: None,
             text: Some("done".into()),
             tool_calls: Vec::new(),
             usage: Some((10, 5)),
@@ -175,6 +176,7 @@ async fn ng7_rust_word_count_runs_through_wasm_tool_agent_and_policy() {
     // Drive through capy-core::agent::run with FakeProvider.
     let provider = FakeProvider::new(vec![
         Reply {
+            reasoning: None,
             text: None,
             tool_calls: vec![ToolCall {
                 id: "tc-1".into(),
@@ -186,6 +188,7 @@ async fn ng7_rust_word_count_runs_through_wasm_tool_agent_and_policy() {
             timing: None,
         },
         Reply {
+            reasoning: None,
             text: Some("Counted words in src/main.rs.".into()),
             tool_calls: Vec::new(),
             usage: Some((30, 10)),

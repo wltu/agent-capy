@@ -290,7 +290,10 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                 pending_usage = Some((*prompt_tokens, *completion_tokens));
             }
             SessionEvent::AssistantMessage {
-                text, tool_calls, ..
+                text,
+                reasoning,
+                tool_calls,
+                ..
             } => {
                 step_counter += 1;
                 let (step, request) = match pending_main_req.take() {
@@ -315,6 +318,7 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                     expected_tools: active_tool_specs.clone(),
                     reply: Reply {
                         text: text.clone(),
+                        reasoning: reasoning.clone(),
                         tool_calls: tool_calls.clone(),
                         usage,
                         timing: None,
@@ -322,6 +326,7 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                 });
                 history_sim.push(Message::Assistant {
                     text: text.clone(),
+                    reasoning: reasoning.clone(),
                     tool_calls: tool_calls.clone(),
                 });
             }
@@ -409,6 +414,7 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                         expected_tools: Vec::new(),
                         reply: Reply {
                             text: Some(summary.clone()),
+                            reasoning: None,
                             tool_calls: Vec::new(),
                             usage,
                             timing: None,
@@ -595,6 +601,7 @@ impl Provider for ReplayProvider {
                     });
                     return Ok(Reply {
                         text: Some("[replay stopped: extra turn]".into()),
+                        reasoning: None,
                         tool_calls: Vec::new(),
                         usage: None,
                         timing: None,
@@ -1112,6 +1119,7 @@ mod tests {
         let provider = ScriptedProvider {
             replies: Mutex::new(VecDeque::from([
                 Reply {
+                    reasoning: None,
                     text: None,
                     tool_calls: vec![ToolCall {
                         id: "c1".into(),
@@ -1123,6 +1131,7 @@ mod tests {
                     timing: None,
                 },
                 Reply {
+                    reasoning: None,
                     text: Some("Done echoing hello!".into()),
                     tool_calls: Vec::new(),
                     usage: Some((150, 15)),
@@ -1274,6 +1283,7 @@ mod tests {
         let provider = ScriptedProvider {
             replies: Mutex::new(VecDeque::from([
                 Reply {
+                    reasoning: None,
                     text: None,
                     tool_calls: vec![
                         ToolCall {
@@ -1293,6 +1303,7 @@ mod tests {
                     timing: None,
                 },
                 Reply {
+                    reasoning: None,
                     text: Some("Handled both.".into()),
                     tool_calls: Vec::new(),
                     usage: Some((40, 12)),
