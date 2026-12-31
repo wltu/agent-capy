@@ -528,23 +528,27 @@ class CapyAgent(BaseAgent):
         total_cost: float | None = None
         final_result: dict[str, Any] | None = None
 
-        for raw_line in stream_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw_line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        # Split strictly on `\n` (not `str.splitlines()`), because embedded control/Unicode
+        # line separators (`\x0b`, `\x0c`, `\u2028`, `\u2029`) inside tool outputs in a
+        # JSONL record would otherwise split a valid JSON line into broken fragments.
+        with stream_path.open(encoding="utf-8", errors="replace", newline="\n") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
 
-            etype = event.get("type")
-            if etype == "usage":
-                total_prompt += int(event.get("prompt_tokens") or 0)
-                total_completion += int(event.get("completion_tokens") or 0)
-                if event.get("cost_usd") is not None:
-                    total_cost = (total_cost or 0.0) + float(event["cost_usd"])
-            elif etype == "result":
-                final_result = event
+                etype = event.get("type")
+                if etype == "usage":
+                    total_prompt += int(event.get("prompt_tokens") or 0)
+                    total_completion += int(event.get("completion_tokens") or 0)
+                    if event.get("cost_usd") is not None:
+                        total_cost = (total_cost or 0.0) + float(event["cost_usd"])
+                elif etype == "result":
+                    final_result = event
 
         if final_result:
             usage = final_result.get("usage") or {}

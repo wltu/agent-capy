@@ -1377,11 +1377,14 @@ async fn build_runtime(
         // without host MCP servers.
         None
     } else {
+        // Always emit MCP startup warnings to stderr outside the TUI (stderr is separate from
+        // JSON stdout, so suppressing them in `--output-format stream-json` would hide failed
+        // server connections).
         let (manager, mcp_notices) = connect_mcp_tools(
             &app_config,
             &mut registry,
             quiet_banners,
-            quiet_warnings,
+            collect_notices,
             |t| t,
         )
         .await;
@@ -1392,7 +1395,7 @@ async fn build_runtime(
     };
 
     #[cfg(not(feature = "mcp"))]
-    if let Some(warn) = warn_disabled_mcp(&app_config, quiet_warnings)
+    if let Some(warn) = warn_disabled_mcp(&app_config, collect_notices)
         && collect_notices
     {
         startup_notices.push(warn);
@@ -1574,7 +1577,8 @@ fn build_headless_policy(app: &AppRuntime, allow_writes: bool, allow_all: bool) 
     let mut policy = policy::Policy::from_config(&app.app_config.permissions)
         .with_headless(true)
         .with_allow_writes(allow_writes || allow_all)
-        .with_sandboxed_worktree(allow_all);
+        .with_sandboxed_worktree(allow_all)
+        .with_allow_mcp(allow_all);
     #[cfg(feature = "wasm")]
     if let Some(ref wasm_mgr) = app.wasm_manager {
         for full_name in wasm_mgr.cli_trusted_loaded_tools() {
@@ -2700,14 +2704,15 @@ mod tests {
         assert!(parsed.dangerously_allow_all);
 
         let perms = config::PermissionsConfig {
-            deny_tools: vec!["write_file".into()],
+            deny_tools: vec!["write_file".into(), "mcp__playwright__blocked".into()],
             deny_bash: vec!["rm -rf".into()],
             ..config::PermissionsConfig::default()
         };
         let policy = policy::Policy::from_config(&perms)
             .with_headless(true)
             .with_allow_writes(true)
-            .with_sandboxed_worktree(true);
+            .with_sandboxed_worktree(true)
+            .with_allow_mcp(true);
         assert_eq!(
             policy.decide(
                 "edit_file",
@@ -2719,6 +2724,17 @@ mod tests {
             policy.decide("bash", &serde_json::json!({"command": "echo ok"})),
             policy::Decision::Allow
         );
+        assert_eq!(
+            policy.decide(
+                "mcp__playwright__browser_navigate",
+                &serde_json::json!({"url": "http://localhost:8080"})
+            ),
+            policy::Decision::Allow
+        );
+        assert!(matches!(
+            policy.decide("mcp__playwright__blocked", &serde_json::json!({})),
+            policy::Decision::Deny(_)
+        ));
         assert!(matches!(
             policy.decide(
                 "write_file",

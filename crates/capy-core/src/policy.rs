@@ -20,6 +20,7 @@ pub struct Policy {
     headless: bool,
     allow_writes: bool,
     sandboxed_worktree: bool,
+    allow_mcp: bool,
 }
 
 impl Policy {
@@ -50,6 +51,13 @@ impl Policy {
     /// rules strictly enforced.
     pub fn with_sandboxed_worktree(mut self, enabled: bool) -> Self {
         self.sandboxed_worktree = enabled;
+        self
+    }
+
+    /// Auto-allows configured `mcp__*` tools in headless mode (used by `--dangerously-allow-all`),
+    /// while keeping explicit `deny_tools` and `overrides` strictly enforced.
+    pub fn with_allow_mcp(mut self, allow: bool) -> Self {
+        self.allow_mcp = allow;
         self
     }
 
@@ -162,6 +170,7 @@ impl Policy {
                     && self.session_bash.is_empty()
                     && self.rules.allow_bash.is_empty()
             }
+            tool_name if tool_name.starts_with("mcp__") => !self.allow_mcp,
             _ => true,
         }
     }
@@ -233,6 +242,7 @@ impl Policy {
             "write_file" | "edit_file" if self.allow_writes || self.sandboxed_worktree => {
                 Decision::Allow
             }
+            tool_name if self.allow_mcp && tool_name.starts_with("mcp__") => Decision::Allow,
             // Fail closed: mutating and unknown/future tools always ask.
             _ => Decision::Ask,
         };
@@ -811,5 +821,31 @@ mod tests {
         // Explicit Allow override keeps a custom tool available even in headless mode.
         let with_override = headless_ro.with_override("wasm__writer", Decision::Allow);
         assert!(!with_override.is_tool_statically_denied(&rw_wasm));
+
+        // allow_mcp exposes and allows mcp__* tools in headless mode while preserving deny_tools.
+        let mcp_nav = StubTool {
+            name: "mcp__playwright__browser_navigate",
+            read_only: false,
+        };
+        let mcp_denied = StubTool {
+            name: "mcp__playwright__browser_close",
+            read_only: false,
+        };
+        assert!(worktree.is_tool_statically_denied(&mcp_nav));
+        let allow_mcp = Policy::from_config(&PermissionsConfig {
+            deny_tools: vec!["mcp__playwright__browser_close".into()],
+            ..PermissionsConfig::default()
+        })
+        .with_headless(true)
+        .with_allow_mcp(true);
+        assert!(!allow_mcp.is_tool_statically_denied(&mcp_nav));
+        assert!(allow_mcp.is_tool_statically_denied(&mcp_denied));
+        assert_eq!(allow_mcp.decide_tool(&mcp_nav, &json!({})), Decision::Allow);
+        assert!(matches!(
+            allow_mcp.decide_tool(&mcp_denied, &json!({})),
+            Decision::Deny(msg) if msg.contains("denied by configuration")
+        ));
+        // Non-MCP unknown/WASM tools remain denied even when allow_mcp is enabled.
+        assert!(allow_mcp.is_tool_statically_denied(&rw_wasm));
     }
 }

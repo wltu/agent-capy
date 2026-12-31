@@ -279,6 +279,39 @@ class BenchmarkTests(unittest.TestCase):
         empty_catalog = mod._parse_skills_output("/skills", "")
         self.assertIn("installed in `/skills`", empty_catalog)
 
+    def test_populate_context_preserves_result_with_unicode_line_separators(self) -> None:
+        mod = _load_harbor_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            agent = mod.CapyAgent(logs_dir=logs_dir, model_name="openai/test")
+            stream = logs_dir / "capy-stream.jsonl"
+            # Raw U+2028 / U+2029 inside JSON string values are valid JSON (and emitted by
+            # serde_json unescaped), which `str.splitlines()` would split and corrupt.
+            result_line = json.dumps(
+                {
+                    "type": "result",
+                    "status": "ok",
+                    "turns": 164,
+                    "session_id": "sess-123",
+                    "tool_calls": [
+                        {"name": "bash", "output": "pdf\u2028line\u2029break\x85end"}
+                    ],
+                    "usage": {"prompt_tokens": 9000, "completion_tokens": 1200},
+                    "error": None,
+                },
+                ensure_ascii=False,
+            )
+            stream.write_text(result_line + "\n", encoding="utf-8")
+            ctx = types.SimpleNamespace(
+                n_input_tokens=0, n_output_tokens=0, cost_usd=None, metadata=None
+            )
+            agent._populate_context_from_stream(stream, ctx, 0)
+            self.assertEqual(ctx.n_input_tokens, 9000)
+            self.assertEqual(ctx.n_output_tokens, 1200)
+            self.assertEqual(ctx.metadata["status"], "ok")
+            self.assertEqual(ctx.metadata["turns"], 164)
+            self.assertEqual(ctx.metadata["session_id"], "sess-123")
+
     def test_extract_git_diff_demuxes_stderr_warnings(self) -> None:
         mod = _load_swebench()
 
