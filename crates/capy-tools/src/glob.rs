@@ -317,13 +317,13 @@ mod tests {
     #[test]
     fn byte_cap_truncates_honestly_before_exceeding_read_limit() {
         let tree = TempTree::new("byte_cap");
-        let long_name = "a".repeat(120);
-        // 100 * ~126 bytes > READ_LIMIT (10_000) while staying well under MAX_RESULTS (200)
-        for i in 0..100 {
+        let long_name = "a".repeat(200);
+        // 190 * ~208 bytes > READ_LIMIT (32_000) while staying under MAX_RESULTS (200)
+        for i in 0..190 {
             tree.write(&format!("{i:03}_{long_name}.txt"), "");
         }
         let out = glob_in(&tree.root, &tree.root, "*.txt").unwrap();
         assert!(out.contains("[truncated"), "{out}");
-        assert!(!out.contains("099_"), "should stop before walking all 100");
+        assert!(!out.contains("189_"), "should stop before walking all 190");
     }
 }

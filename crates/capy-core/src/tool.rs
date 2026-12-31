@@ -15,8 +15,8 @@ pub mod limits {
     use std::time::Duration;
 
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-    pub const READ_LIMIT: usize = 10_000;
-    pub const MAX_LINE_BYTES: usize = 250;
+    pub const READ_LIMIT: usize = 32_000;
+    pub const MAX_LINE_BYTES: usize = 500;
     pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
     pub const GLOB_MAX_RESULTS: usize = 200;
     pub const GREP_MAX_MATCHES: usize = 50;

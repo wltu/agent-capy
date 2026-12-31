@@ -256,7 +256,7 @@ mod tests {
         let out = run_command("head -c 200000 /dev/zero | tr '\\0' a", ENOUGH)
             .await
             .unwrap();
-        assert!(out.len() < 30_000, "not truncated: {}", out.len());
+        assert!(out.len() < 40_000, "not truncated: {}", out.len());
         assert!(
             out.contains("200000 bytes total"),
             "{}",

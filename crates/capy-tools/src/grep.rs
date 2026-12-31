@@ -361,8 +361,8 @@ mod tests {
     #[test]
     fn truncates_long_multibyte_lines_safely_without_crowding_later_matches() {
         let tree = TempTree::new("long_utf8");
-        // Prefix 'a' + 200 * "é" (400 bytes) ensures MAX_LINE_BYTES falls mid-char.
-        let long_line = format!("a{} needle\n", "é".repeat(200));
+        // Prefix 'a' + repeat "é" past MAX_LINE_BYTES so the byte cap falls mid-char.
+        let long_line = format!("a{} needle\n", "é".repeat(MAX_LINE_BYTES));
         tree.write("a.txt", long_line.as_bytes());
         tree.write("b.txt", b"second needle\n");
 
@@ -432,12 +432,14 @@ mod tests {
         );
         assert_eq!(over_out.lines().count(), MAX_MATCHES + 1);
 
-        // Byte cap: 48 lines * ~220 bytes > READ_LIMIT (10_000), under GREP_MAX_MATCHES (50)
+        // Byte cap: 48 matches across a long relative path exceed READ_LIMIT (32 KB) even when
+        // each line is capped at MAX_LINE_BYTES (500 B).
         let bytes = TempTree::new("byte_cap");
+        let long_dir = "d".repeat(200);
         let wide_body: String = (0..48)
-            .map(|i| format!("hit {i:02} {}\n", "x".repeat(200)))
+            .map(|i| format!("hit {i:02} {}\n", "x".repeat(520)))
             .collect();
-        bytes.write("wide.txt", wide_body.as_bytes());
+        bytes.write(&format!("{long_dir}/wide.txt"), wide_body.as_bytes());
         let byte_out = grep_in(&bytes.root, &bytes.root, "hit", None).unwrap();
         assert!(byte_out.contains("[truncated"), "{byte_out}");
         assert!(!byte_out.contains("hit 47"), "{byte_out}");

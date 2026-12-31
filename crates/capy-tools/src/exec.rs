@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-const HEAD_BYTES: usize = 4_000;
-const TAIL_BYTES: usize = 6_000;
+const HEAD_BYTES: usize = 12_000;
+const TAIL_BYTES: usize = 20_000;
 /// Grace window to finish draining stdout/stderr after the direct child exits.
 /// If a detached background daemon still holds the pipe open past this window,
 /// we stop waiting and disarm the process-group guard so the daemon stays alive.

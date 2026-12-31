@@ -538,7 +538,10 @@ mod offset_limit {
     // boundary: "1\ta" is 3 bytes, so with é (2 bytes) after it the cap falls mid-char.
     #[tokio::test]
     async fn a_long_multibyte_line_is_cut_on_a_char_boundary() {
-        let f = Lines::raw("long_utf8", &format!("a{}\nshort\n", "é".repeat(6_000)));
+        let f = Lines::raw(
+            "long_utf8",
+            &format!("a{}\nshort\n", "é".repeat(super::READ_LIMIT)),
+        );
 
         let out = read_file(&f.0, None, None).await.unwrap();
         assert!(out.contains("[truncated"), "{}", tail(&out));
@@ -559,7 +562,10 @@ mod offset_limit {
     // A line longer than the cap (minified JS) must not send the model back to itself forever.
     #[tokio::test]
     async fn a_line_over_the_cap_points_past_itself() {
-        let f = Lines::raw("long", &format!("{}\nshort\n", "x".repeat(20_000)));
+        let f = Lines::raw(
+            "long",
+            &format!("{}\nshort\n", "x".repeat(super::READ_LIMIT * 2)),
+        );
 
         let out = read_file(&f.0, None, None).await.unwrap();
         assert!(out.contains("[truncated"), "{}", tail(&out));
