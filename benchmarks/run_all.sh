@@ -30,6 +30,7 @@ STAGE="${STAGE:-all}"
 PRUNE_BETWEEN_STAGES="${PRUNE_BETWEEN_STAGES:-1}"
 MAX_TURNS="${MAX_TURNS:-200}"
 CODEINTEL="${CODEINTEL:-}"
+OPENCODE_V2_VERSION="${OPENCODE_V2_VERSION:-2.7.0}"
 
 if [ "$BACKEND" = "openrouter" ]; then
   if [ -z "${OPENROUTER_API_KEY:-}" ]; then
@@ -148,15 +149,23 @@ run_opencode() {
   local dataset="$2"
   shift 2
   check_backend
-  log "=== Running opencode: job=$job_name dataset=$dataset model=$OPENCODE_MODEL concurrency=$CONCURRENCY ==="
+  local provider="${OPENCODE_MODEL%%/*}"
+  local model_id="${OPENCODE_MODEL#*/}"
+  local oc_cfg
+  oc_cfg=$(printf '{"providers":{"%s":{"models":{"%s":{"limit":{"context":%s,"output":%s}}}}},"agents":{"build":{"steps":%s}}}' \
+    "$provider" "$model_id" "$CONTEXT_WINDOW" "$RESERVE_OUTPUT" "$MAX_TURNS")
+  log "=== Running opencode-v2: job=$job_name dataset=$dataset model=$OPENCODE_MODEL version=$OPENCODE_V2_VERSION concurrency=$CONCURRENCY ==="
   "$HARBOR" run \
     --dataset "$dataset" \
     "$@" \
-    --agent opencode \
+    --agent opencode-v2 \
     --model "$OPENCODE_MODEL" \
     --base-url "$ENDPOINT" \
     --api-format openai_chat_completions \
     --api-key-name "$API_KEY_NAME" \
+    --ak "version=$OPENCODE_V2_VERSION" \
+    --ak "disable_web_search=true" \
+    --ak "opencode_config=$oc_cfg" \
     --n-concurrent "$CONCURRENCY" \
     --jobs-dir benchmarks/jobs \
     --job-name "$job_name" \
