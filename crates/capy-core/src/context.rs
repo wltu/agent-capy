@@ -12,6 +12,11 @@ const TOOL_CALL_OVERHEAD_TOKENS: u32 = 12;
 const TOOL_SPEC_OVERHEAD_TOKENS: u32 = 24;
 pub const DEFAULT_STAGE1_KEEP_GROUPS: usize = 2;
 pub const DEFAULT_RESET_THRESHOLD_PCT: u8 = 60;
+/// Cap the output-token reserve subtracted from `usable_input()` for compaction
+/// triggers. A 65k `max_completion_tokens` ceiling on reasoning models is a
+/// worst-case cap, not typical turn output; subtracting all 65k before taking
+/// 80% would trigger compaction at ~157k on a 262k window instead of ~200k+.
+const MAX_COMPACTION_RESERVE_TOKENS: u32 = 16_384;
 const MIN_ELIDE_BYTES: usize = 400;
 const ELIDED_PREFIX: &str = "[output of ";
 const MIN_ELIDE_ASSISTANT_TEXT_BYTES: usize = 8_000;
@@ -81,8 +86,10 @@ impl Default for ContextBudget {
 
 impl ContextBudget {
     pub fn usable_input(&self) -> u32 {
-        self.context_window
-            .saturating_sub(self.reserve_output_tokens)
+        let reserve = self
+            .reserve_output_tokens
+            .min(MAX_COMPACTION_RESERVE_TOKENS);
+        self.context_window.saturating_sub(reserve)
     }
 
     pub fn threshold_tokens(&self) -> u32 {
@@ -272,6 +279,18 @@ impl ContextManager {
         self.compact_stage1_keeping(history, DEFAULT_STAGE1_KEEP_GROUPS)
     }
 
+    pub fn compact_stage1_reasoning(
+        &mut self,
+        history: &mut [Message],
+        keep_recent_groups: usize,
+    ) -> ElideReport {
+        let report = elide_old_reasoning_and_prose(history, keep_recent_groups);
+        if report.elided_count > 0 {
+            self.invalidate_anchor();
+        }
+        report
+    }
+
     pub fn compact_stage1_keeping(
         &mut self,
         history: &mut [Message],
@@ -289,6 +308,59 @@ impl ContextManager {
 pub struct ElideReport {
     pub elided_count: usize,
     pub bytes_freed: usize,
+}
+
+fn elide_assistant_message(
+    text: &mut Option<String>,
+    reasoning: &mut Option<String>,
+    report: &mut ElideReport,
+) {
+    if let Some(r) = reasoning.take() {
+        report.elided_count += 1;
+        report.bytes_freed += r.len();
+    }
+    if let Some(t) = text
+        && t.len() >= MIN_ELIDE_ASSISTANT_TEXT_BYTES
+        && !t.starts_with(SUMMARY_HEADER)
+        && !t.contains(ASSISTANT_TEXT_ELIDED_MARKER)
+    {
+        let lines = t.lines().count();
+        let bytes = t.len();
+        let cut = t.floor_char_boundary(ASSISTANT_TEXT_ELIDE_PREVIEW_BYTES);
+        let stub = format!(
+            "{}{ASSISTANT_TEXT_ELIDED_MARKER}{lines} lines, {bytes} bytes]",
+            &t[..cut]
+        );
+        if stub.len() < bytes {
+            let freed = bytes - stub.len();
+            *t = stub;
+            report.elided_count += 1;
+            report.bytes_freed += freed;
+        }
+    }
+}
+
+/// Stage 1a compaction: strips old `Assistant.reasoning` and elides oversized
+/// `Assistant.text` dumps outside the most recent `keep_recent_groups` assistant
+/// steps while keeping every `ToolResult` verbatim.
+pub fn elide_old_reasoning_and_prose(
+    history: &mut [Message],
+    keep_recent_groups: usize,
+) -> ElideReport {
+    let protected_start = protected_assistant_start(history, keep_recent_groups);
+    if protected_start == 0 {
+        return ElideReport::default();
+    }
+    let mut report = ElideReport::default();
+    for msg in &mut history[..protected_start] {
+        if let Message::Assistant {
+            text, reasoning, ..
+        } = msg
+        {
+            elide_assistant_message(text, reasoning, &mut report);
+        }
+    }
+    report
 }
 
 /// Stage 1 compaction: replaces bulky `Message::ToolResult` payloads outside the
@@ -320,29 +392,7 @@ pub fn elide_old_tool_outputs(history: &mut [Message], keep_recent_groups: usize
             Message::Assistant {
                 text, reasoning, ..
             } => {
-                if let Some(r) = reasoning.take() {
-                    report.elided_count += 1;
-                    report.bytes_freed += r.len();
-                }
-                if let Some(t) = text
-                    && t.len() >= MIN_ELIDE_ASSISTANT_TEXT_BYTES
-                    && !t.starts_with(SUMMARY_HEADER)
-                    && !t.contains(ASSISTANT_TEXT_ELIDED_MARKER)
-                {
-                    let lines = t.lines().count();
-                    let bytes = t.len();
-                    let cut = t.floor_char_boundary(ASSISTANT_TEXT_ELIDE_PREVIEW_BYTES);
-                    let stub = format!(
-                        "{}{ASSISTANT_TEXT_ELIDED_MARKER}{lines} lines, {bytes} bytes]",
-                        &t[..cut]
-                    );
-                    if stub.len() < bytes {
-                        let freed = bytes - stub.len();
-                        *t = stub;
-                        report.elided_count += 1;
-                        report.bytes_freed += freed;
-                    }
-                }
+                elide_assistant_message(text, reasoning, &mut report);
             }
             Message::ToolResult {
                 call_id, content, ..
@@ -1419,5 +1469,66 @@ mod tests {
         // Second pass is idempotent.
         let second = elide_old_tool_outputs(&mut history, 1);
         assert_eq!(second, ElideReport::default());
+    }
+
+    #[test]
+    fn large_reserve_output_does_not_drag_down_compaction_threshold() {
+        // 262k window with 65k max_completion_tokens caps compaction reserve at 16k.
+        let big = ContextBudget {
+            context_window: 262_144,
+            reserve_output_tokens: 65_536,
+            compact_threshold_pct: 90,
+        };
+        assert_eq!(big.usable_input(), 245_760);
+        assert_eq!(big.threshold_tokens(), 221_184);
+
+        // Smaller reserves (<= 16k) remain untouched.
+        let small = ContextBudget {
+            context_window: 65_536,
+            reserve_output_tokens: 16_384,
+            compact_threshold_pct: 80,
+        };
+        assert_eq!(small.usable_input(), 49_152);
+    }
+
+    #[test]
+    fn stage1_reasoning_only_preserves_all_tool_results() {
+        let big_tool = "line\n".repeat(400);
+        let old_reasoning = "r".repeat(2_000);
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("task".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: Some(old_reasoning.clone()),
+                tool_calls: Vec::new(),
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: big_tool.clone(),
+                is_error: false,
+            },
+            Message::Assistant {
+                text: Some("recent".into()),
+                reasoning: Some("keep".into()),
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        let report = elide_old_reasoning_and_prose(&mut history, 1);
+        assert_eq!(report.elided_count, 1);
+        assert_eq!(report.bytes_freed, old_reasoning.len());
+        assert!(matches!(
+            &history[2],
+            Message::Assistant {
+                reasoning: None,
+                ..
+            }
+        ));
+        // Tool result must remain completely intact.
+        assert!(matches!(
+            &history[3],
+            Message::ToolResult { content, .. } if content == &big_tool
+        ));
     }
 }

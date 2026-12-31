@@ -948,23 +948,32 @@ async fn run_inner(
         } else {
             let mut status = context.status(history, &specs);
             if status.over_threshold {
-                let mut report = context.compact_stage1(history);
-                let mut stage1_kept_recent = context::DEFAULT_STAGE1_KEEP_GROUPS;
-                if report.elided_count > 0 {
+                // Phase 1a: strip old assistant reasoning (and oversized old prose dumps)
+                // first so we reclaim stale CoT tokens without erasing prior file reads
+                // or command outputs when reasoning alone puts context back under threshold.
+                let reasoning_report = context.compact_stage1_reasoning(history, 1);
+                if reasoning_report.elided_count > 0 {
                     status = context.status(history, &specs);
                 }
-                // Before escalating to a Stage 2 model call, try eliding down to the
-                // single most recent assistant+tool exchange (still keeping fresh outputs verbatim).
-                if status.over_threshold {
-                    let extra = context.compact_stage1_keeping(history, 1);
-                    report.elided_count += extra.elided_count;
-                    report.bytes_freed += extra.bytes_freed;
+                // Phase 1b: only if still over threshold, elide old tool outputs progressively
+                // (keeping 6 -> 2 -> 1 recent exchanges verbatim before escalating to Stage 2).
+                let mut tool_report = context::ElideReport::default();
+                let mut tool_kept_recent = 6usize;
+                for keep in [6usize, context::DEFAULT_STAGE1_KEEP_GROUPS, 1] {
+                    if !status.over_threshold {
+                        break;
+                    }
+                    let extra = context.compact_stage1_keeping(history, keep);
+                    tool_report.elided_count += extra.elided_count;
+                    tool_report.bytes_freed += extra.bytes_freed;
                     if extra.elided_count > 0 {
-                        stage1_kept_recent = 1;
+                        tool_kept_recent = keep;
                         status = context.status(history, &specs);
                     }
                 }
-                if report.elided_count > 0 {
+                let total_elided = reasoning_report.elided_count + tool_report.elided_count;
+                let total_bytes_freed = reasoning_report.bytes_freed + tool_report.bytes_freed;
+                if total_elided > 0 {
                     flush_pending_checkpoint(
                         progress,
                         hooks.checkpoint_hook.as_deref_mut(),
@@ -972,17 +981,35 @@ async fn run_inner(
                     )
                     .await;
                     if let Some(writer) = session.as_deref_mut() {
-                        writer.append_or_warn(&SessionEvent::CompactionStage1 {
-                            elided_count: report.elided_count,
-                            kept_recent: stage1_kept_recent,
-                            ts: session::utc_now_rfc3339(),
-                        });
+                        if reasoning_report.elided_count > 0 {
+                            writer.append_or_warn(&SessionEvent::CompactionStage1 {
+                                elided_count: reasoning_report.elided_count,
+                                kept_recent: 1,
+                                reasoning_only: true,
+                                ts: session::utc_now_rfc3339(),
+                            });
+                        }
+                        if tool_report.elided_count > 0 {
+                            writer.append_or_warn(&SessionEvent::CompactionStage1 {
+                                elided_count: tool_report.elided_count,
+                                kept_recent: tool_kept_recent,
+                                reasoning_only: false,
+                                ts: session::utc_now_rfc3339(),
+                            });
+                        }
                     }
-                    let freed_tokens = report.bytes_freed.div_ceil(4);
-                    let summary = format!(
-                        "elided {} tool output(s) (~{freed_tokens} tokens freed)",
-                        report.elided_count
-                    );
+                    let freed_tokens = total_bytes_freed.div_ceil(4);
+                    let summary = match (reasoning_report.elided_count, tool_report.elided_count) {
+                        (r, 0) => format!(
+                            "elided {r} old reasoning/prose block(s) (~{freed_tokens} tokens freed)"
+                        ),
+                        (0, t) => {
+                            format!("elided {t} tool output(s) (~{freed_tokens} tokens freed)")
+                        }
+                        (r, t) => format!(
+                            "elided {r} old reasoning/prose block(s) and {t} tool output(s) (~{freed_tokens} tokens freed)"
+                        ),
+                    };
                     if !emit(&events, AgentEvent::Compacted { stage: 1, summary }).await {
                         return TurnOutcome::Completed(Ok(()));
                     }

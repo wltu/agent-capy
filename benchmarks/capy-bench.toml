@@ -8,6 +8,7 @@ max_turns = 200
 timeout_secs = 120
 context_window = 65536
 reserve_output_tokens = 16384
+compact_threshold_pct = 90
 show_reasoning = false
 
 [providers.capy-infer]

@@ -141,6 +141,8 @@ pub enum SessionEvent {
     CompactionStage1 {
         elided_count: usize,
         kept_recent: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reasoning_only: bool,
         ts: String,
     },
     Compaction {
@@ -1098,8 +1100,16 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, SessionError> {
             } => {
                 usage.record(prompt_tokens, completion_tokens);
             }
-            SessionEvent::CompactionStage1 { kept_recent, .. } => {
-                crate::context::elide_old_tool_outputs(&mut messages, kept_recent);
+            SessionEvent::CompactionStage1 {
+                kept_recent,
+                reasoning_only,
+                ..
+            } => {
+                if reasoning_only {
+                    crate::context::elide_old_reasoning_and_prose(&mut messages, kept_recent);
+                } else {
+                    crate::context::elide_old_tool_outputs(&mut messages, kept_recent);
+                }
             }
             SessionEvent::Compaction {
                 summary, kept_tail, ..
@@ -3033,5 +3043,91 @@ mod tests {
             1,
             "open_append must advance current_step for synthesized [interrupted] AssistantMessage"
         );
+    }
+
+    #[test]
+    fn compaction_stage1_reasoning_only_round_trips_and_preserves_tool_outputs() {
+        let dir = TempDir::new("stage1_reasoning_only");
+        let base = dir.root.join("data");
+        let project = dir.root.join("proj");
+        fs::create_dir_all(&project).unwrap();
+
+        let big_output = "line\n".repeat(400);
+        let mut w = SessionWriter::create_in(&base, &project, "m1").unwrap();
+        let path = w.path().to_path_buf();
+        w.append(&SessionEvent::UserMessage {
+            text: "inspect".into(),
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        w.append(&SessionEvent::AssistantMessage {
+            reasoning: Some("long chain of thought".repeat(40)),
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.rs"}"#.into(),
+                opaque_metadata: None,
+            }],
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        w.append(&SessionEvent::ToolResult {
+            call_id: "c1".into(),
+            content: big_output.clone(),
+            is_error: false,
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        w.append(&SessionEvent::AssistantMessage {
+            reasoning: Some("recent thought".into()),
+            text: Some("done".into()),
+            tool_calls: vec![],
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        w.append(&SessionEvent::CompactionStage1 {
+            elided_count: 1,
+            kept_recent: 1,
+            reasoning_only: true,
+            ts: utc_now_rfc3339(),
+        })
+        .unwrap();
+        drop(w);
+
+        let loaded = load_session(&path).unwrap();
+        match &loaded.messages[1] {
+            Message::Assistant { reasoning, .. } => {
+                assert!(reasoning.is_none(), "old reasoning must be elided");
+            }
+            other => panic!("expected old assistant message, got {other:?}"),
+        }
+        match &loaded.messages[2] {
+            Message::ToolResult { content, .. } => {
+                assert_eq!(
+                    content, &big_output,
+                    "reasoning_only Stage 1 must keep tool outputs verbatim on replay"
+                );
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        match &loaded.messages[3] {
+            Message::Assistant { reasoning, .. } => {
+                assert_eq!(reasoning.as_deref(), Some("recent thought"));
+            }
+            other => panic!("expected recent assistant message, got {other:?}"),
+        }
+
+        // Legacy JSONL without `reasoning_only` field defaults to false and elides tool outputs.
+        let legacy_line = r#"{"type":"compaction_stage1","elided_count":1,"kept_recent":1,"ts":"2026-01-01T00:00:00Z"}"#;
+        let parsed: SessionEvent = serde_json::from_str(legacy_line).unwrap();
+        assert!(matches!(
+            parsed,
+            SessionEvent::CompactionStage1 {
+                reasoning_only: false,
+                kept_recent: 1,
+                ..
+            }
+        ));
     }
 }

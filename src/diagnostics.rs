@@ -470,6 +470,7 @@ pub async fn compact_now(
             writer.append_or_warn(&SessionEvent::CompactionStage1 {
                 elided_count: stage1.elided_count,
                 kept_recent: capy_core::context::DEFAULT_STAGE1_KEEP_GROUPS,
+                reasoning_only: false,
                 ts: session::utc_now_rfc3339(),
             });
         }

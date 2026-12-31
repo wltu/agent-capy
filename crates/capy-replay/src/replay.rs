@@ -452,9 +452,20 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                     is_error: *is_error,
                 });
             }
-            SessionEvent::CompactionStage1 { kept_recent, .. } => {
+            SessionEvent::CompactionStage1 {
+                kept_recent,
+                reasoning_only,
+                ..
+            } => {
                 has_compaction = true;
-                capy_core::context::elide_old_tool_outputs(&mut history_sim, *kept_recent);
+                if *reasoning_only {
+                    capy_core::context::elide_old_reasoning_and_prose(
+                        &mut history_sim,
+                        *kept_recent,
+                    );
+                } else {
+                    capy_core::context::elide_old_tool_outputs(&mut history_sim, *kept_recent);
+                }
             }
             SessionEvent::Compaction {
                 summary, kept_tail, ..
