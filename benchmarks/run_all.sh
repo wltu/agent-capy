@@ -10,9 +10,10 @@
 #   # Full suite on OpenRouter (requires OPENROUTER_API_KEY)
 #   OPENROUTER_API_KEY=sk-or-... bash benchmarks/run_all.sh
 #
-#   # Run a single stage or sub-stage
+#   # Run a single stage, sub-stage, or comma-separated list of stages/sub-stages
 #   STAGE=1 OPENROUTER_API_KEY=sk-or-... bash benchmarks/run_all.sh
-#   STAGE=2a OPENROUTER_API_KEY=sk-or-... bash benchmarks/run_all.sh
+#   STAGE=1a,1c RUN_TAG=or-ds41f1214-v3 OPENROUTER_API_KEY=sk-or-... bash benchmarks/run_all.sh
+#   STAGE=1a,1c,2,3 RUN_TAG=or-ds41f1214-v3 OPENROUTER_API_KEY=sk-or-... bash benchmarks/run_all.sh
 #
 #   # Local capy-infer fallback ($0, sequential)
 #   BACKEND=local bash benchmarks/run_all.sh
@@ -72,9 +73,21 @@ log() {
 want_stage() {
   local id="$1"
   local group="${id:0:1}"
-  local req
-  req="$(printf '%s' "$STAGE" | tr '[:upper:]' '[:lower:]')"
-  [ "$req" = "all" ] || [ "$req" = "$id" ] || [ "$req" = "$group" ]
+  local req_list token
+  req_list="$(printf '%s' "$STAGE" | tr '[:upper:]' '[:lower:]')"
+  IFS=',' read -ra tokens <<< "$req_list"
+  for token in "${tokens[@]}"; do
+    token="${token//[[:space:]]/}"
+    if [ "$token" = "all" ] || [ "$token" = "$id" ] || [ "$token" = "$group" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+want_group() {
+  local g="$1"
+  want_stage "${g}a" || want_stage "${g}b" || want_stage "${g}c"
 }
 
 check_backend() {
@@ -182,7 +195,7 @@ while IFS= read -r iid; do
   [ -n "$iid" ] && MULTILINGUAL_ARGS+=(--include-task-name "$iid")
 done < benchmarks/multilingual50_ids.txt
 
-log "=== Benchmark pipeline starting (backend=$BACKEND endpoint=$ENDPOINT model=$MODEL_ID concurrency=$CONCURRENCY stage=$STAGE) ==="
+log "=== Benchmark pipeline starting (backend=$BACKEND endpoint=$ENDPOINT model=$MODEL_ID concurrency=$CONCURRENCY stage=$STAGE run_tag=$RUN_TAG) ==="
 
 # ------------------------------------------------------------------------------
 # Stage 1: Terminal-Bench CPU-only (63 tasks) — capy -> pi -> opencode (189 trials)
@@ -196,7 +209,7 @@ fi
 if want_stage 1c; then
   run_opencode "tb-cpu-${RUN_TAG}-opencode" "terminal-bench/terminal-bench-cpu-only"
 fi
-if want_stage 1 && want_stage 2; then
+if want_group 1 && want_group 2; then
   prune_docker_images
 fi
 
@@ -212,7 +225,7 @@ fi
 if want_stage 2c; then
   run_opencode "swebench-v50-${RUN_TAG}-opencode" "swebench-verified@1.0" "${VERIFIED_ARGS[@]}"
 fi
-if want_stage 2 && want_stage 3; then
+if want_group 2 && want_group 3; then
   prune_docker_images
 fi
 
