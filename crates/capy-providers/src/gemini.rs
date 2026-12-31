@@ -328,6 +328,7 @@ struct GeminiStreamAcc {
     reasoning_bytes: usize,
     tool_calls: Vec<ToolCall>,
     usage: Option<(u32, u32)>,
+    cached_tokens: Option<u32>,
     saw_done: bool,
     truncated: bool,
 }
@@ -392,6 +393,9 @@ async fn process_sse_data(
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32;
         acc.usage = Some((prompt, candidates.saturating_add(thoughts)));
+        if let Some(cached) = u.get("cachedContentTokenCount").and_then(Value::as_u64) {
+            acc.cached_tokens = Some(cached as u32);
+        }
     }
 
     if let Some(candidate) = raw
@@ -549,6 +553,8 @@ impl GeminiProvider {
             reasoning: None,
             tool_calls: acc.tool_calls,
             usage: acc.usage,
+            cached_tokens: acc.cached_tokens,
+            cost_usd: None,
             timing: Some(RequestTiming {
                 prompt_tokens: acc.usage.map(|(p, _)| p).unwrap_or(0),
                 ttft_ms,
@@ -972,5 +978,19 @@ mod tests {
             no_seed["generationConfig"].get("seed").is_none(),
             "{no_seed}"
         );
+    }
+
+    #[tokio::test]
+    async fn process_sse_data_tracks_cached_content_token_count() {
+        let mut acc = GeminiStreamAcc::default();
+        process_sse_data(
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1200,"candidatesTokenCount":40,"cachedContentTokenCount":1024}}"#,
+            &mut acc,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(acc.usage, Some((1200, 40)));
+        assert_eq!(acc.cached_tokens, Some(1024));
     }
 }

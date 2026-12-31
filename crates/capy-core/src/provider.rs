@@ -126,12 +126,16 @@ pub fn decode_tok_s(completion_tokens: u32, decode_ms: u64) -> Option<f64> {
     rate.is_finite().then_some(rate)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reply {
     pub text: Option<String>,
     pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<(u32, u32)>, // (prompt, completion)
+    /// Prompt tokens served from the provider's prompt/prefix cache, when reported.
+    pub cached_tokens: Option<u32>,
+    /// Provider-reported request cost in USD (e.g. OpenRouter `usage.cost`), when reported.
+    pub cost_usd: Option<f64>,
     pub timing: Option<RequestTiming>,
     /// True when the provider stopped generation because the output token limit was hit
     /// (e.g. OpenAI `"length"`, Anthropic `"max_tokens"`, Gemini `"MAX_TOKENS"`).

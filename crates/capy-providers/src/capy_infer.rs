@@ -509,6 +509,8 @@ impl Provider for CapyInferProvider {
                                 reasoning: (!reasoning.is_empty()).then_some(reasoning),
                                 tool_calls,
                                 usage: Some((usage.prompt_tokens, usage.completion_tokens)),
+                                cached_tokens: None,
+                                cost_usd: None,
                                 timing: Some(RequestTiming {
                                     prompt_tokens: usage.prompt_tokens,
                                     ttft_ms,
@@ -535,6 +537,8 @@ impl Provider for CapyInferProvider {
                         reasoning: (!reasoning.is_empty()).then_some(reasoning),
                         tool_calls,
                         usage: None,
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
                         truncated: false,
                     });

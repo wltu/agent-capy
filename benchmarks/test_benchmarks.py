@@ -132,7 +132,15 @@ class BenchmarkTests(unittest.TestCase):
                     seen["env"] = env
                     # Simulate partial streamed usage before Harbor cancels on timeout.
                     (logs_dir / "capy-stream.jsonl").write_text(
-                        json.dumps({"type": "usage", "prompt_tokens": 120, "completion_tokens": 45})
+                        json.dumps(
+                            {
+                                "type": "usage",
+                                "prompt_tokens": 120,
+                                "completion_tokens": 45,
+                                "cached_tokens": 96,
+                                "cost_usd": 0.00042,
+                            }
+                        )
                         + "\n",
                         encoding="utf-8",
                     )
@@ -142,7 +150,11 @@ class BenchmarkTests(unittest.TestCase):
                     raise asyncio.CancelledError()
 
             ctx = types.SimpleNamespace(
-                n_input_tokens=0, n_output_tokens=0, cost_usd=None, metadata=None
+                n_input_tokens=0,
+                n_cache_tokens=None,
+                n_output_tokens=0,
+                cost_usd=None,
+                metadata=None,
             )
             with self.assertRaises(asyncio.CancelledError):
                 asyncio.run(agent.run("solve it", _FakeEnv(), ctx))
@@ -151,7 +163,9 @@ class BenchmarkTests(unittest.TestCase):
             self.assertIn("--endpoint https://proxy.example/v1", str(seen["cmd"]))
             self.assertIn("--allow-outside-root", str(seen["cmd"]))
             self.assertEqual(ctx.n_input_tokens, 120)
+            self.assertEqual(ctx.n_cache_tokens, 96)
             self.assertEqual(ctx.n_output_tokens, 45)
+            self.assertAlmostEqual(ctx.cost_usd, 0.00042)
             self.assertEqual(ctx.metadata["return_code"], -1)
 
     def test_harbor_agent_wires_skills_and_mcp_servers(self) -> None:
@@ -298,18 +312,29 @@ class BenchmarkTests(unittest.TestCase):
                     "tool_calls": [
                         {"name": "bash", "output": "pdf\u2028line\u2029break\x85end"}
                     ],
-                    "usage": {"prompt_tokens": 9000, "completion_tokens": 1200},
+                    "usage": {
+                        "prompt_tokens": 9000,
+                        "completion_tokens": 1200,
+                        "cached_tokens": 7500,
+                        "cost_usd": 0.00315,
+                    },
                     "error": None,
                 },
                 ensure_ascii=False,
             )
             stream.write_text(result_line + "\n", encoding="utf-8")
             ctx = types.SimpleNamespace(
-                n_input_tokens=0, n_output_tokens=0, cost_usd=None, metadata=None
+                n_input_tokens=0,
+                n_cache_tokens=None,
+                n_output_tokens=0,
+                cost_usd=None,
+                metadata=None,
             )
             agent._populate_context_from_stream(stream, ctx, 0)
             self.assertEqual(ctx.n_input_tokens, 9000)
+            self.assertEqual(ctx.n_cache_tokens, 7500)
             self.assertEqual(ctx.n_output_tokens, 1200)
+            self.assertAlmostEqual(ctx.cost_usd, 0.00315)
             self.assertEqual(ctx.metadata["status"], "ok")
             self.assertEqual(ctx.metadata["turns"], 164)
             self.assertEqual(ctx.metadata["session_id"], "sess-123")

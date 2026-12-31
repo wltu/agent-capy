@@ -107,6 +107,7 @@ struct AnthropicStreamAcc {
     tool_calls: BTreeMap<usize, PartialToolCall>,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
+    cached_tokens: Option<u32>,
     stop_reason: Option<String>,
     saw_done: bool,
     stopped_early: bool,
@@ -144,6 +145,9 @@ async fn process_anthropic_sse_data(
                 }
                 if let Some(out) = u.get("output_tokens").and_then(Value::as_u64) {
                     acc.output_tokens = Some(out as u32);
+                }
+                if let Some(cached) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                    acc.cached_tokens = Some(cached as u32);
                 }
             }
         }
@@ -234,9 +238,15 @@ async fn process_anthropic_sse_data(
             {
                 acc.stop_reason = Some(sr.to_string());
             }
-            // Cumulative output_tokens: overwrite rather than add.
+            // Cumulative usage counts: overwrite rather than add.
             if let Some(out) = raw.pointer("/usage/output_tokens").and_then(Value::as_u64) {
                 acc.output_tokens = Some(out as u32);
+            }
+            if let Some(cached) = raw
+                .pointer("/usage/cache_read_input_tokens")
+                .and_then(Value::as_u64)
+            {
+                acc.cached_tokens = Some(cached as u32);
             }
         }
         "message_stop" => {
@@ -361,6 +371,8 @@ impl AnthropicProvider {
             reasoning: None,
             tool_calls,
             usage,
+            cached_tokens: acc.cached_tokens,
+            cost_usd: None,
             timing: Some(RequestTiming {
                 prompt_tokens: usage.map(|(p, _)| p).unwrap_or(0),
                 ttft_ms,
@@ -1089,5 +1101,30 @@ mod tests {
         .unwrap();
         assert_eq!(normal_acc.stop_reason.as_deref(), Some("end_turn"));
         assert_ne!(normal_acc.stop_reason.as_deref(), Some("max_tokens"));
+    }
+
+    #[tokio::test]
+    async fn process_anthropic_sse_data_tracks_cache_read_input_tokens() {
+        let mut acc = AnthropicStreamAcc::default();
+        process_anthropic_sse_data(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":2048,"output_tokens":0}}}"#,
+            &mut acc,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(acc.input_tokens, Some(120));
+        assert_eq!(acc.cached_tokens, Some(2048));
+
+        // Cumulative update in message_delta overwrites rather than sums.
+        process_anthropic_sse_data(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":55,"cache_read_input_tokens":4096}}"#,
+            &mut acc,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(acc.output_tokens, Some(55));
+        assert_eq!(acc.cached_tokens, Some(4096));
     }
 }

@@ -1263,6 +1263,7 @@ fn build_parallel_json_result(params: ParallelJsonParams<'_>) -> headless::JsonR
         usage: headless::UsageRecord {
             prompt_tokens: total_prompt,
             completion_tokens: total_completion,
+            cached_tokens: None,
             model_calls: outcome.telemetry.model_calls.saturating_add(judge_calls),
             cost_usd: total_cost,
             decode_tok_s: None,

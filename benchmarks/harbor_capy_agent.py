@@ -61,7 +61,8 @@ def _resolve_local_binary(arch: str, override_path: str | None) -> Path:
         if (
             platform.system().lower() == "linux"
             and native.is_file()
-            and host_arch in (normalized, "amd64" if normalized == "x86_64" else "arm64")
+            and host_arch
+            in (normalized, "amd64" if normalized == "x86_64" else "arm64")
         ):
             return native
         raise FileNotFoundError(
@@ -83,7 +84,9 @@ def _normalize_provider(provider: str) -> str:
 def _split_provider_and_model(
     model_name: str | None, explicit_provider: str | None
 ) -> tuple[str, str]:
-    norm_explicit = _normalize_provider(explicit_provider) if explicit_provider else None
+    norm_explicit = (
+        _normalize_provider(explicit_provider) if explicit_provider else None
+    )
     if not model_name:
         return (norm_explicit or "ollama", "qwen3.8-27b:latest")
 
@@ -179,7 +182,11 @@ def _parse_skills_output(skills_dir: str, raw: str) -> str:
             continue
         path = chunk[:first_nl].strip()
         body = chunk[first_nl + 4 :]
-        name = Path(path).parent.name if Path(path).name.lower() == "skill.md" else Path(path).stem
+        name = (
+            Path(path).parent.name
+            if Path(path).name.lower() == "skill.md"
+            else Path(path).stem
+        )
         desc = ""
         lines = body.splitlines()
         body_start = 0
@@ -353,7 +360,9 @@ class CapyAgent(BaseAgent):
 
         # Ensure uploaded binary and config have world-readable/executable bits so non-root
         # task containers (e.g. `USER nobody` or `USER agent`) can run capy without `chmod`.
-        await _upload_with_min_mode(environment, local_bin, _REMOTE_CAPY_BIN, 0o555, 0o755)
+        await _upload_with_min_mode(
+            environment, local_bin, _REMOTE_CAPY_BIN, 0o555, 0o755
+        )
         await _upload_with_min_mode(
             environment, self._config_path, _REMOTE_CONFIG_PATH, 0o444, 0o644
         )
@@ -381,12 +390,16 @@ class CapyAgent(BaseAgent):
         )
         conn = getattr(self, "model_connection", None)
         conn_base_url = getattr(conn, "execution_base_url", None) if conn else None
-        endpoint = self._endpoint_override or conn_base_url or (
-            "http://host.docker.internal:8080/v1"
-            if provider == "capy-infer"
-            else "http://host.docker.internal:11434/v1"
-            if provider == "ollama"
-            else None
+        endpoint = (
+            self._endpoint_override
+            or conn_base_url
+            or (
+                "http://host.docker.internal:8080/v1"
+                if provider == "capy-infer"
+                else "http://host.docker.internal:11434/v1"
+                if provider == "ollama"
+                else None
+            )
         )
 
         env: dict[str, str] = {}
@@ -417,7 +430,9 @@ class CapyAgent(BaseAgent):
             mcp_toml = _render_mcp_servers_toml(mcp_servers, header_env)
             with tempfile.TemporaryDirectory(prefix="capy-mcp-cfg-") as tmpdir:
                 merged_cfg = Path(tmpdir) / "capy-bench.toml"
-                merged_cfg.write_text(f"{base_cfg.rstrip()}\n\n{mcp_toml}\n", encoding="utf-8")
+                merged_cfg.write_text(
+                    f"{base_cfg.rstrip()}\n\n{mcp_toml}\n", encoding="utf-8"
+                )
                 os.chmod(merged_cfg, 0o644)
                 await environment.upload_file(merged_cfg, _REMOTE_CONFIG_PATH)
 
@@ -430,21 +445,25 @@ class CapyAgent(BaseAgent):
             discover_cmd = (
                 f"if [ -d {qdir} ]; then "
                 f"files=$(find {qdir} -maxdepth 3 -type f -iname 'SKILL.md' 2>/dev/null | sort); "
-                f"if [ -z \"$files\" ]; then "
+                f'if [ -z "$files" ]; then '
                 f"files=$(find {qdir} -maxdepth 3 -type f -name '*.md' 2>/dev/null | sort); "
                 f"fi; "
-                f"if [ -n \"$files\" ]; then "
+                f'if [ -n "$files" ]; then '
                 f"printf '%s\\n' \"$files\" | while IFS= read -r f; do "
-                f"printf '===SKILL_PATH:%s===\\n' \"$f\"; head -n 30 \"$f\" 2>/dev/null; "
+                f'printf \'===SKILL_PATH:%s===\\n\' "$f"; head -n 30 "$f" 2>/dev/null; '
                 f"done; fi; fi"
             )
             try:
                 disc_res = await environment.exec(discover_cmd, timeout_sec=15)
                 raw_skills = disc_res.stdout or ""
             except Exception as exc:
-                self.logger.warning("Failed to inspect skills_dir %s: %s", skills_dir, exc)
+                self.logger.warning(
+                    "Failed to inspect skills_dir %s: %s", skills_dir, exc
+                )
                 raw_skills = ""
-            effective_instruction = instruction + _parse_skills_output(skills_dir, raw_skills)
+            effective_instruction = instruction + _parse_skills_output(
+                skills_dir, raw_skills
+            )
 
         # Upload prompt via file so arbitrary quotes/newlines never break shell escaping.
         local_prompt = self.logs_dir / "instruction.txt"
@@ -485,9 +504,7 @@ class CapyAgent(BaseAgent):
         if self._attempts > 1:
             argv.extend(["--attempts", str(self._attempts), "--apply"])
             has_judge = any(
-                arg == "--check"
-                or arg.startswith("--check=")
-                or arg == "--model-judge"
+                arg == "--check" or arg.startswith("--check=") or arg == "--model-judge"
                 for arg in self._extra_args
             )
             if not has_judge:
@@ -532,20 +549,30 @@ class CapyAgent(BaseAgent):
             raise
         finally:
             try:
-                if not cancelled and (not using_mounted_logs or not local_stream.is_file()):
+                if not cancelled and (
+                    not using_mounted_logs or not local_stream.is_file()
+                ):
                     try:
                         await environment.download_file(remote_stream, local_stream)
                     except Exception as exc:
-                        self.logger.warning("Failed to download capy stream log: %s", exc)
+                        self.logger.warning(
+                            "Failed to download capy stream log: %s", exc
+                        )
                         if exec_result and exec_result.stdout:
-                            local_stream.write_text(exec_result.stdout, encoding="utf-8")
+                            local_stream.write_text(
+                                exec_result.stdout, encoding="utf-8"
+                            )
 
-                if not cancelled and (not using_mounted_logs or not local_stderr.is_file()):
+                if not cancelled and (
+                    not using_mounted_logs or not local_stderr.is_file()
+                ):
                     try:
                         await environment.download_file(remote_stderr, local_stderr)
                     except Exception:
                         if exec_result and exec_result.stderr:
-                            local_stderr.write_text(exec_result.stderr, encoding="utf-8")
+                            local_stderr.write_text(
+                                exec_result.stderr, encoding="utf-8"
+                            )
             finally:
                 self._populate_context_from_stream(local_stream, context, return_code)
 
@@ -558,6 +585,7 @@ class CapyAgent(BaseAgent):
 
         total_prompt = 0
         total_completion = 0
+        total_cached: int | None = None
         total_cost: float | None = None
         final_result: dict[str, Any] | None = None
 
@@ -578,6 +606,8 @@ class CapyAgent(BaseAgent):
                 if etype == "usage":
                     total_prompt += int(event.get("prompt_tokens") or 0)
                     total_completion += int(event.get("completion_tokens") or 0)
+                    if event.get("cached_tokens") is not None:
+                        total_cached = (total_cached or 0) + int(event["cached_tokens"])
                     if event.get("cost_usd") is not None:
                         total_cost = (total_cost or 0.0) + float(event["cost_usd"])
                 elif etype == "result":
@@ -586,7 +616,13 @@ class CapyAgent(BaseAgent):
         if final_result:
             usage = final_result.get("usage") or {}
             context.n_input_tokens = int(usage.get("prompt_tokens", total_prompt))
-            context.n_output_tokens = int(usage.get("completion_tokens", total_completion))
+            context.n_output_tokens = int(
+                usage.get("completion_tokens", total_completion)
+            )
+            if usage.get("cached_tokens") is not None:
+                context.n_cache_tokens = int(usage["cached_tokens"])
+            elif total_cached is not None:
+                context.n_cache_tokens = total_cached
             if usage.get("cost_usd") is not None:
                 context.cost_usd = float(usage["cost_usd"])
             elif total_cost is not None:
@@ -604,6 +640,8 @@ class CapyAgent(BaseAgent):
             if total_prompt or total_completion:
                 context.n_input_tokens = total_prompt
                 context.n_output_tokens = total_completion
+            if total_cached is not None:
+                context.n_cache_tokens = total_cached
             if total_cost is not None:
                 context.cost_usd = total_cost
             context.metadata = {"return_code": return_code}

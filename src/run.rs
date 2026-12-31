@@ -1843,6 +1843,7 @@ async fn tap_run_events(
             agent::AgentEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                cost_usd,
                 ..
             } => {
                 let p = u64::from(*prompt_tokens);
@@ -1852,7 +1853,7 @@ async fn tap_run_events(
                     u.0 = u.0.saturating_add(p);
                     u.1 = u.1.saturating_add(c);
                 }
-                let turn_cost = price.map(|pr| pr.cost_usd(p, c));
+                let turn_cost = (*cost_usd).or_else(|| price.map(|pr| pr.cost_usd(p, c)));
                 let _ = live_budget.record_turn_usage(p, c, turn_cost);
             }
             agent::AgentEvent::ToolCallStarted { id, name } => {

@@ -1158,6 +1158,8 @@ pub fn boot() -> bool {
                                 },
                             ],
                             usage: None,
+                            cached_tokens: None,
+                            cost_usd: None,
                             timing: None,
                             truncated: false,
                         })
@@ -1167,6 +1169,8 @@ pub fn boot() -> bool {
                             text: Some("all structural lookups done".into()),
                             tool_calls: Vec::new(),
                             usage: None,
+                            cached_tokens: None,
+                            cost_usd: None,
                             timing: None,
                             truncated: false,
                         })

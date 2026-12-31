@@ -670,6 +670,8 @@ mod tests {
                     text: Some(text),
                     tool_calls: vec![],
                     usage: Some((50, 20)),
+                    cached_tokens: None,
+                    cost_usd: None,
                     timing: None,
                     truncated: false,
                 })

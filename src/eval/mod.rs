@@ -3550,6 +3550,7 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
             StreamJsonEvent::Usage {
                 prompt_tokens: 1200,
                 completion_tokens: 250,
+                cached_tokens: None,
                 cost_usd: Some(0.001),
                 decode_tok_s: Some(12.5),
             },
@@ -3563,6 +3564,7 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
             StreamJsonEvent::Usage {
                 prompt_tokens: 1800,
                 completion_tokens: 400,
+                cached_tokens: None,
                 cost_usd: Some(0.002),
                 decode_tok_s: Some(11.0),
             },

@@ -550,13 +550,24 @@ impl OpenAiCompatClient {
 
         let total_ms = started.elapsed().as_millis() as u64;
         let ttft_ms = first_token_ms.unwrap_or(total_ms);
-        let usage = acc.usage.map(|u| (u.prompt_tokens, u.completion_tokens));
+        let usage = acc
+            .usage
+            .as_ref()
+            .map(|u| (u.prompt_tokens, u.completion_tokens));
+        let cached_tokens = acc
+            .usage
+            .as_ref()
+            .and_then(|u| u.prompt_tokens_details.as_ref())
+            .and_then(|d| d.cached_tokens);
+        let cost_usd = acc.usage.as_ref().and_then(Usage::resolved_cost_usd);
 
         Ok(Reply {
             text: (!acc.text.is_empty()).then_some(acc.text),
             reasoning: (!acc.reasoning.is_empty()).then_some(acc.reasoning),
             tool_calls,
             usage,
+            cached_tokens,
+            cost_usd,
             timing: Some(RequestTiming {
                 prompt_tokens: usage.map(|(p, _)| p).unwrap_or(0),
                 ttft_ms,
@@ -827,6 +838,42 @@ struct StreamFunction {
 struct Usage {
     prompt_tokens: u32,
     completion_tokens: u32,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(default)]
+    cost_details: Option<CostDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CostDetails {
+    #[serde(default)]
+    upstream_inference_cost: Option<f64>,
+}
+
+impl Usage {
+    fn resolved_cost_usd(&self) -> Option<f64> {
+        let valid = |v: Option<f64>| v.filter(|c| c.is_finite() && *c >= 0.0);
+        let cost = valid(self.cost);
+        let upstream = valid(
+            self.cost_details
+                .as_ref()
+                .and_then(|d| d.upstream_inference_cost),
+        );
+        match (cost, upstream) {
+            (Some(c), Some(u)) if c == 0.0 && u > 0.0 => Some(u),
+            (Some(c), _) => Some(c),
+            (None, Some(u)) => Some(u),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -2096,5 +2143,55 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ProviderError::HttpStatus { status: 503, .. }));
         assert_eq!(seen_ex.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_parses_openrouter_cost_and_cached_tokens() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2492,\"completion_tokens\":209,\"prompt_tokens_details\":{\"cached_tokens\":256},\"cost\":0.000230784,\"cost_details\":{\"upstream_inference_cost\":0.00021}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (url, _) =
+            crate::testutil::fake_ollama_stream(vec![(200, "text/event-stream", vec![sse.into()])])
+                .await;
+        let reply = chat_stream(
+            &reqwest::Client::new(),
+            &url,
+            "deepseek/deepseek-v4.1-flash-1214",
+            &[Message::User("hi".into())],
+            &[],
+            async |_| true,
+        )
+        .await
+        .expect("stream should succeed");
+        assert_eq!(reply.usage, Some((2492, 209)));
+        assert_eq!(reply.cached_tokens, Some(256));
+        assert!((reply.cost_usd.unwrap() - 0.000230784).abs() < 1e-12);
+
+        // BYOK OpenRouter response with zero top-level fee falls back to upstream_inference_cost.
+        let byok_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"cost\":0.0,\"cost_details\":{\"upstream_inference_cost\":0.0042}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (byok_url, _) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![byok_sse.into()],
+        )])
+        .await;
+        let byok_reply = chat_stream(
+            &reqwest::Client::new(),
+            &byok_url,
+            "deepseek/deepseek-v4.1-flash-1214",
+            &[Message::User("hi".into())],
+            &[],
+            async |_| true,
+        )
+        .await
+        .expect("byok stream should succeed");
+        assert_eq!(byok_reply.cached_tokens, None);
+        assert!((byok_reply.cost_usd.unwrap() - 0.0042).abs() < 1e-12);
     }
 }
