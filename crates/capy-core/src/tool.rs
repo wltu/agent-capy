@@ -472,8 +472,17 @@ impl Registry {
     }
 }
 
+const BAD_ARGS_PREVIEW_BYTES: usize = 512;
+
 fn bad_args(spec: &ToolSpec, got: impl fmt::Display) -> String {
-    format!("{} expected {}: got {got}", spec.name, spec.parameters)
+    let raw = got.to_string();
+    let preview = if raw.len() > BAD_ARGS_PREVIEW_BYTES {
+        let cut = raw.floor_char_boundary(BAD_ARGS_PREVIEW_BYTES);
+        format!("{}… [truncated: {} total bytes]", &raw[..cut], raw.len())
+    } else {
+        raw
+    };
+    format!("{} expected {}: got {preview}", spec.name, spec.parameters)
 }
 
 /// The model's raw arguments string as JSON, for `tool`.
@@ -569,5 +578,25 @@ mod tests {
         let rendered = with_out.to_string();
         assert!(rendered.contains("stdout:\nstep 1 ok"), "{rendered}");
         assert!(rendered.contains("stderr:\nwaiting on lock"), "{rendered}");
+    }
+
+    #[test]
+    fn bad_args_caps_oversized_malformed_arguments() {
+        let spec = ToolSpec {
+            name: "bash".into(),
+            description: String::new(),
+            parameters: json!({"type": "object", "required": ["command"]}),
+        };
+        let huge = format!("{{\"command\":\"{}\"", "a".repeat(20_000));
+        let msg = bad_args(&spec, &huge);
+        assert!(
+            msg.len() < 1_024,
+            "expected capped error message, got {} bytes",
+            msg.len()
+        );
+        assert!(
+            msg.contains(&format!("[truncated: {} total bytes]", huge.len())),
+            "{msg}"
+        );
     }
 }

@@ -14,6 +14,64 @@ use tokio::sync::{mpsc, oneshot};
 const STAGE2_REASONING_EFFORT: &str = "low";
 const STAGE2_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_RESET_GRACE_TURNS: u8 = 2;
+const MIN_MAX_TURNS_FOR_BUDGET_NOTICE: u32 = 20;
+const FINAL_TURN_BUDGET_THRESHOLD: u32 = 5;
+const LOW_TURN_BUDGET_SUFFIX: &str = ". Wrap up exploration, finish implementing and verifying the required deliverables, and avoid long polling loops.";
+const FINAL_TURN_BUDGET_SUFFIX: &str =
+    ". Finalize your changes, run a quick verification check, and provide your final answer now.";
+
+/// Marker substring present in tool-error messages emitted when a tool call's
+/// JSON arguments were truncated at the output token limit.
+pub const TRUNCATED_TOOL_ARGS_MARKER: &str = "arguments were truncated at the output token limit";
+
+/// If `text` is a turn-budget notice emitted by `turn_budget_notice`, returns
+/// the `max_turns` value it was generated with.
+pub fn parse_turn_budget_notice_max_turns(text: &str) -> Option<u32> {
+    let body = if let Some(rest) = text.strip_prefix("[HARNESS NOTICE] Only ") {
+        let mid = rest.strip_suffix(FINAL_TURN_BUDGET_SUFFIX)?;
+        let (rem_str, max_str) = mid.split_once(" turn(s) remaining out of ")?;
+        (rem_str, max_str)
+    } else {
+        let rest = text.strip_prefix("[HARNESS NOTICE] ")?;
+        let mid = rest.strip_suffix(LOW_TURN_BUDGET_SUFFIX)?;
+        let (rem_str, max_str) = mid.split_once(" turns remaining out of ")?;
+        (rem_str, max_str)
+    };
+    let remaining: u32 = body.0.parse().ok()?;
+    let max_turns: u32 = body.1.parse().ok()?;
+    (max_turns >= MIN_MAX_TURNS_FOR_BUDGET_NOTICE && remaining >= 1 && remaining <= max_turns)
+        .then_some(max_turns)
+}
+
+fn turn_budget_notice(
+    turn: u32,
+    max_turns: u32,
+    warned_low: &mut bool,
+    warned_final: &mut bool,
+) -> Option<String> {
+    if max_turns < MIN_MAX_TURNS_FOR_BUDGET_NOTICE || turn <= 1 {
+        return None;
+    }
+    let remaining = max_turns.saturating_sub(turn).saturating_add(1);
+    let low_threshold = (max_turns / 10).clamp(FINAL_TURN_BUDGET_THRESHOLD, 20);
+    if !*warned_final && remaining <= FINAL_TURN_BUDGET_THRESHOLD {
+        *warned_final = true;
+        *warned_low = true;
+        Some(format!(
+            "[HARNESS NOTICE] Only {remaining} turn(s) remaining out of {max_turns}{FINAL_TURN_BUDGET_SUFFIX}"
+        ))
+    } else if !*warned_low
+        && low_threshold > FINAL_TURN_BUDGET_THRESHOLD
+        && remaining <= low_threshold
+    {
+        *warned_low = true;
+        Some(format!(
+            "[HARNESS NOTICE] {remaining} turns remaining out of {max_turns}{LOW_TURN_BUDGET_SUFFIX}"
+        ))
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -741,6 +799,8 @@ async fn run_inner(
     let mut active_reset: Option<(String, u8)> = None;
     const MAX_TRUNCATED_EMPTY_RETRIES: u8 = 4;
     let mut truncated_empty_retries: u8 = 0;
+    let mut warned_low_turns = false;
+    let mut warned_final_turns = false;
     for turn in 1..=*max_turns {
         if context.strategy() == ContextStrategy::Reset {
             // Under ContextStrategy::Reset, skip both Stage 1 eliding and Stage 2
@@ -1084,6 +1144,31 @@ async fn run_inner(
                     return TurnOutcome::Completed(Ok(()));
                 }
             }
+        }
+
+        if context.strategy() != ContextStrategy::Reset
+            && active_reset.is_none()
+            && !matches!(history.last(), Some(Message::User(_)))
+            && let Some(notice) = turn_budget_notice(
+                turn,
+                *max_turns,
+                &mut warned_low_turns,
+                &mut warned_final_turns,
+            )
+        {
+            flush_pending_checkpoint(
+                progress,
+                hooks.checkpoint_hook.as_deref_mut(),
+                session.as_deref_mut(),
+            )
+            .await;
+            if let Some(writer) = session.as_deref_mut() {
+                writer.append_or_warn(&SessionEvent::UserMessage {
+                    text: notice.clone(),
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
+            history.push(Message::User(notice));
         }
 
         let sent_msg_count = history.len();
@@ -1482,7 +1567,28 @@ async fn run_inner(
                         Some(MalformedKind::UnknownTool),
                     ),
                     Some(tool) => match tools::parse_input(tool, &tool_call.arguments) {
-                        Err(e) => (Err(e.to_string()), Some(MalformedKind::BadJson)),
+                        Err(e) => {
+                            let is_truncated_eof = reply.truncated
+                                && matches!(
+                                    &e,
+                                    tools::ToolError::InvalidArgs { source, .. } if source.is_eof()
+                                );
+                            if is_truncated_eof {
+                                (
+                                    Err(format!(
+                                        "tool call `{}` {TRUNCATED_TOOL_ARGS_MARKER} \
+                                         ({} bytes received before EOF). Split large writes or \
+                                         commands into smaller steps (e.g. write files in smaller \
+                                         pieces or use `edit_file`) and retry.",
+                                        tool_call.name,
+                                        tool_call.arguments.len(),
+                                    )),
+                                    Some(MalformedKind::Truncated),
+                                )
+                            } else {
+                                (Err(e.to_string()), Some(MalformedKind::BadJson))
+                            }
+                        }
                         Ok(input) => {
                             enum ToolStep {
                                 Output(String),
@@ -4066,5 +4172,171 @@ mod tests {
                 "expected MaxTurns(1) on final truncated turn, got {outcome_l:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_call_reports_truncated_kind_and_concise_error() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct QueueProvider(Mutex<VecDeque<provider::Reply>>);
+        impl Provider for QueueProvider {
+            fn name(&self) -> &str {
+                "mock"
+            }
+            fn model(&self) -> &str {
+                "mock-model"
+            }
+            fn endpoint_display(&self) -> &str {
+                "mock://local"
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("queued reply available");
+                Box::pin(async move { Ok(next) })
+            }
+        }
+
+        let huge_broken = format!("{{\"input\":\"{}", "x".repeat(20_000));
+        let provider = QueueProvider(Mutex::new(
+            vec![
+                provider::Reply {
+                    text: None,
+                    reasoning: None,
+                    tool_calls: vec![crate::message::ToolCall {
+                        id: "tc-1".into(),
+                        name: "echo".into(),
+                        arguments: huge_broken,
+                        opaque_metadata: None,
+                    }],
+                    usage: Some((100, 65536)),
+                    timing: None,
+                    truncated: true,
+                },
+                provider::Reply {
+                    text: Some("split and done".into()),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((150, 10)),
+                    timing: None,
+                    truncated: false,
+                },
+            ]
+            .into(),
+        ));
+
+        let mut reg = tools::Registry::new();
+        reg.register(EchoTool::boxed());
+        let mut policy = policy::Policy::default();
+        let mut ctx_mgr = ContextManager::default();
+        let cfg = Config {
+            max_turns: 5,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(16);
+        let (outcome, captured) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &provider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move {
+                let mut results = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ToolResult {
+                        content,
+                        is_error,
+                        malformed_kind,
+                        ..
+                    } = ev
+                    {
+                        results.push((content, is_error, malformed_kind));
+                    }
+                }
+                results
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert_eq!(captured.len(), 1);
+        let (content, is_error, kind) = &captured[0];
+        assert!(*is_error);
+        assert_eq!(*kind, Some(MalformedKind::Truncated));
+        assert!(content.len() < 512, "error should be concise: {content}");
+        assert!(
+            content.contains("truncated at the output token limit"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn turn_budget_notice_fires_at_low_and_final_thresholds_for_long_runs() {
+        // Short runs (< 20 turns) never emit turn budget notices.
+        let (mut low, mut fin) = (false, false);
+        for t in 1..=10 {
+            assert!(turn_budget_notice(t, 10, &mut low, &mut fin).is_none());
+        }
+
+        // 200-turn run fires once at 20 remaining (turn 181) and once at 5 remaining (turn 196).
+        let (mut low, mut fin) = (false, false);
+        let mut fired = Vec::new();
+        for t in 1..=200 {
+            if let Some(msg) = turn_budget_notice(t, 200, &mut low, &mut fin) {
+                fired.push((t, msg));
+            }
+        }
+        assert_eq!(fired.len(), 2, "{fired:?}");
+        assert_eq!(fired[0].0, 181);
+        assert!(
+            fired[0].1.contains("20 turns remaining out of 200"),
+            "{}",
+            fired[0].1
+        );
+        assert_eq!(fired[1].0, 196);
+        assert!(
+            fired[1].1.contains("Only 5 turn(s) remaining out of 200"),
+            "{}",
+            fired[1].1
+        );
+
+        // 20-turn run fires only the final notice at turn 16 (5 remaining).
+        let (mut low, mut fin) = (false, false);
+        let mut fired20 = Vec::new();
+        for t in 1..=20 {
+            if let Some(msg) = turn_budget_notice(t, 20, &mut low, &mut fin) {
+                fired20.push((t, msg));
+            }
+        }
+        assert_eq!(fired20.len(), 1, "{fired20:?}");
+        assert_eq!(fired20[0].0, 16);
     }
 }
