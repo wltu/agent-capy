@@ -16,6 +16,19 @@ const STAGE2_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_RESET_GRACE_TURNS: u8 = 2;
 const MIN_MAX_TURNS_FOR_BUDGET_NOTICE: u32 = 20;
 const FINAL_TURN_BUDGET_THRESHOLD: u32 = 5;
+const TRUNCATED_TEXT_HISTORY_CAP_BYTES: usize = 1_500;
+const TRUNCATED_TEXT_OMITTED_SUFFIX: &str =
+    "\n... [truncated at output token limit; remainder omitted from history]";
+
+fn cap_truncated_assistant_text(text: &str) -> String {
+    if text.len() <= TRUNCATED_TEXT_HISTORY_CAP_BYTES + TRUNCATED_TEXT_OMITTED_SUFFIX.len()
+        || text.ends_with(TRUNCATED_TEXT_OMITTED_SUFFIX)
+    {
+        return text.to_string();
+    }
+    let cut = text.floor_char_boundary(TRUNCATED_TEXT_HISTORY_CAP_BYTES);
+    format!("{}{TRUNCATED_TEXT_OMITTED_SUFFIX}", &text[..cut])
+}
 const LOW_TURN_BUDGET_SUFFIX: &str = ". Wrap up exploration, finish implementing and verifying the required deliverables, and avoid long polling loops.";
 const FINAL_TURN_BUDGET_SUFFIX: &str =
     ". Finalize your changes, run a quick verification check, and provide your final answer now.";
@@ -1292,26 +1305,32 @@ async fn run_inner(
             && truncated_empty_retries < MAX_TRUNCATED_EMPTY_RETRIES
             && turn < *max_turns;
 
-        // Never persist a truncated reasoning blob (often 65k tokens) into history:
-        // resending it on the retry turn balloons prompt_tokens and triggers compaction.
+        // Never persist huge truncated reasoning or text blobs (e.g. 65k tokens of
+        // reasoning leaked into `delta.content` after a literal `</think>` token):
+        // resending them on the retry turn balloons prompt_tokens and wedges compaction.
         let stored_reasoning = if reply.truncated {
             None
         } else {
             reply.reasoning.clone()
+        };
+        let stored_text = if reply.truncated {
+            reply.text.as_deref().map(cap_truncated_assistant_text)
+        } else {
+            reply.text.clone()
         };
 
         if (has_content || recoverable_empty)
             && let Some(writer) = session.as_deref_mut()
         {
             writer.append_or_warn(&SessionEvent::AssistantMessage {
-                text: reply.text.clone(),
+                text: stored_text.clone(),
                 reasoning: stored_reasoning.clone(),
                 tool_calls: reply.tool_calls.clone(),
                 ts: session::utc_now_rfc3339(),
             });
         }
         history.push(Message::Assistant {
-            text: reply.text.clone(),
+            text: stored_text,
             reasoning: stored_reasoning,
             tool_calls: reply.tool_calls.clone(),
         });
@@ -4338,5 +4357,129 @@ mod tests {
         }
         assert_eq!(fired20.len(), 1, "{fired20:?}");
         assert_eq!(fired20[0].0, 16);
+    }
+
+    #[tokio::test]
+    async fn truncated_oversized_text_is_capped_in_history_and_idempotent() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct QueueProvider {
+            replies: Mutex<VecDeque<provider::Reply>>,
+            seen_histories: Mutex<Vec<Vec<Message>>>,
+        }
+        impl provider::Provider for QueueProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake-model"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                self.seen_histories.lock().unwrap().push(messages.to_vec());
+                let next = self.replies.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { Ok(next) })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        // Simulate 65k tokens (~200 KB) of reasoning leaked into `reply.text` after `</think>`.
+        let leaked = format!("checking </think> parsing: {}", "x".repeat(200_000));
+        let provider = QueueProvider {
+            replies: Mutex::new(VecDeque::from([
+                provider::Reply {
+                    text: Some(leaked),
+                    reasoning: Some("initial thinking".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some((30_000, 65_536)),
+                    timing: None,
+                    truncated: true,
+                },
+                provider::Reply {
+                    text: Some("done cleanly".into()),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((31_000, 10)),
+                    timing: None,
+                    truncated: false,
+                },
+            ])),
+            seen_histories: Mutex::new(Vec::new()),
+        };
+
+        let reg = tools::Registry::new();
+        let cfg = Config {
+            max_turns: 5,
+            temperature: None,
+        };
+        let mut policy = policy::Policy::default();
+        let mut ctx_mgr = ContextManager::new(crate::context::ContextBudget {
+            context_window: 262_144,
+            reserve_output_tokens: 65_536,
+            compact_threshold_pct: 85,
+        });
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(16);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &provider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+
+        let seen = provider.seen_histories.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        match &seen[1][2] {
+            Message::Assistant {
+                text: Some(t),
+                reasoning,
+                ..
+            } => {
+                assert!(reasoning.is_none());
+                assert!(
+                    t.len() < 2_000,
+                    "truncated text must be capped, got {} bytes",
+                    t.len()
+                );
+                assert!(t.ends_with(TRUNCATED_TEXT_OMITTED_SUFFIX), "{t}");
+                // Idempotent so strict replay hashes match identically.
+                assert_eq!(cap_truncated_assistant_text(t), *t);
+            }
+            other => panic!("expected capped Assistant message, got {other:?}"),
+        }
+
+        // Text just above the preview cap (where adding the suffix would grow the string)
+        // is kept intact rather than inflated.
+        let near_cap = "a".repeat(TRUNCATED_TEXT_HISTORY_CAP_BYTES + 20);
+        assert_eq!(cap_truncated_assistant_text(&near_cap), near_cap);
     }
 }

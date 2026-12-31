@@ -14,6 +14,9 @@ pub const DEFAULT_STAGE1_KEEP_GROUPS: usize = 2;
 pub const DEFAULT_RESET_THRESHOLD_PCT: u8 = 60;
 const MIN_ELIDE_BYTES: usize = 400;
 const ELIDED_PREFIX: &str = "[output of ";
+const MIN_ELIDE_ASSISTANT_TEXT_BYTES: usize = 8_000;
+const ASSISTANT_TEXT_ELIDE_PREVIEW_BYTES: usize = 512;
+const ASSISTANT_TEXT_ELIDED_MARKER: &str = "\n... [earlier assistant text elided: ";
 const MAX_ARG_LABEL_CHARS: usize = 60;
 const STAGE2_TAIL_BUDGET_PCT: u64 = 35;
 const MIN_SUMMARY_INPUT_BYTES: usize = 2_000;
@@ -309,14 +312,36 @@ pub fn elide_old_tool_outputs(history: &mut [Message], keep_recent_groups: usize
         }
     }
 
-    // Pass 2: elide bulky old ToolResult contents and strip old assistant reasoning in place.
+    // Pass 2: elide bulky old ToolResult contents, strip old assistant reasoning,
+    // and elide oversized old assistant prose dumps so they cannot wedge compaction.
     let mut report = ElideReport::default();
     for msg in &mut history[..protected_start] {
         match msg {
-            Message::Assistant { reasoning, .. } => {
+            Message::Assistant {
+                text, reasoning, ..
+            } => {
                 if let Some(r) = reasoning.take() {
                     report.elided_count += 1;
                     report.bytes_freed += r.len();
+                }
+                if let Some(t) = text
+                    && t.len() >= MIN_ELIDE_ASSISTANT_TEXT_BYTES
+                    && !t.starts_with(SUMMARY_HEADER)
+                    && !t.contains(ASSISTANT_TEXT_ELIDED_MARKER)
+                {
+                    let lines = t.lines().count();
+                    let bytes = t.len();
+                    let cut = t.floor_char_boundary(ASSISTANT_TEXT_ELIDE_PREVIEW_BYTES);
+                    let stub = format!(
+                        "{}{ASSISTANT_TEXT_ELIDED_MARKER}{lines} lines, {bytes} bytes]",
+                        &t[..cut]
+                    );
+                    if stub.len() < bytes {
+                        let freed = bytes - stub.len();
+                        *t = stub;
+                        report.elided_count += 1;
+                        report.bytes_freed += freed;
+                    }
                 }
             }
             Message::ToolResult {
@@ -1328,5 +1353,71 @@ mod tests {
                 ..
             } if r == &recent_reasoning
         ));
+    }
+
+    #[test]
+    fn stage1_elides_oversized_old_assistant_text_while_preserving_recent_and_small() {
+        let huge_summary = format!("{SUMMARY_HEADER}\n{}", "important decision\n".repeat(600));
+        let huge_old = format!("Intro summary.\n{}", "prose line\n".repeat(1_500));
+        let small_old = "Concise earlier note.".to_string();
+        let huge_recent = format!("Recent analysis.\n{}", "detail\n".repeat(1_500));
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("task".into()),
+            Message::Assistant {
+                text: Some(huge_summary.clone()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+            Message::Assistant {
+                text: Some(huge_old.clone()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+            Message::Assistant {
+                text: Some(small_old.clone()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+            Message::Assistant {
+                text: Some(huge_recent.clone()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        let report = elide_old_tool_outputs(&mut history, 1);
+        assert_eq!(report.elided_count, 1);
+        assert!(report.bytes_freed > 10_000, "{report:?}");
+
+        // Stage 2 compaction summaries must never be elided by Stage 1.
+        assert!(matches!(
+            &history[2],
+            Message::Assistant { text: Some(t), .. } if t == &huge_summary
+        ));
+        match &history[3] {
+            Message::Assistant { text: Some(t), .. } => {
+                assert!(t.starts_with("Intro summary.\n"), "{t}");
+                assert!(t.contains(ASSISTANT_TEXT_ELIDED_MARKER), "{t}");
+                assert!(
+                    t.len() < 1_000,
+                    "expected short stub, got {} bytes",
+                    t.len()
+                );
+            }
+            other => panic!("expected elided assistant text, got {other:?}"),
+        }
+        assert!(matches!(
+            &history[4],
+            Message::Assistant { text: Some(t), .. } if t == &small_old
+        ));
+        assert!(matches!(
+            &history[5],
+            Message::Assistant { text: Some(t), .. } if t == &huge_recent
+        ));
+
+        // Second pass is idempotent.
+        let second = elide_old_tool_outputs(&mut history, 1);
+        assert_eq!(second, ElideReport::default());
     }
 }
