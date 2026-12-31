@@ -309,7 +309,7 @@ class CapyAgent(BaseAgent):
         max_turns: int = 200,
         context_window: int = 65536,
         reserve_output: int = 16384,
-        temperature: float | None = 0.0,
+        temperature: float | None = None,
         timeout_secs: int = 120,
         binary_path: str | None = None,
         config_path: str | None = None,

@@ -162,6 +162,7 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(seen["env"]["ANTHROPIC_API_KEY"], "sk-test-conn")
             self.assertIn("--endpoint https://proxy.example/v1", str(seen["cmd"]))
             self.assertIn("--allow-outside-root", str(seen["cmd"]))
+            self.assertNotIn("--temperature", str(seen["cmd"]))
             self.assertEqual(ctx.n_input_tokens, 120)
             self.assertEqual(ctx.n_cache_tokens, 96)
             self.assertEqual(ctx.n_output_tokens, 45)
