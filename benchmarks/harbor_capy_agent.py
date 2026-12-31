@@ -19,6 +19,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, override
@@ -246,6 +247,23 @@ def _parse_skills_output(skills_dir: str, raw: str) -> str:
     return "\n".join(lines_out)
 
 
+async def _upload_with_min_mode(
+    environment: BaseEnvironment,
+    src: Path,
+    dst: str,
+    required_mask: int,
+    target_mode: int,
+) -> None:
+    if (src.stat().st_mode & required_mask) == required_mask:
+        await environment.upload_file(src, dst)
+        return
+    with tempfile.TemporaryDirectory(prefix="capy-stage-") as tmpdir:
+        staged = Path(tmpdir) / src.name
+        shutil.copy2(src, staged)
+        os.chmod(staged, target_mode)
+        await environment.upload_file(staged, dst)
+
+
 class CapyAgent(BaseAgent):
     """Runs the cross-compiled Linux `capy` binary headlessly inside Harbor containers."""
 
@@ -333,12 +351,16 @@ class CapyAgent(BaseAgent):
         arch = arch_res.stdout.strip()
         local_bin = _resolve_local_binary(arch, self._binary_path)
 
-        await environment.upload_file(local_bin, _REMOTE_CAPY_BIN)
-        await environment.upload_file(self._config_path, _REMOTE_CONFIG_PATH)
+        # Ensure uploaded binary and config have world-readable/executable bits so non-root
+        # task containers (e.g. `USER nobody` or `USER agent`) can run capy without `chmod`.
+        await _upload_with_min_mode(environment, local_bin, _REMOTE_CAPY_BIN, 0o555, 0o755)
+        await _upload_with_min_mode(
+            environment, self._config_path, _REMOTE_CONFIG_PATH, 0o444, 0o644
+        )
 
+        qbin = shlex.quote(_REMOTE_CAPY_BIN)
         chmod_res = await environment.exec(
-            f"chmod +x {shlex.quote(_REMOTE_CAPY_BIN)} && "
-            f"{shlex.quote(_REMOTE_CAPY_BIN)} --version",
+            f"([ -x {qbin} ] || chmod +x {qbin}) && {qbin} --version",
             timeout_sec=30,
         )
         if chmod_res.return_code != 0:
@@ -427,6 +449,7 @@ class CapyAgent(BaseAgent):
         # Upload prompt via file so arbitrary quotes/newlines never break shell escaping.
         local_prompt = self.logs_dir / "instruction.txt"
         local_prompt.write_text(effective_instruction, encoding="utf-8")
+        os.chmod(local_prompt, 0o644)
         await environment.upload_file(local_prompt, _REMOTE_INSTRUCTION_PATH)
 
         argv: list[str] = [
@@ -471,15 +494,25 @@ class CapyAgent(BaseAgent):
                 argv.append("--model-judge")
         argv.extend(self._extra_args)
 
-        # Write stream & stderr directly into Harbor's mounted agent logs dir when available so
-        # logs and token metrics survive trial timeouts (`CancelledError`).
+        # Write stream & stderr directly into Harbor's mounted agent logs dir when writable so
+        # logs and token metrics survive trial timeouts (`CancelledError`); fall back to `/tmp`
+        # for non-root containers (e.g. `USER nobody`) where `environment_logs_dir` isn't writable.
         env_logs_dir = getattr(self, "environment_logs_dir", None)
+        remote_stream = _REMOTE_STREAM_PATH
+        remote_stderr = "/tmp/capy-stderr.log"
+        using_mounted_logs = False
         if env_logs_dir:
-            remote_stream = f"{env_logs_dir}/capy-stream.jsonl"
-            remote_stderr = f"{env_logs_dir}/capy-stderr.log"
-        else:
-            remote_stream = _REMOTE_STREAM_PATH
-            remote_stderr = "/tmp/capy-stderr.log"
+            qlogs = shlex.quote(str(env_logs_dir))
+            try:
+                writable_res = await environment.exec(
+                    f"[ -d {qlogs} ] && [ -w {qlogs} ]", timeout_sec=10
+                )
+                if writable_res.return_code == 0:
+                    remote_stream = f"{env_logs_dir}/capy-stream.jsonl"
+                    remote_stderr = f"{env_logs_dir}/capy-stderr.log"
+                    using_mounted_logs = True
+            except Exception:
+                pass
 
         cmd = (
             f"{shlex.join(argv)} < {shlex.quote(_REMOTE_INSTRUCTION_PATH)} "
@@ -499,7 +532,7 @@ class CapyAgent(BaseAgent):
             raise
         finally:
             try:
-                if not cancelled and not local_stream.is_file():
+                if not cancelled and (not using_mounted_logs or not local_stream.is_file()):
                     try:
                         await environment.download_file(remote_stream, local_stream)
                     except Exception as exc:
@@ -507,7 +540,7 @@ class CapyAgent(BaseAgent):
                         if exec_result and exec_result.stdout:
                             local_stream.write_text(exec_result.stdout, encoding="utf-8")
 
-                if not cancelled and not local_stderr.is_file():
+                if not cancelled and (not using_mounted_logs or not local_stderr.is_file()):
                     try:
                         await environment.download_file(remote_stderr, local_stderr)
                     except Exception:

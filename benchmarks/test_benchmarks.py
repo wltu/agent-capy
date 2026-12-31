@@ -125,7 +125,9 @@ class BenchmarkTests(unittest.TestCase):
                 async def upload_file(self, src: Path, dst: str) -> None:
                     seen["uploaded"] = (src, dst)
 
-                async def exec(self, cmd: str, env=None):
+                async def exec(self, cmd: str, env=None, timeout_sec=None):
+                    if cmd.startswith("[ -d "):
+                        return types.SimpleNamespace(return_code=0, stdout="", stderr="")
                     seen["cmd"] = cmd
                     seen["env"] = env
                     # Simulate partial streamed usage before Harbor cancels on timeout.
@@ -311,6 +313,74 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(ctx.metadata["status"], "ok")
             self.assertEqual(ctx.metadata["turns"], 164)
             self.assertEqual(ctx.metadata["session_id"], "sess-123")
+
+    def test_non_root_setup_avoids_unnecessary_chmod_and_falls_back_to_tmp_logs(self) -> None:
+        mod = _load_harbor_agent()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            logs_dir = tmp_path / "logs"
+            logs_dir.mkdir()
+            fake_bin = tmp_path / "capy"
+            fake_bin.write_text("#!/bin/sh\necho capy 1.0.0\n", encoding="utf-8")
+            fake_bin.chmod(0o700)  # intentionally missing world +rx to verify 0755 staging
+
+            agent = mod.CapyAgent(
+                logs_dir=logs_dir,
+                model_name="openai/test",
+                binary_path=str(fake_bin),
+            )
+            agent.environment_logs_dir = "/logs/agent"
+
+            uploaded_modes: dict[str, int] = {}
+            exec_cmds: list[str] = []
+
+            class _FakeEnv:
+                async def upload_file(self, src: Path, dst: str) -> None:
+                    uploaded_modes[dst] = src.stat().st_mode & 0o777
+
+                async def exec(self, cmd: str, env=None, timeout_sec=None):
+                    exec_cmds.append(cmd)
+                    if cmd == "uname -m":
+                        return types.SimpleNamespace(return_code=0, stdout="x86_64\n", stderr="")
+                    if cmd.startswith("[ -d "):
+                        # Simulate non-root container where /logs/agent is not writable.
+                        return types.SimpleNamespace(return_code=1, stdout="", stderr="")
+                    return types.SimpleNamespace(return_code=0, stdout="capy 1.0.0\n", stderr="")
+
+                async def download_file(self, src: str, dst: Path) -> None:
+                    if src == mod._REMOTE_STREAM_PATH:
+                        dst.write_text(
+                            json.dumps(
+                                {
+                                    "type": "result",
+                                    "status": "ok",
+                                    "turns": 3,
+                                    "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+                                }
+                            )
+                            + "\n",
+                            encoding="utf-8",
+                        )
+                    else:
+                        dst.write_text("", encoding="utf-8")
+
+            env = _FakeEnv()
+            asyncio.run(agent.setup(env))
+            self.assertEqual(uploaded_modes[mod._REMOTE_CAPY_BIN] & 0o555, 0o555)
+            self.assertTrue(
+                any("([ -x /usr/local/bin/capy ] || chmod +x /usr/local/bin/capy)" in c for c in exec_cmds),
+                exec_cmds,
+            )
+
+            ctx = types.SimpleNamespace(
+                n_input_tokens=0, n_output_tokens=0, cost_usd=None, metadata=None
+            )
+            asyncio.run(agent.run("do task", env, ctx))
+            self.assertEqual(uploaded_modes[mod._REMOTE_INSTRUCTION_PATH] & 0o444, 0o444)
+            run_cmd = exec_cmds[-1]
+            self.assertIn(f"> {mod._REMOTE_STREAM_PATH}", run_cmd)
+            self.assertEqual(ctx.metadata["status"], "ok")
+            self.assertEqual(ctx.metadata["turns"], 3)
 
     def test_extract_git_diff_demuxes_stderr_warnings(self) -> None:
         mod = _load_swebench()
