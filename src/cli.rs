@@ -271,7 +271,8 @@ pub async fn render_events_to(
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 text_since_diag = false;
-                writeln!(err, "{DIM}{}{RESET}", result_preview(&content))?;
+                let display = capy_core::media::display_text(&content);
+                writeln!(err, "{DIM}{}{RESET}", result_preview(&display))?;
             }
             AgentEvent::ContextStatus { .. } => {}
             AgentEvent::ContextWarning {

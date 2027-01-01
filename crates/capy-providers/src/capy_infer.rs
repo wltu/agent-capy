@@ -173,7 +173,7 @@ impl CapyInferProvider {
                 } => json!({
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": content,
+                    "content": capy_core::media::display_text(content),
                 }),
             })
             .collect();

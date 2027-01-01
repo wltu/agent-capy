@@ -84,6 +84,27 @@ async fn read_file_in(
         )));
     }
     let size = meta.len();
+    if size > capy_core::media::MAX_IMAGE_BYTES {
+        // Peek magic bytes before loading multi-MB files so oversized images fail
+        // immediately with the 5 MiB image hint (even when > MAX_FILE_BYTES).
+        use tokio::io::AsyncReadExt;
+        let mut header = [0u8; 12];
+        let mut file = tokio::fs::File::open(&full)
+            .await
+            .map_err(|e| ToolError::io(format!("failed to read file {path}"), e))?;
+        let n = file
+            .read(&mut header)
+            .await
+            .map_err(|e| ToolError::io(format!("failed to read file {path}"), e))?;
+        if capy_core::media::detect_image_mime(&header[..n]).is_some() {
+            return Err(ToolError::TooLarge {
+                path: path.to_string(),
+                size,
+                limit_mb: capy_core::media::MAX_IMAGE_BYTES / (1024 * 1024),
+                hint: "; resize or crop the image before reading it",
+            });
+        }
+    }
     if size > MAX_FILE_BYTES {
         return Err(ToolError::TooLarge {
             path: path.to_string(),
@@ -95,6 +116,20 @@ async fn read_file_in(
     let bytes = tokio::fs::read(&full)
         .await
         .map_err(|e| ToolError::io(format!("failed to read file {path}"), e))?;
+    if let Some(mime) = capy_core::media::detect_image_mime(&bytes) {
+        let actual_size = bytes.len() as u64;
+        if actual_size > capy_core::media::MAX_IMAGE_BYTES {
+            return Err(ToolError::TooLarge {
+                path: path.to_string(),
+                size: actual_size,
+                limit_mb: capy_core::media::MAX_IMAGE_BYTES / (1024 * 1024),
+                hint: "; resize or crop the image before reading it",
+            });
+        }
+        return Ok(capy_core::media::encode_image_tool_result(
+            path, mime, &bytes,
+        ));
+    }
     let total = bytes.len() as u64;
     let text = String::from_utf8(bytes).map_err(|_| ToolError::NotUtf8(path.to_string()))?;
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
@@ -220,6 +255,68 @@ mod tests {
         let tool = crate::ReadFileTool::boxed(crate::PathGuard::default_for(&tree.root).unwrap());
         let out = model_sees(&*tool, json!({ "path": "bin.bin" })).await;
         assert!(out.contains("not UTF-8"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn image_file_returns_multimodal_envelope() {
+        let tree = crate::tests::TempTree::new("rf_png");
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&320u32.to_be_bytes());
+        png.extend_from_slice(&240u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        tree.write("diagram.png", &png);
+
+        let tool = crate::ReadFileTool::boxed(crate::PathGuard::default_for(&tree.root).unwrap());
+        let out = tool.run(json!({ "path": "diagram.png" })).await.unwrap();
+        let parsed = capy_core::media::parse_image_tool_result(&out)
+            .expect("read_file should encode PNGs as multimodal image results");
+        assert_eq!(parsed.mime_type, "image/png");
+        assert_eq!(parsed.width, Some(320));
+        assert_eq!(parsed.height, Some(240));
+        assert_eq!(parsed.byte_len, png.len());
+        assert!(parsed.summary.contains("diagram.png"));
+    }
+
+    #[tokio::test]
+    async fn oversized_image_file_returns_too_large() {
+        let tree = crate::tests::TempTree::new("rf_big_png");
+        let mut png = vec![0u8; (capy_core::media::MAX_IMAGE_BYTES as usize) + 16];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        tree.write("huge.png", &png);
+
+        let tool = crate::ReadFileTool::boxed(crate::PathGuard::default_for(&tree.root).unwrap());
+        let err = tool.run(json!({ "path": "huge.png" })).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                super::ToolError::TooLarge {
+                    limit_mb: 5,
+                    hint,
+                    ..
+                } if hint.contains("resize")
+            ),
+            "{err:?}"
+        );
+
+        // Even images larger than MAX_FILE_BYTES (10 MiB) get the 5 MiB image hint.
+        let mut giant = vec![0u8; (super::MAX_FILE_BYTES as usize) + 16];
+        giant[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        tree.write("giant.png", &giant);
+        let err2 = tool.run(json!({ "path": "giant.png" })).await.unwrap_err();
+        assert!(
+            matches!(
+                err2,
+                super::ToolError::TooLarge {
+                    limit_mb: 5,
+                    hint,
+                    ..
+                } if hint.contains("resize")
+            ),
+            "{err2:?}"
+        );
     }
 
     // Two files whose char boundaries fall on even vs odd bytes, so whatever

@@ -227,8 +227,13 @@ fn build_request<'a>(
                     .get(call_id.as_str())
                     .copied()
                     .unwrap_or("unknown_tool");
+                let parsed_img = (!*is_error)
+                    .then(|| capy_core::media::parse_image_tool_result(content))
+                    .flatten();
                 let response_obj = if *is_error {
                     json!({ "error": content })
+                } else if let Some(ref img) = parsed_img {
+                    json!({ "result": img.summary })
                 } else {
                     json!({ "result": content })
                 };
@@ -238,11 +243,16 @@ fn build_request<'a>(
                 }
                 fr.insert("name".into(), Value::String(name.to_string()));
                 fr.insert("response".into(), response_obj);
-                push_parts(
-                    &mut contents,
-                    "user",
-                    vec![json!({ "functionResponse": Value::Object(fr) })],
-                );
+                let mut parts = vec![json!({ "functionResponse": Value::Object(fr) })];
+                if let Some(img) = parsed_img {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": img.mime_type,
+                            "data": img.base64,
+                        }
+                    }));
+                }
+                push_parts(&mut contents, "user", parts);
             }
         }
     }
@@ -992,5 +1002,32 @@ mod tests {
         .unwrap();
         assert_eq!(acc.usage, Some((1200, 40)));
         assert_eq!(acc.cached_tokens, Some(1024));
+    }
+
+    #[test]
+    fn build_request_attaches_inline_data_for_image_tool_result() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x02\x00\x00\x00";
+        let encoded = capy_core::media::encode_image_tool_result("a.png", "image/png", png);
+        let msgs = [
+            Message::Assistant {
+                text: None,
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"a.png"}"#.into(),
+                    opaque_metadata: None,
+                }],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: encoded,
+                is_error: false,
+            },
+        ];
+        let req = serde_json::to_value(build_request(1024, None, None, &msgs, &[])).unwrap();
+        let parts = req["contents"][1]["parts"].as_array().unwrap();
+        assert!(parts[0].get("functionResponse").is_some());
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
     }
 }

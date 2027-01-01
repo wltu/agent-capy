@@ -449,6 +449,19 @@ pub fn elide_old_tool_outputs(history: &mut [Message], keep_recent_groups: usize
             Message::ToolResult {
                 call_id, content, ..
             } => {
+                if let Some(img) = crate::media::parse_image_tool_result(content) {
+                    let label = call_labels
+                        .get(call_id.as_str())
+                        .map(String::as_str)
+                        .unwrap_or("tool");
+                    let stub = format!("{ELIDED_PREFIX}{label} elided: {}]", img.compact_label());
+                    let equiv_bytes = (img.estimated_tokens() as usize).saturating_mul(4);
+                    let freed = equiv_bytes.saturating_sub(stub.len());
+                    *content = stub;
+                    report.elided_count += 1;
+                    report.bytes_freed += freed;
+                    continue;
+                }
                 if content.len() < MIN_ELIDE_BYTES || content.starts_with(ELIDED_PREFIX) {
                     continue;
                 }
@@ -654,7 +667,8 @@ pub fn format_for_summary(messages: &[Message], max_bytes: usize) -> String {
             Message::ToolResult {
                 call_id, content, ..
             } => {
-                out.push_str(&format!("TOOL RESULT [{call_id}]:\n{content}\n\n"));
+                let display = crate::media::display_text(content);
+                out.push_str(&format!("TOOL RESULT [{call_id}]:\n{display}\n\n"));
             }
         }
     }
@@ -739,9 +753,16 @@ pub fn estimate_message_tokens(msg: &Message) -> u32 {
         }
         Message::ToolResult {
             call_id, content, ..
-        } => estimate_str_tokens(call_id)
-            .saturating_add(estimate_str_tokens(content).max(1))
-            .saturating_add(MESSAGE_OVERHEAD_TOKENS),
+        } => {
+            let content_tokens = if let Some(img) = crate::media::parse_image_tool_result(content) {
+                estimate_str_tokens(&img.summary).saturating_add(img.estimated_tokens())
+            } else {
+                estimate_str_tokens(content).max(1)
+            };
+            estimate_str_tokens(call_id)
+                .saturating_add(content_tokens)
+                .saturating_add(MESSAGE_OVERHEAD_TOKENS)
+        }
     }
 }
 
@@ -1692,5 +1713,70 @@ mod tests {
         assert_eq!(r.elided_count, 1);
         let expected_floor = estimate_messages_tokens(&history) + 2_000;
         assert_eq!(ctx.estimate_tokens(&history, &[]), expected_floor);
+    }
+
+    #[test]
+    fn image_tool_result_uses_vision_token_budget_and_elides_cleanly() {
+        let mut png = vec![0u8; 200_000];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[8..12].copy_from_slice(&13u32.to_be_bytes());
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&1024u32.to_be_bytes());
+        png[20..24].copy_from_slice(&768u32.to_be_bytes());
+        let encoded = crate::media::encode_image_tool_result("cad/view.png", "image/png", &png);
+        // Raw base64 would look like ~67k text tokens if counted with bytes/4.
+        assert!(encoded.len() > 250_000);
+
+        let img_msg = Message::ToolResult {
+            call_id: "c1".into(),
+            content: encoded.clone(),
+            is_error: false,
+        };
+        let est = estimate_message_tokens(&img_msg);
+        assert!(
+            est < 2_500,
+            "image token estimate should reflect vision patches, not base64 bytes: {est}"
+        );
+
+        let mut history = vec![
+            Message::User("inspect".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"cad/view.png"}"#.into(),
+                    opaque_metadata: None,
+                }],
+            },
+            img_msg,
+            Message::Assistant {
+                text: Some("recent".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        // Stage-2 summary transcript must strip raw base64.
+        let transcript = format_for_summary(&history, 16_000);
+        assert!(transcript.contains("cad/view.png"));
+        assert!(!transcript.contains("CAPY_IMAGE_V1"));
+
+        // Stage-1 elision strips the image payload and reports realistic token-equivalent bytes.
+        let report = elide_old_tool_outputs(&mut history, 1);
+        assert_eq!(report.elided_count, 1);
+        assert!(
+            report.bytes_freed < 10_000,
+            "bytes_freed should match vision token estimate, not base64 size: {}",
+            report.bytes_freed
+        );
+        match &history[2] {
+            Message::ToolResult { content, .. } => {
+                assert!(content.starts_with(ELIDED_PREFIX), "{content}");
+                assert!(content.contains("image/png, 1024x768"), "{content}");
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
     }
 }

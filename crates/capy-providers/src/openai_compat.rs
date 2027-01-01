@@ -106,9 +106,12 @@ impl Provider for OpenAiCompatClient {
             messages,
             tools,
             ChatOptions::default(),
-            self.max_completion_tokens,
-            self.profile.send_session_id,
-            !crate::is_official_openai_host(&self.url),
+            WireRequestConfig {
+                max_completion_tokens: self.max_completion_tokens,
+                send_session_id: self.profile.send_session_id,
+                send_reasoning_content: !crate::is_official_openai_host(&self.url),
+                send_images: true,
+            },
         );
         serde_json::to_value(payload).expect("PostData serialization should not fail")
     }
@@ -125,9 +128,7 @@ pub fn build_request<'a>(
         messages,
         tools,
         ChatOptions::default(),
-        None,
-        false,
-        true,
+        WireRequestConfig::default(),
     )
 }
 
@@ -148,10 +149,27 @@ pub fn build_request_with_reasoning<'a>(
             seed: None,
             session_id: None,
         },
-        None,
-        false,
-        true,
+        WireRequestConfig::default(),
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WireRequestConfig {
+    max_completion_tokens: Option<u32>,
+    send_session_id: bool,
+    send_reasoning_content: bool,
+    send_images: bool,
+}
+
+impl Default for WireRequestConfig {
+    fn default() -> Self {
+        Self {
+            max_completion_tokens: None,
+            send_session_id: false,
+            send_reasoning_content: true,
+            send_images: true,
+        }
+    }
 }
 
 fn is_openai_reasoning_model(model: &str) -> bool {
@@ -164,9 +182,7 @@ fn build_request_full<'a>(
     messages: &'a [Message],
     tools: &'a [ToolSpec],
     options: ChatOptions<'a>,
-    max_completion_tokens: Option<u32>,
-    send_session_id: bool,
-    send_reasoning_content: bool,
+    config: WireRequestConfig,
 ) -> PostData<'a> {
     let temperature = if is_openai_reasoning_model(model) {
         None
@@ -175,10 +191,7 @@ fn build_request_full<'a>(
     };
     PostData {
         model,
-        messages: messages
-            .iter()
-            .map(|m| to_wire(m, send_reasoning_content))
-            .collect(),
+        messages: build_wire_messages(messages, config.send_reasoning_content, config.send_images),
         tools: tools.iter().map(WireTool::from).collect(),
         stream: true,
         stream_options: StreamOptions {
@@ -187,8 +200,11 @@ fn build_request_full<'a>(
         reasoning_effort: options.reasoning_effort,
         temperature,
         seed: options.seed,
-        max_completion_tokens,
-        session_id: send_session_id.then_some(options.session_id).flatten(),
+        max_completion_tokens: config.max_completion_tokens,
+        session_id: config
+            .send_session_id
+            .then_some(options.session_id)
+            .flatten(),
     }
 }
 
@@ -586,6 +602,7 @@ impl OpenAiCompatClient {
         mut sink: impl EventSink,
     ) -> Result<Reply, ProviderError> {
         let mut send_reasoning_content = !crate::is_official_openai_host(&self.url);
+        let mut send_images = true;
         let mut drop_sampling = false;
         let mut transient_attempt: u32 = 0;
 
@@ -604,9 +621,12 @@ impl OpenAiCompatClient {
                 messages,
                 tools,
                 effective_opts,
-                self.max_completion_tokens,
-                self.profile.send_session_id,
-                send_reasoning_content,
+                WireRequestConfig {
+                    max_completion_tokens: self.max_completion_tokens,
+                    send_session_id: self.profile.send_session_id,
+                    send_reasoning_content,
+                    send_images,
+                },
             );
             let started = std::time::Instant::now();
 
@@ -623,22 +643,49 @@ impl OpenAiCompatClient {
                     Ok(reply) => return Ok(reply),
                     Err(err) => (err, None),
                 },
-                Err((err @ ProviderError::HttpStatus { status: 400, .. }, _)) => {
+                Err((
+                    err @ ProviderError::HttpStatus {
+                        status: status @ (400 | 404 | 422),
+                        ..
+                    },
+                    _,
+                )) => {
                     let ProviderError::HttpStatus { ref snippet, .. } = err else {
                         unreachable!();
                     };
                     let lower = snippet.to_ascii_lowercase();
-                    let can_drop_sampling = !drop_sampling
+                    let can_drop_sampling = status != 404
+                        && !drop_sampling
                         && (payload.temperature.is_some() || payload.seed.is_some())
                         && (lower.contains("temperature") || lower.contains("seed"));
-                    let can_drop_reasoning =
-                        send_reasoning_content && lower.contains("reasoning_content");
-                    if can_drop_sampling || can_drop_reasoning {
+                    let can_drop_reasoning = status != 404
+                        && send_reasoning_content
+                        && lower.contains("reasoning_content");
+                    let has_images = messages.iter().any(|m| {
+                        matches!(
+                            m,
+                            Message::ToolResult {
+                                content,
+                                is_error: false,
+                                ..
+                            } if capy_core::media::parse_image_tool_result(content).is_some()
+                        )
+                    });
+                    let can_drop_images = send_images
+                        && has_images
+                        && (lower.contains("image")
+                            || lower.contains("vision")
+                            || lower.contains("multimodal")
+                            || lower.contains("image_url"));
+                    if can_drop_sampling || can_drop_reasoning || can_drop_images {
                         if can_drop_sampling {
                             drop_sampling = true;
                         }
                         if can_drop_reasoning {
                             send_reasoning_content = false;
+                        }
+                        if can_drop_images {
+                            send_images = false;
                         }
                         continue;
                     }
@@ -660,10 +707,29 @@ impl OpenAiCompatClient {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum WireContent<'a> {
+    Text(std::borrow::Cow<'a, str>),
+    Parts(Vec<WireContentPart<'a>>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireContentPart<'a> {
+    Text { text: std::borrow::Cow<'a, str> },
+    ImageUrl { image_url: WireImageUrl },
+}
+
+#[derive(Debug, Serialize)]
+struct WireImageUrl {
+    url: String,
+}
+
+#[derive(Debug, Serialize)]
 struct WireRequestMessage<'a> {
     role: &'static str, // "system" | "user" | "assistant" | "tool"
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<&'a str>,
+    content: Option<WireContent<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -894,14 +960,14 @@ fn to_wire(m: &Message, send_reasoning_content: bool) -> WireRequestMessage<'_> 
     match m {
         Message::System(text) => WireRequestMessage {
             role: "system",
-            content: Some(text.as_str()),
+            content: Some(WireContent::Text(std::borrow::Cow::Borrowed(text.as_str()))),
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
         },
         Message::User(text) => WireRequestMessage {
             role: "user",
-            content: Some(text.as_str()),
+            content: Some(WireContent::Text(std::borrow::Cow::Borrowed(text.as_str()))),
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
@@ -915,7 +981,8 @@ fn to_wire(m: &Message, send_reasoning_content: bool) -> WireRequestMessage<'_> 
             // strict servers reject an assistant message with neither content nor tool_calls
             content: text
                 .as_deref()
-                .or_else(|| tool_calls.is_empty().then_some("")),
+                .or_else(|| tool_calls.is_empty().then_some(""))
+                .map(|s| WireContent::Text(std::borrow::Cow::Borrowed(s))),
             reasoning_content: send_reasoning_content
                 .then(|| reasoning.as_deref().filter(|s| !s.is_empty()))
                 .flatten(),
@@ -938,12 +1005,102 @@ fn to_wire(m: &Message, send_reasoning_content: bool) -> WireRequestMessage<'_> 
             call_id, content, ..
         } => WireRequestMessage {
             role: "tool",
-            content: Some(content.as_str()),
+            content: Some(WireContent::Text(std::borrow::Cow::Borrowed(
+                content.as_str(),
+            ))),
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: Some(call_id.as_str()),
         },
     }
+}
+
+fn flush_pending_images<'a>(
+    out: &mut Vec<WireRequestMessage<'a>>,
+    pending_images: &mut Vec<(String, String)>,
+    trailing_user_text: Option<&'a str>,
+) {
+    if pending_images.is_empty() {
+        return;
+    }
+    let mut header = String::from("Attached image(s) from tool results:");
+    let mut parts =
+        Vec::with_capacity(pending_images.len() + 1 + usize::from(trailing_user_text.is_some()));
+    for (summary, _) in pending_images.iter() {
+        header.push_str("\n- ");
+        header.push_str(summary);
+    }
+    parts.push(WireContentPart::Text {
+        text: std::borrow::Cow::Owned(header),
+    });
+    for (_, url) in pending_images.drain(..) {
+        parts.push(WireContentPart::ImageUrl {
+            image_url: WireImageUrl { url },
+        });
+    }
+    if let Some(text) = trailing_user_text {
+        parts.push(WireContentPart::Text {
+            text: std::borrow::Cow::Borrowed(text),
+        });
+    }
+    out.push(WireRequestMessage {
+        role: "user",
+        content: Some(WireContent::Parts(parts)),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+    });
+}
+
+fn build_wire_messages<'a>(
+    messages: &'a [Message],
+    send_reasoning_content: bool,
+    send_images: bool,
+) -> Vec<WireRequestMessage<'a>> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pending_images: Vec<(String, String)> = Vec::new();
+
+    for m in messages {
+        match m {
+            Message::ToolResult {
+                call_id,
+                content,
+                is_error,
+            } => {
+                if !is_error && let Some(img) = capy_core::media::parse_image_tool_result(content) {
+                    let text = if send_images {
+                        let url = img.data_url();
+                        pending_images.push((img.summary.clone(), url));
+                        img.summary
+                    } else {
+                        format!(
+                            "{} [image omitted: model or endpoint does not support vision]",
+                            img.summary
+                        )
+                    };
+                    out.push(WireRequestMessage {
+                        role: "tool",
+                        content: Some(WireContent::Text(std::borrow::Cow::Owned(text))),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: Some(call_id.as_str()),
+                    });
+                } else {
+                    out.push(to_wire(m, send_reasoning_content));
+                }
+            }
+            Message::User(text) if !pending_images.is_empty() => {
+                // Merge into a single user turn so strict servers don't reject consecutive user messages.
+                flush_pending_images(&mut out, &mut pending_images, Some(text.as_str()));
+            }
+            _ => {
+                flush_pending_images(&mut out, &mut pending_images, None);
+                out.push(to_wire(m, send_reasoning_content));
+            }
+        }
+    }
+    flush_pending_images(&mut out, &mut pending_images, None);
+    out
 }
 
 #[derive(Debug, Serialize)]
@@ -1824,9 +1981,12 @@ mod tests {
                 seed: Some(1001),
                 session_id: None,
             },
-            None,
-            false,
-            false,
+            WireRequestConfig {
+                max_completion_tokens: None,
+                send_session_id: false,
+                send_reasoning_content: false,
+                send_images: true,
+            },
         ))
         .unwrap();
         assert!(
@@ -1845,9 +2005,12 @@ mod tests {
                 seed: Some(1002),
                 session_id: Some("sess-ignored"),
             },
-            None,
-            false,
-            false,
+            WireRequestConfig {
+                max_completion_tokens: None,
+                send_session_id: false,
+                send_reasoning_content: false,
+                send_images: true,
+            },
         ))
         .unwrap();
         assert_eq!(normal_req["temperature"], 0.5);
@@ -1867,9 +2030,12 @@ mod tests {
                 seed: None,
                 session_id: Some("sess-kept"),
             },
-            Some(4096),
-            true,
-            true,
+            WireRequestConfig {
+                max_completion_tokens: Some(4096),
+                send_session_id: true,
+                send_reasoning_content: true,
+                send_images: true,
+            },
         ))
         .unwrap();
         assert_eq!(session_req["session_id"], "sess-kept");
@@ -2193,5 +2359,141 @@ mod tests {
         .expect("byok stream should succeed");
         assert_eq!(byok_reply.cached_tokens, None);
         assert!((byok_reply.cost_usd.unwrap() - 0.0042).abs() < 1e-12);
+    }
+
+    #[test]
+    fn build_wire_messages_attaches_tool_images_as_user_image_url() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&16u32.to_be_bytes());
+        png.extend_from_slice(&16u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let encoded = capy_core::media::encode_image_tool_result("swatch.png", "image/png", &png);
+
+        let msgs = vec![
+            Message::User("check image".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"swatch.png"}"#.into(),
+                    opaque_metadata: None,
+                }],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: encoded,
+                is_error: false,
+            },
+        ];
+
+        let wire = serde_json::to_value(build_wire_messages(&msgs, true, true)).unwrap();
+        let arr = wire.as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[2]["role"], "tool");
+        assert!(arr[2]["content"].as_str().unwrap().contains("swatch.png"));
+        assert_eq!(arr[3]["role"], "user");
+        let parts = arr[3]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(
+            parts[1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+
+        // Text-only fallback omits the synthetic user image message.
+        let fallback = serde_json::to_value(build_wire_messages(&msgs, true, false)).unwrap();
+        let farr = fallback.as_array().unwrap();
+        assert_eq!(farr.len(), 3);
+        assert!(
+            farr[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("does not support vision")
+        );
+
+        // Following User message merges into the same user turn instead of emitting two user messages.
+        let mut with_followup = msgs.clone();
+        with_followup.push(Message::User("now verify the colors".into()));
+        let merged = serde_json::to_value(build_wire_messages(&with_followup, true, true)).unwrap();
+        let marr = merged.as_array().unwrap();
+        assert_eq!(marr.len(), 4);
+        assert_eq!(marr[3]["role"], "user");
+        let mparts = marr[3]["content"].as_array().unwrap();
+        assert_eq!(mparts.len(), 3);
+        assert_eq!(mparts[1]["type"], "image_url");
+        assert_eq!(mparts[2]["type"], "text");
+        assert_eq!(mparts[2]["text"], "now verify the colors");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_retries_without_images_when_model_rejects_vision() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&16u32.to_be_bytes());
+        png.extend_from_slice(&16u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let encoded = capy_core::media::encode_image_tool_result("swatch.png", "image/png", &png);
+
+        let ok_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"no vision\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let msgs = vec![
+            Message::User("check".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"swatch.png"}"#.into(),
+                    opaque_metadata: None,
+                }],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: encoded,
+                is_error: false,
+            },
+        ];
+
+        for (status, body) in [
+            (
+                400,
+                r#"{"error":{"message":"image_url is not supported by this model"}}"#,
+            ),
+            (
+                404,
+                r#"{"error":{"message":"No endpoints found that support image input"}}"#,
+            ),
+        ] {
+            let (url, seen) = crate::testutil::fake_ollama_stream(vec![
+                (status, "application/json", vec![body.into()]),
+                (200, "text/event-stream", vec![ok_sse.into()]),
+            ])
+            .await;
+
+            let reply = chat_stream(
+                &reqwest::Client::new(),
+                &url,
+                "text-only",
+                &msgs,
+                &[],
+                async |_| true,
+            )
+            .await
+            .expect("should fall back to text-only tool result");
+            assert_eq!(reply.text.as_deref(), Some("no vision"));
+            let reqs = seen.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert!(reqs[0].to_string().contains("image_url"));
+            assert!(!reqs[1].to_string().contains("image_url"));
+        }
     }
 }

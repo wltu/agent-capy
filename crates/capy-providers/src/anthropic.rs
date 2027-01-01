@@ -450,6 +450,28 @@ struct WireMessage {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ToolResultContent {
+    Text(String),
+    Blocks(Vec<ToolResultBlock>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ToolResultBlock {
+    Text { text: String },
+    Image { source: AnthropicImageSource },
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicImageSource {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: String,
+    data: String,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ContentBlock {
     Text {
@@ -462,7 +484,7 @@ enum ContentBlock {
     },
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: ToolResultContent,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
@@ -534,12 +556,28 @@ pub(crate) fn build_request<'a>(
                 content,
                 is_error,
             } => {
+                let block_content = if !*is_error
+                    && let Some(img) = capy_core::media::parse_image_tool_result(content)
+                {
+                    ToolResultContent::Blocks(vec![
+                        ToolResultBlock::Text { text: img.summary },
+                        ToolResultBlock::Image {
+                            source: AnthropicImageSource {
+                                kind: "base64",
+                                media_type: img.mime_type,
+                                data: img.base64.to_string(),
+                            },
+                        },
+                    ])
+                } else {
+                    ToolResultContent::Text(content.clone())
+                };
                 push_blocks(
                     &mut wire_messages,
                     "user",
                     vec![ContentBlock::ToolResult {
                         tool_use_id: call_id.clone(),
-                        content: content.clone(),
+                        content: block_content,
                         is_error: *is_error,
                     }],
                 );
@@ -1126,5 +1164,25 @@ mod tests {
         .unwrap();
         assert_eq!(acc.output_tokens, Some(55));
         assert_eq!(acc.cached_tokens, Some(4096));
+    }
+
+    #[test]
+    fn build_request_encodes_image_tool_result_as_content_blocks() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x02\x00\x00\x00";
+        let encoded = capy_core::media::encode_image_tool_result("a.png", "image/png", png);
+        let msgs = [Message::ToolResult {
+            call_id: "t1".into(),
+            content: encoded,
+            is_error: false,
+        }];
+        let req =
+            serde_json::to_value(build_request("claude", 1024, &msgs, &[], true, None)).unwrap();
+        let blocks = req["messages"][0]["content"][0]["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["type"], "base64");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
     }
 }

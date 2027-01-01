@@ -1446,8 +1446,9 @@ impl AppState {
                 is_error,
                 ..
             } => {
+                let display = capy_core::media::display_text(&content);
                 let preview =
-                    compact_single_line(&sanitize_terminal_text(&content), 96, self.ascii_only);
+                    compact_single_line(&sanitize_terminal_text(&display), 96, self.ascii_only);
                 if let Some(existing) = self.tools.iter_mut().find(|t| t.id == id) {
                     existing.status = if is_error {
                         ToolStatus::Err

@@ -378,7 +378,7 @@ impl HeadlessCollector {
                     id: id.clone(),
                     name: name.clone(),
                     arguments,
-                    output: content.clone(),
+                    output: capy_core::media::display_text(content).into_owned(),
                     is_error: *is_error,
                     malformed_kind: *malformed_kind,
                 });
@@ -774,7 +774,7 @@ async fn render_stream_json_into_writer(
             } => Some(StreamJsonEvent::ToolResult {
                 id,
                 name,
-                content,
+                content: capy_core::media::display_text(&content).into_owned(),
                 is_error,
                 malformed_kind,
             }),

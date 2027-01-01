@@ -4,6 +4,7 @@ pub mod config;
 pub mod config_store;
 pub mod context;
 pub mod credentials;
+pub mod media;
 pub mod message;
 pub mod policy;
 pub mod project_prefs;
