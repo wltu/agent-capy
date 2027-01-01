@@ -101,8 +101,10 @@ check_backend() {
 
 prune_docker_images() {
   if [ "$PRUNE_BETWEEN_STAGES" = "1" ]; then
-    log "=== Pruning unused Docker images to reclaim disk before next stage ==="
+    log "=== Pruning unused Docker containers, images, and build cache to reclaim disk ==="
+    docker container prune -f >/dev/null 2>&1 || true
     docker image prune -af >/dev/null 2>&1 || true
+    docker builder prune -af >/dev/null 2>&1 || true
     df -h / | tail -n 1 | tee -a "$LOG_DIR/pipeline.log"
   fi
 }
@@ -240,6 +242,9 @@ if want_stage 3b; then
 fi
 if want_stage 3c; then
   run_opencode "swebench-m50-${RUN_TAG}-opencode" "swebench_multilingual@1.0" "${MULTILINGUAL_ARGS[@]}"
+fi
+if want_group 1 || want_group 2 || want_group 3; then
+  prune_docker_images
 fi
 
 log "=== Benchmark pipeline complete (failed=$FAILED) ==="
