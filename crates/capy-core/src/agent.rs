@@ -950,17 +950,19 @@ async fn run_inner(
             if status.over_threshold {
                 // Phase 1a: strip old assistant reasoning (and oversized old prose dumps)
                 // first so we reclaim stale CoT tokens without erasing prior file reads
-                // or command outputs when reasoning alone puts context back under threshold.
+                // or command outputs when reasoning alone brings context below the hysteresis target.
                 let reasoning_report = context.compact_stage1_reasoning(history, 1);
                 if reasoning_report.elided_count > 0 {
                     status = context.status(history, &specs);
                 }
-                // Phase 1b: only if still over threshold, elide old tool outputs progressively
-                // (keeping 6 -> 2 -> 1 recent exchanges verbatim before escalating to Stage 2).
+                // Phase 1b: if still above the hysteresis target (85% of threshold),
+                // elide old tool outputs progressively (keeping 6 -> 2 -> 1 recent exchanges)
+                // so a single cache-busting compaction reclaims real headroom instead of
+                // thrashing every 1–2 turns right at the threshold.
                 let mut tool_report = context::ElideReport::default();
                 let mut tool_kept_recent = 6usize;
                 for keep in [6usize, context::DEFAULT_STAGE1_KEEP_GROUPS, 1] {
-                    if !status.over_threshold {
+                    if !context.needs_more_compaction(history, &specs) {
                         break;
                     }
                     let extra = context.compact_stage1_keeping(history, keep);
@@ -1014,7 +1016,7 @@ async fn run_inner(
                         return TurnOutcome::Completed(Ok(()));
                     }
                 }
-                if status.over_threshold
+                if context.needs_more_compaction(history, &specs)
                     && !stage2_disabled
                     && let Some(plan) =
                         context::plan_stage2(history, context.stage2_target_tail_tokens())
@@ -4570,5 +4572,203 @@ mod tests {
         // is kept intact rather than inflated.
         let near_cap = "a".repeat(TRUNCATED_TEXT_HISTORY_CAP_BYTES + 20);
         assert_eq!(cap_truncated_assistant_text(&near_cap), near_cap);
+    }
+
+    #[tokio::test]
+    async fn stage1_hysteresis_escalates_instead_of_thrashing_on_dense_prompt() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct EchoTool;
+        impl tools::Tool for EchoTool {
+            fn name(&self) -> &str {
+                "echo_big"
+            }
+            fn spec(&self) -> tools::ToolSpec {
+                tools::ToolSpec {
+                    name: "echo_big".into(),
+                    description: "returns dense payload".into(),
+                    parameters: serde_json::json!({ "type": "object" }),
+                }
+            }
+            fn preview(&self, _input: &serde_json::Value) -> Result<String, tools::ToolError> {
+                Ok("echo_big".into())
+            }
+            fn is_read_only(&self) -> bool {
+                true
+            }
+            fn run<'a>(&'a self, _input: serde_json::Value) -> tools::ToolFuture<'a> {
+                Box::pin(async { Ok("0123456789abcdef\n".repeat(1_500)) }) // ~25.5 KB
+            }
+        }
+
+        // Simulates a dense tokenizer (~1.30x bytes/4) like layout-config-recreation where
+        // raw bytes/4 underestimates real prompt_tokens by ~30%.
+        struct DenseProvider {
+            main_calls: AtomicUsize,
+            stage2_calls: AtomicUsize,
+        }
+        impl provider::Provider for DenseProvider {
+            fn name(&self) -> &str {
+                "dense-fake"
+            }
+            fn model(&self) -> &str {
+                "dense-model"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://dense"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                messages: &'a [Message],
+                tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                // Stage 2 summary requests pass empty `tools`.
+                if tools.is_empty() {
+                    self.stage2_calls.fetch_add(1, Ordering::SeqCst);
+                    return Box::pin(async move {
+                        Ok(provider::Reply {
+                            text: Some("Concise summary of earlier steps.".into()),
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                            usage: Some((10_000, 100)),
+                            cached_tokens: None,
+                            cost_usd: None,
+                            timing: None,
+                            truncated: false,
+                        })
+                    });
+                }
+                let call = self.main_calls.fetch_add(1, Ordering::SeqCst);
+                let raw_tok = context::estimate_messages_tokens(messages);
+                let dense_prompt_tokens = ((u64::from(raw_tok) * 130) / 100) as u32;
+                Box::pin(async move {
+                    if call < 12 {
+                        Ok(provider::Reply {
+                            text: None,
+                            reasoning: Some("small step reasoning ".repeat(100)), // ~2 KB (~500 tok)
+                            tool_calls: vec![crate::message::ToolCall {
+                                id: format!("tc-{call}"),
+                                name: "echo_big".into(),
+                                arguments: "{}".into(),
+                                opaque_metadata: None,
+                            }],
+                            usage: Some((dense_prompt_tokens, 600)),
+                            cached_tokens: None,
+                            cost_usd: None,
+                            timing: None,
+                            truncated: false,
+                        })
+                    } else {
+                        Ok(provider::Reply {
+                            text: Some("Finished without thrashing.".into()),
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                            usage: Some((dense_prompt_tokens, 20)),
+                            cached_tokens: None,
+                            cost_usd: None,
+                            timing: None,
+                            truncated: false,
+                        })
+                    }
+                })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        let mut reg = tools::Registry::new();
+        reg.register(Box::new(EchoTool));
+        let budget = crate::context::ContextBudget {
+            context_window: 262_144,
+            reserve_output_tokens: 65_536,
+            compact_threshold_pct: 90,
+        };
+        let mut ctx_mgr = ContextManager::new(budget);
+        let mut policy =
+            policy::Policy::default().with_override("echo_big", policy::Decision::Allow);
+        let cfg = Config {
+            max_turns: 20,
+            temperature: None,
+        };
+
+        // Pre-seed 22 prior turns (~180k dense tokens of bulky tool outputs + tiny reasoning)
+        // so the run crosses 221,184 on turn 4 with only small reasoning available to Phase 1a.
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        for i in 0..22 {
+            history.push(Message::Assistant {
+                text: None,
+                reasoning: Some("r".repeat(1_200)),
+                tool_calls: vec![crate::message::ToolCall {
+                    id: format!("seed-{i}"),
+                    name: "echo_big".into(),
+                    arguments: "{}".into(),
+                    opaque_metadata: None,
+                }],
+            });
+            history.push(Message::ToolResult {
+                call_id: format!("seed-{i}"),
+                content: "0123456789abcdef\n".repeat(1_500),
+                is_error: false,
+            });
+        }
+
+        let provider = DenseProvider {
+            main_calls: AtomicUsize::new(0),
+            stage2_calls: AtomicUsize::new(0),
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, compacted_events) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &provider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move {
+                let mut comps = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::Compacted { stage, summary } = ev {
+                        comps.push((stage, summary));
+                    }
+                }
+                comps
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            !compacted_events.is_empty(),
+            "expected at least one compaction once crossing 221k"
+        );
+        // Without anchor preservation + hysteresis, Stage 1 would fire on EVERY turn (8+ times)
+        // while only trimming ~500 tok of reasoning. With hysteresis, one compaction escalates
+        // cleanly to reclaim real headroom so total compactions stay <= 2 across all 13 turns.
+        assert!(
+            compacted_events.len() <= 2,
+            "compaction thrashed instead of reclaiming headroom: {compacted_events:?}"
+        );
+        assert!(
+            compacted_events
+                .iter()
+                .any(|(stage, summary)| *stage == 2 || summary.contains("tool output(s)")),
+            "expected escalation past tiny Phase 1a reasoning trim: {compacted_events:?}"
+        );
     }
 }

@@ -17,6 +17,12 @@ pub const DEFAULT_RESET_THRESHOLD_PCT: u8 = 60;
 /// worst-case cap, not typical turn output; subtracting all 65k before taking
 /// 80% would trigger compaction at ~157k on a 262k window instead of ~200k+.
 const MAX_COMPACTION_RESERVE_TOKENS: u32 = 16_384;
+/// Post-compaction target ceiling as a percentage of `threshold_tokens`.
+/// Once compaction fires (invalidating the KV prompt cache), keep escalating
+/// through Phase 1a -> Phase 1b -> Stage 2 until estimated tokens drop below
+/// this target (leaving 15% headroom) rather than stopping 2k below threshold
+/// and cache-busting every 1–2 turns.
+const COMPACTION_HYSTERESIS_PCT: u64 = 85;
 const MIN_ELIDE_BYTES: usize = 400;
 const ELIDED_PREFIX: &str = "[output of ";
 const MIN_ELIDE_ASSISTANT_TEXT_BYTES: usize = 8_000;
@@ -94,6 +100,15 @@ impl ContextBudget {
 
     pub fn threshold_tokens(&self) -> u32 {
         ((u64::from(self.usable_input()) * u64::from(self.compact_threshold_pct)) / 100) as u32
+    }
+
+    pub fn compaction_target_tokens(&self) -> u32 {
+        let threshold = self.threshold_tokens();
+        if threshold == 0 {
+            0
+        } else {
+            ((u64::from(threshold) * COMPACTION_HYSTERESIS_PCT) / 100).max(1) as u32
+        }
     }
 }
 
@@ -275,8 +290,43 @@ impl ContextManager {
         }
     }
 
+    pub fn needs_more_compaction(&self, history: &[Message], tools: &[ToolSpec]) -> bool {
+        let target = self.budget.compaction_target_tokens();
+        target > 0 && self.estimate_tokens(history, tools) >= target
+    }
+
     pub fn compact_stage1(&mut self, history: &mut [Message]) -> ElideReport {
         self.compact_stage1_keeping(history, DEFAULT_STAGE1_KEEP_GROUPS)
+    }
+
+    fn pre_elision_anchored_tokens(&self, history: &[Message]) -> Option<u32> {
+        self.anchor.and_then(|anchor| {
+            (history.len() >= anchor.msg_count).then(|| {
+                anchor
+                    .prompt_tokens
+                    .saturating_add(estimate_messages_tokens(&history[anchor.msg_count..]))
+            })
+        })
+    }
+
+    fn update_anchor_after_elision(
+        &mut self,
+        pre_tokens: Option<u32>,
+        history: &[Message],
+        bytes_freed: usize,
+    ) {
+        if let Some(pre) = pre_tokens {
+            let freed_tokens = u32::try_from(bytes_freed / 4).unwrap_or(u32::MAX);
+            let floor = estimate_messages_tokens(history)
+                .saturating_add(self.calibrated_overhead.unwrap_or(0));
+            let adjusted = pre.saturating_sub(freed_tokens).max(floor);
+            self.anchor = Some(TokenAnchor {
+                msg_count: history.len(),
+                prompt_tokens: adjusted,
+            });
+        } else {
+            self.invalidate_anchor();
+        }
     }
 
     pub fn compact_stage1_reasoning(
@@ -284,9 +334,10 @@ impl ContextManager {
         history: &mut [Message],
         keep_recent_groups: usize,
     ) -> ElideReport {
+        let pre_tokens = self.pre_elision_anchored_tokens(history);
         let report = elide_old_reasoning_and_prose(history, keep_recent_groups);
         if report.elided_count > 0 {
-            self.invalidate_anchor();
+            self.update_anchor_after_elision(pre_tokens, history, report.bytes_freed);
         }
         report
     }
@@ -296,9 +347,10 @@ impl ContextManager {
         history: &mut [Message],
         keep_recent_groups: usize,
     ) -> ElideReport {
+        let pre_tokens = self.pre_elision_anchored_tokens(history);
         let report = elide_old_tool_outputs(history, keep_recent_groups);
         if report.elided_count > 0 {
-            self.invalidate_anchor();
+            self.update_anchor_after_elision(pre_tokens, history, report.bytes_freed);
         }
         report
     }
@@ -1530,5 +1582,115 @@ mod tests {
             &history[3],
             Message::ToolResult { content, .. } if content == &big_tool
         ));
+    }
+
+    #[test]
+    fn stage1_preserves_anchor_and_hysteresis_prevents_tiny_trim_thrashing() {
+        // Reproduce the layout-config-recreation bug: provider reports 223,869 tokens
+        // (denser than bytes/4), while Phase 1a only frees 175 tokens (700 bytes).
+        // Previously invalidate_anchor() fell back to bytes/4 (~10k) and lied that
+        // context was safely under threshold, causing 36 consecutive cache-busting trims.
+        let budget = ContextBudget {
+            context_window: 262_144,
+            reserve_output_tokens: 65_536,
+            compact_threshold_pct: 90,
+        };
+        assert_eq!(budget.threshold_tokens(), 221_184);
+        assert_eq!(budget.compaction_target_tokens(), 188_006);
+
+        let mut ctx = ContextManager::new(budget);
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("task".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: Some("r".repeat(700)),
+                tool_calls: Vec::new(),
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "x".repeat(200_000), // ~50k tokens of old tool output
+                is_error: false,
+            },
+            Message::Assistant {
+                text: Some("recent".into()),
+                reasoning: Some("keep".into()),
+                tool_calls: Vec::new(),
+            },
+        ];
+        ctx.record_usage(history.len(), 223_869);
+
+        // Phase 1a frees only 175 tokens: anchor stays at ~223,694 (NOT raw bytes/4),
+        // so both over_threshold and needs_more_compaction remain true!
+        let r1 = ctx.compact_stage1_reasoning(&mut history, 1);
+        assert_eq!(r1.elided_count, 1);
+        assert_eq!(r1.bytes_freed, 700);
+        assert_eq!(ctx.estimate_tokens(&history, &[]), 223_694);
+        assert!(ctx.status(&history, &[]).over_threshold);
+        assert!(ctx.needs_more_compaction(&history, &[]));
+
+        // Phase 1b elides the 200 KB old tool output (~50k tokens): drops to ~173,700,
+        // safely below the 188,006 hysteresis target (47k headroom before next compaction).
+        let r2 = ctx.compact_stage1_keeping(&mut history, 1);
+        assert_eq!(r2.elided_count, 1);
+        assert!(ctx.estimate_tokens(&history, &[]) < budget.compaction_target_tokens());
+        assert!(!ctx.needs_more_compaction(&history, &[]));
+    }
+
+    #[test]
+    fn compaction_target_and_elision_floor_handle_edge_cases() {
+        let zero_budget = ContextBudget {
+            context_window: 100,
+            reserve_output_tokens: 100,
+            compact_threshold_pct: 90,
+        };
+        assert_eq!(zero_budget.threshold_tokens(), 0);
+        assert_eq!(zero_budget.compaction_target_tokens(), 0);
+
+        let tiny_budget = ContextBudget {
+            context_window: 2,
+            reserve_output_tokens: 0,
+            compact_threshold_pct: 50,
+        };
+        assert_eq!(tiny_budget.threshold_tokens(), 1);
+        assert_eq!(tiny_budget.compaction_target_tokens(), 1);
+
+        // When eliding a sparse/whitespace output causes `pre - bytes_freed/4` to hit
+        // the floor, `calibrated_overhead` must still be preserved in the anchor.
+        let mut ctx = ContextManager::new(ContextBudget::default());
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("go".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                    opaque_metadata: None,
+                }],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: " ".repeat(40_000), // 10k raw bytes/4, but provider might tokenize densely/sparsely
+                is_error: false,
+            },
+            Message::Assistant {
+                text: Some("recent".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+        // Turn 1 calibrates fixed overhead = 2_000 tokens.
+        let seed_raw = estimate_messages_tokens(&history[..2]);
+        ctx.record_usage_for(&history[..2], &[], seed_raw + 2_000);
+        // Simulate provider compressing the 40 KB of spaces into only 1_000 extra tokens.
+        ctx.record_usage(history.len(), seed_raw + 2_000 + 1_000);
+
+        let r = ctx.compact_stage1_keeping(&mut history, 1);
+        assert_eq!(r.elided_count, 1);
+        let expected_floor = estimate_messages_tokens(&history) + 2_000;
+        assert_eq!(ctx.estimate_tokens(&history, &[]), expected_floor);
     }
 }
