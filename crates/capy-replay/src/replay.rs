@@ -152,6 +152,7 @@ struct ParsedTranscript {
     approvals_by_call_id: BTreeMap<String, ApprovalDecision>,
     approvals_by_tool: VecDeque<RecordedApproval>,
     temperature: Option<f32>,
+    context_budget: Option<capy_core::context::ContextBudget>,
     has_compaction: bool,
     recorded_max_turns: Option<u32>,
 }
@@ -223,6 +224,7 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
 
     let mut step_counter = 0u32;
     let mut initial_temperature: Option<f32> = None;
+    let mut context_budget: Option<capy_core::context::ContextBudget> = None;
     let mut has_compaction = false;
     let mut recorded_max_turns: Option<u32> = None;
     let mut last_assistant = LastAssistantKind::None;
@@ -250,8 +252,12 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
             SessionEvent::SessionSnapshot {
                 system_prompt: sp,
                 tool_specs: specs,
+                context_budget: recorded_budget,
                 ..
             } => {
+                if recorded_budget.is_some() {
+                    context_budget = *recorded_budget;
+                }
                 if !saw_snapshot {
                     system_prompt = sp.clone();
                     initial_tool_specs = specs.clone();
@@ -536,6 +542,7 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
         approvals_by_call_id,
         approvals_by_tool,
         temperature: initial_temperature,
+        context_budget,
         has_compaction,
         recorded_max_turns,
     })
@@ -995,16 +1002,17 @@ pub async fn replay_transcript(
         history.push(Message::System(system_prompt));
     }
     let mut policy = Policy::default();
-    let mut context = ContextManager::default();
-    // Avoid spurious Stage-1/Stage-2 compaction during replay unless the recorded
-    // session itself contained compaction events (in which case default thresholds apply).
-    if !parsed.has_compaction {
-        context = ContextManager::new(capy_core::context::ContextBudget {
+    let mut context = if parsed.has_compaction {
+        ContextManager::new(parsed.context_budget.unwrap_or_default())
+    } else {
+        // Avoid spurious Stage-1/Stage-2 compaction during replay unless the recorded
+        // session itself contained compaction events.
+        ContextManager::new(capy_core::context::ContextBudget {
             context_window: u32::MAX / 2,
             reserve_output_tokens: 0,
             compact_threshold_pct: 95,
-        });
-    }
+        })
+    };
 
     let agent_config = agent::Config {
         max_turns: parsed

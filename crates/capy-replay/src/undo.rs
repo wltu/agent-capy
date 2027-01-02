@@ -21,15 +21,24 @@ pub struct UndoPlan {
     pub restore_target: Option<CheckpointTarget>,
     pub external_tools: Vec<String>,
     pub has_manual_edits: bool,
+    pub unrecoverable_mutations: bool,
 }
 
 impl UndoPlan {
     pub fn needs_confirmation(&self) -> bool {
-        (self.restore_target.is_some() && self.has_manual_edits) || !self.external_tools.is_empty()
+        (self.restore_target.is_some() && self.has_manual_edits)
+            || !self.external_tools.is_empty()
+            || self.unrecoverable_mutations
     }
 
     pub fn warning_message(&self) -> Option<String> {
         let mut lines = Vec::new();
+        if self.unrecoverable_mutations {
+            lines.push(
+                "⚠ rolled-back step(s) modified files, but the target step has no restorable checkpoint; /undo will rewind only the transcript and leave workspace files untouched."
+                    .to_string(),
+            );
+        }
         if self.restore_target.is_some() && self.has_manual_edits {
             lines.push(
                 "⚠ manual post-session edits detected in the working tree (a safety checkpoint will be saved before rolling back)."
@@ -165,6 +174,8 @@ pub async fn plan_undo(
         false
     };
 
+    let unrecoverable_mutations = any_mutation_in_range && restore_target.is_none();
+
     Ok(UndoPlan {
         session_id,
         session_path: session_path.to_path_buf(),
@@ -173,6 +184,7 @@ pub async fn plan_undo(
         restore_target,
         external_tools,
         has_manual_edits,
+        unrecoverable_mutations,
     })
 }
 
