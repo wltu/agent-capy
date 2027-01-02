@@ -644,6 +644,7 @@ pub(crate) fn register_builtin_tools(
     let timeout = Duration::from_secs(cfg.timeout_secs);
     let root = cfg.guard.root().to_path_buf();
     let todo_state = tools::TodoState::new();
+    let bg_jobs = tools::BackgroundJobManager::new();
     registry.replace(tools::ReadFileTool::boxed_with_description(
         cfg.guard.clone(),
         cfg.prompts.tool("read_file", cfg.timeout_secs),
@@ -655,13 +656,20 @@ pub(crate) fn register_builtin_tools(
         std::sync::Arc::clone(&cfg.sandbox),
         cfg.extra_env.to_vec(),
     )));
-    registry.replace(wrap_cmd(tools::BashTool::boxed_in_dir_sandboxed_with_env(
-        root,
-        timeout,
-        cfg.prompts.tool("bash", cfg.timeout_secs),
-        cfg.sandbox,
-        cfg.extra_env.to_vec(),
-    )));
+    registry.replace(wrap_cmd(
+        tools::BashTool::boxed_in_dir_sandboxed_with_env_and_bg(
+            root,
+            timeout,
+            cfg.prompts.tool("bash", cfg.timeout_secs),
+            cfg.sandbox,
+            cfg.extra_env.to_vec(),
+            bg_jobs.clone(),
+        ),
+    ));
+    registry.replace(tools::BashJobTool::boxed_with_description(
+        bg_jobs,
+        cfg.prompts.tool("bash_job", cfg.timeout_secs),
+    ));
     registry.replace(tools::GlobTool::boxed_with_description(
         cfg.guard.clone(),
         cfg.prompts.tool("glob", cfg.timeout_secs),

@@ -165,7 +165,7 @@ impl Policy {
                     && self.session_run.is_empty()
                     && self.rules.allow_run.is_empty()
             }
-            "bash" => {
+            "bash" | "bash_job" => {
                 !self.sandboxed_worktree
                     && self.session_bash.is_empty()
                     && self.rules.allow_bash.is_empty()
@@ -239,6 +239,11 @@ impl Policy {
             }
             "read_file" | "glob" | "grep" | "outline" | "find_definition" | "find_references"
             | "todo_write" => Decision::Allow,
+            "bash_job" => match input.get("action").and_then(Value::as_str) {
+                Some("status" | "output" | "wait" | "list") => Decision::Allow,
+                _ if self.sandboxed_worktree => Decision::Allow,
+                _ => Decision::Ask,
+            },
             "write_file" | "edit_file" if self.allow_writes || self.sandboxed_worktree => {
                 Decision::Allow
             }
@@ -847,5 +852,52 @@ mod tests {
         ));
         // Non-MCP unknown/WASM tools remain denied even when allow_mcp is enabled.
         assert!(allow_mcp.is_tool_statically_denied(&rw_wasm));
+    }
+
+    #[test]
+    fn bash_job_allows_readonly_actions_and_gates_kill() {
+        let interactive = Policy::default();
+        for action in ["status", "output", "wait", "list"] {
+            assert_eq!(
+                interactive.decide("bash_job", &json!({ "action": action, "job_id": "bg-1" })),
+                Decision::Allow,
+                "{action} should be allowed"
+            );
+        }
+        assert_eq!(
+            interactive.decide("bash_job", &json!({ "action": "kill", "job_id": "bg-1" })),
+            Decision::Ask
+        );
+        assert_eq!(interactive.decide("bash_job", &json!({})), Decision::Ask);
+
+        // Strict headless mode denies `kill` while still allowing read-only inspection if exposed.
+        let headless = Policy::default().with_headless(true);
+        assert!(matches!(
+            headless.decide("bash_job", &json!({ "action": "kill", "job_id": "bg-1" })),
+            Decision::Deny(_)
+        ));
+        let bash_job_stub = StubTool {
+            name: "bash_job",
+            read_only: false,
+        };
+        assert!(headless.is_tool_statically_denied(&bash_job_stub));
+
+        // Sandboxed worktree / --dangerously-allow-all allows `kill`, while deny_tools still wins.
+        let worktree = Policy::default()
+            .with_headless(true)
+            .with_sandboxed_worktree(true);
+        assert_eq!(
+            worktree.decide("bash_job", &json!({ "action": "kill", "job_id": "bg-1" })),
+            Decision::Allow
+        );
+        let denied = Policy::from_config(&PermissionsConfig {
+            deny_tools: vec!["bash_job".into()],
+            ..PermissionsConfig::default()
+        })
+        .with_sandboxed_worktree(true);
+        assert!(matches!(
+            denied.decide("bash_job", &json!({ "action": "status", "job_id": "bg-1" })),
+            Decision::Deny(_)
+        ));
     }
 }

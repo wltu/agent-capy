@@ -1,5 +1,6 @@
 mod agents_md;
 mod bash;
+mod bg_jobs;
 mod edit_file;
 mod exec;
 mod file_ops;
@@ -14,6 +15,7 @@ mod write_file;
 
 pub use agents_md::{LoadedAgentsMd, MAX_AGENTS_MD_BYTES, load_agents_md};
 pub use bash::BashTool;
+pub use bg_jobs::{BackgroundJobManager, BashJobTool, MAX_COMMAND_TIMEOUT_SECS};
 pub use capy_core::tool::limits::{
     DEFAULT_TIMEOUT, GLOB_MAX_RESULTS, GREP_MAX_FILE_BYTES, GREP_MAX_MATCHES, MAX_FILE_BYTES,
     MAX_LINE_BYTES, READ_LIMIT,

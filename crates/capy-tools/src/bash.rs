@@ -1,3 +1,4 @@
+use super::bg_jobs::{BackgroundJobManager, resolve_command_timeout};
 use super::exec::exec_command_sandboxed;
 use super::{Tool, ToolError, ToolFuture, Typed, TypedTool};
 use capy_core::sandbox::SandboxRuntime;
@@ -12,6 +13,7 @@ pub struct BashTool {
     cwd: Option<PathBuf>,
     sandbox: Option<Arc<SandboxRuntime>>,
     extra_env: Vec<(String, String)>,
+    bg_jobs: BackgroundJobManager,
 }
 
 impl BashTool {
@@ -34,6 +36,7 @@ impl BashTool {
                 cwd: None,
                 sandbox: None,
                 extra_env: Vec::new(),
+                bg_jobs: BackgroundJobManager::new(),
             },
         ))
     }
@@ -43,6 +46,15 @@ impl BashTool {
         timeout: Duration,
         description: impl Into<String>,
     ) -> Box<dyn Tool> {
+        Self::boxed_in_dir_with_bg(cwd, timeout, description, BackgroundJobManager::new())
+    }
+
+    pub fn boxed_in_dir_with_bg(
+        cwd: PathBuf,
+        timeout: Duration,
+        description: impl Into<String>,
+        bg_jobs: BackgroundJobManager,
+    ) -> Box<dyn Tool> {
         Box::new(Typed::new(
             "bash",
             description,
@@ -51,6 +63,7 @@ impl BashTool {
                 cwd: Some(cwd),
                 sandbox: None,
                 extra_env: Vec::new(),
+                bg_jobs,
             },
         ))
     }
@@ -71,6 +84,24 @@ impl BashTool {
         sandbox: Arc<SandboxRuntime>,
         extra_env: Vec<(String, String)>,
     ) -> Box<dyn Tool> {
+        Self::boxed_in_dir_sandboxed_with_env_and_bg(
+            cwd,
+            timeout,
+            description,
+            sandbox,
+            extra_env,
+            BackgroundJobManager::new(),
+        )
+    }
+
+    pub fn boxed_in_dir_sandboxed_with_env_and_bg(
+        cwd: PathBuf,
+        timeout: Duration,
+        description: impl Into<String>,
+        sandbox: Arc<SandboxRuntime>,
+        extra_env: Vec<(String, String)>,
+        bg_jobs: BackgroundJobManager,
+    ) -> Box<dyn Tool> {
         Box::new(Typed::new(
             "bash",
             description,
@@ -79,6 +110,7 @@ impl BashTool {
                 cwd: Some(cwd),
                 sandbox: Some(sandbox),
                 extra_env,
+                bg_jobs,
             },
         ))
     }
@@ -89,11 +121,23 @@ impl TypedTool for BashTool {
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
         Box::pin(async move {
+            if input.background.unwrap_or(false) {
+                return self
+                    .bg_jobs
+                    .spawn_bash(
+                        self.cwd.as_deref(),
+                        &input.command,
+                        &self.extra_env,
+                        self.sandbox.as_deref(),
+                    )
+                    .await;
+            }
+            let timeout = resolve_command_timeout(self.timeout, input.timeout_secs)?;
             run_command_in(
                 self.cwd.as_deref(),
                 &input.command,
                 &self.extra_env,
-                self.timeout,
+                timeout,
                 self.sandbox.as_deref(),
             )
             .await
@@ -108,7 +152,11 @@ impl TypedTool for BashTool {
                 "bash needs a non-empty command".into(),
             ));
         }
-        Ok(input.command.clone())
+        if input.background.unwrap_or(false) {
+            Ok(format!("[background] {}", input.command))
+        } else {
+            Ok(input.command.clone())
+        }
     }
 }
 
@@ -116,6 +164,11 @@ impl TypedTool for BashTool {
 pub struct BashArgs {
     /// Command to run in the project root
     command: String,
+    /// Optional per-command timeout in seconds (default: tool timeout; max 600)
+    #[schemars(range(min = 1, max = 600))]
+    timeout_secs: Option<u64>,
+    /// Set true to launch in the background and monitor/stop via `bash_job`
+    background: Option<bool>,
 }
 
 #[cfg(test)]
@@ -291,5 +344,57 @@ mod tests {
             out.contains(expected.as_ref()),
             "expected pwd in {expected}, got: {out}"
         );
+    }
+
+    #[tokio::test]
+    async fn timeout_secs_override_extends_default_timeout() {
+        let short = BashTool::boxed(Duration::from_millis(150));
+        let err = short
+            .run(json!({ "command": "sleep 0.4; echo done" }))
+            .await;
+        assert!(err.is_err(), "default 150ms timeout should kill sleep 0.4");
+
+        let ok = short
+            .run(json!({ "command": "sleep 0.4; echo done", "timeout_secs": 3 }))
+            .await
+            .expect("timeout_secs=3 should allow sleep 0.4 to finish");
+        assert!(ok.contains("done"), "{ok}");
+    }
+
+    #[tokio::test]
+    async fn background_flag_spawns_job_accessible_via_bash_job() {
+        let mgr = BackgroundJobManager::new();
+        let tree = crate::tests::TempTree::new("bash_bg");
+        let sandbox = Arc::new(
+            capy_core::sandbox::SandboxRuntime::passthrough(
+                &tree.root,
+                capy_core::sandbox::SandboxStatus::Disabled {
+                    reason: "test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let bash_tool = BashTool::boxed_in_dir_sandboxed_with_env_and_bg(
+            tree.root.clone(),
+            ENOUGH,
+            "bash",
+            sandbox,
+            Vec::new(),
+            mgr.clone(),
+        );
+        let job_tool = crate::BashJobTool::boxed(mgr);
+
+        let started = bash_tool
+            .run(json!({ "command": "echo bg_ok", "background": true }))
+            .await
+            .unwrap();
+        assert!(started.contains("bg-1"), "{started}");
+
+        let waited = job_tool
+            .run(json!({ "action": "wait", "job_id": "bg-1", "wait_secs": 5 }))
+            .await
+            .unwrap();
+        assert!(waited.contains("exit status: 0"), "{waited}");
+        assert!(waited.contains("bg_ok"), "{waited}");
     }
 }
