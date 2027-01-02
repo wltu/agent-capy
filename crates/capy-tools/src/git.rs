@@ -65,7 +65,7 @@ pub async fn run_git_untruncated(
     run_git_with_env(root, args, &[], timeout).await
 }
 
-fn configure_git_command(cmd: &mut Command, root: &Path, stdin: Stdio) {
+pub fn configure_git_command(cmd: &mut Command, root: &Path, stdin: Stdio) {
     for var in STRIPPED_ENV_VARS {
         cmd.env_remove(var);
     }
