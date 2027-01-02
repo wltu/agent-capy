@@ -20,6 +20,7 @@ endpoint = "http://host.docker.internal:11434/v1"
 [codeintel]
 enabled = true
 lsp = false
+repo_map_tokens = 600
 
 [sandbox]
 enabled = false
