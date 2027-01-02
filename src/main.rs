@@ -46,6 +46,14 @@ struct Args {
     #[arg(long)]
     allow_writes: bool,
 
+    /// Auto-allow writes, `run`, and `bash` in headless (-p) mode (deny rules still win; use only inside disposable containers/sandboxes)
+    #[arg(long, requires = "print")]
+    dangerously_allow_all: bool,
+
+    /// Allow file tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`) to access paths outside the project root in headless (-p) mode (also implied by `--no-sandbox --dangerously-allow-all`)
+    #[arg(long, requires = "print")]
+    allow_outside_root: bool,
+
     /// Trust project .capy/verify.toml and .capy/features.json non-interactively (headless -p only)
     #[arg(long, requires = "print")]
     trust: bool,
@@ -510,6 +518,36 @@ fn report_and_check_sandbox_status(
     Ok(())
 }
 
+pub(crate) fn resolve_denied_read_paths(
+    project_root: &Path,
+    extra_root: Option<&Path>,
+    deny_paths: &[String],
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in deny_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('*')
+            || trimmed.contains('?')
+            || trimmed.contains('[')
+        {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            out.push(p.to_path_buf());
+        } else {
+            out.push(project_root.join(p));
+            if let Some(other) = extra_root
+                && other != project_root
+            {
+                out.push(other.join(p));
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn init_sandbox_runtime(
     project_root: &Path,
     app_config: &config::AppConfig,
@@ -537,15 +575,20 @@ pub(crate) fn init_sandbox_runtime(
         );
 
     let disable_reason = no_sandbox_flag.then_some("--no-sandbox");
+    let extra_denied =
+        resolve_denied_read_paths(project_root, None, &app_config.permissions.deny_paths);
 
     #[cfg(feature = "sandbox")]
     {
-        let runtime = capy_sandbox::init_sandbox(
+        let mut runtime = capy_sandbox::init_sandbox(
             project_root,
             &app_config.sandbox,
             resolved_lang.as_deref(),
             disable_reason,
         )?;
+        if !extra_denied.is_empty() {
+            runtime = runtime.with_denied_read_paths(&extra_denied);
+        }
         report_and_check_sandbox_status(runtime.status(), fail_closed_on_fallback, verbosity)?;
         Ok(std::sync::Arc::new(runtime))
     }
@@ -576,7 +619,10 @@ pub(crate) fn init_sandbox_runtime(
                 reason: "built without the `sandbox` feature".into(),
             }
         };
-        let runtime = SandboxRuntime::passthrough(project_root, status)?;
+        let mut runtime = SandboxRuntime::passthrough(project_root, status)?;
+        if !extra_denied.is_empty() {
+            runtime = runtime.with_denied_read_paths(&extra_denied);
+        }
         Ok(std::sync::Arc::new(runtime))
     }
 }
@@ -594,9 +640,11 @@ pub(crate) fn register_builtin_tools(
     registry: &mut tool::Registry,
     cfg: BuiltinToolsConfig<'_>,
     wrap_cmd: impl Fn(Box<dyn tool::Tool>) -> Box<dyn tool::Tool>,
-) {
+) -> tools::TodoState {
     let timeout = Duration::from_secs(cfg.timeout_secs);
     let root = cfg.guard.root().to_path_buf();
+    let todo_state = tools::TodoState::new();
+    let bg_jobs = tools::BackgroundJobManager::new();
     registry.replace(tools::ReadFileTool::boxed_with_description(
         cfg.guard.clone(),
         cfg.prompts.tool("read_file", cfg.timeout_secs),
@@ -608,13 +656,20 @@ pub(crate) fn register_builtin_tools(
         std::sync::Arc::clone(&cfg.sandbox),
         cfg.extra_env.to_vec(),
     )));
-    registry.replace(wrap_cmd(tools::BashTool::boxed_in_dir_sandboxed_with_env(
-        root,
-        timeout,
-        cfg.prompts.tool("bash", cfg.timeout_secs),
-        cfg.sandbox,
-        cfg.extra_env.to_vec(),
-    )));
+    registry.replace(wrap_cmd(
+        tools::BashTool::boxed_in_dir_sandboxed_with_env_and_bg(
+            root,
+            timeout,
+            cfg.prompts.tool("bash", cfg.timeout_secs),
+            cfg.sandbox,
+            cfg.extra_env.to_vec(),
+            bg_jobs.clone(),
+        ),
+    ));
+    registry.replace(tools::BashJobTool::boxed_with_description(
+        bg_jobs,
+        cfg.prompts.tool("bash_job", cfg.timeout_secs),
+    ));
     registry.replace(tools::GlobTool::boxed_with_description(
         cfg.guard.clone(),
         cfg.prompts.tool("glob", cfg.timeout_secs),
@@ -633,6 +688,11 @@ pub(crate) fn register_builtin_tools(
         cfg.prompts.tool("edit_file", cfg.timeout_secs),
         cfg.post_edit,
     ));
+    registry.replace(tools::TodoWriteTool::boxed_with_state(
+        cfg.prompts.tool("todo_write", cfg.timeout_secs),
+        todo_state.clone(),
+    ));
+    todo_state
 }
 
 #[cfg(feature = "codeintel")]
@@ -825,6 +885,7 @@ pub(crate) struct HeadlessTurnOptions<'a> {
     pub format: headless::OutputFormat,
     pub price: Option<config::ModelPrice>,
     pub stop_flag: Option<Arc<AtomicBool>>,
+    pub wrap_up_checker: Option<&'a mut dyn agent::WrapUpChecker>,
     pub checkpoint_hook: Option<&'a mut dyn agent::CheckpointHook>,
 }
 
@@ -837,6 +898,7 @@ pub(crate) async fn run_headless_turn(
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let hooks = agent::TurnHooks {
         stop_flag: opts.stop_flag,
+        wrap_up_checker: opts.wrap_up_checker,
         checkpoint_hook: opts.checkpoint_hook,
         ..agent::TurnHooks::default()
     };
@@ -1038,6 +1100,7 @@ struct AppRuntime {
     app_config: config::AppConfig,
     loaded_prompts: prompts::Prompts,
     registry: tool::Registry,
+    todo_state: tools::TodoState,
     provider: Option<Box<dyn provider::Provider>>,
     agent_config: agent::Config,
     system_prompt: String,
@@ -1203,7 +1266,10 @@ async fn build_runtime(
         }
     }
 
-    let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?;
+    let allow_outside_root =
+        args.allow_outside_root || (args.no_sandbox && args.dangerously_allow_all);
+    let guard = tools::PathGuard::with_extra_denies(&cwd_path, &app_config.permissions.deny_paths)?
+        .with_allow_outside_root(allow_outside_root);
 
     #[cfg(not(feature = "codeintel"))]
     if matches!(
@@ -1226,12 +1292,20 @@ async fn build_runtime(
         if args.dry_run {
             ci_cfg.lsp = false;
         }
-        match capy_codeintel::CodeIntel::start_with_options(&cwd_path, guard.clone(), ci_cfg, watch)
+        let min_files = ci_cfg.min_files;
+        match capy_codeintel::CodeIntel::start_if_eligible(&cwd_path, guard.clone(), ci_cfg, watch)
             .await
         {
-            Ok(ci) => {
+            Ok(Some(ci)) => {
                 emit_notice(&mut startup_notices, ci.startup_summary());
                 Some(ci)
+            }
+            Ok(None) => {
+                emit_notice(
+                    &mut startup_notices,
+                    format!("codeintel: skipped (< {min_files} source files)"),
+                );
+                None
             }
             Err(err) => {
                 emit_warning(
@@ -1251,7 +1325,7 @@ async fn build_runtime(
     let post_edit_hook: Option<Arc<dyn tool::PostEditHook>> = None;
 
     let mut registry = tool::Registry::new();
-    register_builtin_tools(
+    let todo_state = register_builtin_tools(
         &mut registry,
         BuiltinToolsConfig {
             guard: &guard,
@@ -1311,11 +1385,14 @@ async fn build_runtime(
         // without host MCP servers.
         None
     } else {
+        // Always emit MCP startup warnings to stderr outside the TUI (stderr is separate from
+        // JSON stdout, so suppressing them in `--output-format stream-json` would hide failed
+        // server connections).
         let (manager, mcp_notices) = connect_mcp_tools(
             &app_config,
             &mut registry,
             quiet_banners,
-            quiet_warnings,
+            collect_notices,
             |t| t,
         )
         .await;
@@ -1326,7 +1403,7 @@ async fn build_runtime(
     };
 
     #[cfg(not(feature = "mcp"))]
-    if let Some(warn) = warn_disabled_mcp(&app_config, quiet_warnings)
+    if let Some(warn) = warn_disabled_mcp(&app_config, collect_notices)
         && collect_notices
     {
         startup_notices.push(warn);
@@ -1464,6 +1541,7 @@ async fn build_runtime(
         app_config,
         loaded_prompts,
         registry,
+        todo_state,
         provider,
         agent_config,
         system_prompt,
@@ -1502,11 +1580,13 @@ pub(crate) fn open_session_writer(
         .with_record_full_requests(record_full_requests))
 }
 
-fn build_headless_policy(app: &AppRuntime, allow_writes: bool) -> policy::Policy {
+fn build_headless_policy(app: &AppRuntime, allow_writes: bool, allow_all: bool) -> policy::Policy {
     #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
     let mut policy = policy::Policy::from_config(&app.app_config.permissions)
         .with_headless(true)
-        .with_allow_writes(allow_writes);
+        .with_allow_writes(allow_writes || allow_all)
+        .with_sandboxed_worktree(allow_all)
+        .with_allow_mcp(allow_all);
     #[cfg(feature = "wasm")]
     if let Some(ref wasm_mgr) = app.wasm_manager {
         for full_name in wasm_mgr.cli_trusted_loaded_tools() {
@@ -1529,6 +1609,7 @@ async fn run_headless(
     task: String,
     output_format: headless::OutputFormat,
     allow_writes: bool,
+    allow_all: bool,
     emitted_json: &mut bool,
 ) -> anyhow::Result<u8> {
     let active_provider = app
@@ -1547,7 +1628,7 @@ async fn run_headless(
         ts: session::utc_now_rfc3339(),
     });
 
-    let mut policy = build_headless_policy(app, allow_writes);
+    let mut policy = build_headless_policy(app, allow_writes, allow_all);
     let rt = agent::Runtime {
         provider: active_provider,
         config: &app.agent_config,
@@ -1565,6 +1646,7 @@ async fn run_headless(
         provider: active_provider.name().to_string(),
         model: active_provider.model().to_string(),
     };
+    let mut todo_checker = tools::TodoWrapUpChecker::new(app.todo_state.clone());
     let mut cp_hook = capy_replay::AgentCheckpointHook::new(time_travel::checkpoint_manager_for(
         &app.cwd_path,
         &app.app_config,
@@ -1577,6 +1659,7 @@ async fn run_headless(
             format: output_format,
             price: app.price,
             stop_flag: None,
+            wrap_up_checker: Some(&mut todo_checker),
             checkpoint_hook: Some(&mut cp_hook),
         },
     )
@@ -1759,6 +1842,18 @@ async fn run_cli(
                     }
                 }
                 return Ok(exit::EXIT_OK);
+            }
+            HeadlessSlashCommand::Plan(_)
+            | HeadlessSlashCommand::Feature(_)
+            | HeadlessSlashCommand::Run(_)
+                if args.dangerously_allow_all =>
+            {
+                return Err(exit::UsageError::new(
+                    "--dangerously-allow-all is only supported for direct headless prompts \
+                     (and --attempts); use --allow-writes (or `/run --yolo` with verified isolation) \
+                     for project slash commands",
+                )
+                .into());
             }
             HeadlessSlashCommand::Plan(raw) => {
                 if args.output_format.is_json() {
@@ -1995,7 +2090,8 @@ async fn run_cli(
                             active_provider.endpoint_display()
                         );
                     }
-                    let policy = build_headless_policy(&app, args.allow_writes);
+                    let policy =
+                        build_headless_policy(&app, args.allow_writes, args.dangerously_allow_all);
                     let specs = app.registry.specs_for_policy(&policy);
                     let payload = active_provider.dry_run_request(&app.messages, &specs);
                     println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -2027,6 +2123,7 @@ async fn run_cli(
                             output_patch: args.output_patch.clone(),
                             shared_target: args.shared_target,
                             allow_writes: args.allow_writes,
+                            dangerously_allow_all: args.dangerously_allow_all,
                             trust: args.trust,
                             no_sandbox: args.no_sandbox,
                             temperature: args.temperature,
@@ -2043,6 +2140,7 @@ async fn run_cli(
                         task,
                         args.output_format,
                         args.allow_writes,
+                        args.dangerously_allow_all,
                         emitted_json,
                     )
                     .await
@@ -2589,5 +2687,72 @@ mod tests {
             check_strong_isolation_unsupported(&cfg, None, false).unwrap(),
             "interactive configured microvm warns instead of failing"
         );
+    }
+
+    #[test]
+    fn cli_codeintel_treesitter_and_full_override_min_files_to_zero() {
+        let ts = CliCodeIntelMode::Treesitter.to_partial_config();
+        assert_eq!(ts.enabled, Some(true));
+        assert_eq!(ts.min_files, Some(0));
+        assert_eq!(ts.lsp, Some(false));
+
+        let full = CliCodeIntelMode::Full.to_partial_config();
+        assert_eq!(full.enabled, Some(true));
+        assert_eq!(full.min_files, Some(0));
+        assert_eq!(full.lsp, Some(true));
+
+        let off = CliCodeIntelMode::Off.to_partial_config();
+        assert_eq!(off.enabled, Some(false));
+    }
+
+    #[test]
+    fn dangerously_allow_all_requires_print_and_preserves_explicit_denies() {
+        assert!(Args::try_parse_from(["capy", "--dangerously-allow-all"]).is_err());
+        let parsed = Args::try_parse_from(["capy", "-p", "--dangerously-allow-all", "hi"]).unwrap();
+        assert!(parsed.dangerously_allow_all);
+
+        let perms = config::PermissionsConfig {
+            deny_tools: vec!["write_file".into(), "mcp__playwright__blocked".into()],
+            deny_bash: vec!["rm -rf".into()],
+            ..config::PermissionsConfig::default()
+        };
+        let policy = policy::Policy::from_config(&perms)
+            .with_headless(true)
+            .with_allow_writes(true)
+            .with_sandboxed_worktree(true)
+            .with_allow_mcp(true);
+        assert_eq!(
+            policy.decide(
+                "edit_file",
+                &serde_json::json!({"path": "a.rs", "old_string": "a", "new_string": "b"})
+            ),
+            policy::Decision::Allow
+        );
+        assert_eq!(
+            policy.decide("bash", &serde_json::json!({"command": "echo ok"})),
+            policy::Decision::Allow
+        );
+        assert_eq!(
+            policy.decide(
+                "mcp__playwright__browser_navigate",
+                &serde_json::json!({"url": "http://localhost:8080"})
+            ),
+            policy::Decision::Allow
+        );
+        assert!(matches!(
+            policy.decide("mcp__playwright__blocked", &serde_json::json!({})),
+            policy::Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.decide(
+                "write_file",
+                &serde_json::json!({"path": "a.rs", "content": "x"})
+            ),
+            policy::Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.decide("bash", &serde_json::json!({"command": "rm -rf /tmp/x"})),
+            policy::Decision::Deny(_)
+        ));
     }
 }

@@ -1,7 +1,7 @@
 use super::{MAX_FILE_BYTES, ToolError, truncate_line};
 use similar::TextDiff;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 const MAX_DIFF_LINES: usize = 100;
@@ -37,52 +37,17 @@ pub(super) fn read_existing_utf8(
 }
 
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), ToolError> {
-    let parent = target
+    if target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| ToolError::InvalidInput("target path has no parent directory".into()))?;
-    fs::create_dir_all(parent).map_err(|e| {
-        ToolError::io(
-            format!("failed to create directory {}", parent.display()),
-            e,
-        )
-    })?;
-
-    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
-
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".capy_tmp_")
-        .tempfile_in(parent)
-        .map_err(|e| {
-            ToolError::io(
-                format!("failed to create temp file in {}", parent.display()),
-                e,
-            )
-        })?;
-
-    if let Some(perms) = existing_perms {
-        tmp.as_file().set_permissions(perms).map_err(|e| {
-            ToolError::io(
-                format!("failed to copy permissions for {}", target.display()),
-                e,
-            )
-        })?;
+        .is_none()
+    {
+        return Err(ToolError::InvalidInput(
+            "target path has no parent directory".into(),
+        ));
     }
-
-    tmp.as_file_mut()
-        .write_all(bytes)
-        .map_err(|e| ToolError::io(format!("failed to write {}", target.display()), e))?;
-    tmp.as_file()
-        .sync_data()
-        .map_err(|e| ToolError::io(format!("failed to sync {}", target.display()), e))?;
-
-    tmp.persist(target).map_err(|e| {
-        ToolError::io(
-            format!("failed to rename temp file to {}", target.display()),
-            e.error,
-        )
-    })?;
-    Ok(())
+    capy_core::write_file_atomic(target, bytes, false)
+        .map_err(|e| ToolError::io(format!("failed to write {}", target.display()), e))
 }
 
 pub(super) fn unified_diff(rel_path: &str, old: &str, new: &str, is_new: bool) -> String {

@@ -12,8 +12,22 @@ const TOOL_CALL_OVERHEAD_TOKENS: u32 = 12;
 const TOOL_SPEC_OVERHEAD_TOKENS: u32 = 24;
 pub const DEFAULT_STAGE1_KEEP_GROUPS: usize = 2;
 pub const DEFAULT_RESET_THRESHOLD_PCT: u8 = 60;
+/// Cap the output-token reserve subtracted from `usable_input()` for compaction
+/// triggers. A 65k `max_completion_tokens` ceiling on reasoning models is a
+/// worst-case cap, not typical turn output; subtracting all 65k before taking
+/// 80% would trigger compaction at ~157k on a 262k window instead of ~200k+.
+const MAX_COMPACTION_RESERVE_TOKENS: u32 = 16_384;
+/// Post-compaction target ceiling as a percentage of `threshold_tokens`.
+/// Once compaction fires (invalidating the KV prompt cache), keep escalating
+/// through Phase 1a -> Phase 1b -> Stage 2 until estimated tokens drop below
+/// this target (leaving 15% headroom) rather than stopping 2k below threshold
+/// and cache-busting every 1–2 turns.
+const COMPACTION_HYSTERESIS_PCT: u64 = 85;
 const MIN_ELIDE_BYTES: usize = 400;
 const ELIDED_PREFIX: &str = "[output of ";
+const MIN_ELIDE_ASSISTANT_TEXT_BYTES: usize = 8_000;
+const ASSISTANT_TEXT_ELIDE_PREVIEW_BYTES: usize = 512;
+const ASSISTANT_TEXT_ELIDED_MARKER: &str = "\n... [earlier assistant text elided: ";
 const MAX_ARG_LABEL_CHARS: usize = 60;
 const STAGE2_TAIL_BUDGET_PCT: u64 = 35;
 const MIN_SUMMARY_INPUT_BYTES: usize = 2_000;
@@ -78,12 +92,23 @@ impl Default for ContextBudget {
 
 impl ContextBudget {
     pub fn usable_input(&self) -> u32 {
-        self.context_window
-            .saturating_sub(self.reserve_output_tokens)
+        let reserve = self
+            .reserve_output_tokens
+            .min(MAX_COMPACTION_RESERVE_TOKENS);
+        self.context_window.saturating_sub(reserve)
     }
 
     pub fn threshold_tokens(&self) -> u32 {
         ((u64::from(self.usable_input()) * u64::from(self.compact_threshold_pct)) / 100) as u32
+    }
+
+    pub fn compaction_target_tokens(&self) -> u32 {
+        let threshold = self.threshold_tokens();
+        if threshold == 0 {
+            0
+        } else {
+            ((u64::from(threshold) * COMPACTION_HYSTERESIS_PCT) / 100).max(1) as u32
+        }
     }
 }
 
@@ -265,8 +290,56 @@ impl ContextManager {
         }
     }
 
+    pub fn needs_more_compaction(&self, history: &[Message], tools: &[ToolSpec]) -> bool {
+        let target = self.budget.compaction_target_tokens();
+        target > 0 && self.estimate_tokens(history, tools) >= target
+    }
+
     pub fn compact_stage1(&mut self, history: &mut [Message]) -> ElideReport {
         self.compact_stage1_keeping(history, DEFAULT_STAGE1_KEEP_GROUPS)
+    }
+
+    fn pre_elision_anchored_tokens(&self, history: &[Message]) -> Option<u32> {
+        self.anchor.and_then(|anchor| {
+            (history.len() >= anchor.msg_count).then(|| {
+                anchor
+                    .prompt_tokens
+                    .saturating_add(estimate_messages_tokens(&history[anchor.msg_count..]))
+            })
+        })
+    }
+
+    fn update_anchor_after_elision(
+        &mut self,
+        pre_tokens: Option<u32>,
+        history: &[Message],
+        bytes_freed: usize,
+    ) {
+        if let Some(pre) = pre_tokens {
+            let freed_tokens = u32::try_from(bytes_freed / 4).unwrap_or(u32::MAX);
+            let floor = estimate_messages_tokens(history)
+                .saturating_add(self.calibrated_overhead.unwrap_or(0));
+            let adjusted = pre.saturating_sub(freed_tokens).max(floor);
+            self.anchor = Some(TokenAnchor {
+                msg_count: history.len(),
+                prompt_tokens: adjusted,
+            });
+        } else {
+            self.invalidate_anchor();
+        }
+    }
+
+    pub fn compact_stage1_reasoning(
+        &mut self,
+        history: &mut [Message],
+        keep_recent_groups: usize,
+    ) -> ElideReport {
+        let pre_tokens = self.pre_elision_anchored_tokens(history);
+        let report = elide_old_reasoning_and_prose(history, keep_recent_groups);
+        if report.elided_count > 0 {
+            self.update_anchor_after_elision(pre_tokens, history, report.bytes_freed);
+        }
+        report
     }
 
     pub fn compact_stage1_keeping(
@@ -274,9 +347,10 @@ impl ContextManager {
         history: &mut [Message],
         keep_recent_groups: usize,
     ) -> ElideReport {
+        let pre_tokens = self.pre_elision_anchored_tokens(history);
         let report = elide_old_tool_outputs(history, keep_recent_groups);
         if report.elided_count > 0 {
-            self.invalidate_anchor();
+            self.update_anchor_after_elision(pre_tokens, history, report.bytes_freed);
         }
         report
     }
@@ -286,6 +360,59 @@ impl ContextManager {
 pub struct ElideReport {
     pub elided_count: usize,
     pub bytes_freed: usize,
+}
+
+fn elide_assistant_message(
+    text: &mut Option<String>,
+    reasoning: &mut Option<String>,
+    report: &mut ElideReport,
+) {
+    if let Some(r) = reasoning.take() {
+        report.elided_count += 1;
+        report.bytes_freed += r.len();
+    }
+    if let Some(t) = text
+        && t.len() >= MIN_ELIDE_ASSISTANT_TEXT_BYTES
+        && !t.starts_with(SUMMARY_HEADER)
+        && !t.contains(ASSISTANT_TEXT_ELIDED_MARKER)
+    {
+        let lines = t.lines().count();
+        let bytes = t.len();
+        let cut = t.floor_char_boundary(ASSISTANT_TEXT_ELIDE_PREVIEW_BYTES);
+        let stub = format!(
+            "{}{ASSISTANT_TEXT_ELIDED_MARKER}{lines} lines, {bytes} bytes]",
+            &t[..cut]
+        );
+        if stub.len() < bytes {
+            let freed = bytes - stub.len();
+            *t = stub;
+            report.elided_count += 1;
+            report.bytes_freed += freed;
+        }
+    }
+}
+
+/// Stage 1a compaction: strips old `Assistant.reasoning` and elides oversized
+/// `Assistant.text` dumps outside the most recent `keep_recent_groups` assistant
+/// steps while keeping every `ToolResult` verbatim.
+pub fn elide_old_reasoning_and_prose(
+    history: &mut [Message],
+    keep_recent_groups: usize,
+) -> ElideReport {
+    let protected_start = protected_assistant_start(history, keep_recent_groups);
+    if protected_start == 0 {
+        return ElideReport::default();
+    }
+    let mut report = ElideReport::default();
+    for msg in &mut history[..protected_start] {
+        if let Message::Assistant {
+            text, reasoning, ..
+        } = msg
+        {
+            elide_assistant_message(text, reasoning, &mut report);
+        }
+    }
+    report
 }
 
 /// Stage 1 compaction: replaces bulky `Message::ToolResult` payloads outside the
@@ -309,27 +436,48 @@ pub fn elide_old_tool_outputs(history: &mut [Message], keep_recent_groups: usize
         }
     }
 
-    // Pass 2: elide bulky old ToolResult contents in place.
+    // Pass 2: elide bulky old ToolResult contents, strip old assistant reasoning,
+    // and elide oversized old assistant prose dumps so they cannot wedge compaction.
     let mut report = ElideReport::default();
     for msg in &mut history[..protected_start] {
-        if let Message::ToolResult {
-            call_id, content, ..
-        } = msg
-        {
-            if content.len() < MIN_ELIDE_BYTES || content.starts_with(ELIDED_PREFIX) {
-                continue;
+        match msg {
+            Message::Assistant {
+                text, reasoning, ..
+            } => {
+                elide_assistant_message(text, reasoning, &mut report);
             }
-            let lines = content.lines().count();
-            let bytes = content.len();
-            let label = call_labels
-                .get(call_id.as_str())
-                .map(String::as_str)
-                .unwrap_or("tool");
-            let stub = format!("{ELIDED_PREFIX}{label} elided: {lines} lines, {bytes} bytes]");
-            let freed = bytes.saturating_sub(stub.len());
-            *content = stub;
-            report.elided_count += 1;
-            report.bytes_freed += freed;
+            Message::ToolResult {
+                call_id, content, ..
+            } => {
+                if let Some(img) = crate::media::parse_image_tool_result(content) {
+                    let label = call_labels
+                        .get(call_id.as_str())
+                        .map(String::as_str)
+                        .unwrap_or("tool");
+                    let stub = format!("{ELIDED_PREFIX}{label} elided: {}]", img.compact_label());
+                    let equiv_bytes = (img.estimated_tokens() as usize).saturating_mul(4);
+                    let freed = equiv_bytes.saturating_sub(stub.len());
+                    *content = stub;
+                    report.elided_count += 1;
+                    report.bytes_freed += freed;
+                    continue;
+                }
+                if content.len() < MIN_ELIDE_BYTES || content.starts_with(ELIDED_PREFIX) {
+                    continue;
+                }
+                let lines = content.lines().count();
+                let bytes = content.len();
+                let label = call_labels
+                    .get(call_id.as_str())
+                    .map(String::as_str)
+                    .unwrap_or("tool");
+                let stub = format!("{ELIDED_PREFIX}{label} elided: {lines} lines, {bytes} bytes]");
+                let freed = bytes.saturating_sub(stub.len());
+                *content = stub;
+                report.elided_count += 1;
+                report.bytes_freed += freed;
+            }
+            _ => {}
         }
     }
     report
@@ -400,6 +548,7 @@ fn is_summary_or_bridge(msg: &Message) -> bool {
         Message::Assistant {
             text: Some(text),
             tool_calls,
+            ..
         } => tool_calls.is_empty() && text.starts_with(SUMMARY_HEADER),
         Message::User(text) => text == CONTINUE_BRIDGE,
         _ => false,
@@ -497,7 +646,9 @@ pub fn format_for_summary(messages: &[Message], max_bytes: usize) -> String {
                 out.push_str(text);
                 out.push_str("\n\n");
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 out.push_str("ASSISTANT:\n");
                 if let Some(t) = text
                     && !t.trim().is_empty()
@@ -516,7 +667,8 @@ pub fn format_for_summary(messages: &[Message], max_bytes: usize) -> String {
             Message::ToolResult {
                 call_id, content, ..
             } => {
-                out.push_str(&format!("TOOL RESULT [{call_id}]:\n{content}\n\n"));
+                let display = crate::media::display_text(content);
+                out.push_str(&format!("TOOL RESULT [{call_id}]:\n{display}\n\n"));
             }
         }
     }
@@ -558,6 +710,7 @@ pub fn apply_compaction_to_messages(messages: &mut Vec<Message>, kept_tail: usiz
     let summary_text = format!("{SUMMARY_HEADER}\n{}", summary.trim());
     let mut replacement = vec![Message::Assistant {
         text: Some(summary_text),
+        reasoning: None,
         tool_calls: Vec::new(),
     }];
     if matches!(messages.get(tail_start), Some(Message::Assistant { .. })) {
@@ -576,8 +729,13 @@ pub fn estimate_message_tokens(msg: &Message) -> u32 {
         Message::System(text) | Message::User(text) => {
             estimate_str_tokens(text).max(1) + MESSAGE_OVERHEAD_TOKENS
         }
-        Message::Assistant { text, tool_calls } => {
+        Message::Assistant {
+            text,
+            reasoning,
+            tool_calls,
+        } => {
             let text_tokens = text.as_deref().map_or(0, estimate_str_tokens);
+            let reasoning_tokens = reasoning.as_deref().map_or(0, estimate_str_tokens);
             let calls_tokens: u32 = tool_calls
                 .iter()
                 .map(|c| {
@@ -588,15 +746,23 @@ pub fn estimate_message_tokens(msg: &Message) -> u32 {
                 })
                 .fold(0u32, u32::saturating_add);
             text_tokens
+                .saturating_add(reasoning_tokens)
                 .saturating_add(calls_tokens)
                 .max(1)
                 .saturating_add(MESSAGE_OVERHEAD_TOKENS)
         }
         Message::ToolResult {
             call_id, content, ..
-        } => estimate_str_tokens(call_id)
-            .saturating_add(estimate_str_tokens(content).max(1))
-            .saturating_add(MESSAGE_OVERHEAD_TOKENS),
+        } => {
+            let content_tokens = if let Some(img) = crate::media::parse_image_tool_result(content) {
+                estimate_str_tokens(&img.summary).saturating_add(img.estimated_tokens())
+            } else {
+                estimate_str_tokens(content).max(1)
+            };
+            estimate_str_tokens(call_id)
+                .saturating_add(content_tokens)
+                .saturating_add(MESSAGE_OVERHEAD_TOKENS)
+        }
     }
 }
 
@@ -672,6 +838,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("task".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("ok".into()),
                 tool_calls: vec![],
             },
@@ -716,6 +883,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("hi".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("hello".into()),
                 tool_calls: vec![],
             },
@@ -727,6 +895,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("first".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1"), tc("c2")],
             },
@@ -741,11 +910,13 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("done 1".into()),
                 tool_calls: vec![],
             },
             Message::User("second".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("done 2".into()),
                 tool_calls: vec![],
             },
@@ -765,6 +936,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("big task".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -774,6 +946,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c2")],
             },
@@ -783,6 +956,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("final".into()),
                 tool_calls: vec![],
             },
@@ -804,6 +978,7 @@ mod tests {
             Message::User("fix bug".into()),
             // Old step 1: bulky read_file + short edit_file confirmation.
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     ToolCall {
@@ -832,6 +1007,7 @@ mod tests {
             },
             // Old step 2: bulky run output + malformed JSON args.
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     ToolCall {
@@ -860,6 +1036,7 @@ mod tests {
             },
             // Protected recent step 1.
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c5")],
             },
@@ -870,6 +1047,7 @@ mod tests {
             },
             // Protected recent step 2.
             Message::Assistant {
+                reasoning: None,
                 text: Some("all done".into()),
                 tool_calls: vec![],
             },
@@ -995,6 +1173,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("fix parse_duration".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -1004,11 +1183,13 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("fixed line 25".into()),
                 tool_calls: vec![],
             },
             Message::User("add a test".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("added test".into()),
                 tool_calls: vec![],
             },
@@ -1025,13 +1206,14 @@ mod tests {
         assert_eq!(history[1], Message::User("fix parse_duration".into()));
         assert!(matches!(
             &history[2],
-            Message::Assistant { text: Some(t), tool_calls }
+            Message::Assistant { text: Some(t), tool_calls, .. }
                 if tool_calls.is_empty() && t.contains("Edited src/parse.rs line 25.")
         ));
         assert_eq!(history[3], Message::User("add a test".into()));
         assert_eq!(
             history[4],
             Message::Assistant {
+                reasoning: None,
                 text: Some("added test".into()),
                 tool_calls: vec![],
             }
@@ -1047,6 +1229,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("big single-turn task".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -1056,6 +1239,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c2")],
             },
@@ -1086,6 +1270,7 @@ mod tests {
         // Appending more tool steps in the same turn must still allow a SECOND Stage 2
         // compaction (the synthetic CONTINUE_BRIDGE must not mask later step boundaries).
         history.push(Message::Assistant {
+            reasoning: None,
             text: None,
             tool_calls: vec![tc("c3")],
         });
@@ -1095,6 +1280,7 @@ mod tests {
             is_error: false,
         });
         history.push(Message::Assistant {
+            reasoning: None,
             text: None,
             tool_calls: vec![tc("c4")],
         });
@@ -1121,11 +1307,13 @@ mod tests {
             Message::System("sys".into()),
             Message::User("turn 1".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("done 1".into()),
                 tool_calls: vec![],
             },
             Message::User("big refactor".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -1135,6 +1323,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c2")],
             },
@@ -1241,5 +1430,353 @@ mod tests {
                 context_window: 4000
             })
         ));
+    }
+
+    #[test]
+    fn reasoning_counts_toward_tokens_and_stage1_strips_only_older_reasoning() {
+        let old_reasoning = "r".repeat(400);
+        let recent_reasoning = "k".repeat(200);
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("task".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: Some(old_reasoning.clone()),
+                tool_calls: Vec::new(),
+            },
+            Message::Assistant {
+                text: None,
+                reasoning: Some(recent_reasoning.clone()),
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        let with_old = estimate_message_tokens(&history[2]);
+        let without_old = estimate_message_tokens(&Message::Assistant {
+            text: None,
+            reasoning: None,
+            tool_calls: Vec::new(),
+        });
+        assert!(with_old >= without_old + 95, "{with_old} vs {without_old}");
+
+        let report = elide_old_tool_outputs(&mut history, 1);
+        assert_eq!(report.elided_count, 1);
+        assert_eq!(report.bytes_freed, old_reasoning.len());
+        assert!(matches!(
+            &history[2],
+            Message::Assistant {
+                reasoning: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &history[3],
+            Message::Assistant {
+                reasoning: Some(r),
+                ..
+            } if r == &recent_reasoning
+        ));
+    }
+
+    #[test]
+    fn stage1_elides_oversized_old_assistant_text_while_preserving_recent_and_small() {
+        let huge_summary = format!("{SUMMARY_HEADER}\n{}", "important decision\n".repeat(600));
+        let huge_old = format!("Intro summary.\n{}", "prose line\n".repeat(1_500));
+        let small_old = "Concise earlier note.".to_string();
+        let huge_recent = format!("Recent analysis.\n{}", "detail\n".repeat(1_500));
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("task".into()),
+            Message::Assistant {
+                text: Some(huge_summary.clone()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+            Message::Assistant {
+                text: Some(huge_old.clone()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+            Message::Assistant {
+                text: Some(small_old.clone()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+            Message::Assistant {
+                text: Some(huge_recent.clone()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        let report = elide_old_tool_outputs(&mut history, 1);
+        assert_eq!(report.elided_count, 1);
+        assert!(report.bytes_freed > 10_000, "{report:?}");
+
+        // Stage 2 compaction summaries must never be elided by Stage 1.
+        assert!(matches!(
+            &history[2],
+            Message::Assistant { text: Some(t), .. } if t == &huge_summary
+        ));
+        match &history[3] {
+            Message::Assistant { text: Some(t), .. } => {
+                assert!(t.starts_with("Intro summary.\n"), "{t}");
+                assert!(t.contains(ASSISTANT_TEXT_ELIDED_MARKER), "{t}");
+                assert!(
+                    t.len() < 1_000,
+                    "expected short stub, got {} bytes",
+                    t.len()
+                );
+            }
+            other => panic!("expected elided assistant text, got {other:?}"),
+        }
+        assert!(matches!(
+            &history[4],
+            Message::Assistant { text: Some(t), .. } if t == &small_old
+        ));
+        assert!(matches!(
+            &history[5],
+            Message::Assistant { text: Some(t), .. } if t == &huge_recent
+        ));
+
+        // Second pass is idempotent.
+        let second = elide_old_tool_outputs(&mut history, 1);
+        assert_eq!(second, ElideReport::default());
+    }
+
+    #[test]
+    fn large_reserve_output_does_not_drag_down_compaction_threshold() {
+        // 262k window with 65k max_completion_tokens caps compaction reserve at 16k.
+        let big = ContextBudget {
+            context_window: 262_144,
+            reserve_output_tokens: 65_536,
+            compact_threshold_pct: 90,
+        };
+        assert_eq!(big.usable_input(), 245_760);
+        assert_eq!(big.threshold_tokens(), 221_184);
+
+        // Smaller reserves (<= 16k) remain untouched.
+        let small = ContextBudget {
+            context_window: 65_536,
+            reserve_output_tokens: 16_384,
+            compact_threshold_pct: 80,
+        };
+        assert_eq!(small.usable_input(), 49_152);
+    }
+
+    #[test]
+    fn stage1_reasoning_only_preserves_all_tool_results() {
+        let big_tool = "line\n".repeat(400);
+        let old_reasoning = "r".repeat(2_000);
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("task".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: Some(old_reasoning.clone()),
+                tool_calls: Vec::new(),
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: big_tool.clone(),
+                is_error: false,
+            },
+            Message::Assistant {
+                text: Some("recent".into()),
+                reasoning: Some("keep".into()),
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        let report = elide_old_reasoning_and_prose(&mut history, 1);
+        assert_eq!(report.elided_count, 1);
+        assert_eq!(report.bytes_freed, old_reasoning.len());
+        assert!(matches!(
+            &history[2],
+            Message::Assistant {
+                reasoning: None,
+                ..
+            }
+        ));
+        // Tool result must remain completely intact.
+        assert!(matches!(
+            &history[3],
+            Message::ToolResult { content, .. } if content == &big_tool
+        ));
+    }
+
+    #[test]
+    fn stage1_preserves_anchor_and_hysteresis_prevents_tiny_trim_thrashing() {
+        // Reproduce the layout-config-recreation bug: provider reports 223,869 tokens
+        // (denser than bytes/4), while Phase 1a only frees 175 tokens (700 bytes).
+        // Previously invalidate_anchor() fell back to bytes/4 (~10k) and lied that
+        // context was safely under threshold, causing 36 consecutive cache-busting trims.
+        let budget = ContextBudget {
+            context_window: 262_144,
+            reserve_output_tokens: 65_536,
+            compact_threshold_pct: 90,
+        };
+        assert_eq!(budget.threshold_tokens(), 221_184);
+        assert_eq!(budget.compaction_target_tokens(), 188_006);
+
+        let mut ctx = ContextManager::new(budget);
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("task".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: Some("r".repeat(700)),
+                tool_calls: Vec::new(),
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: "x".repeat(200_000), // ~50k tokens of old tool output
+                is_error: false,
+            },
+            Message::Assistant {
+                text: Some("recent".into()),
+                reasoning: Some("keep".into()),
+                tool_calls: Vec::new(),
+            },
+        ];
+        ctx.record_usage(history.len(), 223_869);
+
+        // Phase 1a frees only 175 tokens: anchor stays at ~223,694 (NOT raw bytes/4),
+        // so both over_threshold and needs_more_compaction remain true!
+        let r1 = ctx.compact_stage1_reasoning(&mut history, 1);
+        assert_eq!(r1.elided_count, 1);
+        assert_eq!(r1.bytes_freed, 700);
+        assert_eq!(ctx.estimate_tokens(&history, &[]), 223_694);
+        assert!(ctx.status(&history, &[]).over_threshold);
+        assert!(ctx.needs_more_compaction(&history, &[]));
+
+        // Phase 1b elides the 200 KB old tool output (~50k tokens): drops to ~173,700,
+        // safely below the 188,006 hysteresis target (47k headroom before next compaction).
+        let r2 = ctx.compact_stage1_keeping(&mut history, 1);
+        assert_eq!(r2.elided_count, 1);
+        assert!(ctx.estimate_tokens(&history, &[]) < budget.compaction_target_tokens());
+        assert!(!ctx.needs_more_compaction(&history, &[]));
+    }
+
+    #[test]
+    fn compaction_target_and_elision_floor_handle_edge_cases() {
+        let zero_budget = ContextBudget {
+            context_window: 100,
+            reserve_output_tokens: 100,
+            compact_threshold_pct: 90,
+        };
+        assert_eq!(zero_budget.threshold_tokens(), 0);
+        assert_eq!(zero_budget.compaction_target_tokens(), 0);
+
+        let tiny_budget = ContextBudget {
+            context_window: 2,
+            reserve_output_tokens: 0,
+            compact_threshold_pct: 50,
+        };
+        assert_eq!(tiny_budget.threshold_tokens(), 1);
+        assert_eq!(tiny_budget.compaction_target_tokens(), 1);
+
+        // When eliding a sparse/whitespace output causes `pre - bytes_freed/4` to hit
+        // the floor, `calibrated_overhead` must still be preserved in the anchor.
+        let mut ctx = ContextManager::new(ContextBudget::default());
+        let mut history = vec![
+            Message::System("sys".into()),
+            Message::User("go".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                    opaque_metadata: None,
+                }],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: " ".repeat(40_000), // 10k raw bytes/4, but provider might tokenize densely/sparsely
+                is_error: false,
+            },
+            Message::Assistant {
+                text: Some("recent".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+        // Turn 1 calibrates fixed overhead = 2_000 tokens.
+        let seed_raw = estimate_messages_tokens(&history[..2]);
+        ctx.record_usage_for(&history[..2], &[], seed_raw + 2_000);
+        // Simulate provider compressing the 40 KB of spaces into only 1_000 extra tokens.
+        ctx.record_usage(history.len(), seed_raw + 2_000 + 1_000);
+
+        let r = ctx.compact_stage1_keeping(&mut history, 1);
+        assert_eq!(r.elided_count, 1);
+        let expected_floor = estimate_messages_tokens(&history) + 2_000;
+        assert_eq!(ctx.estimate_tokens(&history, &[]), expected_floor);
+    }
+
+    #[test]
+    fn image_tool_result_uses_vision_token_budget_and_elides_cleanly() {
+        let mut png = vec![0u8; 200_000];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[8..12].copy_from_slice(&13u32.to_be_bytes());
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&1024u32.to_be_bytes());
+        png[20..24].copy_from_slice(&768u32.to_be_bytes());
+        let encoded = crate::media::encode_image_tool_result("cad/view.png", "image/png", &png);
+        // Raw base64 would look like ~67k text tokens if counted with bytes/4.
+        assert!(encoded.len() > 250_000);
+
+        let img_msg = Message::ToolResult {
+            call_id: "c1".into(),
+            content: encoded.clone(),
+            is_error: false,
+        };
+        let est = estimate_message_tokens(&img_msg);
+        assert!(
+            est < 2_500,
+            "image token estimate should reflect vision patches, not base64 bytes: {est}"
+        );
+
+        let mut history = vec![
+            Message::User("inspect".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"cad/view.png"}"#.into(),
+                    opaque_metadata: None,
+                }],
+            },
+            img_msg,
+            Message::Assistant {
+                text: Some("recent".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        // Stage-2 summary transcript must strip raw base64.
+        let transcript = format_for_summary(&history, 16_000);
+        assert!(transcript.contains("cad/view.png"));
+        assert!(!transcript.contains("CAPY_IMAGE_V1"));
+
+        // Stage-1 elision strips the image payload and reports realistic token-equivalent bytes.
+        let report = elide_old_tool_outputs(&mut history, 1);
+        assert_eq!(report.elided_count, 1);
+        assert!(
+            report.bytes_freed < 10_000,
+            "bytes_freed should match vision token estimate, not base64 size: {}",
+            report.bytes_freed
+        );
+        match &history[2] {
+            Message::ToolResult { content, .. } => {
+                assert!(content.starts_with(ELIDED_PREFIX), "{content}");
+                assert!(content.contains("image/png, 1024x768"), "{content}");
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
     }
 }

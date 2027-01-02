@@ -178,6 +178,7 @@ impl PermissionsConfig {
     }
 }
 
+pub const DEFAULT_CODEINTEL_MIN_FILES: usize = 20;
 pub const DEFAULT_REPO_MAP_TOKENS: u32 = 1_500;
 pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 1_500;
 pub const DEFAULT_MAX_DIAGNOSTICS: usize = 10;
@@ -206,6 +207,8 @@ impl DiagnosticSeverityFilter {
 pub struct CodeIntelConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_codeintel_min_files")]
+    pub min_files: usize,
     #[serde(default = "default_true")]
     pub repo_map: bool,
     #[serde(default = "default_repo_map_tokens")]
@@ -218,6 +221,10 @@ pub struct CodeIntelConfig {
     pub diagnostic_severity: DiagnosticSeverityFilter,
     #[serde(default = "default_max_diagnostics")]
     pub max_diagnostics: usize,
+}
+
+fn default_codeintel_min_files() -> usize {
+    DEFAULT_CODEINTEL_MIN_FILES
 }
 
 fn default_repo_map_tokens() -> u32 {
@@ -236,6 +243,7 @@ impl Default for CodeIntelConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            min_files: DEFAULT_CODEINTEL_MIN_FILES,
             repo_map: true,
             repo_map_tokens: DEFAULT_REPO_MAP_TOKENS,
             lsp: true,
@@ -251,6 +259,7 @@ impl Default for CodeIntelConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct PartialCodeIntelConfig {
     pub enabled: Option<bool>,
+    pub min_files: Option<usize>,
     pub repo_map: Option<bool>,
     pub repo_map_tokens: Option<u32>,
     pub lsp: Option<bool>,
@@ -263,6 +272,9 @@ impl CodeIntelConfig {
     pub fn merge(&mut self, other: PartialCodeIntelConfig) {
         if let Some(enabled) = other.enabled {
             self.enabled = enabled;
+        }
+        if let Some(min_files) = other.min_files {
+            self.min_files = min_files;
         }
         if let Some(repo_map) = other.repo_map {
             self.repo_map = repo_map;
@@ -637,22 +649,28 @@ impl ProvidersConfig {
             ProviderKind::CapyInfer => &mut self.capy_infer,
         }
     }
+}
 
-    fn has_any_endpoint(&self) -> bool {
-        self.ollama.endpoint.is_some()
-            || self.anthropic.endpoint.is_some()
-            || self.openai.endpoint.is_some()
-            || self.gemini.endpoint.is_some()
-            || self.capy_infer.endpoint.is_some()
+/// Parses `<provider>:<model>` when the prefix is a known provider (`ollama`, `anthropic`,
+/// `openai`, `gemini`, `capy-infer`), otherwise treats the whole string as a model name
+/// (preserving Ollama tags like `qwen3:8b`).
+pub fn parse_model_spec(raw: &str) -> (Option<ProviderKind>, String) {
+    if let Some((prefix, rest)) = raw.split_once(':') {
+        let parsed = match prefix.trim().to_ascii_lowercase().as_str() {
+            "ollama" => Some(ProviderKind::Ollama),
+            "anthropic" | "claude" => Some(ProviderKind::Anthropic),
+            "openai" => Some(ProviderKind::OpenAi),
+            "gemini" | "google" => Some(ProviderKind::Gemini),
+            "capy-infer" | "capy_infer" => Some(ProviderKind::CapyInfer),
+            _ => None,
+        };
+        if let Some(kind) = parsed
+            && !rest.trim().is_empty()
+        {
+            return (Some(kind), rest.trim().to_string());
+        }
     }
-
-    fn has_any_max_tokens(&self) -> bool {
-        self.ollama.max_tokens.is_some()
-            || self.anthropic.max_tokens.is_some()
-            || self.openai.max_tokens.is_some()
-            || self.gemini.max_tokens.is_some()
-            || self.capy_infer.max_tokens.is_some()
-    }
+    (None, raw.trim().to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, Deserialize)]
@@ -907,14 +925,44 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct McpServerConfig {
     pub command: String,
-    #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
+    pub url: Option<String>,
+    pub transport: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
+impl McpServerConfig {
+    pub fn trimmed_url(&self) -> Option<&str> {
+        self.url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+    }
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: BTreeMap<&str, &str> = self
+            .env
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("McpServerConfig")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &redacted_env)
+            .field("url", &self.url)
+            .field("transport", &self.transport)
+            .field("headers", &redacted_headers)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -1690,7 +1738,20 @@ impl AppConfig {
                     "mcp_servers.{name}: server name must be non-empty ASCII [a-zA-Z0-9_-] without `__` (and fit within 64-char tool names)"
                 )));
             }
-            if server.command.trim().is_empty() {
+            if let Some(url) = server.trimmed_url() {
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(ConfigError::Invalid(format!(
+                        "mcp_servers.{name}.url must start with http:// or https://"
+                    )));
+                }
+                if let Some(tr) = server.transport.as_deref().map(str::trim)
+                    && !matches!(tr, "sse" | "streamable-http" | "http")
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "mcp_servers.{name}.transport `{tr}` is unsupported for URL servers (expected `sse` or `streamable-http`)"
+                    )));
+                }
+            } else if server.command.trim().is_empty() {
                 return Err(ConfigError::Invalid(format!(
                     "mcp_servers.{name}.command must not be empty"
                 )));
@@ -2218,12 +2279,7 @@ fn load_with_requirement(
                 path.display()
             )));
         }
-        if layer.endpoint.is_some()
-            || layer
-                .providers
-                .as_ref()
-                .is_some_and(ProvidersConfig::has_any_endpoint)
-        {
+        if layer.endpoint.is_some() {
             return Err(ConfigError::Invalid(format!(
                 "{}: `endpoint` and `providers.*.endpoint` can only be set in user config or via --endpoint",
                 path.display()
@@ -2238,10 +2294,6 @@ fn load_with_requirement(
         if layer.context_window.is_some()
             || layer.reserve_output_tokens.is_some()
             || layer.compact_threshold_pct.is_some()
-            || layer
-                .providers
-                .as_ref()
-                .is_some_and(ProvidersConfig::has_any_max_tokens)
         {
             return Err(ConfigError::Invalid(format!(
                 "{}: `context_window`, `reserve_output_tokens`, `providers.*.max_tokens`, and `compact_threshold_pct` can only be set in user config or via CLI flags",
@@ -2982,8 +3034,7 @@ env = { MODE = "read" }
                 bad_name.into(),
                 McpServerConfig {
                     command: "ok".into(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
+                    ..McpServerConfig::default()
                 },
             );
             assert!(
@@ -2996,11 +3047,69 @@ env = { MODE = "read" }
             "ok_name".into(),
             McpServerConfig {
                 command: "   ".into(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
+                ..McpServerConfig::default()
             },
         );
         assert!(matches!(blank_cmd.validate(), Err(ConfigError::Invalid(_))));
+
+        // SSE / Streamable HTTP URL-based MCP servers are accepted without a command.
+        let mut sse_cfg = cfg.clone();
+        sse_cfg.mcp_servers.insert(
+            "playwright".into(),
+            McpServerConfig {
+                url: Some("http://playwright-mcp:3080/sse".into()),
+                transport: Some("sse".into()),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer super-secret".into())]),
+                env: BTreeMap::from([("API_TOKEN".into(), "env-secret".into())]),
+                ..McpServerConfig::default()
+            },
+        );
+        assert!(sse_cfg.validate().is_ok());
+
+        // Debug output must redact header and env secret values.
+        let dbg = format!("{:?}", sse_cfg.mcp_servers["playwright"]);
+        assert!(!dbg.contains("super-secret"), "{dbg}");
+        assert!(!dbg.contains("env-secret"), "{dbg}");
+        assert!(dbg.contains("Authorization"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+
+        // Invalid URL schemes and transports are rejected.
+        let mut bad_scheme = cfg.clone();
+        bad_scheme.mcp_servers.insert(
+            "bad".into(),
+            McpServerConfig {
+                url: Some("ftp://example.com/sse".into()),
+                ..McpServerConfig::default()
+            },
+        );
+        assert!(matches!(
+            bad_scheme.validate(),
+            Err(ConfigError::Invalid(_))
+        ));
+
+        let mut bad_transport = cfg.clone();
+        bad_transport.mcp_servers.insert(
+            "bad".into(),
+            McpServerConfig {
+                url: Some("https://example.com/mcp".into()),
+                transport: Some("websocket".into()),
+                ..McpServerConfig::default()
+            },
+        );
+        assert!(matches!(
+            bad_transport.validate(),
+            Err(ConfigError::Invalid(_))
+        ));
+
+        // URL-based MCP servers are still rejected in untrusted project `.capy/config.toml`.
+        let proj_url = dir.write(
+            "project_url.toml",
+            "[mcp_servers.remote]\nurl = \"https://example.com/sse\"\n",
+        );
+        assert!(matches!(
+            load_from(Some(&user), Some(&proj_url)),
+            Err(ConfigError::Invalid(_))
+        ));
     }
 
     #[test]

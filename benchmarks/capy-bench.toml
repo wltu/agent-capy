@@ -1,0 +1,26 @@
+# Container-only capy user config for external benchmarks (Terminal-Bench & SWE-bench).
+# Safe ONLY inside disposable benchmark Docker containers; benchmark runners pass
+# `--dangerously-allow-all --no-sandbox` inside the isolated container.
+
+provider = "capy-infer"
+model = "muse-glimmer-1.5-4bit"
+max_turns = 200
+timeout_secs = 120
+context_window = 65536
+reserve_output_tokens = 16384
+compact_threshold_pct = 90
+show_reasoning = false
+
+[providers.capy-infer]
+endpoint = "http://host.docker.internal:8080/v1"
+
+[providers.ollama]
+endpoint = "http://host.docker.internal:11434/v1"
+
+[codeintel]
+enabled = true
+lsp = false
+repo_map_tokens = 600
+
+[sandbox]
+enabled = false

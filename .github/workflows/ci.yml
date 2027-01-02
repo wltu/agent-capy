@@ -45,6 +45,9 @@ jobs:
       - run: cargo test --no-default-features --features sandbox
       - run: cargo clippy --no-default-features --features microvm --all-targets -- -D warnings
       - run: cargo test --no-default-features --features microvm
+      - run: cargo clippy -p capy-sandbox --features microvm --all-targets -- -D warnings
+      - run: cargo test -p capy-sandbox --features microvm
+      - run: cargo test --manifest-path crates/capy-vm-agent/Cargo.toml
       - run: cargo clippy --no-default-features --features tui --all-targets -- -D warnings
       - run: cargo test --no-default-features --features tui
       - run: cargo clippy --no-default-features --features codeintel --all-targets -- -D warnings

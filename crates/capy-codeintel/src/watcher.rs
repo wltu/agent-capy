@@ -1,8 +1,12 @@
 use crate::CodeIntelError;
 use crate::index::{CodeIndex, IndexOptions, is_ignored_dir_name};
 use crate::model::Language;
-use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer};
+#[cfg(not(target_os = "linux"))]
+use notify_debouncer_mini::Debouncer;
+#[cfg(not(target_os = "linux"))]
+use notify_debouncer_mini::notify::RecommendedWatcher;
+use notify_debouncer_mini::notify::{RecursiveMode, Watcher};
+use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, new_debouncer};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -13,7 +17,30 @@ const DEFAULT_DEBOUNCE_MS: u64 = 100;
 /// Watches a project root and incrementally re-parses only modified/created/deleted
 /// source files in a shared [`CodeIndex`].
 pub struct IndexWatcher {
+    #[cfg(not(target_os = "linux"))]
     _debouncer: Debouncer<RecommendedWatcher>,
+    #[cfg(target_os = "linux")]
+    cmd_tx: Option<std::sync::mpsc::Sender<LinuxWatchCmd>>,
+    #[cfg(target_os = "linux")]
+    owner_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxWatchCmd {
+    AddDir(std::path::PathBuf),
+    Shutdown,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for IndexWatcher {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(LinuxWatchCmd::Shutdown);
+        }
+        if let Some(handle) = self.owner_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl IndexWatcher {
@@ -41,67 +68,140 @@ impl IndexWatcher {
             .map(|idx| idx.options().clone())
             .unwrap_or_default();
 
-        let index_cb = Arc::clone(&index);
-        let root_for_cb = root_path.clone();
-        let mut debouncer = new_debouncer(debounce, move |result: DebounceEventResult| {
-            let batch = match result {
-                Ok(b) => b,
-                Err(errs) => {
-                    tracing::debug!(?errs, "filesystem watcher reported error");
+        #[cfg(target_os = "linux")]
+        {
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<LinuxWatchCmd>();
+            let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), CodeIntelError>>();
+            let cb_cmd_tx = cmd_tx.clone();
+            let root_for_owner = root_path.clone();
+            let owner_thread = std::thread::spawn(move || {
+                let index_cb = Arc::clone(&index);
+                let root_for_cb = root_for_owner.clone();
+                let mut debouncer =
+                    match new_debouncer(debounce, move |result: DebounceEventResult| {
+                        handle_debounce_result(
+                            result,
+                            &root_for_cb,
+                            &rescan_options,
+                            &index_cb,
+                            Some(&cb_cmd_tx),
+                        );
+                    }) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            let _ = init_tx.send(Err(CodeIntelError::Io {
+                                path: root_for_owner,
+                                source: std::io::Error::other(err.to_string()),
+                            }));
+                            return;
+                        }
+                    };
+                if let Err(err) = register_watches(debouncer.watcher(), &root_for_owner) {
+                    let _ = init_tx.send(Err(err));
                     return;
                 }
-            };
+                let _ = init_tx.send(Ok(()));
 
-            match batch {
-                DebouncedEventBatch::Events(events) => {
-                    let mut changed_files = BTreeSet::new();
-                    let mut changed_dirs = BTreeSet::new();
-                    for ev in events {
-                        let p = ev.path;
-                        if should_ignore_watch_path(&root_for_cb, &p) {
-                            continue;
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        LinuxWatchCmd::AddDir(dir) => {
+                            let _ = register_watches(debouncer.watcher(), &dir);
                         }
-                        if Language::from_path(&p).is_some() {
-                            changed_files.insert(p);
-                        } else if p.extension().is_none() {
-                            // Directory deletion/rename events have no source extension.
-                            changed_dirs.insert(p);
-                        }
-                    }
-
-                    for path in changed_files {
-                        if let Ok(mut idx) = index_cb.write()
-                            && let Err(err) = idx.refresh_file(&path)
-                        {
-                            tracing::debug!(
-                                path = %path.display(),
-                                %err,
-                                "incremental reparse skipped"
-                            );
-                        }
-                    }
-
-                    for dir in changed_dirs {
-                        reconcile_dir_event(&index_cb, &dir);
+                        LinuxWatchCmd::Shutdown => break,
                     }
                 }
-                DebouncedEventBatch::Rescan => {
-                    tracing::debug!("filesystem watcher requested rescan; rebuilding code index");
-                    rebuild_index_preserving_options(&root_for_cb, &rescan_options, &index_cb);
+            });
+            init_rx.recv().map_err(|_| CodeIntelError::Io {
+                path: root_path,
+                source: std::io::Error::other("watcher thread exited before init"),
+            })??;
+            Ok(Self {
+                cmd_tx: Some(cmd_tx),
+                owner_thread: Some(owner_thread),
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let index_cb = Arc::clone(&index);
+            let root_for_cb = root_path.clone();
+            let mut debouncer = new_debouncer(debounce, move |result: DebounceEventResult| {
+                handle_debounce_result(result, &root_for_cb, &rescan_options, &index_cb);
+            })
+            .map_err(|err| CodeIntelError::Io {
+                path: root_path.clone(),
+                source: std::io::Error::other(err.to_string()),
+            })?;
+
+            register_watches(debouncer.watcher(), &root_path)?;
+
+            Ok(Self {
+                _debouncer: debouncer,
+            })
+        }
+    }
+}
+
+fn handle_debounce_result(
+    result: DebounceEventResult,
+    root_for_cb: &Path,
+    rescan_options: &IndexOptions,
+    index_cb: &Arc<RwLock<CodeIndex>>,
+    #[cfg(target_os = "linux")] linux_cmd_tx: Option<&std::sync::mpsc::Sender<LinuxWatchCmd>>,
+) {
+    let batch = match result {
+        Ok(b) => b,
+        Err(errs) => {
+            tracing::debug!(?errs, "filesystem watcher reported error");
+            return;
+        }
+    };
+
+    match batch {
+        DebouncedEventBatch::Events(events) => {
+            let mut changed_files = BTreeSet::new();
+            let mut changed_dirs = BTreeSet::new();
+            for ev in events {
+                let p = ev.path;
+                if should_ignore_watch_path(root_for_cb, &p) {
+                    continue;
                 }
-                _ => {}
+                if Language::from_path(&p).is_some() {
+                    changed_files.insert(p);
+                } else {
+                    // Route all non-source paths (including dotted directories like `src/v1.0`)
+                    // to directory reconciliation so deletions/creations never leave stale entries.
+                    changed_dirs.insert(p);
+                }
             }
-        })
-        .map_err(|err| CodeIntelError::Io {
-            path: root_path.clone(),
-            source: std::io::Error::other(err.to_string()),
-        })?;
 
-        register_watches(debouncer.watcher(), &root_path)?;
+            for path in changed_files {
+                if let Ok(mut idx) = index_cb.write()
+                    && let Err(err) = idx.refresh_file(&path)
+                {
+                    tracing::debug!(
+                        path = %path.display(),
+                        %err,
+                        "incremental reparse skipped"
+                    );
+                }
+            }
 
-        Ok(Self {
-            _debouncer: debouncer,
-        })
+            for dir in changed_dirs {
+                let is_new_dir = reconcile_dir_event(index_cb, &dir);
+                #[cfg(target_os = "linux")]
+                if is_new_dir && let Some(tx) = linux_cmd_tx {
+                    let _ = tx.send(LinuxWatchCmd::AddDir(dir));
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = is_new_dir;
+            }
+        }
+        DebouncedEventBatch::Rescan => {
+            tracing::debug!("filesystem watcher requested rescan; rebuilding code index");
+            rebuild_index_preserving_options(root_for_cb, rescan_options, index_cb);
+        }
+        _ => {}
     }
 }
 
@@ -111,6 +211,8 @@ fn register_watches(watcher: &mut dyn Watcher, root_path: &Path) -> Result<(), C
         // Avoid exhausting inotify watches on target/, node_modules/, .git/, .worktrees/.
         let walker = ignore::WalkBuilder::new(root_path)
             .hidden(false)
+            .require_git(false)
+            .parents(false)
             .follow_links(false)
             .filter_entry(|entry| {
                 entry.depth() == 0
@@ -136,17 +238,20 @@ fn register_watches(watcher: &mut dyn Watcher, root_path: &Path) -> Result<(), C
     }
 }
 
-fn reconcile_dir_event(index: &Arc<RwLock<CodeIndex>>, dir: &Path) {
+fn reconcile_dir_event(index: &Arc<RwLock<CodeIndex>>, dir: &Path) -> bool {
     let lmeta = std::fs::symlink_metadata(dir);
     match lmeta {
         Err(_) => {
             if let Ok(mut idx) = index.write() {
                 idx.remove_dir_prefix(dir);
             }
+            false
         }
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
             let walker = ignore::WalkBuilder::new(dir)
                 .hidden(false)
+                .require_git(false)
+                .parents(false)
                 .follow_links(false)
                 .filter_entry(|entry| {
                     entry.depth() == 0
@@ -162,8 +267,9 @@ fn reconcile_dir_event(index: &Arc<RwLock<CodeIndex>>, dir: &Path) {
                     let _ = idx.refresh_file(entry.path());
                 }
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 

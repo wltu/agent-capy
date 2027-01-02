@@ -9,6 +9,8 @@ pub(crate) const PROFILE: CompatProfile = CompatProfile {
     display_name: "Ollama",
     unreachable_hint: " Is `ollama serve` running?",
     status_hint,
+    send_session_id: false,
+    retry_transient: false,
 };
 
 fn status_hint(status: reqwest::StatusCode) -> &'static str {

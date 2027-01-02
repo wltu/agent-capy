@@ -1,3 +1,4 @@
+use super::bg_jobs::resolve_command_timeout;
 use super::exec::exec_command_sandboxed;
 use super::{Tool, ToolError, ToolFuture, Typed, TypedTool};
 use capy_core::sandbox::SandboxRuntime;
@@ -89,12 +90,13 @@ impl TypedTool for RunTool {
 
     fn run<'a>(&'a self, input: Self::Input) -> ToolFuture<'a> {
         Box::pin(async move {
+            let timeout = resolve_command_timeout(self.timeout, input.timeout_secs)?;
             exec_command_sandboxed(
                 self.cwd.as_deref(),
                 &input.program,
                 &input.args,
                 &self.extra_env,
-                self.timeout,
+                timeout,
                 self.sandbox.as_deref(),
                 true,
             )
@@ -119,6 +121,9 @@ pub struct RunArgs {
     /// Arguments passed directly to the program with no shell
     #[serde(default)]
     args: Vec<String>,
+    /// Optional per-command timeout in seconds (default: tool timeout; max 600)
+    #[schemars(range(min = 1, max = 600))]
+    timeout_secs: Option<u64>,
 }
 
 fn format_preview(program: &str, args: &[String]) -> String {

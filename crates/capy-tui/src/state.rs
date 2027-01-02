@@ -935,6 +935,7 @@ pub struct AppState {
     pub last_turn_done: bool,
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
+    pub total_cost_usd: Option<f64>,
     pub model_calls: u32,
     /// Exact decode speed (tokens/sec) from the latest completed model call.
     pub last_decode_tok_s: Option<f64>,
@@ -1023,6 +1024,7 @@ impl AppState {
             last_turn_done: false,
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
+            total_cost_usd: None,
             model_calls: 0,
             last_decode_tok_s: None,
             stream_first_delta_at: None,
@@ -1363,7 +1365,9 @@ impl AppState {
             AgentEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                cost_usd,
                 decode_ms,
+                ..
             } => {
                 self.model_calls = self.model_calls.saturating_add(1);
                 self.total_prompt_tokens = self
@@ -1372,6 +1376,13 @@ impl AppState {
                 self.total_completion_tokens = self
                     .total_completion_tokens
                     .saturating_add(u64::from(completion_tokens));
+                let turn_cost = cost_usd.or_else(|| {
+                    self.price
+                        .map(|p| p.cost_usd(u64::from(prompt_tokens), u64::from(completion_tokens)))
+                });
+                if let Some(delta) = turn_cost {
+                    self.total_cost_usd = Some(self.total_cost_usd.unwrap_or(0.0) + delta);
+                }
                 if let Some(rate) = decode_ms
                     .and_then(|ms| capy_core::provider::decode_tok_s(completion_tokens, ms))
                 {
@@ -1435,8 +1446,9 @@ impl AppState {
                 is_error,
                 ..
             } => {
+                let display = capy_core::media::display_text(&content);
                 let preview =
-                    compact_single_line(&sanitize_terminal_text(&content), 96, self.ascii_only);
+                    compact_single_line(&sanitize_terminal_text(&display), 96, self.ascii_only);
                 if let Some(existing) = self.tools.iter_mut().find(|t| t.id == id) {
                     existing.status = if is_error {
                         ToolStatus::Err
@@ -1594,6 +1606,12 @@ impl AppState {
                 self.context = Some(context);
                 self.total_prompt_tokens = prompt_tokens;
                 self.total_completion_tokens = completion_tokens;
+                self.total_cost_usd = (prompt_tokens > 0 || completion_tokens > 0)
+                    .then(|| {
+                        self.price
+                            .map(|p| p.cost_usd(prompt_tokens, completion_tokens))
+                    })
+                    .flatten();
                 self.model_calls = model_calls;
                 self.last_decode_tok_s = None;
                 self.stream_first_delta_at = None;
@@ -1646,6 +1664,7 @@ impl AppState {
                 self.session_name = None;
                 self.total_prompt_tokens = 0;
                 self.total_completion_tokens = 0;
+                self.total_cost_usd = None;
                 self.model_calls = 0;
                 self.last_decode_tok_s = None;
                 self.stream_first_delta_at = None;
@@ -1954,13 +1973,12 @@ impl AppState {
             return String::new();
         }
         let cost = self
-            .price
-            .map(|p| {
-                format!(
-                    " ({})",
-                    format_usd(p.cost_usd(self.total_prompt_tokens, self.total_completion_tokens))
-                )
+            .total_cost_usd
+            .or_else(|| {
+                self.price
+                    .map(|p| p.cost_usd(self.total_prompt_tokens, self.total_completion_tokens))
             })
+            .map(|usd| format!(" ({})", format_usd(usd)))
             .unwrap_or_default();
         format!(
             "{}in/{}out{cost}",
@@ -2370,6 +2388,8 @@ mod tests {
         state.apply_agent_event(AgentEvent::Usage {
             prompt_tokens: 120,
             completion_tokens: 101,
+            cached_tokens: None,
+            cost_usd: None,
             decode_ms: Some(2000),
         });
         state.turn_active = false;
@@ -2381,5 +2401,60 @@ mod tests {
         // Clearing the session resets the speed indicator
         state.apply_driver_event(DriverEvent::Cleared);
         assert_eq!(state.formatted_speed_inline(), None);
+    }
+
+    #[test]
+    fn total_cost_usd_accumulates_provider_cost_fallback_and_resumed_session() {
+        let mut cfg = test_config();
+        cfg.price = Some(capy_core::config::ModelPrice {
+            input_per_million: 1.0,
+            output_per_million: 2.0,
+        });
+        let mut state = AppState::new(cfg);
+
+        // Turn 1: provider-reported exact cost ($0.01) overrides static price.
+        state.apply_agent_event(AgentEvent::Usage {
+            prompt_tokens: 100_000,
+            completion_tokens: 0,
+            cached_tokens: Some(90_000),
+            cost_usd: Some(0.01),
+            decode_ms: None,
+        });
+        // Turn 2: provider omits cost_usd -> falls back to static price ($0.10) instead of dropping it.
+        state.apply_agent_event(AgentEvent::Usage {
+            prompt_tokens: 100_000,
+            completion_tokens: 0,
+            cached_tokens: None,
+            cost_usd: None,
+            decode_ms: None,
+        });
+        assert!((state.total_cost_usd.unwrap() - 0.11).abs() < 1e-12);
+        assert_eq!(state.formatted_usage_inline(), "200000in/0out ($0.1100)");
+
+        // Resumed session seeds prior token cost from static price so a subsequent provider-reported
+        // turn adds to the session total rather than replacing it.
+        state.apply_driver_event(DriverEvent::SessionLoaded {
+            short_id: "sess1".into(),
+            name: None,
+            history: vec![],
+            context: ContextMeter {
+                estimated_tokens: 100,
+                threshold_tokens: 1000,
+                context_window: 2000,
+            },
+            prompt_tokens: 500_000,
+            completion_tokens: 0,
+            model_calls: 2,
+            notices: vec![],
+        });
+        assert!((state.total_cost_usd.unwrap() - 0.50).abs() < 1e-12);
+        state.apply_agent_event(AgentEvent::Usage {
+            prompt_tokens: 10_000,
+            completion_tokens: 0,
+            cached_tokens: Some(8_000),
+            cost_usd: Some(0.02),
+            decode_ms: None,
+        });
+        assert!((state.total_cost_usd.unwrap() - 0.52).abs() < 1e-12);
     }
 }

@@ -951,6 +951,7 @@ async fn closed_event_receiver_stops_agent_cleanly_without_running_tools() {
                 is_error: true,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("[failed]".into()),
                 tool_calls: vec![],
             },
@@ -1506,6 +1507,7 @@ async fn cancel_mid_stream_stubs_assistant_and_next_turn_succeeds() {
     assert_eq!(
         history.last(),
         Some(&Message::Assistant {
+            reasoning: None,
             text: Some("[cancelled]".into()),
             tool_calls: vec![],
         })
@@ -1621,6 +1623,7 @@ async fn cancel_during_slow_bash_kills_child_and_repairs_history() {
                 is_error: true,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("[cancelled]".into()),
                 tool_calls: vec![],
             },
@@ -1768,6 +1771,7 @@ async fn cancel_while_awaiting_approval_skips_tool_and_records_phase() {
             Message::Assistant {
                 text: Some(stub),
                 tool_calls,
+                ..
             },
         ] => {
             assert_eq!(id1, "b1");
@@ -1947,6 +1951,7 @@ async fn approval_cancel_decision_returns_cancelled_and_repairs_history() {
                 is_error: true,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("[cancelled]".into()),
                 tool_calls: vec![],
             },
@@ -2530,11 +2535,13 @@ async fn stage2_compaction_summarizes_tool_lessly_persists_checkpoint_and_replay
         Message::System("sys".into()),
         Message::User("fix parse_duration in src/parse.rs".into()),
         Message::Assistant {
+            reasoning: None,
             text: Some(format!("turn 1: {filler}")),
             tool_calls: vec![],
         },
         Message::User(format!("turn 2: {filler}")),
         Message::Assistant {
+            reasoning: None,
             text: Some(format!("turn 2 reply: {filler}")),
             tool_calls: vec![],
         },
@@ -2548,8 +2555,11 @@ async fn stage2_compaction_summarizes_tool_lessly_persists_checkpoint_and_replay
                     ts: session::utc_now_rfc3339(),
                 })
                 .unwrap(),
-            Message::Assistant { text, tool_calls } => writer
+            Message::Assistant {
+                text, tool_calls, ..
+            } => writer
                 .append(&SessionEvent::AssistantMessage {
+                    reasoning: None,
                     text: text.clone(),
                     tool_calls: tool_calls.clone(),
                     ts: session::utc_now_rfc3339(),
@@ -2663,6 +2673,7 @@ async fn stage2_loop_guard_never_summarizes_twice_on_same_turn() {
         Message::System("sys".into()),
         Message::User("orig".into()),
         Message::Assistant {
+            reasoning: None,
             text: Some(filler.clone()),
             tool_calls: vec![],
         },

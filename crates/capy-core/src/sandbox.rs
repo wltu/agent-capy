@@ -489,7 +489,8 @@ impl SandboxRuntime {
     }
 
     /// Returns a copy of this runtime with its base policy rebuilt for `language`
-    /// (for example after `capy run` planning writes `.capy/verify.toml` in a fresh repo).
+    /// (for example after `capy run` planning writes `.capy/verify.toml` in a fresh repo),
+    /// preserving proxy endpoints and any extra `denied_read_paths`.
     pub fn with_language(
         &self,
         config: &SandboxConfig,
@@ -499,6 +500,9 @@ impl SandboxRuntime {
             SandboxPolicy::from_config(&self.base_policy.project_root, config, language)?;
         base_policy.proxy_localhost_port = self.base_policy.proxy_localhost_port;
         base_policy.proxy_uds_path = self.base_policy.proxy_uds_path.clone();
+        for denied in &self.base_policy.denied_read_paths {
+            push_unique_path(&mut base_policy.denied_read_paths, denied.clone());
+        }
         Ok(Self {
             sandbox: Arc::clone(&self.sandbox),
             base_policy,
@@ -653,7 +657,7 @@ pub fn trusted_language_caches(language: &str, home: &Path) -> Vec<PathBuf> {
     caches
 }
 
-fn default_denied_read_paths(home: &Path) -> Vec<PathBuf> {
+pub fn default_denied_read_paths(home: &Path) -> Vec<PathBuf> {
     let canonical_home = canonicalize_or_normalize(home).unwrap_or_else(|_| home.to_path_buf());
     let mut paths: Vec<PathBuf> = DEFAULT_DENIED_READ_HOME_SUBPATHS
         .iter()
@@ -767,6 +771,76 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
     if !paths.contains(&candidate) {
         paths.push(candidate);
     }
+}
+
+/// Returns true iff `ip` is a public, globally routable unicast address.
+///
+/// Rejects loopback, RFC1918, link-local / cloud metadata (`169.254.0.0/16`), CGNAT
+/// (`100.64.0.0/10`), unspecified (`0.0.0.0/8`, `::`), broadcast, multicast, reserved /
+/// documentation / benchmarking ranges, IETF protocol assignments (`192.0.0.0/24`, `2001::/23`),
+/// IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), and IPv4-mapped IPv6 (`::ffff:x.y.z.w`)
+/// pointing to any blocked IPv4 range.
+pub fn is_globally_routable_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_globally_routable_v4(v4),
+        std::net::IpAddr::V6(v6) => is_globally_routable_v6(v6),
+    }
+}
+
+fn is_globally_routable_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _d] = ip.octets();
+    if a == 0 || a == 10 || a == 127 || a >= 224 {
+        return false;
+    }
+    if a == 100 && (64..=127).contains(&b) {
+        return false;
+    }
+    if a == 169 && b == 254 {
+        return false;
+    }
+    if a == 172 && (16..=31).contains(&b) {
+        return false;
+    }
+    if a == 192 && b == 0 && (c == 0 || c == 2) {
+        return false;
+    }
+    if a == 192 && b == 168 {
+        return false;
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return false;
+    }
+    if a == 198 && b == 51 && c == 100 {
+        return false;
+    }
+    if a == 203 && b == 0 && c == 113 {
+        return false;
+    }
+    true
+}
+
+fn is_globally_routable_v6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_globally_routable_v4(mapped);
+    }
+    let segs = ip.segments();
+    if (segs[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    if segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0x0000 {
+        return false;
+    }
+    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+        return false;
+    }
+    if segs[0] == 0x2002 {
+        return false;
+    }
+    // Documentation `3fff::/20` (RFC 9637)
+    if segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000 {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]

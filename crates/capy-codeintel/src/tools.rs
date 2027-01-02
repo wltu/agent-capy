@@ -1135,6 +1135,7 @@ pub fn boot() -> bool {
                 Box::pin(async move {
                     if self.turn.fetch_add(1, Ordering::SeqCst) == 0 {
                         Ok(Reply {
+                            reasoning: None,
                             text: None,
                             tool_calls: vec![
                                 ToolCall {
@@ -1157,14 +1158,21 @@ pub fn boot() -> bool {
                                 },
                             ],
                             usage: None,
+                            cached_tokens: None,
+                            cost_usd: None,
                             timing: None,
+                            truncated: false,
                         })
                     } else {
                         Ok(Reply {
+                            reasoning: None,
                             text: Some("all structural lookups done".into()),
                             tool_calls: Vec::new(),
                             usage: None,
+                            cached_tokens: None,
+                            cost_usd: None,
                             timing: None,
+                            truncated: false,
                         })
                     }
                 })

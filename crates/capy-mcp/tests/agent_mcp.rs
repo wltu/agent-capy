@@ -88,8 +88,7 @@ fn mcp_servers_map(include_broken: bool) -> BTreeMap<String, McpServerConfig> {
         "test".into(),
         McpServerConfig {
             command: env!("CARGO_BIN_EXE_capy-test-mcp-server").into(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
+            ..McpServerConfig::default()
         },
     );
     if include_broken {
@@ -97,8 +96,7 @@ fn mcp_servers_map(include_broken: bool) -> BTreeMap<String, McpServerConfig> {
             "broken".into(),
             McpServerConfig {
                 command: "capy_nonexistent_mcp_binary_xyz".into(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
+                ..McpServerConfig::default()
             },
         );
     }
@@ -140,6 +138,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
     {
         let provider = ScriptedProvider::new(vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
@@ -148,13 +147,20 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                     opaque_metadata: None,
                 }],
                 usage: None,
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
             Reply {
+                reasoning: None,
                 text: Some("understood, skipped".into()),
                 tool_calls: Vec::new(),
                 usage: None,
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
         ]);
         let mut policy = Policy::default();
@@ -212,6 +218,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
     {
         let provider = ScriptedProvider::new(vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c2".into(),
@@ -220,13 +227,20 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                     opaque_metadata: None,
                 }],
                 usage: None,
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
             Reply {
+                reasoning: None,
                 text: Some("got hello mcp".into()),
                 tool_calls: Vec::new(),
                 usage: None,
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
         ]);
         let mut policy = Policy::default();
@@ -272,6 +286,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
     {
         let provider = ScriptedProvider::new(vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c3".into(),
@@ -280,13 +295,20 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                     opaque_metadata: None,
                 }],
                 usage: None,
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
             Reply {
+                reasoning: None,
                 text: Some("ok, denied".into()),
                 tool_calls: Vec::new(),
                 usage: None,
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
         ]);
         let mut policy = Policy::from_config(&PermissionsConfig {
@@ -342,6 +364,7 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
     {
         let provider = ScriptedProvider::new(vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c4".into(),
@@ -350,13 +373,20 @@ async fn mcp_tools_ask_by_default_honor_decline_approve_deny_and_survive_crash()
                     opaque_metadata: None,
                 }],
                 usage: None,
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
             Reply {
+                reasoning: None,
                 text: Some("server crashed, continuing safely".into()),
                 tool_calls: Vec::new(),
                 usage: None,
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
         ]);
         let mut policy = Policy::default();

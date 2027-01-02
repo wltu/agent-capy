@@ -64,6 +64,8 @@ pub struct ToolCallRecord {
 pub struct UsageRecord {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
     pub model_calls: u32,
     pub cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +183,8 @@ pub enum StreamJsonEvent {
     Usage {
         prompt_tokens: u32,
         completion_tokens: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_tokens: Option<u32>,
         cost_usd: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decode_tok_s: Option<f64>,
@@ -301,10 +305,15 @@ impl HeadlessCollector {
             AgentEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                cached_tokens,
+                cost_usd,
                 decode_ms,
             } => {
                 self.usage.prompt_tokens += u64::from(*prompt_tokens);
                 self.usage.completion_tokens += u64::from(*completion_tokens);
+                if let Some(cached) = cached_tokens {
+                    *self.usage.cached_tokens.get_or_insert(0) += u64::from(*cached);
+                }
                 self.usage.model_calls += 1;
                 if let Some(rate) = decode_ms
                     .and_then(|ms| capy_core::provider::decode_tok_s(*completion_tokens, ms))
@@ -315,9 +324,12 @@ impl HeadlessCollector {
                     self.turn_tokens += u64::from(*prompt_tokens) + u64::from(*completion_tokens);
                     self.turn_has_activity = true;
                 }
-                if let Some(p) = price {
-                    let delta =
-                        p.cost_usd(u64::from(*prompt_tokens), u64::from(*completion_tokens));
+                let turn_cost = (*cost_usd).or_else(|| {
+                    price.map(|p| {
+                        p.cost_usd(u64::from(*prompt_tokens), u64::from(*completion_tokens))
+                    })
+                });
+                if let Some(delta) = turn_cost {
                     self.usage.cost_usd = Some(self.usage.cost_usd.unwrap_or(0.0) + delta);
                 }
             }
@@ -366,7 +378,7 @@ impl HeadlessCollector {
                     id: id.clone(),
                     name: name.clone(),
                     arguments,
-                    output: content.clone(),
+                    output: capy_core::media::display_text(content).into_owned(),
                     is_error: *is_error,
                     malformed_kind: *malformed_kind,
                 });
@@ -762,23 +774,28 @@ async fn render_stream_json_into_writer(
             } => Some(StreamJsonEvent::ToolResult {
                 id,
                 name,
-                content,
+                content: capy_core::media::display_text(&content).into_owned(),
                 is_error,
                 malformed_kind,
             }),
             AgentEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                cached_tokens,
+                cost_usd,
                 decode_ms,
             } => {
-                let cost_usd = price
-                    .map(|p| p.cost_usd(u64::from(prompt_tokens), u64::from(completion_tokens)));
+                let cost_usd = cost_usd.or_else(|| {
+                    price
+                        .map(|p| p.cost_usd(u64::from(prompt_tokens), u64::from(completion_tokens)))
+                });
                 let decode_tok_s = decode_ms
                     .and_then(|ms| capy_core::provider::decode_tok_s(completion_tokens, ms))
                     .map(|rate| (rate * 100.0).round() / 100.0);
                 Some(StreamJsonEvent::Usage {
                     prompt_tokens,
                     completion_tokens,
+                    cached_tokens,
                     cost_usd,
                     decode_tok_s,
                 })
@@ -888,6 +905,8 @@ mod tests {
                 prompt_tokens: 100,
                 completion_tokens: 25,
                 decode_ms: None,
+                cached_tokens: None,
+                cost_usd: None,
             })
             .await
             .unwrap();
@@ -1000,6 +1019,8 @@ mod tests {
             prompt_tokens: 1_000,
             completion_tokens: 200,
             decode_ms: None,
+            cached_tokens: None,
+            cost_usd: None,
         })
         .await
         .unwrap();
@@ -1082,6 +1103,8 @@ mod tests {
             prompt_tokens: 400,
             completion_tokens: 80,
             decode_ms: None,
+            cached_tokens: None,
+            cost_usd: None,
         })
         .await
         .unwrap();
@@ -1092,6 +1115,8 @@ mod tests {
             prompt_tokens: 550,
             completion_tokens: 20,
             decode_ms: None,
+            cached_tokens: None,
+            cost_usd: None,
         })
         .await
         .unwrap();
@@ -1165,6 +1190,8 @@ mod tests {
             prompt_tokens: 200,
             completion_tokens: 40,
             decode_ms: None,
+            cached_tokens: None,
+            cost_usd: None,
         })
         .await
         .unwrap();
@@ -1175,6 +1202,8 @@ mod tests {
             prompt_tokens: 260,
             completion_tokens: 10,
             decode_ms: None,
+            cached_tokens: None,
+            cost_usd: None,
         })
         .await
         .unwrap();
@@ -1253,6 +1282,8 @@ mod tests {
             prompt_tokens: 500,
             completion_tokens: 50,
             decode_ms: None,
+            cached_tokens: None,
+            cost_usd: None,
         })
         .await
         .unwrap();
@@ -1282,6 +1313,8 @@ mod tests {
             prompt_tokens: 900,
             completion_tokens: 100,
             decode_ms: None,
+            cached_tokens: None,
+            cost_usd: None,
         })
         .await
         .unwrap();
@@ -1304,6 +1337,8 @@ mod tests {
             prompt_tokens: 1200,
             completion_tokens: 80,
             decode_ms: None,
+            cached_tokens: None,
+            cost_usd: None,
         })
         .await
         .unwrap();
@@ -1353,6 +1388,8 @@ mod tests {
             prompt_tokens: 700,
             completion_tokens: 40,
             decode_ms: None,
+            cached_tokens: None,
+            cost_usd: None,
         })
         .await
         .unwrap();
@@ -1399,6 +1436,8 @@ mod tests {
             prompt_tokens: 600,
             completion_tokens: 60,
             decode_ms: None,
+            cached_tokens: None,
+            cost_usd: None,
         })
         .await
         .unwrap();
@@ -1426,5 +1465,78 @@ mod tests {
         let res2 = collector2.into_result(fixed_meta(), RunStatus::Ok, None, None);
         assert_eq!(res2.reorientation_turns, 0);
         assert_eq!(res2.reorientation_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn stream_json_and_result_prefer_provider_cost_and_accumulate_cached_tokens() {
+        let (tx, rx) = mpsc::channel(16);
+        tx.send(AgentEvent::Usage {
+            prompt_tokens: 2492,
+            completion_tokens: 209,
+            cached_tokens: Some(256),
+            cost_usd: Some(0.000230784),
+            decode_ms: None,
+        })
+        .await
+        .unwrap();
+        tx.send(AgentEvent::Usage {
+            prompt_tokens: 8820,
+            completion_tokens: 441,
+            cached_tokens: Some(2688),
+            cost_usd: Some(0.000596232),
+            decode_ms: None,
+        })
+        .await
+        .unwrap();
+        tx.send(AgentEvent::TextDelta("done".into())).await.unwrap();
+        tx.send(AgentEvent::TurnDone).await.unwrap();
+        drop(tx);
+
+        // Even with `price = None` (unknown model like OpenRouter DeepSeek), provider cost flows through.
+        let mut buf: Vec<u8> = Vec::new();
+        let meta = fixed_meta();
+        let collector = render_stream_json_to(rx, &mut buf, &meta, None)
+            .await
+            .unwrap();
+        let result = collector.into_result(meta, RunStatus::Ok, None, None);
+        assert_eq!(result.usage.prompt_tokens, 11312);
+        assert_eq!(result.usage.completion_tokens, 650);
+        assert_eq!(result.usage.cached_tokens, Some(2944));
+        assert!((result.usage.cost_usd.unwrap() - 0.000827016).abs() < 1e-12);
+
+        let lines: Vec<serde_json::Value> = String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let usage_events: Vec<_> = lines.iter().filter(|v| v["type"] == "usage").collect();
+        assert_eq!(usage_events.len(), 2);
+        assert_eq!(usage_events[0]["cached_tokens"], 256);
+        assert!((usage_events[0]["cost_usd"].as_f64().unwrap() - 0.000230784).abs() < 1e-12);
+        assert_eq!(usage_events[1]["cached_tokens"], 2688);
+        assert!((usage_events[1]["cost_usd"].as_f64().unwrap() - 0.000596232).abs() < 1e-12);
+
+        // Provider-reported cost also takes precedence over a static ModelPrice fallback.
+        let static_price = ModelPrice {
+            input_per_million: 10.0,
+            output_per_million: 30.0,
+        };
+        let (tx2, rx2) = mpsc::channel(8);
+        tx2.send(AgentEvent::Usage {
+            prompt_tokens: 10_000,
+            completion_tokens: 1_000,
+            cached_tokens: Some(9_000),
+            cost_usd: Some(0.0015),
+            decode_ms: None,
+        })
+        .await
+        .unwrap();
+        drop(tx2);
+        let mut collector2 = HeadlessCollector::default();
+        collect_json_into(rx2, Some(static_price), &mut collector2)
+            .await
+            .unwrap();
+        let res2 = collector2.into_result(fixed_meta(), RunStatus::Ok, None, None);
+        assert!((res2.usage.cost_usd.unwrap() - 0.0015).abs() < 1e-12);
     }
 }

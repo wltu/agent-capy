@@ -153,6 +153,7 @@ struct ParsedTranscript {
     approvals_by_tool: VecDeque<RecordedApproval>,
     temperature: Option<f32>,
     has_compaction: bool,
+    recorded_max_turns: Option<u32>,
 }
 
 fn canonical_args_key(raw_args: &str) -> String {
@@ -213,11 +214,25 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
     let mut pending_stage2_req: Option<(u32, RecordedRequest)> = None;
     let mut pending_usage: Option<(u32, u32)> = None;
     let mut pending_tool_calls: VecDeque<(String, String, String)> = VecDeque::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LastAssistantKind {
+        None,
+        Empty,
+        TextOnly,
+    }
+
     let mut step_counter = 0u32;
     let mut initial_temperature: Option<f32> = None;
     let mut has_compaction = false;
+    let mut recorded_max_turns: Option<u32> = None;
+    let mut last_assistant = LastAssistantKind::None;
 
     for ev in &timeline.events {
+        let is_assistant_event = matches!(ev, SessionEvent::AssistantMessage { .. });
+        let is_user_event = matches!(ev, SessionEvent::UserMessage { .. });
+        if !is_assistant_event && !is_user_event {
+            last_assistant = LastAssistantKind::None;
+        }
         match ev {
             SessionEvent::SessionStarted {
                 id,
@@ -254,7 +269,28 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                 active_tool_specs = specs.clone();
             }
             SessionEvent::UserMessage { text, .. } => {
-                prompt_turns.push(text.clone());
+                let is_recovery_nudge = (last_assistant == LastAssistantKind::Empty
+                    && (text == agent::TRUNCATED_EMPTY_NUDGE
+                        || text == agent::REASONING_ONLY_NUDGE))
+                    || (last_assistant == LastAssistantKind::TextOnly
+                        && text == agent::TRUNCATED_REPLY_NUDGE);
+                last_assistant = LastAssistantKind::None;
+                let budget_max_turns = matches!(
+                    history_sim.last(),
+                    Some(Message::ToolResult { .. }) | Some(Message::Assistant { .. })
+                )
+                .then(|| agent::parse_turn_budget_notice_max_turns(text))
+                .flatten();
+                if is_recovery_nudge {
+                    if let Some(last_call) = main_calls.last_mut() {
+                        last_call.reply.truncated = text == agent::TRUNCATED_EMPTY_NUDGE
+                            || text == agent::TRUNCATED_REPLY_NUDGE;
+                    }
+                } else if let Some(max_turns) = budget_max_turns {
+                    recorded_max_turns = recorded_max_turns.or(Some(max_turns));
+                } else {
+                    prompt_turns.push(text.clone());
+                }
                 history_sim.push(Message::User(text.clone()));
             }
             SessionEvent::RequestSent {
@@ -290,7 +326,10 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                 pending_usage = Some((*prompt_tokens, *completion_tokens));
             }
             SessionEvent::AssistantMessage {
-                text, tool_calls, ..
+                text,
+                reasoning,
+                tool_calls,
+                ..
             } => {
                 step_counter += 1;
                 let (step, request) = match pending_main_req.take() {
@@ -307,6 +346,13 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                         canonical_args_key(&tc.arguments),
                     ));
                 }
+                last_assistant = if !tool_calls.is_empty() {
+                    LastAssistantKind::None
+                } else if text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                    LastAssistantKind::Empty
+                } else {
+                    LastAssistantKind::TextOnly
+                };
                 main_calls.push(RecordedCall {
                     step,
                     kind: RequestKind::Main,
@@ -315,13 +361,18 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                     expected_tools: active_tool_specs.clone(),
                     reply: Reply {
                         text: text.clone(),
+                        reasoning: reasoning.clone(),
                         tool_calls: tool_calls.clone(),
                         usage,
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     },
                 });
                 history_sim.push(Message::Assistant {
                     text: text.clone(),
+                    reasoning: reasoning.clone(),
                     tool_calls: tool_calls.clone(),
                 });
             }
@@ -357,32 +408,42 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                 } else {
                     pending_tool_calls.pop_front()
                 };
+                let is_truncated_tool_args =
+                    *is_error && content.contains(agent::TRUNCATED_TOOL_ARGS_MARKER);
+                if is_truncated_tool_args && let Some(last_call) = main_calls.last_mut() {
+                    last_call.reply.truncated = true;
+                }
                 if let Some((matched_id, tool_name, args_key)) = matched_call {
-                    let was_declined = (!matched_id.is_empty()
-                        && declined_call_ids.contains(&matched_id))
-                        || extract_declined_preview(&tool_name, content).is_some();
-                    if was_declined
-                        && let Some(preview) = extract_declined_preview(&tool_name, content)
-                    {
-                        // Declined calls are handled before `Tool::run`, so record their
-                        // original preview text instead of queueing a `Tool::run` outcome.
-                        declined_previews_by_args
-                            .entry((tool_name, args_key))
-                            .or_default()
-                            .push_back(preview);
+                    if is_truncated_tool_args {
+                        // Malformed truncated tool arguments fail inside `parse_input` before
+                        // `Tool::run`, so do not enqueue a tool outcome.
                     } else {
-                        let outcome = RecordedToolOutcome {
-                            content: content.clone(),
-                            is_error: *is_error,
-                        };
-                        tool_outcomes_by_args
-                            .entry((tool_name.clone(), args_key))
-                            .or_default()
-                            .push_back(outcome.clone());
-                        tool_outcomes_by_name
-                            .entry(tool_name)
-                            .or_default()
-                            .push_back(outcome);
+                        let was_declined = (!matched_id.is_empty()
+                            && declined_call_ids.contains(&matched_id))
+                            || extract_declined_preview(&tool_name, content).is_some();
+                        if was_declined
+                            && let Some(preview) = extract_declined_preview(&tool_name, content)
+                        {
+                            // Declined calls are handled before `Tool::run`, so record their
+                            // original preview text instead of queueing a `Tool::run` outcome.
+                            declined_previews_by_args
+                                .entry((tool_name, args_key))
+                                .or_default()
+                                .push_back(preview);
+                        } else {
+                            let outcome = RecordedToolOutcome {
+                                content: content.clone(),
+                                is_error: *is_error,
+                            };
+                            tool_outcomes_by_args
+                                .entry((tool_name.clone(), args_key))
+                                .or_default()
+                                .push_back(outcome.clone());
+                            tool_outcomes_by_name
+                                .entry(tool_name)
+                                .or_default()
+                                .push_back(outcome);
+                        }
                     }
                 }
                 history_sim.push(Message::ToolResult {
@@ -391,9 +452,20 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                     is_error: *is_error,
                 });
             }
-            SessionEvent::CompactionStage1 { kept_recent, .. } => {
+            SessionEvent::CompactionStage1 {
+                kept_recent,
+                reasoning_only,
+                ..
+            } => {
                 has_compaction = true;
-                capy_core::context::elide_old_tool_outputs(&mut history_sim, *kept_recent);
+                if *reasoning_only {
+                    capy_core::context::elide_old_reasoning_and_prose(
+                        &mut history_sim,
+                        *kept_recent,
+                    );
+                } else {
+                    capy_core::context::elide_old_tool_outputs(&mut history_sim, *kept_recent);
+                }
             }
             SessionEvent::Compaction {
                 summary, kept_tail, ..
@@ -409,9 +481,13 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
                         expected_tools: Vec::new(),
                         reply: Reply {
                             text: Some(summary.clone()),
+                            reasoning: None,
                             tool_calls: Vec::new(),
                             usage,
+                            cached_tokens: None,
+                            cost_usd: None,
                             timing: None,
+                            truncated: false,
                         },
                     });
                 }
@@ -461,6 +537,7 @@ fn parse_transcript(path: &Path) -> Result<ParsedTranscript, ReplayError> {
         approvals_by_tool,
         temperature: initial_temperature,
         has_compaction,
+        recorded_max_turns,
     })
 }
 
@@ -595,9 +672,13 @@ impl Provider for ReplayProvider {
                     });
                     return Ok(Reply {
                         text: Some("[replay stopped: extra turn]".into()),
+                        reasoning: None,
                         tool_calls: Vec::new(),
                         usage: None,
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     });
                 };
 
@@ -892,6 +973,7 @@ pub async fn replay_transcript(
         .unwrap_or_else(|| parsed.tool_specs.clone());
     let temperature = opts.overrides.temperature.or(parsed.temperature);
 
+    let main_calls_len = parsed.main_calls.len() as u32;
     let current_step = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let provider = ReplayProvider::new(
         parsed.model.clone(),
@@ -925,7 +1007,9 @@ pub async fn replay_transcript(
     }
 
     let agent_config = agent::Config {
-        max_turns: 1000,
+        max_turns: parsed
+            .recorded_max_turns
+            .unwrap_or_else(|| main_calls_len.saturating_add(100).max(1000)),
         temperature,
     };
 
@@ -1112,6 +1196,7 @@ mod tests {
         let provider = ScriptedProvider {
             replies: Mutex::new(VecDeque::from([
                 Reply {
+                    reasoning: None,
                     text: None,
                     tool_calls: vec![ToolCall {
                         id: "c1".into(),
@@ -1120,13 +1205,20 @@ mod tests {
                         opaque_metadata: None,
                     }],
                     usage: Some((100, 20)),
+                    cached_tokens: None,
+                    cost_usd: None,
                     timing: None,
+                    truncated: false,
                 },
                 Reply {
+                    reasoning: None,
                     text: Some("Done echoing hello!".into()),
                     tool_calls: Vec::new(),
                     usage: Some((150, 15)),
+                    cached_tokens: None,
+                    cost_usd: None,
                     timing: None,
+                    truncated: false,
                 },
             ])),
         };
@@ -1274,6 +1366,7 @@ mod tests {
         let provider = ScriptedProvider {
             replies: Mutex::new(VecDeque::from([
                 Reply {
+                    reasoning: None,
                     text: None,
                     tool_calls: vec![
                         ToolCall {
@@ -1290,13 +1383,20 @@ mod tests {
                         },
                     ],
                     usage: Some((30, 10)),
+                    cached_tokens: None,
+                    cost_usd: None,
                     timing: None,
+                    truncated: false,
                 },
                 Reply {
+                    reasoning: None,
                     text: Some("Handled both.".into()),
                     tool_calls: Vec::new(),
                     usage: Some((40, 12)),
+                    cached_tokens: None,
+                    cost_usd: None,
                     timing: None,
+                    truncated: false,
                 },
             ])),
         };
@@ -1367,5 +1467,274 @@ mod tests {
         .unwrap();
         assert!(report.matched, "{}", report.format_summary());
         assert_eq!(report.steps_replayed, 2);
+    }
+
+    #[tokio::test]
+    async fn strict_replay_matches_truncated_and_reasoning_only_recovery_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let registry = Registry::new();
+        let provider = ScriptedProvider {
+            replies: Mutex::new(VecDeque::from([
+                Reply {
+                    reasoning: Some("cut off mid-plan".into()),
+                    text: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((50, 16384)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: true,
+                },
+                Reply {
+                    reasoning: Some("still thinking without text".into()),
+                    text: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((120, 40)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: false,
+                },
+                Reply {
+                    reasoning: Some("partial explanation reasoning".into()),
+                    text: Some("Started explaining the fix...".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some((150, 16384)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: true,
+                },
+                Reply {
+                    reasoning: None,
+                    text: Some("Final answer.".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some((180, 10)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: false,
+                },
+            ])),
+        };
+
+        let mut writer = SessionWriter::create_in(&data_dir, &repo, "or-model").unwrap();
+        let session_path = writer.path().to_path_buf();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "solve the issue".into(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let mut history = vec![
+            Message::System("sys prompt".into()),
+            Message::User("solve the issue".into()),
+        ];
+        let mut policy = Policy::default();
+        let mut context = ContextManager::default();
+        let cfg = agent::Config {
+            max_turns: 8,
+            temperature: None,
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let outcome = agent::run_cancellable(
+            agent::Runtime {
+                provider: &provider,
+                config: &cfg,
+                registry: &registry,
+            },
+            agent::TurnState {
+                policy: &mut policy,
+                history: &mut history,
+                session: Some(&mut writer),
+                context: &mut context,
+            },
+            tx,
+            std::future::pending::<()>(),
+        )
+        .await;
+        let _ = drain.await;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        drop(writer);
+
+        let report = replay_transcript(
+            &session_path,
+            ReplayOptions {
+                strict: true,
+                overrides: ReplayOverrides::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.matched, "{}", report.format_summary());
+        assert_eq!(report.steps_replayed, 4);
+    }
+
+    #[tokio::test]
+    async fn strict_replay_matches_turn_budget_notice_and_truncated_tool_call() {
+        struct FakeWriteTool;
+        impl Tool for FakeWriteTool {
+            fn name(&self) -> &str {
+                "write_file"
+            }
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "write_file".into(),
+                    description: "write file".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "content": { "type": "string" }
+                        },
+                        "required": ["path", "content"]
+                    }),
+                }
+            }
+            fn preview(&self, input: &Value) -> Result<String, ToolError> {
+                Ok(format!("write {}", input["path"].as_str().unwrap_or("")))
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn side_effect(&self) -> SideEffect {
+                SideEffect::WorkspaceFiles
+            }
+            fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
+                Box::pin(
+                    async move { Ok(format!("wrote {}", input["path"].as_str().unwrap_or(""))) },
+                )
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let mut registry = Registry::new();
+        registry.register(Box::new(FakeWriteTool));
+
+        // Build a 17-turn run with max_turns = 20:
+        // - Turn 1: truncated tool call JSON (triggers MalformedKind::Truncated)
+        // - Turns 2..=15: valid tool calls
+        // - Turn 16: receives `[HARNESS NOTICE] Only 5 turn(s) remaining out of 20...`, runs tool
+        // - Turn 17: final plain answer
+        let mut replies = VecDeque::new();
+        replies.push_back(Reply {
+            reasoning: None,
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: "tc-trunc".into(),
+                name: "write_file".into(),
+                arguments: format!(r#"{{"path":"big.txt","content":"{}"#, "x".repeat(4096)),
+                opaque_metadata: None,
+            }],
+            usage: Some((50, 16384)),
+            cached_tokens: None,
+            cost_usd: None,
+            timing: None,
+            truncated: true,
+        });
+        for i in 2..=16 {
+            replies.push_back(Reply {
+                reasoning: None,
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: format!("tc-{i}"),
+                    name: "write_file".into(),
+                    arguments: format!(r#"{{"path":"f{i}.txt","content":"v{i}"}}"#),
+                    opaque_metadata: None,
+                }],
+                usage: Some((60 + i, 10)),
+                cached_tokens: None,
+                cost_usd: None,
+                timing: None,
+                truncated: false,
+            });
+        }
+        replies.push_back(Reply {
+            reasoning: None,
+            text: Some("All done.".into()),
+            tool_calls: Vec::new(),
+            usage: Some((200, 10)),
+            cached_tokens: None,
+            cost_usd: None,
+            timing: None,
+            truncated: false,
+        });
+
+        let provider = ScriptedProvider {
+            replies: Mutex::new(replies),
+        };
+        let mut writer = SessionWriter::create_in(&data_dir, &repo, "or-model").unwrap();
+        let session_path = writer.path().to_path_buf();
+        writer
+            .append(&SessionEvent::UserMessage {
+                text: "run long task".into(),
+                ts: session::utc_now_rfc3339(),
+            })
+            .unwrap();
+
+        let mut history = vec![
+            Message::System("sys prompt".into()),
+            Message::User("run long task".into()),
+        ];
+        let mut policy =
+            Policy::default().with_override("write_file", capy_core::policy::Decision::Allow);
+        let mut context = ContextManager::new(capy_core::context::ContextBudget {
+            context_window: u32::MAX / 2,
+            reserve_output_tokens: 0,
+            compact_threshold_pct: 95,
+        });
+        let cfg = agent::Config {
+            max_turns: 20,
+            temperature: None,
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let outcome = agent::run_cancellable(
+            agent::Runtime {
+                provider: &provider,
+                config: &cfg,
+                registry: &registry,
+            },
+            agent::TurnState {
+                policy: &mut policy,
+                history: &mut history,
+                session: Some(&mut writer),
+                context: &mut context,
+            },
+            tx,
+            std::future::pending::<()>(),
+        )
+        .await;
+        let _ = drain.await;
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            history
+                .iter()
+                .any(|m| matches!(m, Message::User(t) if t.contains("Only 5 turn(s) remaining out of 20"))),
+            "turn budget notice should have fired on turn 16"
+        );
+        drop(writer);
+
+        let report = replay_transcript(
+            &session_path,
+            ReplayOptions {
+                strict: true,
+                overrides: ReplayOverrides::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.matched, "{}", report.format_summary());
+        assert_eq!(report.steps_replayed, 17);
     }
 }

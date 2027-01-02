@@ -1,64 +1,28 @@
 use crate::host::{WasmHost, WasmToolMetadata};
 use crate::sandbox::WasmCapabilities;
-use capy_core::tool::{SideEffect, Tool, ToolError, ToolFuture, ToolSpec, truncate};
+use capy_core::tool::{
+    MAX_EXTERNAL_DESCRIPTION_BYTES, MAX_EXTERNAL_TOOL_NAME_LEN, SideEffect, Tool, ToolError,
+    ToolFuture, ToolSpec, format_json_tool_preview, sanitize_external_description,
+    sanitize_external_ident, truncate, truncate_hashed_tool_name,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use wasmtime::component::Component;
 
 /// Max tool name length portable across Claude (128), ChatGPT (64), and Gemini (64).
-pub const MAX_TOOL_NAME_LEN: usize = 64;
+pub const MAX_TOOL_NAME_LEN: usize = MAX_EXTERNAL_TOOL_NAME_LEN;
 /// Cap untrusted WASM tool descriptions so plugins cannot bloat system prompts.
-pub const MAX_DESCRIPTION_BYTES: usize = 1_000;
-const MAX_PREVIEW_BYTES: usize = 1_500;
+pub const MAX_DESCRIPTION_BYTES: usize = MAX_EXTERNAL_DESCRIPTION_BYTES;
 
 /// Namespaces and sanitizes a WASM tool name as `wasm__<name>` matching
 /// `^[a-zA-Z0-9_-]{1,64}$` so a plugin can never shadow built-in tools.
 pub fn sanitize_wasm_tool_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let stem = if cleaned.is_empty() {
-        "tool".to_string()
-    } else {
-        cleaned
-    };
-    let full = format!("wasm__{stem}");
-    if full.len() <= MAX_TOOL_NAME_LEN {
-        return full;
-    }
-    let hash = fnv1a_32(full.as_bytes());
-    let keep = MAX_TOOL_NAME_LEN.saturating_sub(9);
-    format!("{}_{hash:08x}", &full[..keep])
-}
-
-fn fnv1a_32(bytes: &[u8]) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for &b in bytes {
-        hash ^= u32::from(b);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
+    let stem = sanitize_external_ident(raw, "tool");
+    truncate_hashed_tool_name(format!("wasm__{stem}"))
 }
 
 pub fn sanitize_wasm_description(tool_name: &str, raw: &str) -> String {
-    let trimmed = raw.trim();
-    let prefixed = if trimmed.is_empty() {
-        format!("[WASM tool: {tool_name}]")
-    } else {
-        format!("[WASM tool: {tool_name}] {trimmed}")
-    };
-    if prefixed.len() <= MAX_DESCRIPTION_BYTES {
-        return prefixed;
-    }
-    let cut = prefixed.floor_char_boundary(MAX_DESCRIPTION_BYTES.saturating_sub(3));
-    format!("{}...", &prefixed[..cut])
+    sanitize_external_description(&format!("[WASM tool: {tool_name}]"), raw)
 }
 
 /// Adapts a compiled, capability-validated WASM component behind `capy_core::tool::Tool`.
@@ -125,25 +89,7 @@ impl Tool for WasmTool {
     }
 
     fn preview(&self, input: &Value) -> Result<String, ToolError> {
-        if !input.is_object() {
-            return Err(ToolError::InvalidInput(format!(
-                "{} expects a JSON object of arguments, got {input}",
-                self.full_name
-            )));
-        }
-        let pretty = serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string());
-        let args = if pretty.len() > MAX_PREVIEW_BYTES {
-            let cut = pretty.floor_char_boundary(MAX_PREVIEW_BYTES);
-            format!(
-                "{}\n[... truncated {} of {} bytes]",
-                &pretty[..cut],
-                cut,
-                pretty.len()
-            )
-        } else {
-            pretty
-        };
-        Ok(format!("WASM {}\n{args}", self.short_name))
+        format_json_tool_preview(&self.full_name, &format!("WASM {}", self.short_name), input)
     }
 
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {

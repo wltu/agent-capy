@@ -145,11 +145,15 @@ impl ChatTemplate {
             .map(|mut m| {
                 if let Some(tcs) = &mut m.tool_calls {
                     for tc in tcs {
-                        if let JsonValue::String(s) = &tc.function.arguments
-                            && let Ok(parsed) = serde_json::from_str::<JsonValue>(s)
-                        {
-                            tc.function.arguments = parsed;
-                        }
+                        let obj = match &tc.function.arguments {
+                            JsonValue::Object(map) => JsonValue::Object(map.clone()),
+                            JsonValue::String(s) => match serde_json::from_str::<JsonValue>(s) {
+                                Ok(JsonValue::Object(map)) => JsonValue::Object(map),
+                                _ => JsonValue::Object(serde_json::Map::new()),
+                            },
+                            _ => JsonValue::Object(serde_json::Map::new()),
+                        };
+                        tc.function.arguments = obj;
                     }
                 }
                 m
@@ -826,5 +830,87 @@ mod tests {
             joined,
             "See <atem:function_calls>example</atem:function_calls> here."
         );
+    }
+
+    #[test]
+    fn chat_template_render_coerces_malformed_and_non_object_tool_args_and_preserves_reasoning() {
+        let jinja = r#"{%- for m in messages -%}
+<{{ m.role }}>
+{%- if m.reasoning_content -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}
+{%- if m.content -%}{{ m.content }}{%- endif -%}
+{%- if m.tool_calls -%}
+{%- for tc in m.tool_calls -%}
+[{{ tc.function.name }}:{%- for k, v in tc.function.arguments.items() -%}{{ k }}={{ v }};{%- endfor -%}]
+{%- endfor -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if enable_thinking is defined and not enable_thinking -%}<nothink/>{%- endif -%}"#;
+
+        let tmpl = ChatTemplate::from_jinja(jinja, "<bos>").unwrap();
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Some(json!("check")),
+                reasoning_content: None,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: None,
+                reasoning_content: Some("plan step".into()),
+                reasoning: None,
+                tool_calls: Some(vec![
+                    ChatToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: ChatFunctionCall {
+                            name: "read_file".into(),
+                            arguments: json!("{\"path\":\"src/lib.rs\"}"),
+                        },
+                    },
+                    ChatToolCall {
+                        id: "c2".into(),
+                        kind: "function".into(),
+                        function: ChatFunctionCall {
+                            name: "broken_json".into(),
+                            arguments: json!("{truncated"),
+                        },
+                    },
+                    ChatToolCall {
+                        id: "c3".into(),
+                        kind: "function".into(),
+                        function: ChatFunctionCall {
+                            name: "non_object".into(),
+                            arguments: json!("[1, 2, 3]"),
+                        },
+                    },
+                ]),
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+
+        let rendered = tmpl
+            .render(
+                &msgs,
+                None,
+                &TemplateOptions {
+                    reasoning_effort: None,
+                    enable_thinking: Some(false),
+                    response_format: None,
+                },
+            )
+            .unwrap();
+        assert!(rendered.contains("<think>plan step</think>"), "{rendered}");
+        assert!(
+            rendered.contains("[read_file:path=src/lib.rs;]"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[broken_json:]"), "{rendered}");
+        assert!(rendered.contains("[non_object:]"), "{rendered}");
+        assert!(rendered.ends_with(" to=user<|message|>"), "{rendered}");
     }
 }

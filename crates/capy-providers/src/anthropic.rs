@@ -6,7 +6,9 @@ use capy_core::provider::{
 };
 use capy_core::tool::ToolSpec;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt;
 use tokio::sync::mpsc;
@@ -105,6 +107,8 @@ struct AnthropicStreamAcc {
     tool_calls: BTreeMap<usize, PartialToolCall>,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
+    cached_tokens: Option<u32>,
+    stop_reason: Option<String>,
     saw_done: bool,
     stopped_early: bool,
 }
@@ -141,6 +145,9 @@ async fn process_anthropic_sse_data(
                 }
                 if let Some(out) = u.get("output_tokens").and_then(Value::as_u64) {
                     acc.output_tokens = Some(out as u32);
+                }
+                if let Some(cached) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                    acc.cached_tokens = Some(cached as u32);
                 }
             }
         }
@@ -224,9 +231,22 @@ async fn process_anthropic_sse_data(
             }
         }
         "message_delta" => {
-            // Cumulative output_tokens: overwrite rather than add.
+            if let Some(sr) = raw
+                .pointer("/delta/stop_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                acc.stop_reason = Some(sr.to_string());
+            }
+            // Cumulative usage counts: overwrite rather than add.
             if let Some(out) = raw.pointer("/usage/output_tokens").and_then(Value::as_u64) {
                 acc.output_tokens = Some(out as u32);
+            }
+            if let Some(cached) = raw
+                .pointer("/usage/cache_read_input_tokens")
+                .and_then(Value::as_u64)
+            {
+                acc.cached_tokens = Some(cached as u32);
             }
         }
         "message_stop" => {
@@ -348,14 +368,18 @@ impl AnthropicProvider {
 
         Ok(Reply {
             text: (!acc.text.is_empty()).then_some(acc.text),
+            reasoning: None,
             tool_calls,
             usage,
+            cached_tokens: acc.cached_tokens,
+            cost_usd: None,
             timing: Some(RequestTiming {
                 prompt_tokens: usage.map(|(p, _)| p).unwrap_or(0),
                 ttft_ms,
                 total_ms,
                 decode_ms: None,
             }),
+            truncated: acc.stop_reason.as_deref() == Some("max_tokens"),
         })
     }
 }
@@ -426,6 +450,28 @@ struct WireMessage {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ToolResultContent {
+    Text(String),
+    Blocks(Vec<ToolResultBlock>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ToolResultBlock {
+    Text { text: String },
+    Image { source: AnthropicImageSource },
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicImageSource {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: String,
+    data: String,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ContentBlock {
     Text {
@@ -438,17 +484,10 @@ enum ContentBlock {
     },
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: ToolResultContent,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
-}
-
-fn parse_tool_input_object(raw: &str) -> Value {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(map)) => Value::Object(map),
-        _ => json!({}),
-    }
 }
 
 fn push_blocks(out: &mut Vec<WireMessage>, role: &'static str, blocks: Vec<ContentBlock>) {
@@ -494,7 +533,9 @@ pub(crate) fn build_request<'a>(
                     );
                 }
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut blocks = Vec::new();
                 if let Some(t) = text
                     && !t.is_empty()
@@ -505,7 +546,7 @@ pub(crate) fn build_request<'a>(
                     blocks.push(ContentBlock::ToolUse {
                         id: tc.id.clone(),
                         name: tc.name.clone(),
-                        input: parse_tool_input_object(&tc.arguments),
+                        input: crate::parse_json_object_or_empty(&tc.arguments),
                     });
                 }
                 push_blocks(&mut wire_messages, "assistant", blocks);
@@ -515,12 +556,28 @@ pub(crate) fn build_request<'a>(
                 content,
                 is_error,
             } => {
+                let block_content = if !*is_error
+                    && let Some(img) = capy_core::media::parse_image_tool_result(content)
+                {
+                    ToolResultContent::Blocks(vec![
+                        ToolResultBlock::Text { text: img.summary },
+                        ToolResultBlock::Image {
+                            source: AnthropicImageSource {
+                                kind: "base64",
+                                media_type: img.mime_type,
+                                data: img.base64.to_string(),
+                            },
+                        },
+                    ])
+                } else {
+                    ToolResultContent::Text(content.clone())
+                };
                 push_blocks(
                     &mut wire_messages,
                     "user",
                     vec![ContentBlock::ToolResult {
                         tool_use_id: call_id.clone(),
-                        content: content.clone(),
+                        content: block_content,
                         is_error: *is_error,
                     }],
                 );
@@ -656,6 +713,7 @@ mod tests {
             Message::System("be terse".into()),
             Message::User("check both files".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("".into()), // empty text block must be omitted!
                 tool_calls: vec![
                     ToolCall {
@@ -723,6 +781,7 @@ mod tests {
         let msgs = [
             Message::User("first".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
@@ -1055,5 +1114,75 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn process_anthropic_sse_data_tracks_max_tokens_stop_reason() {
+        let mut truncated_acc = AnthropicStreamAcc::default();
+        process_anthropic_sse_data(
+            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":16384}}"#,
+            &mut truncated_acc,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(truncated_acc.stop_reason.as_deref(), Some("max_tokens"));
+        assert_eq!(truncated_acc.output_tokens, Some(16384));
+
+        let mut normal_acc = AnthropicStreamAcc::default();
+        process_anthropic_sse_data(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}"#,
+            &mut normal_acc,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(normal_acc.stop_reason.as_deref(), Some("end_turn"));
+        assert_ne!(normal_acc.stop_reason.as_deref(), Some("max_tokens"));
+    }
+
+    #[tokio::test]
+    async fn process_anthropic_sse_data_tracks_cache_read_input_tokens() {
+        let mut acc = AnthropicStreamAcc::default();
+        process_anthropic_sse_data(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":2048,"output_tokens":0}}}"#,
+            &mut acc,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(acc.input_tokens, Some(120));
+        assert_eq!(acc.cached_tokens, Some(2048));
+
+        // Cumulative update in message_delta overwrites rather than sums.
+        process_anthropic_sse_data(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":55,"cache_read_input_tokens":4096}}"#,
+            &mut acc,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(acc.output_tokens, Some(55));
+        assert_eq!(acc.cached_tokens, Some(4096));
+    }
+
+    #[test]
+    fn build_request_encodes_image_tool_result_as_content_blocks() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x02\x00\x00\x00";
+        let encoded = capy_core::media::encode_image_tool_result("a.png", "image/png", png);
+        let msgs = [Message::ToolResult {
+            call_id: "t1".into(),
+            content: encoded,
+            is_error: false,
+        }];
+        let req =
+            serde_json::to_value(build_request("claude", 1024, &msgs, &[], true, None)).unwrap();
+        let blocks = req["messages"][0]["content"][0]["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["type"], "base64");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
     }
 }

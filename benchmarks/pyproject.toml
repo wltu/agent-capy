@@ -1,0 +1,11 @@
+[project]
+name = "capy-benchmarks"
+version = "0.1.0"
+description = "External benchmark adapters and runners for agent-capy (Terminal-Bench via Harbor, SWE-bench Verified & Multilingual)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "harbor",
+    "swebench",
+    "datasets",
+    "docker",
+]

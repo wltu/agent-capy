@@ -742,7 +742,18 @@ fn apply_mcp_servers(
         }
         let mcp = ensure_implicit_parent_table(root, "mcp_servers");
         let tbl = ensure_table(mcp, name);
-        tbl["command"] = value(srv.command.clone());
+        if let Some(url) = srv.trimmed_url() {
+            tbl["url"] = value(url.to_string());
+            tbl.remove("command");
+        } else {
+            tbl["command"] = value(srv.command.clone());
+            tbl.remove("url");
+        }
+        if let Some(tr) = &srv.transport {
+            tbl["transport"] = value(tr.clone());
+        } else {
+            tbl.remove("transport");
+        }
         if srv.args.is_empty() {
             tbl.remove("args");
         } else {
@@ -756,6 +767,15 @@ fn apply_mcp_servers(
                 inline.insert(k, Value::from(v.as_str()));
             }
             tbl["env"] = Item::Value(Value::InlineTable(inline));
+        }
+        if srv.headers.is_empty() {
+            tbl.remove("headers");
+        } else {
+            let mut inline = InlineTable::new();
+            for (k, v) in &srv.headers {
+                inline.insert(k, Value::from(v.as_str()));
+            }
+            tbl["headers"] = Item::Value(Value::InlineTable(inline));
         }
     }
     if upd.is_empty() {
@@ -895,6 +915,17 @@ allow_run = [[\"cargo\", \"test\"]]
                 command: "npx".into(),
                 args: vec!["-y".into(), "server".into()],
                 env: BTreeMap::from([("LOG".into(), "warn".into())]),
+                url: Some("   ".into()),
+                ..McpServerConfig::default()
+            },
+        );
+        updated.mcp_servers.insert(
+            "remote".into(),
+            McpServerConfig {
+                url: Some("https://mcp.example.com/sse".into()),
+                transport: Some("streamable-http".into()),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer tok".into())]),
+                ..McpServerConfig::default()
             },
         );
         updated.profiles.insert(
@@ -927,6 +958,22 @@ allow_run = [[\"cargo\", \"test\"]]
         assert_eq!(cfg.sandbox.microvm.vcpus, Some(4));
         assert_eq!(cfg.permissions.deny_paths, vec!["secrets/**"]);
         assert_eq!(cfg.mcp_servers["docs"].command, "npx");
+        assert!(cfg.mcp_servers["docs"].trimmed_url().is_none());
+        assert_eq!(
+            cfg.mcp_servers["remote"].trimmed_url(),
+            Some("https://mcp.example.com/sse")
+        );
+        assert_eq!(
+            cfg.mcp_servers["remote"].transport.as_deref(),
+            Some("streamable-http")
+        );
+        assert_eq!(
+            cfg.mcp_servers["remote"]
+                .headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer tok")
+        );
         assert_eq!(cfg.profiles["qwen*"].context_window, Some(65_536));
     }
 

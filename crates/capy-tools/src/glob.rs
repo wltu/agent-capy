@@ -211,6 +211,37 @@ mod tests {
         assert!(!lines.iter().any(|l| l.starts_with(".git/")), "{out}");
     }
 
+    #[test]
+    fn respects_gitignore_and_skips_vendor_dirs_without_git_dir() {
+        let tree = TempTree::new("no_git_ignore");
+        tree.write(".gitignore", "dist/\n");
+        tree.write("src/app.ts", "");
+        tree.write("dist/bundle.js", "");
+        tree.write("node_modules/pkg/index.js", "");
+        tree.write(".venv/lib/site.py", "");
+        tree.write("__pycache__/mod.pyc", "");
+        tree.write("target/debug/bin", "");
+
+        let out = glob_in(&tree.root, &tree.root, "**/*").unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.contains(&"src/app.ts"), "{out}");
+        assert!(!lines.iter().any(|l| l.starts_with("dist/")), "{out}");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("node_modules/")),
+            "{out}"
+        );
+        assert!(!lines.iter().any(|l| l.starts_with(".venv/")), "{out}");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("__pycache__/")),
+            "{out}"
+        );
+        assert!(!lines.iter().any(|l| l.starts_with("target/")), "{out}");
+
+        // Explicitly targeting node_modules/pkg still works when requested directly.
+        let direct = glob_in(&tree.root, &tree.root.join("node_modules"), "**/*.js").unwrap();
+        assert_eq!(direct, "node_modules/pkg/index.js\n");
+    }
+
     #[cfg(unix)]
     #[test]
     fn does_not_follow_symlinks_pointing_outside_project() {
@@ -286,13 +317,13 @@ mod tests {
     #[test]
     fn byte_cap_truncates_honestly_before_exceeding_read_limit() {
         let tree = TempTree::new("byte_cap");
-        let long_name = "a".repeat(120);
-        // 100 * ~126 bytes > READ_LIMIT (10_000) while staying well under MAX_RESULTS (200)
-        for i in 0..100 {
+        let long_name = "a".repeat(200);
+        // 190 * ~208 bytes > READ_LIMIT (32_000) while staying under MAX_RESULTS (200)
+        for i in 0..190 {
             tree.write(&format!("{i:03}_{long_name}.txt"), "");
         }
         let out = glob_in(&tree.root, &tree.root, "*.txt").unwrap();
         assert!(out.contains("[truncated"), "{out}");
-        assert!(!out.contains("099_"), "should stop before walking all 100");
+        assert!(!out.contains("189_"), "should stop before walking all 190");
     }
 }

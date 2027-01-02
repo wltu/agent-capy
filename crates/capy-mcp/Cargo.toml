@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 capy-core.workspace = true
+reqwest.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 serde_json.workspace = true
 thiserror.workspace = true

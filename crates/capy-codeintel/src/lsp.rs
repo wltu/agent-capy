@@ -1046,22 +1046,29 @@ impl LspManager {
             let handle = tokio::spawn(async move {
                 match LspClient::start(&root_bg, spec).await {
                     Ok(client) => {
-                        if shutting_bg.load(Ordering::SeqCst) {
+                        let aborted = {
+                            let mut guard = clients_bg.lock().unwrap();
+                            if shutting_bg.load(Ordering::SeqCst) {
+                                true
+                            } else {
+                                tracing::debug!(
+                                    target: "capy_codeintel::lsp",
+                                    languages = ?langs,
+                                    server = %prog,
+                                    "LSP server ready"
+                                );
+                                for lang in langs {
+                                    guard.insert(lang, LspSlot::Ready(Arc::clone(&client)));
+                                }
+                                false
+                            }
+                        };
+                        if aborted {
                             client.shutdown().await;
-                            return;
-                        }
-                        tracing::debug!(
-                            target: "capy_codeintel::lsp",
-                            languages = ?langs,
-                            server = %prog,
-                            "LSP server ready"
-                        );
-                        let mut guard = clients_bg.lock().unwrap();
-                        for lang in langs {
-                            guard.insert(lang, LspSlot::Ready(Arc::clone(&client)));
                         }
                     }
                     Err(err) => {
+                        let mut guard = clients_bg.lock().unwrap();
                         if shutting_bg.load(Ordering::SeqCst) {
                             return;
                         }
@@ -1072,7 +1079,6 @@ impl LspManager {
                             %err,
                             "LSP server failed to start; falling back to tree-sitter"
                         );
-                        let mut guard = clients_bg.lock().unwrap();
                         for lang in langs {
                             guard.insert(
                                 lang,

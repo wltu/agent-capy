@@ -163,9 +163,8 @@ pub async fn plan_fork(
             .checkpoints
             .iter()
             .filter(|cp| cp.step <= at_step)
-            .filter_map(|cp| CheckpointTarget::from_recorded(cp).map(|t| (cp.step, t)))
-            .max_by_key(|(step, _)| *step)
-            .map(|(_, t)| t)
+            .max_by_key(|cp| cp.step)
+            .and_then(CheckpointTarget::from_recorded)
     } else {
         None
     };
@@ -345,6 +344,7 @@ mod tests {
             .unwrap();
         parent
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("wrote v1".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
@@ -379,6 +379,7 @@ mod tests {
             .unwrap();
         parent
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("wrote v2".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
@@ -447,6 +448,7 @@ mod tests {
             .unwrap();
         broken
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
@@ -503,6 +505,7 @@ mod tests {
             .unwrap();
         parent
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("a1".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
@@ -539,6 +542,7 @@ mod tests {
             .unwrap();
         parent
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("a2".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),

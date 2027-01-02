@@ -819,13 +819,15 @@ async fn run_single_attempt(args: SingleAttemptArgs) -> (AttemptSummary, Option<
                 AgentEvent::Usage {
                     prompt_tokens: p,
                     completion_tokens: c,
+                    cost_usd: reported_cost,
                     ..
                 } => {
                     turns += 1;
                     prompt_tokens += u64::from(p);
                     completion_tokens += u64::from(c);
-                    if let Some(pr) = price {
-                        let delta = pr.cost_usd(u64::from(p), u64::from(c));
+                    let turn_cost = reported_cost
+                        .or_else(|| price.map(|pr| pr.cost_usd(u64::from(p), u64::from(c))));
+                    if let Some(delta) = turn_cost {
                         cost_usd = Some(cost_usd.unwrap_or(0.0) + delta);
                     }
                     emit_progress(
@@ -1291,10 +1293,14 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| Reply {
+                    reasoning: None,
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: Some((100, 20)),
+                    cached_tokens: None,
+                    cost_usd: None,
                     timing: None,
+                    truncated: false,
                 });
             let delay = self.delay;
             let in_flight = self.in_flight.clone();
@@ -1356,6 +1362,7 @@ mod tests {
 
     fn write_reply(path: &str, content: &str, prompt_tokens: u32) -> Reply {
         Reply {
+            reasoning: None,
             text: None,
             tool_calls: vec![ToolCall {
                 id: "c1".into(),
@@ -1364,12 +1371,15 @@ mod tests {
                 opaque_metadata: None,
             }],
             usage: Some((prompt_tokens, 25)),
+            cached_tokens: None,
+            cost_usd: None,
             timing: Some(RequestTiming {
                 prompt_tokens,
                 ttft_ms: 40,
                 total_ms: 100,
                 decode_ms: None,
             }),
+            truncated: false,
         }
     }
 
@@ -1435,10 +1445,14 @@ mod tests {
                         vec![
                             write_reply("answer.txt", "still wrong\n", 120),
                             Reply {
+                                reasoning: None,
                                 text: Some("attempted 0".into()),
                                 tool_calls: vec![],
                                 usage: Some((150, 10)),
+                                cached_tokens: None,
+                                cost_usd: None,
                                 timing: None,
+                                truncated: false,
                             },
                         ]
                         .into(),
@@ -1452,10 +1466,14 @@ mod tests {
                         vec![
                             write_reply("answer.txt", "ok\nline2\nline3\nline4\n", 120),
                             Reply {
+                                reasoning: None,
                                 text: Some("attempted 1".into()),
                                 tool_calls: vec![],
                                 usage: Some((150, 10)),
+                                cached_tokens: None,
+                                cost_usd: None,
                                 timing: None,
+                                truncated: false,
                             },
                         ]
                         .into(),
@@ -1469,10 +1487,14 @@ mod tests {
                         vec![
                             write_reply("answer.txt", "ok\n", 120),
                             Reply {
+                                reasoning: None,
                                 text: Some("attempted 2".into()),
                                 tool_calls: vec![],
                                 usage: Some((150, 10)),
+                                cached_tokens: None,
+                                cost_usd: None,
                                 timing: None,
+                                truncated: false,
                             },
                         ]
                         .into(),
@@ -1535,10 +1557,14 @@ mod tests {
             Arc::new(ScriptedAttemptProvider {
                 turns: Mutex::new(
                     vec![Reply {
+                        reasoning: None,
                         text: Some("done".into()),
                         tool_calls: vec![],
                         usage: Some((50, 10)),
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     }]
                     .into(),
                 ),
@@ -1590,10 +1616,14 @@ mod tests {
                 vec![
                     write_reply("answer.txt", "ok\n", 80),
                     Reply {
+                        reasoning: None,
                         text: Some("fast pass".into()),
                         tool_calls: vec![],
                         usage: Some((90, 10)),
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     },
                 ]
                 .into(),
@@ -1606,10 +1636,14 @@ mod tests {
             providers.push(Arc::new(ScriptedAttemptProvider {
                 turns: Mutex::new(
                     vec![Reply {
+                        reasoning: None,
                         text: Some("slow".into()),
                         tool_calls: vec![],
                         usage: Some((80, 10)),
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     }]
                     .into(),
                 ),

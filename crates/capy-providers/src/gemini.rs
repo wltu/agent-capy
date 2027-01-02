@@ -147,13 +147,6 @@ struct GenerationConfig {
     seed: Option<i32>,
 }
 
-fn parse_args_object(raw: &str) -> Value {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(map)) => Value::Object(map),
-        _ => json!({}),
-    }
-}
-
 fn push_parts(contents: &mut Vec<Content>, role: &'static str, parts: Vec<Value>) {
     if parts.is_empty() {
         return;
@@ -190,7 +183,9 @@ fn build_request<'a>(
                     push_parts(&mut contents, "user", vec![json!({ "text": text })]);
                 }
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut parts = Vec::new();
                 if let Some(t) = text
                     && !t.is_empty()
@@ -204,7 +199,10 @@ fn build_request<'a>(
                         fc.insert("id".into(), Value::String(tc.id.clone()));
                     }
                     fc.insert("name".into(), Value::String(tc.name.clone()));
-                    fc.insert("args".into(), parse_args_object(&tc.arguments));
+                    fc.insert(
+                        "args".into(),
+                        crate::parse_json_object_or_empty(&tc.arguments),
+                    );
 
                     let mut part = serde_json::Map::new();
                     part.insert("functionCall".into(), Value::Object(fc));
@@ -229,8 +227,13 @@ fn build_request<'a>(
                     .get(call_id.as_str())
                     .copied()
                     .unwrap_or("unknown_tool");
+                let parsed_img = (!*is_error)
+                    .then(|| capy_core::media::parse_image_tool_result(content))
+                    .flatten();
                 let response_obj = if *is_error {
                     json!({ "error": content })
+                } else if let Some(ref img) = parsed_img {
+                    json!({ "result": img.summary })
                 } else {
                     json!({ "result": content })
                 };
@@ -240,11 +243,16 @@ fn build_request<'a>(
                 }
                 fr.insert("name".into(), Value::String(name.to_string()));
                 fr.insert("response".into(), response_obj);
-                push_parts(
-                    &mut contents,
-                    "user",
-                    vec![json!({ "functionResponse": Value::Object(fr) })],
-                );
+                let mut parts = vec![json!({ "functionResponse": Value::Object(fr) })];
+                if let Some(img) = parsed_img {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": img.mime_type,
+                            "data": img.base64,
+                        }
+                    }));
+                }
+                push_parts(&mut contents, "user", parts);
             }
         }
     }
@@ -324,20 +332,37 @@ fn encode_gemini_model_segment(model: &str) -> String {
     out
 }
 
+#[derive(Default)]
+struct GeminiStreamAcc {
+    text: String,
+    reasoning_bytes: usize,
+    tool_calls: Vec<ToolCall>,
+    usage: Option<(u32, u32)>,
+    cached_tokens: Option<u32>,
+    saw_done: bool,
+    truncated: bool,
+}
+
+impl GeminiStreamAcc {
+    fn progress(&self) -> StreamProgress {
+        StreamProgress {
+            text_bytes: self.text.len(),
+            reasoning_bytes: self.reasoning_bytes,
+            tool_calls: self.tool_calls.len(),
+        }
+    }
+
+    fn has_first_output(&self) -> bool {
+        !self.text.is_empty() || self.reasoning_bytes > 0 || !self.tool_calls.is_empty()
+    }
+}
+
 async fn process_sse_data(
     data: &str,
-    text: &mut String,
-    reasoning_bytes: &mut usize,
-    tool_calls: &mut Vec<ToolCall>,
-    usage: &mut Option<(u32, u32)>,
-    saw_done: &mut bool,
+    acc: &mut GeminiStreamAcc,
     sink: &Option<mpsc::Sender<StreamEvent>>,
 ) -> Result<bool, ProviderError> {
-    let progress = StreamProgress {
-        text_bytes: text.len(),
-        reasoning_bytes: *reasoning_bytes,
-        tool_calls: tool_calls.len(),
-    };
+    let progress = acc.progress();
     let raw: Value = serde_json::from_str(data).map_err(|source| ProviderError::ParseChunk {
         provider: PROVIDER_DISPLAY_NAME,
         progress,
@@ -377,7 +402,10 @@ async fn process_sse_data(
             .get("thoughtsTokenCount")
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32;
-        *usage = Some((prompt, candidates.saturating_add(thoughts)));
+        acc.usage = Some((prompt, candidates.saturating_add(thoughts)));
+        if let Some(cached) = u.get("cachedContentTokenCount").and_then(Value::as_u64) {
+            acc.cached_tokens = Some(cached as u32);
+        }
     }
 
     if let Some(candidate) = raw
@@ -385,12 +413,15 @@ async fn process_sse_data(
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
     {
-        if candidate
+        if let Some(reason) = candidate
             .get("finishReason")
             .and_then(Value::as_str)
-            .is_some_and(|r| !r.is_empty())
+            .filter(|r| !r.is_empty())
         {
-            *saw_done = true;
+            acc.saw_done = true;
+            if reason == "MAX_TOKENS" {
+                acc.truncated = true;
+            }
         }
         if let Some(parts) = candidate
             .pointer("/content/parts")
@@ -405,13 +436,13 @@ async fn process_sse_data(
                     && !chunk.is_empty()
                 {
                     if is_thought {
-                        *reasoning_bytes += chunk.len();
+                        acc.reasoning_bytes += chunk.len();
                         if !crate::emit_sink(sink, StreamEvent::Reasoning(chunk.to_string())).await
                         {
                             return Ok(true);
                         }
                     } else {
-                        text.push_str(chunk);
+                        acc.text.push_str(chunk);
                         if !crate::emit_sink(sink, StreamEvent::Text(chunk.to_string())).await {
                             return Ok(true);
                         }
@@ -456,7 +487,7 @@ async fn process_sse_data(
                     {
                         return Ok(true);
                     }
-                    tool_calls.push(ToolCall {
+                    acc.tool_calls.push(ToolCall {
                         id,
                         name,
                         arguments,
@@ -485,11 +516,7 @@ impl GeminiProvider {
         let mut response = send_request(&self.client, &self.url, &self.api_key, &payload).await?;
 
         let mut parser = SseParser::new();
-        let mut text = String::new();
-        let mut reasoning_bytes = 0usize;
-        let mut tool_calls: Vec<ToolCall> = Vec::new();
-        let mut usage: Option<(u32, u32)> = None;
-        let mut saw_done = false;
+        let mut acc = GeminiStreamAcc::default();
         let mut stopped_early = false;
 
         'outer: while let Some(bytes) =
@@ -498,38 +525,14 @@ impl GeminiProvider {
                 .await
                 .map_err(|source| ProviderError::StreamRead {
                     provider: PROVIDER_DISPLAY_NAME,
-                    progress: StreamProgress {
-                        text_bytes: text.len(),
-                        reasoning_bytes,
-                        tool_calls: tool_calls.len(),
-                    },
+                    progress: acc.progress(),
                     source: Box::new(source),
                 })?
         {
-            let progress = StreamProgress {
-                text_bytes: text.len(),
-                reasoning_bytes,
-                tool_calls: tool_calls.len(),
-            };
-            parser.push_bytes(&bytes, progress)?;
-            while let Some(ev) = parser.next_event(StreamProgress {
-                text_bytes: text.len(),
-                reasoning_bytes,
-                tool_calls: tool_calls.len(),
-            })? {
-                let stop = process_sse_data(
-                    &ev.data,
-                    &mut text,
-                    &mut reasoning_bytes,
-                    &mut tool_calls,
-                    &mut usage,
-                    &mut saw_done,
-                    &sink,
-                )
-                .await?;
-                if first_token_ms.is_none()
-                    && (!text.is_empty() || reasoning_bytes > 0 || !tool_calls.is_empty())
-                {
+            parser.push_bytes(&bytes, acc.progress())?;
+            while let Some(ev) = parser.next_event(acc.progress())? {
+                let stop = process_sse_data(&ev.data, &mut acc, &sink).await?;
+                if first_token_ms.is_none() && acc.has_first_output() {
                     first_token_ms = Some(started.elapsed().as_millis() as u64);
                 }
                 if stop {
@@ -539,37 +542,16 @@ impl GeminiProvider {
             }
         }
 
-        if !stopped_early
-            && let Some(ev) = parser.finish(StreamProgress {
-                text_bytes: text.len(),
-                reasoning_bytes,
-                tool_calls: tool_calls.len(),
-            })?
-        {
-            stopped_early = process_sse_data(
-                &ev.data,
-                &mut text,
-                &mut reasoning_bytes,
-                &mut tool_calls,
-                &mut usage,
-                &mut saw_done,
-                &sink,
-            )
-            .await?;
-            if first_token_ms.is_none()
-                && (!text.is_empty() || reasoning_bytes > 0 || !tool_calls.is_empty())
-            {
+        if !stopped_early && let Some(ev) = parser.finish(acc.progress())? {
+            stopped_early = process_sse_data(&ev.data, &mut acc, &sink).await?;
+            if first_token_ms.is_none() && acc.has_first_output() {
                 first_token_ms = Some(started.elapsed().as_millis() as u64);
             }
         }
 
-        if !stopped_early && !saw_done {
+        if !stopped_early && !acc.saw_done {
             return Err(ProviderError::StreamDropped {
-                progress: StreamProgress {
-                    text_bytes: text.len(),
-                    reasoning_bytes,
-                    tool_calls: tool_calls.len(),
-                },
+                progress: acc.progress(),
             });
         }
 
@@ -577,15 +559,19 @@ impl GeminiProvider {
         let ttft_ms = first_token_ms.unwrap_or(total_ms);
 
         Ok(Reply {
-            text: (!text.is_empty()).then_some(text),
-            tool_calls,
-            usage,
+            text: (!acc.text.is_empty()).then_some(acc.text),
+            reasoning: None,
+            tool_calls: acc.tool_calls,
+            usage: acc.usage,
+            cached_tokens: acc.cached_tokens,
+            cost_usd: None,
             timing: Some(RequestTiming {
-                prompt_tokens: usage.map(|(p, _)| p).unwrap_or(0),
+                prompt_tokens: acc.usage.map(|(p, _)| p).unwrap_or(0),
                 ttft_ms,
                 total_ms,
                 decode_ms: None,
             }),
+            truncated: acc.truncated,
         })
     }
 }
@@ -653,6 +639,7 @@ mod tests {
             Message::System("be concise".into()),
             Message::User("read two files".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     ToolCall {
@@ -748,27 +735,31 @@ mod tests {
         })
         .to_string();
 
-        let mut t1 = String::new();
-        let mut r1 = 0;
-        let mut c1 = Vec::new();
-        let mut u1 = None;
-        let mut f1 = false;
-        process_sse_data(&chunk, &mut t1, &mut r1, &mut c1, &mut u1, &mut f1, &None)
+        let mut acc1 = GeminiStreamAcc::default();
+        process_sse_data(&chunk, &mut acc1, &None).await.unwrap();
+
+        let mut acc2 = GeminiStreamAcc::default();
+        process_sse_data(&chunk, &mut acc2, &None).await.unwrap();
+
+        assert_eq!(acc1.tool_calls.len(), 1);
+        assert_eq!(acc2.tool_calls.len(), 1);
+        assert_ne!(acc1.tool_calls[0].id, acc2.tool_calls[0].id);
+        assert!(!acc1.truncated);
+        assert!(!acc2.truncated);
+
+        let max_tokens_chunk = json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "thinking...", "thought": true }] },
+                "finishReason": "MAX_TOKENS"
+            }]
+        })
+        .to_string();
+        let mut acc3 = GeminiStreamAcc::default();
+        process_sse_data(&max_tokens_chunk, &mut acc3, &None)
             .await
             .unwrap();
-
-        let mut t2 = String::new();
-        let mut r2 = 0;
-        let mut c2 = Vec::new();
-        let mut u2 = None;
-        let mut f2 = false;
-        process_sse_data(&chunk, &mut t2, &mut r2, &mut c2, &mut u2, &mut f2, &None)
-            .await
-            .unwrap();
-
-        assert_eq!(c1.len(), 1);
-        assert_eq!(c2.len(), 1);
-        assert_ne!(c1[0].id, c2[0].id);
+        assert!(acc3.saw_done);
+        assert!(acc3.truncated);
     }
 
     #[tokio::test]
@@ -997,5 +988,46 @@ mod tests {
             no_seed["generationConfig"].get("seed").is_none(),
             "{no_seed}"
         );
+    }
+
+    #[tokio::test]
+    async fn process_sse_data_tracks_cached_content_token_count() {
+        let mut acc = GeminiStreamAcc::default();
+        process_sse_data(
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1200,"candidatesTokenCount":40,"cachedContentTokenCount":1024}}"#,
+            &mut acc,
+            &None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(acc.usage, Some((1200, 40)));
+        assert_eq!(acc.cached_tokens, Some(1024));
+    }
+
+    #[test]
+    fn build_request_attaches_inline_data_for_image_tool_result() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x02\x00\x00\x00";
+        let encoded = capy_core::media::encode_image_tool_result("a.png", "image/png", png);
+        let msgs = [
+            Message::Assistant {
+                text: None,
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"a.png"}"#.into(),
+                    opaque_metadata: None,
+                }],
+            },
+            Message::ToolResult {
+                call_id: "c1".into(),
+                content: encoded,
+                is_error: false,
+            },
+        ];
+        let req = serde_json::to_value(build_request(1024, None, None, &msgs, &[])).unwrap();
+        let parts = req["contents"][1]["parts"].as_array().unwrap();
+        assert!(parts[0].get("functionResponse").is_some());
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
     }
 }

@@ -188,7 +188,9 @@ pub async fn render_events_to(
             AgentEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                cost_usd,
                 decode_ms,
+                ..
             } => {
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
@@ -197,10 +199,11 @@ pub async fn render_events_to(
                     .and_then(|ms| capy_core::provider::decode_tok_s(completion_tokens, ms))
                     .map(|rate| format!(", {rate:.1} tok/s"))
                     .unwrap_or_default();
-                if let Some(p) = price {
-                    let usd = format_usd(
-                        p.cost_usd(u64::from(prompt_tokens), u64::from(completion_tokens)),
-                    );
+                let turn_cost = cost_usd.or_else(|| {
+                    price
+                        .map(|p| p.cost_usd(u64::from(prompt_tokens), u64::from(completion_tokens)))
+                });
+                if let Some(usd) = turn_cost.map(format_usd) {
                     writeln!(
                         err,
                         "{DIM}tokens: {prompt_tokens} in, {completion_tokens} out{speed} ({usd}){RESET}"
@@ -268,7 +271,8 @@ pub async fn render_events_to(
                 close_text(&mut out, &mut text_needs_nl)?;
                 close_reasoning(&mut err, &mut reasoning_open)?;
                 text_since_diag = false;
-                writeln!(err, "{DIM}{}{RESET}", result_preview(&content))?;
+                let display = capy_core::media::display_text(&content);
+                writeln!(err, "{DIM}{}{RESET}", result_preview(&display))?;
             }
             AgentEvent::ContextStatus { .. } => {}
             AgentEvent::ContextWarning {
@@ -525,6 +529,8 @@ mod tests {
                     prompt_tokens: 12,
                     completion_tokens: 34,
                     decode_ms: None,
+                    cached_tokens: None,
+                    cost_usd: None,
                 })
                 .await
                 .unwrap();
@@ -728,6 +734,8 @@ mod tests {
                     prompt_tokens: 5,
                     completion_tokens: 2,
                     decode_ms: None,
+                    cached_tokens: None,
+                    cost_usd: None,
                 })
                 .await
                 .unwrap();
@@ -768,6 +776,8 @@ mod tests {
                     prompt_tokens: 57,
                     completion_tokens: 170,
                     decode_ms: None,
+                    cached_tokens: None,
+                    cost_usd: None,
                 })
                 .await
                 .unwrap();
@@ -810,6 +820,8 @@ mod tests {
                     prompt_tokens: 336,
                     completion_tokens: 44,
                     decode_ms: None,
+                    cached_tokens: None,
+                    cost_usd: None,
                 })
                 .await
                 .unwrap();
@@ -961,6 +973,8 @@ mod tests {
                     prompt_tokens: 1_000,
                     completion_tokens: 200,
                     decode_ms: None,
+                    cached_tokens: None,
+                    cost_usd: None,
                 })
                 .await
                 .unwrap();
@@ -1041,6 +1055,8 @@ mod tests {
                     prompt_tokens: 500,
                     completion_tokens: 101,
                     decode_ms: Some(2000),
+                    cached_tokens: None,
+                    cost_usd: None,
                 })
                 .await
                 .unwrap();

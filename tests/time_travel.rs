@@ -332,16 +332,24 @@ async fn gate_ng1_end_to_end_20_step_replay_fork_undo_redo_and_git_hygiene() {
             }
         };
         replies.push(Reply {
+            reasoning: None,
             text: None,
             tool_calls: vec![tc],
             usage: Some((100 + i * 10, 20)),
+            cached_tokens: None,
+            cost_usd: None,
             timing: None,
+            truncated: false,
         });
         replies.push(Reply {
+            reasoning: None,
             text: Some(format!("Completed prompt {i}.")),
             tool_calls: Vec::new(),
             usage: Some((130 + i * 10, 15)),
+            cached_tokens: None,
+            cost_usd: None,
             timing: None,
+            truncated: false,
         });
     }
 
@@ -478,6 +486,7 @@ async fn gate_ng1_end_to_end_20_step_replay_fork_undo_redo_and_git_hygiene() {
         "claude-sonnet-4-6",
         vec![
             Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "alt_1".into(),
@@ -490,13 +499,20 @@ async fn gate_ng1_end_to_end_20_step_replay_fork_undo_redo_and_git_hygiene() {
                     opaque_metadata: None,
                 }],
                 usage: Some((200, 30)),
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
             Reply {
+                reasoning: None,
                 text: Some("Wrote fork_branch.txt on alternate branch.".into()),
                 tool_calls: Vec::new(),
                 usage: Some((240, 20)),
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
         ],
     );

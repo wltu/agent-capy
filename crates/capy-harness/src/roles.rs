@@ -14,7 +14,8 @@ use capy_core::sandbox::SandboxRuntime;
 use capy_core::session::{SessionEvent, SessionWriter, utc_now_rfc3339};
 use capy_core::tool::{Registry, Tool};
 use capy_tools::{
-    BashTool, EditFileTool, GlobTool, GrepTool, PathGuard, ReadFileTool, RunTool, WriteFileTool,
+    BackgroundJobManager, BashJobTool, BashTool, EditFileTool, GlobTool, GrepTool, PathGuard,
+    ReadFileTool, RunTool, TodoWriteTool, WriteFileTool,
 };
 use std::fs;
 use std::future::Future;
@@ -117,7 +118,10 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
                 spec.path_guard.clone(),
                 spec.prompts.tool("edit_file", spec.timeout_secs),
             ));
-            let (run_tool, bash_tool) = build_command_tools(
+            registry.register(TodoWriteTool::boxed_with_description(
+                spec.prompts.tool("todo_write", spec.timeout_secs),
+            ));
+            let (run_tool, bash_tool, bash_job_tool) = build_command_tools(
                 root,
                 timeout,
                 spec.prompts,
@@ -132,11 +136,12 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
                 bash_tool,
                 Arc::clone(&spec.protected_guard),
             ));
+            registry.register(bash_job_tool);
         }
         Role::Evaluator => {
             // Tests and inspects, never edits code directly (zero write_file / edit_file).
             let root = spec.path_guard.root().to_path_buf();
-            let (mut run_tool, mut bash_tool) = build_command_tools(
+            let (mut run_tool, mut bash_tool, bash_job_tool) = build_command_tools(
                 root,
                 timeout,
                 spec.prompts,
@@ -159,6 +164,7 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
                 bash_tool,
                 Arc::clone(&spec.protected_guard),
             ));
+            registry.register(bash_job_tool);
         }
     }
 
@@ -175,7 +181,12 @@ fn build_command_tools(
     prompts: &Prompts,
     timeout_secs: u64,
     sandbox: Option<&Arc<SandboxRuntime>>,
-) -> (Box<dyn Tool>, Box<dyn Tool>) {
+) -> (Box<dyn Tool>, Box<dyn Tool>, Box<dyn Tool>) {
+    let bg_jobs = BackgroundJobManager::new();
+    let bash_job = BashJobTool::boxed_with_description(
+        bg_jobs.clone(),
+        prompts.tool("bash_job", timeout_secs),
+    );
     match sandbox {
         Some(sbx) => (
             RunTool::boxed_in_dir_sandboxed(
@@ -184,16 +195,25 @@ fn build_command_tools(
                 prompts.tool("run", timeout_secs),
                 Arc::clone(sbx),
             ),
-            BashTool::boxed_in_dir_sandboxed(
+            BashTool::boxed_in_dir_sandboxed_with_env_and_bg(
                 root,
                 timeout,
                 prompts.tool("bash", timeout_secs),
                 Arc::clone(sbx),
+                Vec::new(),
+                bg_jobs,
             ),
+            bash_job,
         ),
         None => (
             RunTool::boxed_in_dir(root.clone(), timeout, prompts.tool("run", timeout_secs)),
-            BashTool::boxed_in_dir(root, timeout, prompts.tool("bash", timeout_secs)),
+            BashTool::boxed_in_dir_with_bg(
+                root,
+                timeout,
+                prompts.tool("bash", timeout_secs),
+                bg_jobs,
+            ),
+            bash_job,
         ),
     }
 }
@@ -501,6 +521,7 @@ mod tests {
         assert!(planner_reg.get("edit_file").is_none());
         assert!(planner_reg.get("run").is_none());
         assert!(planner_reg.get("bash").is_none());
+        assert!(planner_reg.get("bash_job").is_none());
 
         // Generator: full coding + command tools.
         let gen_reg = registry_for_role(RoleRegistrySpec {
@@ -521,6 +542,7 @@ mod tests {
             "grep",
             "run",
             "bash",
+            "bash_job",
         ] {
             assert!(gen_reg.get(name).is_some(), "generator missing {name}");
         }
@@ -543,7 +565,7 @@ mod tests {
             extra_tools: vec![],
             sandbox: None,
         });
-        for name in ["read_file", "glob", "grep", "run", "bash"] {
+        for name in ["read_file", "glob", "grep", "run", "bash", "bash_job"] {
             assert!(eval_reg.get(name).is_some(), "evaluator missing {name}");
         }
         assert!(eval_reg.get("write_file").is_none());

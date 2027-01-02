@@ -63,7 +63,7 @@ impl FeatureWrapUpChecker {
         self
     }
 
-    async fn check_wrap_up(&mut self) -> WrapUpCheckResult {
+    async fn check_wrap_up(&mut self, turns_remaining: u32) -> WrapUpCheckResult {
         {
             let o = self.outcome.lock().expect("feature outcome mutex poisoned");
             if o.passed || (self.evaluator_enabled && o.submitted_for_eval) {
@@ -160,7 +160,7 @@ impl FeatureWrapUpChecker {
         };
         let submit_hint = submit_hint.replace("<id>", &feature_id);
 
-        let action = if attempt > MAX_WRAP_UP_NUDGES {
+        let action = if attempt > MAX_WRAP_UP_NUDGES || turns_remaining == 0 {
             WrapUpAction::Reject { attempts: attempt }
         } else if check_passed {
             WrapUpAction::ContinueWithFeedback(format!(
@@ -187,8 +187,12 @@ impl FeatureWrapUpChecker {
 }
 
 impl WrapUpChecker for FeatureWrapUpChecker {
-    fn on_plain_reply<'a>(&'a mut self, _reply_text: &'a str) -> WrapUpFuture<'a> {
-        Box::pin(async move { self.check_wrap_up().await })
+    fn on_plain_reply<'a>(
+        &'a mut self,
+        _reply_text: &'a str,
+        turns_remaining: u32,
+    ) -> WrapUpFuture<'a> {
+        Box::pin(async move { self.check_wrap_up(turns_remaining).await })
     }
 }
 
@@ -250,7 +254,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut checker = make_checker(&dir, vec!["sh".into(), "-c".into(), "test -f ok".into()]);
 
-        let r1 = checker.on_plain_reply("All done!").await;
+        let r1 = checker.on_plain_reply("All done!", 5).await;
         assert!(
             matches!(r1.action, WrapUpAction::ContinueWithFeedback(ref s) if s.contains("nudge 1/2"))
         );
@@ -263,12 +267,12 @@ mod tests {
             })
         ));
 
-        let r2 = checker.on_plain_reply("Really done!").await;
+        let r2 = checker.on_plain_reply("Really done!", 4).await;
         assert!(
             matches!(r2.action, WrapUpAction::ContinueWithFeedback(ref s) if s.contains("nudge 2/2"))
         );
 
-        let r3 = checker.on_plain_reply("Done!").await;
+        let r3 = checker.on_plain_reply("Done!", 3).await;
         assert_eq!(r3.action, WrapUpAction::Reject { attempts: 3 });
         assert_eq!(checker.wrap_up_counter.load(Ordering::SeqCst), 3);
     }
@@ -279,7 +283,7 @@ mod tests {
         fs::write(dir.path().join("ok"), "1").unwrap();
         let mut checker = make_checker(&dir, vec!["sh".into(), "-c".into(), "test -f ok".into()]);
 
-        let r1 = checker.on_plain_reply("All done!").await;
+        let r1 = checker.on_plain_reply("All done!", 5).await;
         assert!(
             matches!(r1.action, WrapUpAction::ContinueWithFeedback(ref s) if s.contains("mark_passing")),
             "{:?}",
@@ -314,7 +318,7 @@ mod tests {
             ],
         );
 
-        let res = checker.on_plain_reply("All done!").await;
+        let res = checker.on_plain_reply("All done!", 5).await;
         assert_eq!(fs::read(&feat_path).unwrap(), original);
         assert!(matches!(
             res.agent_event,

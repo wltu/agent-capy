@@ -14,6 +14,77 @@ use tokio::sync::{mpsc, oneshot};
 const STAGE2_REASONING_EFFORT: &str = "low";
 const STAGE2_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_RESET_GRACE_TURNS: u8 = 2;
+const MIN_MAX_TURNS_FOR_BUDGET_NOTICE: u32 = 20;
+const FINAL_TURN_BUDGET_THRESHOLD: u32 = 5;
+const TRUNCATED_TEXT_HISTORY_CAP_BYTES: usize = 1_500;
+const TRUNCATED_TEXT_OMITTED_SUFFIX: &str =
+    "\n... [truncated at output token limit; remainder omitted from history]";
+
+fn cap_truncated_assistant_text(text: &str) -> String {
+    if text.len() <= TRUNCATED_TEXT_HISTORY_CAP_BYTES + TRUNCATED_TEXT_OMITTED_SUFFIX.len()
+        || text.ends_with(TRUNCATED_TEXT_OMITTED_SUFFIX)
+    {
+        return text.to_string();
+    }
+    let cut = text.floor_char_boundary(TRUNCATED_TEXT_HISTORY_CAP_BYTES);
+    format!("{}{TRUNCATED_TEXT_OMITTED_SUFFIX}", &text[..cut])
+}
+const LOW_TURN_BUDGET_SUFFIX: &str = ". Wrap up exploration, finish implementing and verifying the required deliverables, and avoid long polling loops.";
+const FINAL_TURN_BUDGET_SUFFIX: &str =
+    ". Finalize your changes, run a quick verification check, and provide your final answer now.";
+
+/// Marker substring present in tool-error messages emitted when a tool call's
+/// JSON arguments were truncated at the output token limit.
+pub const TRUNCATED_TOOL_ARGS_MARKER: &str = "arguments were truncated at the output token limit";
+
+/// If `text` is a turn-budget notice emitted by `turn_budget_notice`, returns
+/// the `max_turns` value it was generated with.
+pub fn parse_turn_budget_notice_max_turns(text: &str) -> Option<u32> {
+    let body = if let Some(rest) = text.strip_prefix("[HARNESS NOTICE] Only ") {
+        let mid = rest.strip_suffix(FINAL_TURN_BUDGET_SUFFIX)?;
+        let (rem_str, max_str) = mid.split_once(" turn(s) remaining out of ")?;
+        (rem_str, max_str)
+    } else {
+        let rest = text.strip_prefix("[HARNESS NOTICE] ")?;
+        let mid = rest.strip_suffix(LOW_TURN_BUDGET_SUFFIX)?;
+        let (rem_str, max_str) = mid.split_once(" turns remaining out of ")?;
+        (rem_str, max_str)
+    };
+    let remaining: u32 = body.0.parse().ok()?;
+    let max_turns: u32 = body.1.parse().ok()?;
+    (max_turns >= MIN_MAX_TURNS_FOR_BUDGET_NOTICE && remaining >= 1 && remaining <= max_turns)
+        .then_some(max_turns)
+}
+
+fn turn_budget_notice(
+    turn: u32,
+    max_turns: u32,
+    warned_low: &mut bool,
+    warned_final: &mut bool,
+) -> Option<String> {
+    if max_turns < MIN_MAX_TURNS_FOR_BUDGET_NOTICE || turn <= 1 {
+        return None;
+    }
+    let remaining = max_turns.saturating_sub(turn).saturating_add(1);
+    let low_threshold = (max_turns / 10).clamp(FINAL_TURN_BUDGET_THRESHOLD, 20);
+    if !*warned_final && remaining <= FINAL_TURN_BUDGET_THRESHOLD {
+        *warned_final = true;
+        *warned_low = true;
+        Some(format!(
+            "[HARNESS NOTICE] Only {remaining} turn(s) remaining out of {max_turns}{FINAL_TURN_BUDGET_SUFFIX}"
+        ))
+    } else if !*warned_low
+        && low_threshold > FINAL_TURN_BUDGET_THRESHOLD
+        && remaining <= low_threshold
+    {
+        *warned_low = true;
+        Some(format!(
+            "[HARNESS NOTICE] {remaining} turns remaining out of {max_turns}{LOW_TURN_BUDGET_SUFFIX}"
+        ))
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -71,6 +142,8 @@ pub enum AgentEvent {
     Usage {
         prompt_tokens: u32,
         completion_tokens: u32,
+        cached_tokens: Option<u32>,
+        cost_usd: Option<f64>,
         decode_ms: Option<u64>,
     },
     ToolCallStarted {
@@ -203,6 +276,10 @@ impl<T> Future for JoinAllOrdered<'_, T> {
     }
 }
 
+pub const TRUNCATED_EMPTY_NUDGE: &str = "[HARNESS NOTICE] Your previous turn hit the output token limit before emitting a tool call or final response. Stop planning and immediately issue your next tool call or concise final answer.";
+pub const TRUNCATED_REPLY_NUDGE: &str = "[HARNESS NOTICE] Your previous response was cut off at the output token limit before finishing. Continue from where you stopped and issue your next tool call or concise final answer.";
+pub const REASONING_ONLY_NUDGE: &str = "[HARNESS NOTICE] Your previous turn produced only internal reasoning without a visible response or tool call. Immediately issue your next tool call or concise final answer.";
+
 const MAX_PARALLEL_READ_ONLY_TOOLS: usize = 8;
 
 fn join_all_ordered<'a, T>(
@@ -256,7 +333,11 @@ pub type WrapUpFuture<'a> = Pin<Box<dyn Future<Output = WrapUpCheckResult> + Sen
 /// (no tool calls), allowing `capy-harness` to detect early wrap-ups without
 /// coupling `capy-core` to feature verification.
 pub trait WrapUpChecker: Send {
-    fn on_plain_reply<'a>(&'a mut self, reply_text: &'a str) -> WrapUpFuture<'a>;
+    fn on_plain_reply<'a>(
+        &'a mut self,
+        reply_text: &'a str,
+        turns_remaining: u32,
+    ) -> WrapUpFuture<'a>;
 }
 
 pub type CheckpointFuture<'a> = Pin<Box<dyn Future<Output = Option<SessionEvent>> + Send + 'a>>;
@@ -465,11 +546,13 @@ pub fn repair_resumed_history(history: &mut Vec<Message>) -> ResumedRepair {
         Some(Message::ToolResult { .. }) => {
             events.push(SessionEvent::AssistantMessage {
                 text: Some("[interrupted]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
             });
             history.push(Message::Assistant {
                 text: Some("[interrupted]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
             });
             warnings.push("closed interrupted tool turn before resuming".into());
@@ -477,11 +560,13 @@ pub fn repair_resumed_history(history: &mut Vec<Message>) -> ResumedRepair {
         Some(Message::User(_)) => {
             events.push(SessionEvent::AssistantMessage {
                 text: Some("[interrupted]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
             });
             history.push(Message::Assistant {
                 text: Some("[interrupted]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
             });
             warnings.push("previous prompt was interrupted before a reply".into());
@@ -495,8 +580,9 @@ pub fn repair_resumed_history(history: &mut Vec<Message>) -> ResumedRepair {
 fn drop_trailing_empty_assistant(history: &mut Vec<Message>) -> bool {
     if matches!(
         history.last(),
-        Some(Message::Assistant { text, tool_calls })
-            if tool_calls.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty())
+        Some(Message::Assistant {
+            text, tool_calls, ..
+        }) if tool_calls.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty())
     ) {
         history.pop();
         true
@@ -611,12 +697,14 @@ fn repair_history_with_session(
             if let Some(writer) = session {
                 writer.append_or_warn(&SessionEvent::AssistantMessage {
                     text: Some("[cancelled]".into()),
+                    reasoning: None,
                     tool_calls: Vec::new(),
                     ts: session::utc_now_rfc3339(),
                 });
             }
             history.push(Message::Assistant {
                 text: Some("[cancelled]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
             });
         }
@@ -624,12 +712,14 @@ fn repair_history_with_session(
             if let Some(writer) = session {
                 writer.append_or_warn(&SessionEvent::AssistantMessage {
                     text: Some("[failed]".into()),
+                    reasoning: None,
                     tool_calls: Vec::new(),
                     ts: session::utc_now_rfc3339(),
                 });
             }
             history.push(Message::Assistant {
                 text: Some("[failed]".into()),
+                reasoning: None,
                 tool_calls: Vec::new(),
             });
         }
@@ -639,11 +729,13 @@ fn repair_history_with_session(
                 // the turn on disk and in memory to keep transcript replay in sync.
                 writer.append_or_warn(&SessionEvent::AssistantMessage {
                     text: Some("[failed]".into()),
+                    reasoning: None,
                     tool_calls: Vec::new(),
                     ts: session::utc_now_rfc3339(),
                 });
                 history.push(Message::Assistant {
                     text: Some("[failed]".into()),
+                    reasoning: None,
                     tool_calls: Vec::new(),
                 });
             } else {
@@ -720,6 +812,10 @@ async fn run_inner(
     let mut stage2_use_reasoning_effort = true;
     let mut min_stage2_middle_tokens: u32 = 150;
     let mut active_reset: Option<(String, u8)> = None;
+    const MAX_TRUNCATED_EMPTY_RETRIES: u8 = 4;
+    let mut truncated_empty_retries: u8 = 0;
+    let mut warned_low_turns = false;
+    let mut warned_final_turns = false;
     for turn in 1..=*max_turns {
         if context.strategy() == ContextStrategy::Reset {
             // Under ContextStrategy::Reset, skip both Stage 1 eliding and Stage 2
@@ -737,12 +833,14 @@ async fn run_inner(
                     if let Some(writer) = session.as_deref_mut() {
                         writer.append_or_warn(&SessionEvent::AssistantMessage {
                             text: Some(closing.clone()),
+                            reasoning: None,
                             tool_calls: Vec::new(),
                             ts: session::utc_now_rfc3339(),
                         });
                     }
                     history.push(Message::Assistant {
                         text: Some(closing),
+                        reasoning: None,
                         tool_calls: Vec::new(),
                     });
                     let _ = emit(&events, AgentEvent::TurnDone).await;
@@ -794,12 +892,14 @@ async fn run_inner(
                     if let Some(writer) = session.as_deref_mut() {
                         writer.append_or_warn(&SessionEvent::AssistantMessage {
                             text: Some(closing.clone()),
+                            reasoning: None,
                             tool_calls: Vec::new(),
                             ts: session::utc_now_rfc3339(),
                         });
                     }
                     history.push(Message::Assistant {
                         text: Some(closing),
+                        reasoning: None,
                         tool_calls: Vec::new(),
                     });
                     let _ = emit(&events, AgentEvent::TurnDone).await;
@@ -848,23 +948,34 @@ async fn run_inner(
         } else {
             let mut status = context.status(history, &specs);
             if status.over_threshold {
-                let mut report = context.compact_stage1(history);
-                let mut stage1_kept_recent = context::DEFAULT_STAGE1_KEEP_GROUPS;
-                if report.elided_count > 0 {
+                // Phase 1a: strip old assistant reasoning (and oversized old prose dumps)
+                // first so we reclaim stale CoT tokens without erasing prior file reads
+                // or command outputs when reasoning alone brings context below the hysteresis target.
+                let reasoning_report = context.compact_stage1_reasoning(history, 1);
+                if reasoning_report.elided_count > 0 {
                     status = context.status(history, &specs);
                 }
-                // Before escalating to a Stage 2 model call, try eliding down to the
-                // single most recent assistant+tool exchange (still keeping fresh outputs verbatim).
-                if status.over_threshold {
-                    let extra = context.compact_stage1_keeping(history, 1);
-                    report.elided_count += extra.elided_count;
-                    report.bytes_freed += extra.bytes_freed;
+                // Phase 1b: if still above the hysteresis target (85% of threshold),
+                // elide old tool outputs progressively (keeping 6 -> 2 -> 1 recent exchanges)
+                // so a single cache-busting compaction reclaims real headroom instead of
+                // thrashing every 1–2 turns right at the threshold.
+                let mut tool_report = context::ElideReport::default();
+                let mut tool_kept_recent = 6usize;
+                for keep in [6usize, context::DEFAULT_STAGE1_KEEP_GROUPS, 1] {
+                    if !context.needs_more_compaction(history, &specs) {
+                        break;
+                    }
+                    let extra = context.compact_stage1_keeping(history, keep);
+                    tool_report.elided_count += extra.elided_count;
+                    tool_report.bytes_freed += extra.bytes_freed;
                     if extra.elided_count > 0 {
-                        stage1_kept_recent = 1;
+                        tool_kept_recent = keep;
                         status = context.status(history, &specs);
                     }
                 }
-                if report.elided_count > 0 {
+                let total_elided = reasoning_report.elided_count + tool_report.elided_count;
+                let total_bytes_freed = reasoning_report.bytes_freed + tool_report.bytes_freed;
+                if total_elided > 0 {
                     flush_pending_checkpoint(
                         progress,
                         hooks.checkpoint_hook.as_deref_mut(),
@@ -872,22 +983,40 @@ async fn run_inner(
                     )
                     .await;
                     if let Some(writer) = session.as_deref_mut() {
-                        writer.append_or_warn(&SessionEvent::CompactionStage1 {
-                            elided_count: report.elided_count,
-                            kept_recent: stage1_kept_recent,
-                            ts: session::utc_now_rfc3339(),
-                        });
+                        if reasoning_report.elided_count > 0 {
+                            writer.append_or_warn(&SessionEvent::CompactionStage1 {
+                                elided_count: reasoning_report.elided_count,
+                                kept_recent: 1,
+                                reasoning_only: true,
+                                ts: session::utc_now_rfc3339(),
+                            });
+                        }
+                        if tool_report.elided_count > 0 {
+                            writer.append_or_warn(&SessionEvent::CompactionStage1 {
+                                elided_count: tool_report.elided_count,
+                                kept_recent: tool_kept_recent,
+                                reasoning_only: false,
+                                ts: session::utc_now_rfc3339(),
+                            });
+                        }
                     }
-                    let freed_tokens = report.bytes_freed.div_ceil(4);
-                    let summary = format!(
-                        "elided {} tool output(s) (~{freed_tokens} tokens freed)",
-                        report.elided_count
-                    );
+                    let freed_tokens = total_bytes_freed.div_ceil(4);
+                    let summary = match (reasoning_report.elided_count, tool_report.elided_count) {
+                        (r, 0) => format!(
+                            "elided {r} old reasoning/prose block(s) (~{freed_tokens} tokens freed)"
+                        ),
+                        (0, t) => {
+                            format!("elided {t} tool output(s) (~{freed_tokens} tokens freed)")
+                        }
+                        (r, t) => format!(
+                            "elided {r} old reasoning/prose block(s) and {t} tool output(s) (~{freed_tokens} tokens freed)"
+                        ),
+                    };
                     if !emit(&events, AgentEvent::Compacted { stage: 1, summary }).await {
                         return TurnOutcome::Completed(Ok(()));
                     }
                 }
-                if status.over_threshold
+                if context.needs_more_compaction(history, &specs)
                     && !stage2_disabled
                     && let Some(plan) =
                         context::plan_stage2(history, context.stage2_target_tail_tokens())
@@ -960,6 +1089,8 @@ async fn run_inner(
                                         AgentEvent::Usage {
                                             prompt_tokens,
                                             completion_tokens,
+                                            cached_tokens: summary_reply.cached_tokens,
+                                            cost_usd: summary_reply.cost_usd,
                                             decode_ms,
                                         },
                                     )
@@ -974,6 +1105,7 @@ async fn run_inner(
                                     let summary_tokens =
                                         context::estimate_message_tokens(&Message::Assistant {
                                             text: Some(summary_text.clone()),
+                                            reasoning: None,
                                             tool_calls: Vec::new(),
                                         });
                                     if summary_tokens >= middle_tokens {
@@ -1058,6 +1190,31 @@ async fn run_inner(
                     return TurnOutcome::Completed(Ok(()));
                 }
             }
+        }
+
+        if context.strategy() != ContextStrategy::Reset
+            && active_reset.is_none()
+            && !matches!(history.last(), Some(Message::User(_)))
+            && let Some(notice) = turn_budget_notice(
+                turn,
+                *max_turns,
+                &mut warned_low_turns,
+                &mut warned_final_turns,
+            )
+        {
+            flush_pending_checkpoint(
+                progress,
+                hooks.checkpoint_hook.as_deref_mut(),
+                session.as_deref_mut(),
+            )
+            .await;
+            if let Some(writer) = session.as_deref_mut() {
+                writer.append_or_warn(&SessionEvent::UserMessage {
+                    text: notice.clone(),
+                    ts: session::utc_now_rfc3339(),
+                });
+            }
+            history.push(Message::User(notice));
         }
 
         let sent_msg_count = history.len();
@@ -1154,6 +1311,8 @@ async fn run_inner(
                 AgentEvent::Usage {
                     prompt_tokens,
                     completion_tokens,
+                    cached_tokens: reply.cached_tokens,
+                    cost_usd: reply.cost_usd,
                     decode_ms,
                 },
             )
@@ -1165,25 +1324,76 @@ async fn run_inner(
 
         // Cloned because the loop below still reads `reply`. Pushing after the
         // tool loop would avoid it; one small copy per turn isn't worth the reorder.
-        let has_content = !reply.tool_calls.is_empty()
-            || reply.text.as_deref().is_some_and(|t| !t.trim().is_empty());
-        if has_content && let Some(writer) = session.as_deref_mut() {
+        let has_text = reply.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let has_content = !reply.tool_calls.is_empty() || has_text;
+        let has_reasoning = reply
+            .reasoning
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty());
+        let truncated_without_tools = reply.truncated && reply.tool_calls.is_empty();
+        let recoverable_truncated_text = truncated_without_tools
+            && has_text
+            && truncated_empty_retries < MAX_TRUNCATED_EMPTY_RETRIES
+            && turn < *max_turns;
+        let recoverable_empty = !has_content
+            && (reply.truncated || has_reasoning)
+            && truncated_empty_retries < MAX_TRUNCATED_EMPTY_RETRIES
+            && turn < *max_turns;
+
+        // Never persist huge truncated reasoning or text blobs (e.g. 65k tokens of
+        // reasoning leaked into `delta.content` after a literal `</think>` token):
+        // resending them on the retry turn balloons prompt_tokens and wedges compaction.
+        let stored_reasoning = if reply.truncated {
+            None
+        } else {
+            reply.reasoning.clone()
+        };
+        let stored_text = if reply.truncated {
+            reply.text.as_deref().map(cap_truncated_assistant_text)
+        } else {
+            reply.text.clone()
+        };
+
+        if (has_content || recoverable_empty)
+            && let Some(writer) = session.as_deref_mut()
+        {
             writer.append_or_warn(&SessionEvent::AssistantMessage {
-                text: reply.text.clone(),
+                text: stored_text.clone(),
+                reasoning: stored_reasoning.clone(),
                 tool_calls: reply.tool_calls.clone(),
                 ts: session::utc_now_rfc3339(),
             });
         }
         history.push(Message::Assistant {
-            text: reply.text.clone(),
+            text: stored_text,
+            reasoning: stored_reasoning,
             tool_calls: reply.tool_calls.clone(),
         });
+        if !truncated_without_tools && has_content {
+            truncated_empty_retries = 0;
+        }
 
         if reply.tool_calls.is_empty() {
+            if recoverable_truncated_text {
+                truncated_empty_retries += 1;
+                let nudge = TRUNCATED_REPLY_NUDGE.to_string();
+                if let Some(writer) = session.as_deref_mut() {
+                    writer.append_or_warn(&SessionEvent::UserMessage {
+                        text: nudge.clone(),
+                        ts: session::utc_now_rfc3339(),
+                    });
+                }
+                history.push(Message::User(nudge));
+                continue;
+            }
             match reply.text {
                 Some(t) if !t.trim().is_empty() => {
+                    if truncated_without_tools && turn >= *max_turns {
+                        continue;
+                    }
                     if let Some(checker) = hooks.wrap_up_checker.as_deref_mut() {
-                        let check = checker.on_plain_reply(&t).await;
+                        let turns_remaining = max_turns.saturating_sub(turn);
+                        let check = checker.on_plain_reply(&t, turns_remaining).await;
                         if let Some(sev) = check.session_event
                             && let Some(writer) = session.as_deref_mut()
                         {
@@ -1200,6 +1410,10 @@ async fn run_inner(
                                 return TurnOutcome::Completed(Ok(()));
                             }
                             WrapUpAction::ContinueWithFeedback(feedback) => {
+                                if turns_remaining == 0 {
+                                    let _ = emit(&events, AgentEvent::TurnDone).await;
+                                    return TurnOutcome::Completed(Ok(()));
+                                }
                                 if let Some(writer) = session.as_deref_mut() {
                                     writer.append_or_warn(&SessionEvent::UserMessage {
                                         text: feedback.clone(),
@@ -1217,6 +1431,26 @@ async fn run_inner(
                     }
                     let _ = emit(&events, AgentEvent::TurnDone).await;
                     return TurnOutcome::Completed(Ok(()));
+                }
+                _ if recoverable_empty => {
+                    truncated_empty_retries += 1;
+                    let nudge = if reply.truncated {
+                        TRUNCATED_EMPTY_NUDGE
+                    } else {
+                        REASONING_ONLY_NUDGE
+                    }
+                    .to_string();
+                    if let Some(writer) = session.as_deref_mut() {
+                        writer.append_or_warn(&SessionEvent::UserMessage {
+                            text: nudge.clone(),
+                            ts: session::utc_now_rfc3339(),
+                        });
+                    }
+                    history.push(Message::User(nudge));
+                    continue;
+                }
+                _ if (reply.truncated || has_reasoning) && turn >= *max_turns => {
+                    continue;
                 }
                 _ => return TurnOutcome::Completed(Err(AgentError::EmptyReply)),
             }
@@ -1387,7 +1621,28 @@ async fn run_inner(
                         Some(MalformedKind::UnknownTool),
                     ),
                     Some(tool) => match tools::parse_input(tool, &tool_call.arguments) {
-                        Err(e) => (Err(e.to_string()), Some(MalformedKind::BadJson)),
+                        Err(e) => {
+                            let is_truncated_eof = reply.truncated
+                                && matches!(
+                                    &e,
+                                    tools::ToolError::InvalidArgs { source, .. } if source.is_eof()
+                                );
+                            if is_truncated_eof {
+                                (
+                                    Err(format!(
+                                        "tool call `{}` {TRUNCATED_TOOL_ARGS_MARKER} \
+                                         ({} bytes received before EOF). Split large writes or \
+                                         commands into smaller steps (e.g. write files in smaller \
+                                         pieces or use `edit_file`) and retry.",
+                                        tool_call.name,
+                                        tool_call.arguments.len(),
+                                    )),
+                                    Some(MalformedKind::Truncated),
+                                )
+                            } else {
+                                (Err(e.to_string()), Some(MalformedKind::BadJson))
+                            }
+                        }
                         Ok(input) => {
                             enum ToolStep {
                                 Output(String),
@@ -1620,12 +1875,14 @@ async fn finish_on_stop_flag(
     if let Some(writer) = session {
         writer.append_or_warn(&SessionEvent::AssistantMessage {
             text: Some(final_content.clone()),
+            reasoning: None,
             tool_calls: Vec::new(),
             ts: session::utc_now_rfc3339(),
         });
     }
     history.push(Message::Assistant {
         text: Some(final_content.clone()),
+        reasoning: None,
         tool_calls: Vec::new(),
     });
     if !emit(events, AgentEvent::TextDelta(final_content)).await {
@@ -1787,6 +2044,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("hi".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("hello".into()),
                 tool_calls: vec![],
             },
@@ -1806,6 +2064,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("q1".into()),
             Message::Assistant {
+                reasoning: None,
                 text: Some("a1".into()),
                 tool_calls: vec![],
             },
@@ -1820,6 +2079,7 @@ mod tests {
         assert_eq!(
             h.last(),
             Some(&Message::Assistant {
+                reasoning: None,
                 text: Some("[cancelled]".into()),
                 tool_calls: vec![],
             })
@@ -1838,6 +2098,7 @@ mod tests {
         let mut h = completed.clone();
         h.push(Message::User("q2".into()));
         h.push(Message::Assistant {
+            reasoning: None,
             text: Some("   ".into()),
             tool_calls: vec![],
         });
@@ -1848,6 +2109,7 @@ mod tests {
         let mut h = completed.clone();
         h.push(Message::User("q2".into()));
         h.push(Message::Assistant {
+            reasoning: None,
             text: None,
             tool_calls: vec![],
         });
@@ -1856,6 +2118,7 @@ mod tests {
         assert_eq!(
             h.last(),
             Some(&Message::Assistant {
+                reasoning: None,
                 text: Some("[cancelled]".into()),
                 tool_calls: vec![],
             })
@@ -1865,6 +2128,7 @@ mod tests {
         let with_tool = vec![
             Message::User("q".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -1876,6 +2140,7 @@ mod tests {
         ];
         let mut h = with_tool.clone();
         h.push(Message::Assistant {
+            reasoning: None,
             text: Some("".into()),
             tool_calls: vec![],
         });
@@ -1884,6 +2149,7 @@ mod tests {
         assert_eq!(
             h.last(),
             Some(&Message::Assistant {
+                reasoning: None,
                 text: Some("[failed]".into()),
                 tool_calls: vec![],
             })
@@ -1894,6 +2160,7 @@ mod tests {
 
         let mut h = with_tool.clone();
         h.push(Message::Assistant {
+            reasoning: None,
             text: None,
             tool_calls: vec![],
         });
@@ -1902,6 +2169,7 @@ mod tests {
         assert_eq!(
             h.last(),
             Some(&Message::Assistant {
+                reasoning: None,
                 text: Some("[cancelled]".into()),
                 tool_calls: vec![],
             })
@@ -1914,6 +2182,7 @@ mod tests {
         let mut h = vec![
             Message::User("run".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
             },
@@ -1943,6 +2212,7 @@ mod tests {
                     is_error: true,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[cancelled]".into()),
                     tool_calls: vec![],
                 },
@@ -1956,6 +2226,7 @@ mod tests {
         let mut h = vec![
             Message::User("run".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
             },
@@ -1989,6 +2260,7 @@ mod tests {
                     is_error: true,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[cancelled]".into()),
                     tool_calls: vec![],
                 },
@@ -1999,6 +2271,7 @@ mod tests {
         let mut h = vec![
             Message::User("run".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1"), tc("c2"), tc("c3")],
             },
@@ -2027,6 +2300,7 @@ mod tests {
                     is_error: true,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[failed]".into()),
                     tool_calls: vec![],
                 },
@@ -2036,6 +2310,7 @@ mod tests {
         let mut h = vec![
             Message::User("run".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc("c1")],
             },
@@ -2054,6 +2329,7 @@ mod tests {
                     is_error: true,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[failed]".into()),
                     tool_calls: vec![],
                 },
@@ -2064,6 +2340,7 @@ mod tests {
         let mut h = vec![
             Message::User("run".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![tc(""), tc("")],
             },
@@ -2092,6 +2369,7 @@ mod tests {
                     is_error: true,
                 },
                 Message::Assistant {
+                    reasoning: None,
                     text: Some("[cancelled]".into()),
                     tool_calls: vec![],
                 },
@@ -2127,6 +2405,7 @@ mod tests {
         assert_eq!(
             history.last(),
             Some(&Message::Assistant {
+                reasoning: None,
                 text: Some("[failed]".into()),
                 tool_calls: vec![],
             })
@@ -2169,10 +2448,14 @@ mod tests {
                 Box::pin(async {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     Ok(provider::Reply {
+                        reasoning: None,
                         text: Some("late".into()),
                         tool_calls: Vec::new(),
                         usage: None,
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     })
                 })
             }
@@ -2231,10 +2514,14 @@ mod tests {
                         })
                     } else {
                         Ok(provider::Reply {
+                            reasoning: None,
                             text: Some("compact summary".into()),
                             tool_calls: Vec::new(),
                             usage: None,
+                            cached_tokens: None,
+                            cost_usd: None,
                             timing: None,
+                            truncated: false,
                         })
                     }
                 })
@@ -2342,6 +2629,7 @@ mod tests {
                     },
                 ],
                 provider::Reply {
+                    reasoning: None,
                     text: None,
                     tool_calls: vec![crate::message::ToolCall {
                         id: "c1".into(),
@@ -2350,7 +2638,10 @@ mod tests {
                         opaque_metadata: None,
                     }],
                     usage: Some((10, 5)),
+                    cached_tokens: None,
+                    cost_usd: None,
                     timing: None,
+                    truncated: false,
                 },
             ),
             (
@@ -2359,10 +2650,14 @@ mod tests {
                     StreamEvent::Text("hello from fake".into()),
                 ],
                 provider::Reply {
+                    reasoning: None,
                     text: Some("echoed: hello from fake".into()),
                     tool_calls: Vec::new(),
                     usage: Some((20, 8)),
+                    cached_tokens: None,
+                    cost_usd: None,
                     timing: None,
+                    truncated: false,
                 },
             ),
         ]);
@@ -2443,6 +2738,7 @@ mod tests {
         let provider = FakeProvider::new(vec![(
             vec![],
             provider::Reply {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![
                     crate::message::ToolCall {
@@ -2459,7 +2755,10 @@ mod tests {
                     },
                 ],
                 usage: Some((10, 5)),
+                cached_tokens: None,
+                cost_usd: None,
                 timing: None,
+                truncated: false,
             },
         )]);
 
@@ -2535,8 +2834,7 @@ mod tests {
             history.last(),
             Some(Message::Assistant {
                 text: Some(t),
-                tool_calls,
-            }) if t == "feature verified" && tool_calls.is_empty()
+                tool_calls, .. }) if t == "feature verified" && tool_calls.is_empty()
         ));
     }
 
@@ -2574,6 +2872,7 @@ mod tests {
                 let id = format!("c{}", *n);
                 Box::pin(async move {
                     Ok(provider::Reply {
+                        reasoning: None,
                         text: None,
                         tool_calls: vec![crate::message::ToolCall {
                             id,
@@ -2583,7 +2882,10 @@ mod tests {
                         }],
                         // Push past 60% of usable window (2000 usable -> 1200 threshold).
                         usage: Some((1500, 50)),
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     })
                 })
             }
@@ -2715,10 +3017,14 @@ mod tests {
                 *self.calls.lock().unwrap() += 1;
                 Box::pin(async {
                     Ok(provider::Reply {
+                        reasoning: None,
                         text: Some("All done!".into()),
                         tool_calls: Vec::new(),
                         usage: Some((10, 5)),
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     })
                 })
             }
@@ -2727,7 +3033,11 @@ mod tests {
             attempts: u8,
         }
         impl WrapUpChecker for StrictChecker {
-            fn on_plain_reply<'a>(&'a mut self, _reply_text: &'a str) -> WrapUpFuture<'a> {
+            fn on_plain_reply<'a>(
+                &'a mut self,
+                _reply_text: &'a str,
+                _turns_remaining: u32,
+            ) -> WrapUpFuture<'a> {
                 self.attempts += 1;
                 let attempt = self.attempts;
                 Box::pin(async move {
@@ -2878,17 +3188,25 @@ mod tests {
                 *t += 1;
                 let reply = if *t == 1 {
                     provider::Reply {
+                        reasoning: None,
                         text: None,
                         tool_calls: self.calls.clone(),
                         usage: Some((10, 5)),
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     }
                 } else {
                     provider::Reply {
+                        reasoning: None,
                         text: Some("done".into()),
                         tool_calls: Vec::new(),
                         usage: Some((10, 5)),
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     }
                 };
                 Box::pin(async move { Ok(reply) })
@@ -3144,6 +3462,7 @@ mod tests {
                 Box::pin(async move {
                     if turn == 1 {
                         Ok(provider::Reply {
+                            reasoning: None,
                             text: None,
                             tool_calls: vec![crate::message::ToolCall {
                                 id: "w1".into(),
@@ -3152,14 +3471,21 @@ mod tests {
                                 opaque_metadata: None,
                             }],
                             usage: None,
+                            cached_tokens: None,
+                            cost_usd: None,
                             timing: None,
+                            truncated: false,
                         })
                     } else {
                         Ok(provider::Reply {
+                            reasoning: None,
                             text: Some("done".into()),
                             tool_calls: Vec::new(),
                             usage: None,
+                            cached_tokens: None,
+                            cost_usd: None,
                             timing: None,
+                            truncated: false,
                         })
                     }
                 })
@@ -3183,6 +3509,7 @@ mod tests {
             Message::System("sys".into()),
             Message::User("old".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![crate::message::ToolCall {
                     id: "old1".into(),
@@ -3197,6 +3524,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![crate::message::ToolCall {
                     id: "old2".into(),
@@ -3211,6 +3539,7 @@ mod tests {
                 is_error: false,
             },
             Message::Assistant {
+                reasoning: None,
                 text: Some("ok".into()),
                 tool_calls: Vec::new(),
             },
@@ -3277,6 +3606,1169 @@ mod tests {
         assert!(
             cp1_pos < split,
             "Checkpoint(step: 1) at {cp1_pos} must remain before step_split_index ({split})"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_preserves_assistant_reasoning_across_tool_calls() {
+        struct EchoTool;
+        impl tools::Tool for EchoTool {
+            fn name(&self) -> &str {
+                "echo"
+            }
+            fn spec(&self) -> tools::ToolSpec {
+                tools::ToolSpec {
+                    name: "echo".into(),
+                    description: "echo".into(),
+                    parameters: serde_json::json!({"type": "object", "properties": {}}),
+                }
+            }
+            fn run<'a>(&'a self, _input: serde_json::Value) -> tools::ToolFuture<'a> {
+                Box::pin(async { Ok("ok".into()) })
+            }
+            fn preview(&self, _input: &serde_json::Value) -> Result<String, tools::ToolError> {
+                Ok("echo".into())
+            }
+            fn is_read_only(&self) -> bool {
+                true
+            }
+        }
+
+        struct CapturingProvider {
+            seen: std::sync::Mutex<Vec<Vec<Message>>>,
+        }
+        impl Provider for CapturingProvider {
+            fn name(&self) -> &str {
+                "test"
+            }
+            fn model(&self) -> &str {
+                "test-model"
+            }
+            fn endpoint_display(&self) -> &str {
+                "test"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: provider::ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<provider::StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(messages.to_vec());
+                let step = seen.len();
+                Box::pin(async move {
+                    if step == 1 {
+                        Ok(provider::Reply {
+                            text: None,
+                            reasoning: Some("full architecture plan and edge cases".into()),
+                            tool_calls: vec![crate::message::ToolCall {
+                                id: "c1".into(),
+                                name: "echo".into(),
+                                arguments: "{}".into(),
+                                opaque_metadata: None,
+                            }],
+                            usage: Some((100, 50)),
+                            cached_tokens: None,
+                            cost_usd: None,
+                            timing: None,
+                            truncated: false,
+                        })
+                    } else {
+                        Ok(provider::Reply {
+                            text: Some("done".into()),
+                            reasoning: Some("short follow-up".into()),
+                            tool_calls: Vec::new(),
+                            usage: Some((160, 10)),
+                            cached_tokens: None,
+                            cost_usd: None,
+                            timing: None,
+                            truncated: false,
+                        })
+                    }
+                })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        let mut reg = tools::Registry::new();
+        reg.register(Box::new(EchoTool));
+        let mut policy = policy::Policy::default().with_override("echo", policy::Decision::Allow);
+        let provider = CapturingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let cfg = Config {
+            max_turns: 4,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(32);
+        let (res, ()) = tokio::join!(
+            run(&provider, &cfg, &reg, &mut policy, &mut history, tx),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        res.unwrap();
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(matches!(
+            &seen[1][2],
+            Message::Assistant {
+                reasoning: Some(r),
+                ..
+            } if r == "full architecture plan and edge cases"
+        ));
+    }
+
+    #[tokio::test]
+    async fn wrap_up_nudge_on_final_turn_completes_cleanly_instead_of_max_turns() {
+        struct AlwaysNudgeChecker;
+        impl WrapUpChecker for AlwaysNudgeChecker {
+            fn on_plain_reply<'a>(
+                &'a mut self,
+                _reply_text: &'a str,
+                _turns_remaining: u32,
+            ) -> WrapUpFuture<'a> {
+                Box::pin(async {
+                    WrapUpCheckResult {
+                        action: WrapUpAction::ContinueWithFeedback("unfinished checklist".into()),
+                        session_event: None,
+                        agent_event: None,
+                    }
+                })
+            }
+        }
+
+        struct FinalAnswerProvider;
+        impl Provider for FinalAnswerProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                Box::pin(async {
+                    Ok(provider::Reply {
+                        text: Some("final answer".into()),
+                        reasoning: None,
+                        tool_calls: Vec::new(),
+                        usage: Some((10, 5)),
+                        cached_tokens: None,
+                        cost_usd: None,
+                        timing: None,
+                        truncated: false,
+                    })
+                })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        let reg = tools::Registry::new();
+        let mut policy = policy::Policy::default();
+        let mut ctx_mgr = ContextManager::new(crate::context::ContextBudget::default());
+        let cfg = Config {
+            max_turns: 1,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let mut checker = AlwaysNudgeChecker;
+        let (tx, mut rx) = mpsc::channel(16);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &FinalAnswerProvider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks {
+                    wrap_up_checker: Some(&mut checker),
+                    ..TurnHooks::default()
+                },
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(
+            matches!(outcome, TurnOutcome::Completed(Ok(()))),
+            "final turn with plain answer must complete cleanly, got {outcome:?}"
+        );
+        assert_eq!(
+            history.last(),
+            Some(&Message::Assistant {
+                text: Some("final answer".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn recovers_from_truncated_reasoning_only_reply_and_persists_session() {
+        use std::sync::Mutex;
+
+        struct ScriptedProvider {
+            replies: Mutex<std::collections::VecDeque<provider::Reply>>,
+            seen_histories: Mutex<Vec<Vec<Message>>>,
+        }
+        impl Provider for ScriptedProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                self.seen_histories.lock().unwrap().push(messages.to_vec());
+                let next = self.replies.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { Ok(next) })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        let provider = ScriptedProvider {
+            replies: Mutex::new(
+                vec![
+                    provider::Reply {
+                        text: None,
+                        reasoning: Some("long architectural plan cut off...".into()),
+                        tool_calls: Vec::new(),
+                        usage: Some((500, 16384)),
+                        cached_tokens: None,
+                        cost_usd: None,
+                        timing: None,
+                        truncated: true,
+                    },
+                    provider::Reply {
+                        text: Some("implemented the fix".into()),
+                        reasoning: Some("executing now".into()),
+                        tool_calls: Vec::new(),
+                        usage: Some((1000, 50)),
+                        cached_tokens: None,
+                        cost_usd: None,
+                        timing: None,
+                        truncated: false,
+                    },
+                ]
+                .into(),
+            ),
+            seen_histories: Mutex::new(Vec::new()),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer =
+            session::SessionWriter::create_in(tmp.path(), tmp.path(), "fake-model").unwrap();
+        let session_path = writer.path().to_path_buf();
+
+        let reg = tools::Registry::new();
+        let mut policy = policy::Policy::default();
+        let mut ctx_mgr = ContextManager::new(crate::context::ContextBudget::default());
+        let cfg = Config {
+            max_turns: 5,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(16);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &provider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: Some(&mut writer),
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(
+            matches!(outcome, TurnOutcome::Completed(Ok(()))),
+            "truncated reasoning-only reply should recover via nudge, got {outcome:?}"
+        );
+
+        let seen = provider.seen_histories.lock().unwrap();
+        assert_eq!(seen.len(), 2, "expected 2 provider calls");
+        // Second call must receive the empty assistant turn (without bloating history
+        // with the huge truncated reasoning blob) + harness nudge.
+        assert_eq!(
+            seen[1][2],
+            Message::Assistant {
+                text: None,
+                reasoning: None,
+                tool_calls: Vec::new(),
+            }
+        );
+        match &seen[1][3] {
+            Message::User(nudge) => assert!(nudge.contains("output token limit"), "{nudge}"),
+            other => panic!("expected User nudge, got {other:?}"),
+        }
+
+        // Session transcript must persist the truncated AssistantMessage so replay stays in sync.
+        let (events, _, _) = session::read_raw_events(&session_path).unwrap();
+        let assistant_msgs: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::AssistantMessage { .. }))
+            .collect();
+        assert_eq!(assistant_msgs.len(), 2, "both turns must be persisted");
+    }
+
+    #[tokio::test]
+    async fn aborts_with_empty_reply_when_untruncated_or_retries_exhausted() {
+        use std::sync::Mutex;
+
+        struct QueueProvider(Mutex<std::collections::VecDeque<provider::Reply>>);
+        impl Provider for QueueProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                let next = self.0.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { Ok(next) })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        let reg = tools::Registry::new();
+        let cfg = Config {
+            max_turns: 10,
+            temperature: None,
+        };
+
+        // 1. Completely empty untruncated reply (no reasoning, no text, no tool calls) aborts immediately.
+        let p_empty = QueueProvider(Mutex::new(
+            vec![provider::Reply {
+                text: Some("   ".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                usage: Some((100, 2)),
+                cached_tokens: None,
+                cost_usd: None,
+                timing: None,
+                truncated: false,
+            }]
+            .into(),
+        ));
+        let mut policy = policy::Policy::default();
+        let mut ctx_mgr = ContextManager::new(crate::context::ContextBudget::default());
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(16);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &p_empty,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed(Err(AgentError::EmptyReply))
+        ));
+
+        // 2. Untruncated reasoning-only reply recovers with a nudge on the next turn.
+        let p_reasoning_only = QueueProvider(Mutex::new(
+            vec![
+                provider::Reply {
+                    text: None,
+                    reasoning: Some("accidental reasoning-only turn".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some((100, 40)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: false,
+                },
+                provider::Reply {
+                    text: Some("recovered after reasoning-only turn".into()),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((150, 10)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: false,
+                },
+            ]
+            .into(),
+        ));
+        let mut history_ro = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx_ro, mut rx_ro) = mpsc::channel(16);
+        let (outcome_ro, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &p_reasoning_only,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history_ro,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx_ro,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx_ro.recv().await.is_some() {} }
+        );
+        assert!(
+            matches!(outcome_ro, TurnOutcome::Completed(Ok(()))),
+            "reasoning-only reply should recover, got {outcome_ro:?}"
+        );
+
+        // 3. Five consecutive truncated empty replies exceed the 4-retry cap and abort,
+        //    without retaining huge truncated reasoning blobs in history.
+        let trunc_reply = provider::Reply {
+            text: None,
+            reasoning: Some("still thinking...".repeat(100)),
+            tool_calls: Vec::new(),
+            usage: Some((100, 65536)),
+            cached_tokens: None,
+            cost_usd: None,
+            timing: None,
+            truncated: true,
+        };
+        let p_exhausted = QueueProvider(Mutex::new(
+            vec![
+                trunc_reply.clone(),
+                trunc_reply.clone(),
+                trunc_reply.clone(),
+                trunc_reply.clone(),
+                trunc_reply,
+            ]
+            .into(),
+        ));
+        let mut history2 = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx2, mut rx2) = mpsc::channel(16);
+        let (outcome2, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &p_exhausted,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history2,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx2,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx2.recv().await.is_some() {} }
+        );
+        assert!(matches!(
+            outcome2,
+            TurnOutcome::Completed(Err(AgentError::EmptyReply))
+        ));
+        assert!(p_exhausted.0.lock().unwrap().is_empty());
+        assert!(
+            history2.iter().all(|m| match m {
+                Message::Assistant { reasoning, .. } => reasoning.is_none(),
+                _ => true,
+            }),
+            "truncated reasoning blobs must not be stored in history"
+        );
+
+        // 4. Truncated non-empty reply without tool calls must NOT exit early; it nudges
+        //    to continue and drops the truncated reasoning blob from history.
+        let p_trunc_text = QueueProvider(Mutex::new(
+            vec![
+                provider::Reply {
+                    text: Some("...returns [] because of islice(".into()),
+                    reasoning: Some("huge reasoning blob".repeat(100)),
+                    tool_calls: Vec::new(),
+                    usage: Some((100, 65536)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: true,
+                },
+                provider::Reply {
+                    text: Some("finished cleanly".into()),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((200, 20)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: false,
+                },
+            ]
+            .into(),
+        ));
+        let mut history3 = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx3, mut rx3) = mpsc::channel(16);
+        let (outcome3, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &p_trunc_text,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history3,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx3,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx3.recv().await.is_some() {} }
+        );
+        assert!(matches!(outcome3, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            p_trunc_text.0.lock().unwrap().is_empty(),
+            "should have nudged and consumed the follow-up turn"
+        );
+        assert!(history3.iter().any(|m| matches!(
+            m,
+            Message::User(u) if u == TRUNCATED_REPLY_NUDGE
+        )));
+        assert!(
+            history3.iter().all(|m| match m {
+                Message::Assistant { reasoning, .. } => reasoning.is_none(),
+                _ => true,
+            }),
+            "truncated non-empty reply must not store its truncated reasoning blob"
+        );
+
+        // 5. Truncated empty or truncated text on the final turn reports MaxTurns, not EmptyReply/Ok.
+        let cfg_one = Config {
+            max_turns: 1,
+            temperature: None,
+        };
+        for final_reply in [
+            provider::Reply {
+                text: None,
+                reasoning: Some("thinking on last turn".into()),
+                tool_calls: Vec::new(),
+                usage: Some((100, 65536)),
+                cached_tokens: None,
+                cost_usd: None,
+                timing: None,
+                truncated: true,
+            },
+            provider::Reply {
+                text: Some("cut off mid-sentence".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                usage: Some((100, 65536)),
+                cached_tokens: None,
+                cost_usd: None,
+                timing: None,
+                truncated: true,
+            },
+        ] {
+            let p_last = QueueProvider(Mutex::new(vec![final_reply].into()));
+            let mut h_last = vec![Message::System("sys".into()), Message::User("go".into())];
+            let (tx_l, mut rx_l) = mpsc::channel(16);
+            let (outcome_l, ()) = tokio::join!(
+                run_cancellable_with_hooks(
+                    Runtime {
+                        provider: &p_last,
+                        config: &cfg_one,
+                        registry: &reg,
+                    },
+                    TurnState {
+                        policy: &mut policy,
+                        history: &mut h_last,
+                        session: None,
+                        context: &mut ctx_mgr,
+                    },
+                    tx_l,
+                    std::future::pending::<()>(),
+                    TurnHooks::default(),
+                ),
+                async move { while rx_l.recv().await.is_some() {} }
+            );
+            assert!(
+                matches!(
+                    outcome_l,
+                    TurnOutcome::Completed(Err(AgentError::MaxTurns(1)))
+                ),
+                "expected MaxTurns(1) on final truncated turn, got {outcome_l:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_call_reports_truncated_kind_and_concise_error() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct QueueProvider(Mutex<VecDeque<provider::Reply>>);
+        impl Provider for QueueProvider {
+            fn name(&self) -> &str {
+                "mock"
+            }
+            fn model(&self) -> &str {
+                "mock-model"
+            }
+            fn endpoint_display(&self) -> &str {
+                "mock://local"
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("queued reply available");
+                Box::pin(async move { Ok(next) })
+            }
+        }
+
+        let huge_broken = format!("{{\"input\":\"{}", "x".repeat(20_000));
+        let provider = QueueProvider(Mutex::new(
+            vec![
+                provider::Reply {
+                    text: None,
+                    reasoning: None,
+                    tool_calls: vec![crate::message::ToolCall {
+                        id: "tc-1".into(),
+                        name: "echo".into(),
+                        arguments: huge_broken,
+                        opaque_metadata: None,
+                    }],
+                    usage: Some((100, 65536)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: true,
+                },
+                provider::Reply {
+                    text: Some("split and done".into()),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((150, 10)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: false,
+                },
+            ]
+            .into(),
+        ));
+
+        let mut reg = tools::Registry::new();
+        reg.register(EchoTool::boxed());
+        let mut policy = policy::Policy::default();
+        let mut ctx_mgr = ContextManager::default();
+        let cfg = Config {
+            max_turns: 5,
+            temperature: None,
+        };
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(16);
+        let (outcome, captured) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &provider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move {
+                let mut results = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::ToolResult {
+                        content,
+                        is_error,
+                        malformed_kind,
+                        ..
+                    } = ev
+                    {
+                        results.push((content, is_error, malformed_kind));
+                    }
+                }
+                results
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert_eq!(captured.len(), 1);
+        let (content, is_error, kind) = &captured[0];
+        assert!(*is_error);
+        assert_eq!(*kind, Some(MalformedKind::Truncated));
+        assert!(content.len() < 512, "error should be concise: {content}");
+        assert!(
+            content.contains("truncated at the output token limit"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn turn_budget_notice_fires_at_low_and_final_thresholds_for_long_runs() {
+        // Short runs (< 20 turns) never emit turn budget notices.
+        let (mut low, mut fin) = (false, false);
+        for t in 1..=10 {
+            assert!(turn_budget_notice(t, 10, &mut low, &mut fin).is_none());
+        }
+
+        // 200-turn run fires once at 20 remaining (turn 181) and once at 5 remaining (turn 196).
+        let (mut low, mut fin) = (false, false);
+        let mut fired = Vec::new();
+        for t in 1..=200 {
+            if let Some(msg) = turn_budget_notice(t, 200, &mut low, &mut fin) {
+                fired.push((t, msg));
+            }
+        }
+        assert_eq!(fired.len(), 2, "{fired:?}");
+        assert_eq!(fired[0].0, 181);
+        assert!(
+            fired[0].1.contains("20 turns remaining out of 200"),
+            "{}",
+            fired[0].1
+        );
+        assert_eq!(fired[1].0, 196);
+        assert!(
+            fired[1].1.contains("Only 5 turn(s) remaining out of 200"),
+            "{}",
+            fired[1].1
+        );
+
+        // 20-turn run fires only the final notice at turn 16 (5 remaining).
+        let (mut low, mut fin) = (false, false);
+        let mut fired20 = Vec::new();
+        for t in 1..=20 {
+            if let Some(msg) = turn_budget_notice(t, 20, &mut low, &mut fin) {
+                fired20.push((t, msg));
+            }
+        }
+        assert_eq!(fired20.len(), 1, "{fired20:?}");
+        assert_eq!(fired20[0].0, 16);
+    }
+
+    #[tokio::test]
+    async fn truncated_oversized_text_is_capped_in_history_and_idempotent() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct QueueProvider {
+            replies: Mutex<VecDeque<provider::Reply>>,
+            seen_histories: Mutex<Vec<Vec<Message>>>,
+        }
+        impl provider::Provider for QueueProvider {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake-model"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://local"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                messages: &'a [Message],
+                _tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                self.seen_histories.lock().unwrap().push(messages.to_vec());
+                let next = self.replies.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { Ok(next) })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        // Simulate 65k tokens (~200 KB) of reasoning leaked into `reply.text` after `</think>`.
+        let leaked = format!("checking </think> parsing: {}", "x".repeat(200_000));
+        let provider = QueueProvider {
+            replies: Mutex::new(VecDeque::from([
+                provider::Reply {
+                    text: Some(leaked),
+                    reasoning: Some("initial thinking".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some((30_000, 65_536)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: true,
+                },
+                provider::Reply {
+                    text: Some("done cleanly".into()),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Some((31_000, 10)),
+                    cached_tokens: None,
+                    cost_usd: None,
+                    timing: None,
+                    truncated: false,
+                },
+            ])),
+            seen_histories: Mutex::new(Vec::new()),
+        };
+
+        let reg = tools::Registry::new();
+        let cfg = Config {
+            max_turns: 5,
+            temperature: None,
+        };
+        let mut policy = policy::Policy::default();
+        let mut ctx_mgr = ContextManager::new(crate::context::ContextBudget {
+            context_window: 262_144,
+            reserve_output_tokens: 65_536,
+            compact_threshold_pct: 85,
+        });
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        let (tx, mut rx) = mpsc::channel(16);
+        let (outcome, ()) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &provider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move { while rx.recv().await.is_some() {} }
+        );
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+
+        let seen = provider.seen_histories.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        match &seen[1][2] {
+            Message::Assistant {
+                text: Some(t),
+                reasoning,
+                ..
+            } => {
+                assert!(reasoning.is_none());
+                assert!(
+                    t.len() < 2_000,
+                    "truncated text must be capped, got {} bytes",
+                    t.len()
+                );
+                assert!(t.ends_with(TRUNCATED_TEXT_OMITTED_SUFFIX), "{t}");
+                // Idempotent so strict replay hashes match identically.
+                assert_eq!(cap_truncated_assistant_text(t), *t);
+            }
+            other => panic!("expected capped Assistant message, got {other:?}"),
+        }
+
+        // Text just above the preview cap (where adding the suffix would grow the string)
+        // is kept intact rather than inflated.
+        let near_cap = "a".repeat(TRUNCATED_TEXT_HISTORY_CAP_BYTES + 20);
+        assert_eq!(cap_truncated_assistant_text(&near_cap), near_cap);
+    }
+
+    #[tokio::test]
+    async fn stage1_hysteresis_escalates_instead_of_thrashing_on_dense_prompt() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct EchoTool;
+        impl tools::Tool for EchoTool {
+            fn name(&self) -> &str {
+                "echo_big"
+            }
+            fn spec(&self) -> tools::ToolSpec {
+                tools::ToolSpec {
+                    name: "echo_big".into(),
+                    description: "returns dense payload".into(),
+                    parameters: serde_json::json!({ "type": "object" }),
+                }
+            }
+            fn preview(&self, _input: &serde_json::Value) -> Result<String, tools::ToolError> {
+                Ok("echo_big".into())
+            }
+            fn is_read_only(&self) -> bool {
+                true
+            }
+            fn run<'a>(&'a self, _input: serde_json::Value) -> tools::ToolFuture<'a> {
+                Box::pin(async { Ok("0123456789abcdef\n".repeat(1_500)) }) // ~25.5 KB
+            }
+        }
+
+        // Simulates a dense tokenizer (~1.30x bytes/4) like layout-config-recreation where
+        // raw bytes/4 underestimates real prompt_tokens by ~30%.
+        struct DenseProvider {
+            main_calls: AtomicUsize,
+            stage2_calls: AtomicUsize,
+        }
+        impl provider::Provider for DenseProvider {
+            fn name(&self) -> &str {
+                "dense-fake"
+            }
+            fn model(&self) -> &str {
+                "dense-model"
+            }
+            fn endpoint_display(&self) -> &str {
+                "fake://dense"
+            }
+            fn chat_stream<'a>(
+                &'a self,
+                messages: &'a [Message],
+                tools: &'a [tools::ToolSpec],
+                _options: ChatOptions<'a>,
+                _sink: Option<mpsc::Sender<StreamEvent>>,
+            ) -> provider::ChatFuture<'a> {
+                // Stage 2 summary requests pass empty `tools`.
+                if tools.is_empty() {
+                    self.stage2_calls.fetch_add(1, Ordering::SeqCst);
+                    return Box::pin(async move {
+                        Ok(provider::Reply {
+                            text: Some("Concise summary of earlier steps.".into()),
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                            usage: Some((10_000, 100)),
+                            cached_tokens: None,
+                            cost_usd: None,
+                            timing: None,
+                            truncated: false,
+                        })
+                    });
+                }
+                let call = self.main_calls.fetch_add(1, Ordering::SeqCst);
+                let raw_tok = context::estimate_messages_tokens(messages);
+                let dense_prompt_tokens = ((u64::from(raw_tok) * 130) / 100) as u32;
+                Box::pin(async move {
+                    if call < 12 {
+                        Ok(provider::Reply {
+                            text: None,
+                            reasoning: Some("small step reasoning ".repeat(100)), // ~2 KB (~500 tok)
+                            tool_calls: vec![crate::message::ToolCall {
+                                id: format!("tc-{call}"),
+                                name: "echo_big".into(),
+                                arguments: "{}".into(),
+                                opaque_metadata: None,
+                            }],
+                            usage: Some((dense_prompt_tokens, 600)),
+                            cached_tokens: None,
+                            cost_usd: None,
+                            timing: None,
+                            truncated: false,
+                        })
+                    } else {
+                        Ok(provider::Reply {
+                            text: Some("Finished without thrashing.".into()),
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                            usage: Some((dense_prompt_tokens, 20)),
+                            cached_tokens: None,
+                            cost_usd: None,
+                            timing: None,
+                            truncated: false,
+                        })
+                    }
+                })
+            }
+            fn dry_run_request(
+                &self,
+                _messages: &[Message],
+                _tools: &[tools::ToolSpec],
+            ) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+
+        let mut reg = tools::Registry::new();
+        reg.register(Box::new(EchoTool));
+        let budget = crate::context::ContextBudget {
+            context_window: 262_144,
+            reserve_output_tokens: 65_536,
+            compact_threshold_pct: 90,
+        };
+        let mut ctx_mgr = ContextManager::new(budget);
+        let mut policy =
+            policy::Policy::default().with_override("echo_big", policy::Decision::Allow);
+        let cfg = Config {
+            max_turns: 20,
+            temperature: None,
+        };
+
+        // Pre-seed 22 prior turns (~180k dense tokens of bulky tool outputs + tiny reasoning)
+        // so the run crosses 221,184 on turn 4 with only small reasoning available to Phase 1a.
+        let mut history = vec![Message::System("sys".into()), Message::User("go".into())];
+        for i in 0..22 {
+            history.push(Message::Assistant {
+                text: None,
+                reasoning: Some("r".repeat(1_200)),
+                tool_calls: vec![crate::message::ToolCall {
+                    id: format!("seed-{i}"),
+                    name: "echo_big".into(),
+                    arguments: "{}".into(),
+                    opaque_metadata: None,
+                }],
+            });
+            history.push(Message::ToolResult {
+                call_id: format!("seed-{i}"),
+                content: "0123456789abcdef\n".repeat(1_500),
+                is_error: false,
+            });
+        }
+
+        let provider = DenseProvider {
+            main_calls: AtomicUsize::new(0),
+            stage2_calls: AtomicUsize::new(0),
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let (outcome, compacted_events) = tokio::join!(
+            run_cancellable_with_hooks(
+                Runtime {
+                    provider: &provider,
+                    config: &cfg,
+                    registry: &reg,
+                },
+                TurnState {
+                    policy: &mut policy,
+                    history: &mut history,
+                    session: None,
+                    context: &mut ctx_mgr,
+                },
+                tx,
+                std::future::pending::<()>(),
+                TurnHooks::default(),
+            ),
+            async move {
+                let mut comps = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    if let AgentEvent::Compacted { stage, summary } = ev {
+                        comps.push((stage, summary));
+                    }
+                }
+                comps
+            }
+        );
+
+        assert!(matches!(outcome, TurnOutcome::Completed(Ok(()))));
+        assert!(
+            !compacted_events.is_empty(),
+            "expected at least one compaction once crossing 221k"
+        );
+        // Without anchor preservation + hysteresis, Stage 1 would fire on EVERY turn (8+ times)
+        // while only trimming ~500 tok of reasoning. With hysteresis, one compaction escalates
+        // cleanly to reclaim real headroom so total compactions stay <= 2 across all 13 turns.
+        assert!(
+            compacted_events.len() <= 2,
+            "compaction thrashed instead of reclaiming headroom: {compacted_events:?}"
+        );
+        assert!(
+            compacted_events
+                .iter()
+                .any(|(stage, summary)| *stage == 2 || summary.contains("tool output(s)")),
+            "expected escalation past tiny Phase 1a reasoning trim: {compacted_events:?}"
         );
     }
 }

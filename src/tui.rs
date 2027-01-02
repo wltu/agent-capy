@@ -1361,6 +1361,8 @@ pub async fn run_repl_tui(
                     let report = repl::format_codeintel_command(
                         #[cfg(feature = "codeintel")]
                         codeintel.as_ref(),
+                        #[cfg(feature = "codeintel")]
+                        &app_config.codeintel,
                         &args,
                     )
                     .await;
@@ -1887,11 +1889,12 @@ pub async fn run_repl_tui(
                                             }
                                             crate::remove_codeintel_tools(&mut registry);
                                             if effective.codeintel.enabled
-                                                && let Ok(new_ci) =
-                                                    capy_codeintel::CodeIntel::start(
+                                                && let Ok(Some(new_ci)) =
+                                                    capy_codeintel::CodeIntel::start_if_eligible(
                                                         cwd,
                                                         new_guard.clone(),
                                                         effective.codeintel.clone(),
+                                                        true,
                                                     )
                                                     .await
                                             {
@@ -2442,6 +2445,7 @@ async fn handle_tui_parallel(ctx: TuiParallelCtx<'_>, args_raw: &str) {
             judge_model: parsed.judge_model.as_deref(),
             shared_target: parsed.shared_target,
             allow_writes: ctx.allow_writes,
+            dangerously_allow_all: false,
             no_sandbox: ctx.cli_no_sandbox,
             fail_closed_sandbox: false,
             quiet_warnings: true,

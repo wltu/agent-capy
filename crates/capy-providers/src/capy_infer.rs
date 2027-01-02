@@ -1,3 +1,4 @@
+use crate::openai_compat::{CompatProfile, OpenAiCompatClient};
 use capy_core::message::Message;
 #[cfg(unix)]
 use capy_core::message::ToolCall;
@@ -17,39 +18,108 @@ pub const DEFAULT_SOCKET_PATH: &str = "/tmp/capy-infer.sock";
 #[cfg(unix)]
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Native Unix domain socket NDJSON client for the local `capy-infer` MLX daemon.
+const HTTP_PROFILE: CompatProfile = CompatProfile {
+    id: "capy-infer",
+    display_name: "capy-infer",
+    unreachable_hint: " Is `capy-infer serve --http ...` running?",
+    status_hint: http_status_hint,
+    send_session_id: true,
+    retry_transient: false,
+};
+
+fn http_status_hint(status: reqwest::StatusCode) -> &'static str {
+    use reqwest::StatusCode;
+    match status {
+        StatusCode::BAD_REQUEST => {
+            "\nhint: capy-infer rejected the request (check tool schemas or parameters with --dry-run)"
+        }
+        StatusCode::SERVICE_UNAVAILABLE => {
+            "\nhint: capy-infer inference worker is busy or still loading weights"
+        }
+        s if s.is_server_error() => {
+            "\nhint: check the capy-infer server log for engine or memory errors"
+        }
+        _ => "",
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Transport {
+    Unix(String),
+    Http(OpenAiCompatClient),
+}
+
+/// Native client for the local `capy-infer` MLX daemon.
 ///
-/// Zero ML dependencies are linked into the `capy` binary; this client speaks
-/// single-line NDJSON over a Unix domain socket and relies on socket close
-/// (drop) for immediate cooperative generation cancellation.
+/// Zero ML dependencies are linked into the `capy` binary. By default this
+/// client speaks single-line NDJSON over a Unix domain socket (relying on
+/// socket drop for immediate cooperative cancellation). When given an
+/// `http://` or `https://` endpoint (e.g. from inside a Docker container
+/// reaching `http://host.docker.internal:8080/v1`), it speaks SSE over
+/// `capy-infer`'s OpenAI-compatible HTTP endpoint while still forwarding
+/// `max_completion_tokens` and `session_id` for disk KV persistence.
 #[derive(Debug, Clone)]
 pub struct CapyInferProvider {
-    socket_path: String,
+    transport: Transport,
     model: String,
     max_tokens: Option<u32>,
 }
 
+pub(crate) fn is_http_endpoint(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+pub(crate) fn normalize_http_v1_base(endpoint: &str) -> String {
+    let base = endpoint.trim().trim_end_matches('/');
+    if let Some(prefix) = base.strip_suffix("/chat/completions") {
+        prefix.trim_end_matches('/').to_string()
+    } else if base.ends_with("/v1") {
+        base.to_string()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
+fn normalize_http_url(endpoint: &str) -> String {
+    format!("{}/chat/completions", normalize_http_v1_base(endpoint))
+}
+
 impl CapyInferProvider {
     pub fn new(endpoint: &str, model: impl Into<String>, max_tokens: Option<u32>) -> Self {
+        let model = model.into();
         let trimmed = endpoint.trim();
-        let socket_path = trimmed
-            .strip_prefix("unix://")
-            .unwrap_or(trimmed)
-            .to_string();
-        let socket_path = if socket_path.is_empty() {
-            DEFAULT_SOCKET_PATH.to_string()
+        let transport = if is_http_endpoint(trimmed) {
+            let url = normalize_http_url(trimmed);
+            Transport::Http(OpenAiCompatClient::new(
+                HTTP_PROFILE,
+                url,
+                model.clone(),
+                None,
+                max_tokens,
+            ))
         } else {
-            socket_path
+            let socket_path = trimmed
+                .strip_prefix("unix://")
+                .unwrap_or(trimmed)
+                .to_string();
+            let socket_path = if socket_path.is_empty() {
+                DEFAULT_SOCKET_PATH.to_string()
+            } else {
+                socket_path
+            };
+            Transport::Unix(socket_path)
         };
         Self {
-            socket_path,
-            model: model.into(),
+            transport,
+            model,
             max_tokens,
         }
-    }
-
-    pub fn socket_path(&self) -> &str {
-        &self.socket_path
     }
 
     fn build_request_payload(
@@ -63,7 +133,11 @@ impl CapyInferProvider {
             .map(|msg| match msg {
                 Message::System(content) => json!({ "role": "system", "content": content }),
                 Message::User(content) => json!({ "role": "user", "content": content }),
-                Message::Assistant { text, tool_calls } => {
+                Message::Assistant {
+                    text,
+                    reasoning,
+                    tool_calls,
+                } => {
                     let mut obj = serde_json::Map::new();
                     obj.insert("role".into(), json!("assistant"));
                     if let Some(t) = text {
@@ -72,6 +146,9 @@ impl CapyInferProvider {
                         obj.insert("content".into(), json!(""));
                     } else {
                         obj.insert("content".into(), Value::Null);
+                    }
+                    if let Some(r) = reasoning.as_deref().filter(|s| !s.is_empty()) {
+                        obj.insert("reasoning_content".into(), json!(r));
                     }
                     if !tool_calls.is_empty() {
                         let calls: Vec<Value> = tool_calls
@@ -96,7 +173,7 @@ impl CapyInferProvider {
                 } => json!({
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": content,
+                    "content": capy_core::media::display_text(content),
                 }),
             })
             .collect();
@@ -166,6 +243,8 @@ enum UdsEvent {
         usage: UdsUsage,
         #[serde(default)]
         decode_ms: Option<f64>,
+        #[serde(default)]
+        finish_reason: Option<String>,
     },
     Error {
         message: String,
@@ -214,7 +293,10 @@ impl Provider for CapyInferProvider {
     }
 
     fn endpoint_display(&self) -> &str {
-        &self.socket_path
+        match &self.transport {
+            Transport::Unix(path) => path,
+            Transport::Http(client) => client.endpoint_display(),
+        }
     }
 
     fn chat_stream<'a>(
@@ -224,8 +306,11 @@ impl Provider for CapyInferProvider {
         options: ChatOptions<'a>,
         sink: Option<mpsc::Sender<StreamEvent>>,
     ) -> ChatFuture<'a> {
+        let socket_path = match &self.transport {
+            Transport::Http(client) => return client.chat_stream(messages, tools, options, sink),
+            Transport::Unix(path) => path.clone(),
+        };
         let payload = self.build_request_payload(messages, tools, options);
-        let socket_path = self.socket_path.clone();
 
         Box::pin(async move {
             #[cfg(not(unix))]
@@ -304,6 +389,7 @@ impl Provider for CapyInferProvider {
                 let mut reader = BufReader::new(reader);
                 let mut line_buf = Vec::new();
                 let mut text = String::new();
+                let mut reasoning = String::new();
                 let mut tool_calls = Vec::new();
                 let mut first_token_ms: Option<u64> = None;
                 let mut stopped_early = false;
@@ -365,6 +451,7 @@ impl Provider for CapyInferProvider {
                                 first_token_ms = Some(started.elapsed().as_millis() as u64);
                             }
                             progress.reasoning_bytes += delta.len();
+                            reasoning.push_str(&delta);
                             if !crate::emit_sink(&sink, StreamEvent::Reasoning(delta)).await {
                                 stopped_early = true;
                                 break;
@@ -402,22 +489,35 @@ impl Provider for CapyInferProvider {
                                 break;
                             }
                         }
-                        UdsEvent::Done { usage, decode_ms } => {
+                        UdsEvent::Done {
+                            usage,
+                            decode_ms,
+                            finish_reason,
+                        } => {
                             let total_ms = started.elapsed().as_millis() as u64;
                             let ttft_ms = first_token_ms.unwrap_or(total_ms);
                             let decode_ms = decode_ms
                                 .filter(|ms| ms.is_finite() && *ms > 0.0)
                                 .map(|ms| ms.round() as u64);
+                            let truncated = finish_reason.as_deref() == Some("length")
+                                || (finish_reason.is_none()
+                                    && self
+                                        .max_tokens
+                                        .is_some_and(|m| m > 0 && usage.completion_tokens >= m));
                             return Ok(Reply {
                                 text: (!text.is_empty()).then_some(text),
+                                reasoning: (!reasoning.is_empty()).then_some(reasoning),
                                 tool_calls,
                                 usage: Some((usage.prompt_tokens, usage.completion_tokens)),
+                                cached_tokens: None,
+                                cost_usd: None,
                                 timing: Some(RequestTiming {
                                     prompt_tokens: usage.prompt_tokens,
                                     ttft_ms,
                                     total_ms,
                                     decode_ms,
                                 }),
+                                truncated,
                             });
                         }
                         UdsEvent::Error { message } => {
@@ -434,9 +534,13 @@ impl Provider for CapyInferProvider {
                 if stopped_early {
                     return Ok(Reply {
                         text: (!text.is_empty()).then_some(text),
+                        reasoning: (!reasoning.is_empty()).then_some(reasoning),
                         tool_calls,
                         usage: None,
+                        cached_tokens: None,
+                        cost_usd: None,
                         timing: None,
+                        truncated: false,
                     });
                 }
 
@@ -446,8 +550,15 @@ impl Provider for CapyInferProvider {
     }
 
     fn dry_run_request(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
-        serde_json::to_value(self.build_request_payload(messages, tools, ChatOptions::default()))
-            .expect("UdsRequestPayload serialization is infallible")
+        match &self.transport {
+            Transport::Http(client) => client.dry_run_request(messages, tools),
+            Transport::Unix(_) => serde_json::to_value(self.build_request_payload(
+                messages,
+                tools,
+                ChatOptions::default(),
+            ))
+            .expect("UdsRequestPayload serialization is infallible"),
+        }
     }
 }
 
@@ -541,6 +652,7 @@ mod tests {
         server.await.unwrap();
         let reply = reply.unwrap();
         assert_eq!(reply.text.as_deref(), Some("Checking now."));
+        assert_eq!(reply.reasoning.as_deref(), Some("Need to inspect main.rs."));
         assert_eq!(reply.tool_calls.len(), 1);
         assert_eq!(reply.tool_calls[0].name, "read_file");
         assert_eq!(reply.tool_calls[0].arguments, r#"{"path":"src/main.rs"}"#);
@@ -591,12 +703,13 @@ mod tests {
     #[test]
     fn empty_endpoint_defaults_and_dry_run_serializes_multi_turn_messages() {
         let provider = CapyInferProvider::new("unix://", "muse-glimmer-1.5-4bit", Some(512));
-        assert_eq!(provider.socket_path(), DEFAULT_SOCKET_PATH);
+        assert_eq!(provider.endpoint_display(), DEFAULT_SOCKET_PATH);
 
         let msgs = [
             Message::System("sys".into()),
             Message::User("hi".into()),
             Message::Assistant {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
@@ -717,5 +830,154 @@ mod tests {
         ));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uds_done_event_sets_truncated_from_finish_reason_and_max_tokens_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("capy-infer-trunc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let frames = [
+                r#"{"type":"done","usage":{"prompt_tokens":10,"completion_tokens":64},"finish_reason":"length"}"#,
+                r#"{"type":"done","usage":{"prompt_tokens":10,"completion_tokens":128},"finish_reason":"stop"}"#,
+                r#"{"type":"done","usage":{"prompt_tokens":10,"completion_tokens":128}}"#,
+                r#"{"type":"done","usage":{"prompt_tokens":10,"completion_tokens":127}}"#,
+            ];
+            for frame in frames {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let _ = lines.next_line().await;
+                writer.write_all(frame.as_bytes()).await.unwrap();
+                writer.write_all(b"\n").await.unwrap();
+                writer.flush().await.unwrap();
+            }
+        });
+
+        let provider = CapyInferProvider::new(sock.to_str().unwrap(), "m", Some(128));
+        let msgs = [Message::User("hi".into())];
+
+        let r1 = provider
+            .chat_stream(&msgs, &[], ChatOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(r1.truncated, "finish_reason=length must set truncated");
+
+        let r2 = provider
+            .chat_stream(&msgs, &[], ChatOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(
+            !r2.truncated,
+            "finish_reason=stop must not set truncated even at max_tokens"
+        );
+
+        let r3 = provider
+            .chat_stream(&msgs, &[], ChatOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(
+            r3.truncated,
+            "missing finish_reason at completion_tokens >= max_tokens must fall back to truncated"
+        );
+
+        let r4 = provider
+            .chat_stream(&msgs, &[], ChatOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(
+            !r4.truncated,
+            "missing finish_reason below max_tokens must not set truncated"
+        );
+
+        server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capy_infer_provider_http_forwards_session_id_and_max_tokens() {
+        let raw = include_str!("../../../fixtures/stream_plain.txt");
+        let (url, seen_reqs) = crate::testutil::fake_ollama_stream(vec![(
+            200,
+            "text/event-stream",
+            vec![raw.as_bytes().to_vec()],
+        )])
+        .await;
+
+        let normalized = CapyInferProvider::new(
+            "http://host.docker.internal:8080/v1/",
+            "muse-glimmer-1.5-4bit",
+            Some(4096),
+        );
+        assert_eq!(normalized.name(), "capy-infer");
+        assert_eq!(
+            normalized.endpoint_display(),
+            "http://host.docker.internal:8080/v1/chat/completions"
+        );
+        let dry = normalized.dry_run_request(&[Message::User("hi".into())], &[]);
+        assert_eq!(dry["max_completion_tokens"], 4096);
+
+        let base_no_v1 =
+            CapyInferProvider::new("HTTP://127.0.0.1:8080", "muse-glimmer-1.5-4bit", Some(4096));
+        assert_eq!(
+            base_no_v1.endpoint_display(),
+            "HTTP://127.0.0.1:8080/v1/chat/completions"
+        );
+
+        let provider = CapyInferProvider::new(&url, "muse-glimmer-1.5-4bit", Some(4096));
+        let msgs = [Message::User("hello over http".into())];
+        let reply = provider
+            .chat_stream(
+                &msgs,
+                &[],
+                ChatOptions {
+                    reasoning_effort: Some("medium"),
+                    temperature: Some(0.0),
+                    seed: None,
+                    session_id: Some("sess-http-99"),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(reply.text.is_some());
+
+        let reqs = seen_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["max_completion_tokens"], 4096);
+        assert_eq!(reqs[0]["session_id"], "sess-http-99");
+        assert_eq!(reqs[0]["model"], "muse-glimmer-1.5-4bit");
+    }
+
+    #[test]
+    fn capy_infer_dry_run_forwards_reasoning_content_on_both_transports() {
+        let msgs = [
+            Message::User("task".into()),
+            Message::Assistant {
+                text: None,
+                reasoning: Some("full design plan".into()),
+                tool_calls: vec![capy_core::message::ToolCall {
+                    id: "call_1".into(),
+                    name: "todo_write".into(),
+                    arguments: r#"{"todos":[]}"#.into(),
+                    opaque_metadata: None,
+                }],
+            },
+        ];
+
+        for endpoint in ["http://127.0.0.1:8080/v1", "/tmp/capy-infer.sock"] {
+            let provider = CapyInferProvider::new(endpoint, "muse-glimmer-1.5-4bit", Some(4096));
+            let payload = provider.dry_run_request(&msgs, &[]);
+            assert_eq!(
+                payload["messages"][1]["reasoning_content"], "full design plan",
+                "endpoint={endpoint} payload={payload}"
+            );
+        }
     }
 }

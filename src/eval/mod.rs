@@ -1952,7 +1952,7 @@ async fn init_trial_git_repo(work_dir: &Path) -> Result<()> {
         &["config", "user.name", "Capy Eval"],
         &["config", "user.email", "eval@capy.local"],
         &["add", "-A"],
-        &["commit", "-m", "initial"],
+        &["commit", "--no-gpg-sign", "--no-verify", "-m", "initial"],
     ] {
         let out = Command::new("git")
             .current_dir(work_dir)
@@ -2094,6 +2094,23 @@ async fn run_check_command(
             )),
             stderr_tail: None,
         }),
+        Err(capy_core::tool::ToolError::TimeoutWithOutput { stdout, stderr, .. }) => {
+            let combined = if stderr.trim().is_empty() {
+                stdout
+            } else if stdout.trim().is_empty() {
+                stderr
+            } else {
+                format!("{stderr}\n{stdout}")
+            };
+            let tail = tail_chars(&combined, 1_500);
+            Ok(CheckCommandOutcome {
+                passed: false,
+                failure_msg: Some(format!(
+                    "check command timed out after {CHECK_CMD_TIMEOUT_SECS}s"
+                )),
+                stderr_tail: (!tail.is_empty()).then_some(tail),
+            })
+        }
         Err(e) => Err(anyhow::anyhow!("failed to run check command `{prog}`: {e}")),
     }
 }
@@ -2433,7 +2450,7 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
                 turn_had_real_tool_call = true;
             }
             StreamJsonEvent::ToolCallArguments { id, arguments } => {
-                call_args.entry(id).or_default().push_str(&arguments);
+                call_args.insert(id, arguments);
             }
             StreamJsonEvent::ToolResult {
                 id,
@@ -2442,6 +2459,7 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
                 is_error,
                 malformed_kind,
             } => {
+                let recorded_args = call_args.remove(&id);
                 // `agent.rs` only emits `TurnDone` after the final text-only turn, so
                 // reset per-turn text state once a tool result completes so faked calls
                 // on Turn 2+ are not masked by Turn 1's real tool call.
@@ -2451,9 +2469,9 @@ pub fn parse_stream_json_metrics(ndjson: &str) -> StreamMetrics {
                 if is_error {
                     if name == "edit_file" {
                         metrics.edit_failures += 1;
-                        let target_path = call_args
-                            .get(&id)
-                            .and_then(|raw| extract_json_path_field(raw))
+                        let target_path = recorded_args
+                            .as_deref()
+                            .and_then(extract_json_path_field)
                             .unwrap_or_else(|| "<unknown>".into());
                         let count = edit_failures_by_path.entry(target_path).or_insert(0);
                         *count += 1;
@@ -3532,6 +3550,7 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
             StreamJsonEvent::Usage {
                 prompt_tokens: 1200,
                 completion_tokens: 250,
+                cached_tokens: None,
                 cost_usd: Some(0.001),
                 decode_tok_s: Some(12.5),
             },
@@ -3545,6 +3564,7 @@ allow_run = [["python3", "*"], ["pytest", "*"]]
             StreamJsonEvent::Usage {
                 prompt_tokens: 1800,
                 completion_tokens: 400,
+                cached_tokens: None,
                 cost_usd: Some(0.002),
                 decode_tok_s: Some(11.0),
             },

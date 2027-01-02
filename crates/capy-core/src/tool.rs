@@ -15,8 +15,8 @@ pub mod limits {
     use std::time::Duration;
 
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-    pub const READ_LIMIT: usize = 10_000;
-    pub const MAX_LINE_BYTES: usize = 250;
+    pub const READ_LIMIT: usize = 32_000;
+    pub const MAX_LINE_BYTES: usize = 500;
     pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
     pub const GLOB_MAX_RESULTS: usize = 200;
     pub const GREP_MAX_MATCHES: usize = 50;
@@ -52,10 +52,16 @@ pub enum ToolError {
     EditFailed(String),
     #[error(
         "command timed out and was killed after {0:?}. It may have partly run \
-         (check for changes it made); its output is not shown. Try a faster command, \
+         (check for changes it made); no output was captured. Try a faster command, \
          limit its work (e.g. one test, `head`), or run it in the background."
     )]
     Timeout(Duration),
+    #[error("{}", format_timeout_with_output(*.timeout, stdout, stderr))]
+    TimeoutWithOutput {
+        timeout: Duration,
+        stdout: String,
+        stderr: String,
+    },
     #[error("denied by policy: {0}")]
     Denied(String),
     #[error("{0}")]
@@ -84,6 +90,39 @@ impl ToolError {
             root: root.to_path_buf(),
         }
     }
+
+    pub fn timeout_with_output(timeout: Duration, stdout: String, stderr: String) -> Self {
+        if stdout.trim_end().is_empty() && stderr.trim_end().is_empty() {
+            Self::Timeout(timeout)
+        } else {
+            Self::TimeoutWithOutput {
+                timeout,
+                stdout,
+                stderr,
+            }
+        }
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_) | Self::TimeoutWithOutput { .. })
+    }
+}
+
+fn format_timeout_with_output(timeout: Duration, stdout: &str, stderr: &str) -> String {
+    let mut text = format!(
+        "command timed out and was killed after {timeout:?}. It may have partly run \
+         (check for changes it made). Partial output before timeout:\n"
+    );
+    for (label, stream) in [("stdout", stdout), ("stderr", stderr)] {
+        let s = stream.trim_end();
+        if !s.is_empty() {
+            text.push_str(&format!("{label}:\n{s}\n"));
+        }
+    }
+    text.push_str(
+        "Try a faster command, limit its work (e.g. one test, `head`), or run it in the background.",
+    );
+    text
 }
 
 /// Classifies whether a tool's effects can be undone by restoring workspace files.
@@ -207,9 +246,130 @@ where
 // field's `["integer", "null"]` reduced to `"integer"`, and no `format` (uint64
 // and the like) on properties.
 pub fn flat_schema<T: JsonSchema>() -> Value {
-    let mut schema = serde_json::to_value(schemars::schema_for!(T)).expect("a schema is JSON");
+    let generator = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|s| s.inline_subschemas = true)
+        .into_generator();
+    let mut schema =
+        serde_json::to_value(generator.into_root_schema_for::<T>()).expect("a schema is JSON");
     sanitize_object_schema(&mut schema);
     schema
+}
+
+/// Max external tool name length portable across Claude (128), ChatGPT (64), and Gemini (64).
+pub const MAX_EXTERNAL_TOOL_NAME_LEN: usize = 64;
+/// Cap external tool descriptions so untrusted MCP/WASM plugins cannot bloat prompts.
+pub const MAX_EXTERNAL_DESCRIPTION_BYTES: usize = 1_000;
+const MAX_JSON_PREVIEW_BYTES: usize = 1_500;
+
+/// Sanitizes an external tool identifier segment to `[a-zA-Z0-9_-]`.
+pub fn sanitize_external_ident(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Truncates a namespaced external tool name to `MAX_EXTERNAL_TOOL_NAME_LEN` bytes,
+/// appending a deterministic 8-hex-char FNV-1a hash suffix to prevent collisions.
+pub fn truncate_hashed_tool_name(full: String) -> String {
+    if full.len() <= MAX_EXTERNAL_TOOL_NAME_LEN {
+        return full;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in full.as_bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let keep = MAX_EXTERNAL_TOOL_NAME_LEN.saturating_sub(9);
+    format!("{}_{hash:08x}", &full[..keep])
+}
+
+/// Prefixes and caps an external MCP/WASM tool description to `MAX_EXTERNAL_DESCRIPTION_BYTES`.
+pub fn sanitize_external_description(prefix: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let prefixed = if trimmed.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix} {trimmed}")
+    };
+    if prefixed.len() <= MAX_EXTERNAL_DESCRIPTION_BYTES {
+        return prefixed;
+    }
+    let cut = prefixed.floor_char_boundary(MAX_EXTERNAL_DESCRIPTION_BYTES.saturating_sub(3));
+    format!("{}...", &prefixed[..cut])
+}
+
+/// Validates that `input` is a JSON object and formats a bounded preview for MCP/WASM approvals.
+pub fn format_json_tool_preview(
+    full_name: &str,
+    header: &str,
+    input: &Value,
+) -> Result<String, ToolError> {
+    if !input.is_object() {
+        return Err(ToolError::InvalidInput(format!(
+            "{full_name} expects a JSON object of arguments, got {input}"
+        )));
+    }
+    let pretty = serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string());
+    let args = if pretty.len() > MAX_JSON_PREVIEW_BYTES {
+        let cut = pretty.floor_char_boundary(MAX_JSON_PREVIEW_BYTES);
+        format!(
+            "{}\n[... truncated {} of {} bytes]",
+            &pretty[..cut],
+            cut,
+            pretty.len()
+        )
+    } else {
+        pretty
+    };
+    Ok(format!("{header}\n{args}"))
+}
+
+fn sanitize_schema_node(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    obj.remove("format");
+    if let Some(Value::Array(types)) = obj.get("type")
+        && let Some(t) = types.iter().find(|t| *t != "null").cloned()
+    {
+        obj.insert("type".into(), t);
+    }
+    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        for prop in props.values_mut() {
+            sanitize_schema_node(prop);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        if let Some(arr) = items.as_array_mut() {
+            for item in arr {
+                sanitize_schema_node(item);
+            }
+        } else {
+            sanitize_schema_node(items);
+        }
+    }
+    if let Some(addl) = obj.get_mut("additionalProperties") {
+        sanitize_schema_node(addl);
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            for branch in branches {
+                sanitize_schema_node(branch);
+            }
+        }
+    }
 }
 
 /// Normalizes a JSON schema object (built-in or external MCP) into a flat
@@ -228,16 +388,7 @@ pub fn sanitize_object_schema(schema: &mut Value) {
     if !obj.get("properties").is_some_and(Value::is_object) {
         obj.insert("properties".into(), Value::Object(serde_json::Map::new()));
     }
-    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
-        for prop in props.values_mut().filter_map(Value::as_object_mut) {
-            prop.remove("format");
-            if let Some(Value::Array(types)) = prop.get("type")
-                && let Some(t) = types.iter().find(|t| *t != "null").cloned()
-            {
-                prop.insert("type".into(), t);
-            }
-        }
-    }
+    sanitize_schema_node(schema);
 }
 
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
@@ -321,8 +472,17 @@ impl Registry {
     }
 }
 
+const BAD_ARGS_PREVIEW_BYTES: usize = 512;
+
 fn bad_args(spec: &ToolSpec, got: impl fmt::Display) -> String {
-    format!("{} expected {}: got {got}", spec.name, spec.parameters)
+    let raw = got.to_string();
+    let preview = if raw.len() > BAD_ARGS_PREVIEW_BYTES {
+        let cut = raw.floor_char_boundary(BAD_ARGS_PREVIEW_BYTES);
+        format!("{}… [truncated: {} total bytes]", &raw[..cut], raw.len())
+    } else {
+        raw
+    };
+    format!("{} expected {}: got {preview}", spec.name, spec.parameters)
 }
 
 /// The model's raw arguments string as JSON, for `tool`.
@@ -359,5 +519,84 @@ pub fn truncate_line(line: &str) -> Cow<'_, str> {
         Cow::Owned(format!("{}…", &line[..cut]))
     } else {
         Cow::Borrowed(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_object_schema_recursively_strips_format_and_nullable_type_arrays() {
+        let mut schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Outer",
+            "type": "object",
+            "properties": {
+                "count": { "type": ["integer", "null"], "format": "uint32" },
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "timeout_secs": { "type": ["integer", "null"], "format": "uint64" }
+                        }
+                    }
+                },
+                "meta": {
+                    "type": "object",
+                    "additionalProperties": { "type": ["string", "null"], "format": "uri" }
+                }
+            }
+        });
+        sanitize_object_schema(&mut schema);
+        assert!(schema.get("$schema").is_none());
+        assert_eq!(schema["properties"]["count"]["type"], "integer");
+        assert!(schema["properties"]["count"].get("format").is_none());
+        let nested = &schema["properties"]["items"]["items"]["properties"]["timeout_secs"];
+        assert_eq!(nested["type"], "integer");
+        assert!(nested.get("format").is_none());
+        let addl = &schema["properties"]["meta"]["additionalProperties"];
+        assert_eq!(addl["type"], "string");
+        assert!(addl.get("format").is_none());
+    }
+
+    #[test]
+    fn timeout_with_output_falls_back_on_blank_and_formats_partial_streams() {
+        let plain =
+            ToolError::timeout_with_output(Duration::from_secs(5), "   \n".into(), "\t".into());
+        assert!(matches!(plain, ToolError::Timeout(d) if d == Duration::from_secs(5)));
+        assert!(plain.is_timeout());
+
+        let with_out = ToolError::timeout_with_output(
+            Duration::from_secs(10),
+            "step 1 ok\n".into(),
+            "waiting on lock\n".into(),
+        );
+        assert!(with_out.is_timeout());
+        let rendered = with_out.to_string();
+        assert!(rendered.contains("stdout:\nstep 1 ok"), "{rendered}");
+        assert!(rendered.contains("stderr:\nwaiting on lock"), "{rendered}");
+    }
+
+    #[test]
+    fn bad_args_caps_oversized_malformed_arguments() {
+        let spec = ToolSpec {
+            name: "bash".into(),
+            description: String::new(),
+            parameters: json!({"type": "object", "required": ["command"]}),
+        };
+        let huge = format!("{{\"command\":\"{}\"", "a".repeat(20_000));
+        let msg = bad_args(&spec, &huge);
+        assert!(
+            msg.len() < 1_024,
+            "expected capped error message, got {} bytes",
+            msg.len()
+        );
+        assert!(
+            msg.contains(&format!("[truncated: {} total bytes]", huge.len())),
+            "{msg}"
+        );
     }
 }

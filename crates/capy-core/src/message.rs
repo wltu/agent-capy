@@ -8,6 +8,8 @@ pub enum Message {
     User(String),
     Assistant {
         text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
         tool_calls: Vec<ToolCall>,
     },
     ToolResult {
@@ -41,5 +43,31 @@ mod tests {
 
         let reserialized = serde_json::to_value(&parsed).unwrap();
         assert!(reserialized.get("opaque_metadata").is_none());
+    }
+
+    #[test]
+    fn assistant_message_reasoning_is_backward_compatible_and_round_trips() {
+        let legacy = r#"{"role":"assistant","content":{"text":"hi","tool_calls":[]}}"#;
+        let parsed: Message = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            Message::Assistant {
+                text: Some("hi".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            }
+        );
+        let legacy_out = serde_json::to_value(&parsed).unwrap();
+        assert!(legacy_out["content"].get("reasoning").is_none());
+
+        let with_reasoning = Message::Assistant {
+            text: None,
+            reasoning: Some("think step".into()),
+            tool_calls: Vec::new(),
+        };
+        let encoded = serde_json::to_string(&with_reasoning).unwrap();
+        assert!(encoded.contains("think step"), "{encoded}");
+        let decoded: Message = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_reasoning);
     }
 }

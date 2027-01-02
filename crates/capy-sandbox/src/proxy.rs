@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -129,11 +129,6 @@ pub fn default_audit_log_path() -> Option<PathBuf> {
     user_data_dir().map(|d| d.join("audit").join("egress.jsonl"))
 }
 
-/// Standard proxy environment variables injected into sandboxed child processes.
-pub fn proxy_env_vars(proxy_url: &str) -> Vec<(String, String)> {
-    capy_core::sandbox::proxy_env_vars(proxy_url)
-}
-
 /// Normalized host allowlist matcher supporting exact domains and `*.domain.tld` suffixes.
 #[derive(Debug, Clone)]
 pub struct HostAllowlist {
@@ -214,107 +209,7 @@ pub fn normalize_host(raw: &str) -> Option<String> {
     Some(stripped.to_ascii_lowercase())
 }
 
-/// Returns true iff `ip` is a public, globally routable unicast address.
-///
-/// Rejects loopback, RFC1918, link-local / cloud metadata (`169.254.0.0/16`), CGNAT
-/// (`100.64.0.0/10`), unspecified (`0.0.0.0/8`, `::`), broadcast, multicast, reserved /
-/// documentation / benchmarking ranges, IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`),
-/// and IPv4-mapped IPv6 (`::ffff:x.y.z.w`) pointing to any blocked IPv4 range.
-pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_globally_routable_v4(v4),
-        IpAddr::V6(v6) => is_globally_routable_v6(v6),
-    }
-}
-
-fn is_globally_routable_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _d] = ip.octets();
-    // 0.0.0.0/8 ("this network" / unspecified)
-    if a == 0 {
-        return false;
-    }
-    // 10.0.0.0/8 (RFC1918)
-    if a == 10 {
-        return false;
-    }
-    // 100.64.0.0/10 (RFC6598 CGNAT / shared address space)
-    if a == 100 && (64..=127).contains(&b) {
-        return false;
-    }
-    // 127.0.0.0/8 (loopback)
-    if a == 127 {
-        return false;
-    }
-    // 169.254.0.0/16 (link-local & cloud metadata 169.254.169.254)
-    if a == 169 && b == 254 {
-        return false;
-    }
-    // 172.16.0.0/12 (RFC1918)
-    if a == 172 && (16..=31).contains(&b) {
-        return false;
-    }
-    // 192.0.0.0/24 (IETF protocol assignments)
-    if a == 192 && b == 0 && c == 0 {
-        return false;
-    }
-    // 192.0.2.0/24 (TEST-NET-1)
-    if a == 192 && b == 0 && c == 2 {
-        return false;
-    }
-    // 192.168.0.0/16 (RFC1918)
-    if a == 192 && b == 168 {
-        return false;
-    }
-    // 198.18.0.0/15 (benchmarking)
-    if a == 198 && (b == 18 || b == 19) {
-        return false;
-    }
-    // 198.51.100.0/24 (TEST-NET-2)
-    if a == 198 && b == 51 && c == 100 {
-        return false;
-    }
-    // 203.0.113.0/24 (TEST-NET-3)
-    if a == 203 && b == 0 && c == 113 {
-        return false;
-    }
-    // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + 255.255.255.255 broadcast)
-    if a >= 224 {
-        return false;
-    }
-    true
-}
-
-fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_globally_routable_v4(mapped);
-    }
-    let segs = ip.segments();
-    // Only permit native IPv6 inside IANA global unicast `2000::/3`.
-    // This rejects unspecified `::`, loopback `::1`, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`,
-    // SIIT `::ffff:0:0/96`, discard `100::/64`, ULA `fc00::/7`, link-local `fe80::/10`,
-    // site-local `fec0::/10`, and multicast `ff00::/8`.
-    if (segs[0] & 0xe000) != 0x2000 {
-        return false;
-    }
-    // Reject IETF protocol assignments `2001::/23` (covers Teredo `2001::/32`,
-    // benchmarking `2001:2::/48`, ORCHID, etc.).
-    if segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0x0000 {
-        return false;
-    }
-    // Documentation `2001:db8::/32`
-    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
-        return false;
-    }
-    // 6to4 `2002::/16` (embeds arbitrary IPv4 addresses)
-    if segs[0] == 0x2002 {
-        return false;
-    }
-    // Documentation `3fff::/20` (RFC 9637)
-    if segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000 {
-        return false;
-    }
-    true
-}
+pub use capy_core::sandbox::is_globally_routable_ip;
 
 struct ProxyState {
     allowlist: HostAllowlist,

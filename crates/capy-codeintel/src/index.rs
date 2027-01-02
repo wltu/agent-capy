@@ -87,26 +87,7 @@ impl CodeIndex {
         let mut candidates = Vec::new();
         let mut overflow: VecDeque<(PathBuf, Language)> = VecDeque::new();
 
-        let filter_guard = options.path_guard.clone();
-        let walker = WalkBuilder::new(&root)
-            .hidden(false)
-            .follow_links(false)
-            .sort_by_file_path(Ord::cmp)
-            .filter_entry(move |entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                if is_ignored_dir(entry) {
-                    return false;
-                }
-                if let Some(guard) = &filter_guard
-                    && guard.is_denied(entry.path())
-                {
-                    return false;
-                }
-                true
-            })
-            .build();
+        let walker = build_workspace_walker(&root, options.path_guard.as_ref(), true);
 
         for entry in walker.filter_map(Result::ok) {
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -617,7 +598,75 @@ pub(crate) fn is_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case(".git")
         || name == "target"
         || name == "node_modules"
+        || name == ".venv"
+        || name == "__pycache__"
         || name == ".worktrees"
+}
+
+fn build_workspace_walker(root: &Path, guard: Option<&PathGuard>, sort: bool) -> ignore::Walk {
+    let filter_guard = guard.cloned();
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .require_git(false)
+        .parents(false)
+        .follow_links(false);
+    if sort {
+        builder.sort_by_file_path(Ord::cmp);
+    }
+    builder
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if is_ignored_dir(entry) {
+                return false;
+            }
+            if let Some(g) = &filter_guard
+                && g.is_denied(entry.path())
+            {
+                return false;
+            }
+            true
+        })
+        .build()
+}
+
+/// Counts indexable source files under `root`, stopping early once `limit` is reached.
+///
+/// Used by `CodeIntel::start_if_eligible` to skip tree-sitter indexing, repo-map injection,
+/// and symbol tool registration on tiny repositories without paying parse cost.
+pub fn count_supported_files_up_to(
+    root: impl AsRef<Path>,
+    guard: Option<&PathGuard>,
+    limit: usize,
+) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let root_path = root.as_ref();
+    let root = root_path
+        .canonicalize()
+        .unwrap_or_else(|_| root_path.to_path_buf());
+    let walker = build_workspace_walker(&root, guard, false);
+
+    let mut count = 0usize;
+    for entry in walker.filter_map(Result::ok) {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let abs_path = entry.into_path();
+        if Language::from_path(&abs_path).is_none() {
+            continue;
+        }
+        if std::fs::metadata(&abs_path).is_ok_and(|m| m.len() <= crate::MAX_INDEX_FILE_BYTES) {
+            count += 1;
+            if count >= limit {
+                break;
+            }
+        }
+    }
+    count
 }
 
 fn is_ignored_dir(entry: &ignore::DirEntry) -> bool {

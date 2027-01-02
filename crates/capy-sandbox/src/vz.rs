@@ -13,7 +13,7 @@ use capy_core::sandbox::SandboxError;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 /// Kernel command line for Apple Virtualization.framework Linux guest.
 pub const VZ_BOOT_ARGS: &str = "console=hvc0 root=/dev/vda ro init=/sbin/init";
@@ -76,7 +76,7 @@ impl Drop for VzConnGuard {
 
 /// Live macOS Apple `Virtualization.framework` microVM session implementing [`MicroVmTransport`].
 pub struct VzMicroVm {
-    handle: Arc<Mutex<Option<SendHandle>>>,
+    handle: Arc<RwLock<Option<SendHandle>>>,
 }
 
 impl VzMicroVm {
@@ -124,16 +124,16 @@ impl VzMicroVm {
         }
 
         Ok(Self {
-            handle: Arc::new(Mutex::new(Some(SendHandle(raw)))),
+            handle: Arc::new(std::sync::RwLock::new(Some(SendHandle(raw)))),
         })
     }
 }
 
 fn connect_vsock_blocking(
-    handle: &Mutex<Option<SendHandle>>,
+    handle: &std::sync::RwLock<Option<SendHandle>>,
     port: u32,
 ) -> Result<VzConnGuard, SandboxError> {
-    let guard = handle.lock().unwrap();
+    let guard = handle.read().unwrap();
     let Some(ref h) = *guard else {
         return Err(SandboxError::Unavailable(
             "VZ microVM already stopped".into(),
@@ -174,7 +174,7 @@ impl MicroVmTransport for VzMicroVm {
     }
 
     fn shutdown(&self) {
-        if let Ok(mut guard) = self.handle.lock()
+        if let Ok(mut guard) = self.handle.write()
             && let Some(h) = guard.take()
         {
             unsafe { capy_vz_stop(h.0) };
@@ -230,11 +230,40 @@ fn read_exact_fd(fd: c_int, mut buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn set_vsock_io_timeout(fd: c_int, secs: libc::time_t) {
+    let tv = libc::timeval {
+        tv_sec: secs,
+        tv_usec: 0,
+    };
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+}
+
 fn sync_rpc_over_conn(conn: &VzConnGuard, req: &VmRequest) -> Result<VmResponse, SandboxError> {
     let fd = conn.raw_fd();
     if fd < 0 {
         return Err(SandboxError::Unavailable("invalid VZ vsock fd".into()));
     }
+    let timeout_secs: libc::time_t = match req {
+        VmRequest::Ping => 2,
+        VmRequest::Exec { timeout_secs, .. } => (*timeout_secs as libc::time_t).saturating_add(15),
+        _ => 30,
+    };
+    set_vsock_io_timeout(fd, timeout_secs);
     let payload = serde_json::to_vec(req)
         .map_err(|e| SandboxError::InvalidPolicy(format!("vm request json encode: {e}")))?;
     if payload.len() > MAX_FRAME_BYTES {

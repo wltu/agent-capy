@@ -150,6 +150,7 @@ fn classify_input(line: &str) -> ReplInput<'_> {
 
 pub(crate) async fn format_codeintel_command(
     #[cfg(feature = "codeintel")] codeintel: Option<&std::sync::Arc<capy_codeintel::CodeIntel>>,
+    #[cfg(feature = "codeintel")] ci_cfg: &capy_core::config::CodeIntelConfig,
     raw_args: &str,
 ) -> String {
     #[cfg(not(feature = "codeintel"))]
@@ -160,6 +161,13 @@ pub(crate) async fn format_codeintel_command(
     #[cfg(feature = "codeintel")]
     {
         let Some(ci) = codeintel else {
+            if ci_cfg.enabled {
+                return format!(
+                    "Code intelligence was skipped (repository has fewer than {} supported source files; \
+                     set `[codeintel] min_files = 0` or pass `--codeintel treesitter` / `--codeintel full` to force).",
+                    ci_cfg.min_files
+                );
+            }
             return "Code intelligence is disabled (enable `[codeintel] enabled = true` or omit `--codeintel off`)."
                 .into();
         };
@@ -448,11 +456,12 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                                             }
                                             crate::remove_codeintel_tools(&mut env.registry);
                                             if effective.codeintel.enabled
-                                                && let Ok(new_ci) =
-                                                    capy_codeintel::CodeIntel::start(
+                                                && let Ok(Some(new_ci)) =
+                                                    capy_codeintel::CodeIntel::start_if_eligible(
                                                         cwd,
                                                         guard.clone(),
                                                         effective.codeintel.clone(),
+                                                        true,
                                                     )
                                                     .await
                                             {
@@ -1031,6 +1040,8 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                     let report = format_codeintel_command(
                         #[cfg(feature = "codeintel")]
                         env.codeintel.as_ref(),
+                        #[cfg(feature = "codeintel")]
+                        &env.app_config.codeintel,
                         args,
                     )
                     .await;

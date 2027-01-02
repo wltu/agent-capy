@@ -526,6 +526,7 @@ pub async fn run_server(cfg: ServeConfig) -> Result<()> {
             .route("/health", get(http_health))
             .route("/v1/models", get(http_models))
             .route("/v1/chat/completions", post(http_chat_completions))
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_UDS_REQUEST_BYTES))
             .with_state(state.clone());
         let listener = TcpListener::bind(&addr)
             .await
@@ -2032,6 +2033,22 @@ async fn http_models(State(state): State<AppState>) -> Json<JsonValue> {
     }))
 }
 
+const DEFAULT_MAX_TOKENS: usize = 16384;
+const MAX_ALLOWED_TOKENS: usize = 32768;
+
+fn resolve_max_tokens(requested: Option<usize>) -> std::result::Result<usize, String> {
+    let n = requested.unwrap_or(DEFAULT_MAX_TOKENS);
+    if n == 0 {
+        return Err("max_tokens must be at least 1".into());
+    }
+    if n > MAX_ALLOWED_TOKENS {
+        return Err(format!(
+            "max_tokens ({n}) exceeds server limit ({MAX_ALLOWED_TOKENS})"
+        ));
+    }
+    Ok(n)
+}
+
 #[derive(Debug, Deserialize)]
 struct OpenAiChatRequest {
     #[allow(dead_code)]
@@ -2104,8 +2121,19 @@ async fn http_chat_completions(
         response_format: req.response_format,
     };
 
+    let max_tokens = match resolve_max_tokens(req.max_tokens.or(req.max_completion_tokens)) {
+        Ok(n) => n,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": msg}})),
+            )
+                .into_response();
+        }
+    };
+
     let gen_params = GenerateParams {
-        max_tokens: req.max_tokens.or(req.max_completion_tokens).unwrap_or(512),
+        max_tokens,
         temperature: req.temperature.unwrap_or(0.0),
         stop_token_ids: Vec::new(),
         prefill_step_size: 0,
@@ -2532,6 +2560,14 @@ async fn handle_uds_client(stream: tokio::net::UnixStream, state: AppState) -> R
         }
     };
 
+    let max_tokens = match resolve_max_tokens(req.max_tokens) {
+        Ok(n) => n,
+        Err(message) => {
+            write_ndjson(&mut writer, &UdsEvent::Error { message }).await?;
+            return Ok(());
+        }
+    };
+
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(cancel.clone());
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2544,7 +2580,7 @@ async fn handle_uds_client(stream: tokio::net::UnixStream, state: AppState) -> R
             response_format: req.response_format,
         },
         gen_params: GenerateParams {
-            max_tokens: req.max_tokens.unwrap_or(512),
+            max_tokens,
             temperature: req.temperature.unwrap_or(0.0),
             stop_token_ids: Vec::new(),
             prefill_step_size: 0,

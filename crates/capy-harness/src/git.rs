@@ -39,7 +39,7 @@ async fn run_git_untruncated(
     let out = capy_tools::git::run_git_untruncated(root, args, GIT_TIMEOUT)
         .await
         .map_err(|e| match e {
-            capy_core::tool::ToolError::Timeout(_) => HarnessError::Git(format!(
+            e if e.is_timeout() => HarnessError::Git(format!(
                 "git {} timed out after {}s",
                 args.join(" "),
                 GIT_TIMEOUT.as_secs()

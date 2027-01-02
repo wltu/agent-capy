@@ -139,9 +139,8 @@ pub async fn plan_undo(
             .checkpoints
             .iter()
             .filter(|cp| cp.step <= to_step)
-            .filter_map(|cp| CheckpointTarget::from_recorded(cp).map(|t| (cp.step, t)))
-            .max_by_key(|(step, _)| *step)
-            .map(|(_, t)| t)
+            .max_by_key(|cp| cp.step)
+            .and_then(CheckpointTarget::from_recorded)
     } else {
         None
     };
@@ -265,9 +264,8 @@ pub async fn plan_redo(
             .checkpoints
             .iter()
             .filter(|cp| cp.step <= timeline.active_step)
-            .filter_map(|cp| CheckpointTarget::from_recorded(cp).map(|t| (cp.step, t)))
-            .max_by_key(|(step, _)| *step)
-            .map(|(_, t)| t)
+            .max_by_key(|cp| cp.step)
+            .and_then(CheckpointTarget::from_recorded)
         {
             Some(cur_target) => !mgr.working_tree_matches(&cur_target).await.unwrap_or(false),
             None => true,
@@ -419,6 +417,7 @@ mod tests {
                 .unwrap();
             writer
                 .append(&SessionEvent::AssistantMessage {
+                    reasoning: None,
                     text: Some(format!("done {turn}")),
                     tool_calls: Vec::new(),
                     ts: session::utc_now_rfc3339(),
@@ -537,6 +536,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("done".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),
@@ -627,6 +627,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: None,
                 tool_calls: vec![capy_core::message::ToolCall {
                     id: "c1".into(),
@@ -647,6 +648,7 @@ mod tests {
             .unwrap();
         writer
             .append(&SessionEvent::AssistantMessage {
+                reasoning: None,
                 text: Some("Done".into()),
                 tool_calls: Vec::new(),
                 ts: session::utc_now_rfc3339(),

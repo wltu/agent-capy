@@ -3,7 +3,8 @@ use capy_core::agent::{CheckpointFuture, CheckpointHook};
 use capy_core::config::{CheckpointBackend, CheckpointsConfig};
 use capy_core::session::{self, CheckpointKind, RecordedCheckpoint, SessionEvent};
 use capy_tools::git::{
-    DEFAULT_GIT_TIMEOUT, is_git_repo, run_git_untruncated, run_git_with_env, run_git_with_stdin,
+    DEFAULT_GIT_TIMEOUT, EPHEMERAL_CAPY_GIT_EXCLUDES, is_ephemeral_capy_path, is_git_repo,
+    run_git_untruncated, run_git_with_env, run_git_with_stdin,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -195,22 +196,6 @@ pub struct PruneReport {
     pub removed_cow_dirs: usize,
 }
 
-fn is_ephemeral_capy_rel(rel: &str) -> bool {
-    let norm = rel.replace('\\', "/");
-    EPHEMERAL_CAPY_REL_PATHS
-        .iter()
-        .any(|p| norm == *p || norm.starts_with(&format!("{p}/")))
-}
-
-fn git_exclude_pathspecs() -> Vec<String> {
-    let mut specs = Vec::with_capacity(EPHEMERAL_CAPY_REL_PATHS.len() + 1);
-    specs.push(".".to_string());
-    for p in EPHEMERAL_CAPY_REL_PATHS {
-        specs.push(format!(":(exclude){p}"));
-    }
-    specs
-}
-
 /// Computes total byte size of non-ignored untracked files in a git repo (excluding ephemeral `.capy/`).
 pub async fn untracked_bytes_in_git_repo(repo_root: &Path) -> Result<u64, ReplayError> {
     let out = run_git_untruncated(
@@ -228,7 +213,7 @@ pub async fn untracked_bytes_in_git_repo(repo_root: &Path) -> Result<u64, Replay
     let mut total = 0u64;
     for rel_bytes in out.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         let rel_lossy = String::from_utf8_lossy(rel_bytes);
-        if is_ephemeral_capy_rel(&rel_lossy) {
+        if is_ephemeral_capy_path(&rel_lossy) {
             continue;
         }
         let full = repo_root.join(path_from_git_bytes(rel_bytes));
@@ -273,11 +258,9 @@ async fn write_working_tree_oid(
     }
     let envs = [("GIT_INDEX_FILE", index_path.as_os_str())];
 
-    let specs = git_exclude_pathspecs();
-    let mut add_args: Vec<&str> = vec!["add", "-A", "--"];
-    for s in &specs {
-        add_args.push(s.as_str());
-    }
+    let mut add_args: Vec<&str> = Vec::with_capacity(EPHEMERAL_CAPY_GIT_EXCLUDES.len() + 4);
+    add_args.extend_from_slice(&["add", "-A", "--", "."]);
+    add_args.extend_from_slice(EPHEMERAL_CAPY_GIT_EXCLUDES);
     let add = run_git_with_env(repo_root, &add_args, &envs, DEFAULT_GIT_TIMEOUT).await?;
     if !add.success() {
         return Err(ReplayError::Git(format!(
@@ -598,7 +581,7 @@ impl GitCheckpointStore {
             let rel_lossy = String::from_utf8_lossy(&rel_bytes);
             if rel_lossy == ".git"
                 || rel_lossy.starts_with(".git/")
-                || is_ephemeral_capy_rel(&rel_lossy)
+                || is_ephemeral_capy_path(&rel_lossy)
             {
                 continue;
             }
@@ -1432,7 +1415,8 @@ impl CheckpointManager {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let label = format!("safety-{ms}");
+        let seq = STEP_LABEL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let label = format!("safety-{ms}-{seq}");
         match self.create_checkpoint(session_id, &label).await? {
             CheckpointCreateOutcome::Created { target, .. } => Ok(Some(target)),
             CheckpointCreateOutcome::SkippedSizeCap { .. } | CheckpointCreateOutcome::Disabled => {

@@ -49,6 +49,7 @@ const TOOL_DEFAULTS: &[(&str, &str)] = &[
     ("grep", include_str!("../prompts/tools/grep.md")),
     ("run", include_str!("../prompts/tools/run.md")),
     ("bash", include_str!("../prompts/tools/bash.md")),
+    ("bash_job", include_str!("../prompts/tools/bash_job.md")),
     ("outline", include_str!("../prompts/tools/outline.md")),
     (
         "find_definition",
@@ -58,6 +59,7 @@ const TOOL_DEFAULTS: &[(&str, &str)] = &[
         "find_references",
         include_str!("../prompts/tools/find_references.md"),
     ),
+    ("todo_write", include_str!("../prompts/tools/todo_write.md")),
 ];
 
 pub fn render_default_tool(name: &str, timeout_secs: u64) -> String {

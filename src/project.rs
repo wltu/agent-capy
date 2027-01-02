@@ -470,9 +470,10 @@ async fn run_init_impl(
     let codeintel = if app_config.codeintel.enabled {
         let mut ci_cfg = app_config.codeintel.clone();
         ci_cfg.lsp = false;
-        capy_codeintel::CodeIntel::start_with_options(cwd, path_guard.clone(), ci_cfg, false)
+        capy_codeintel::CodeIntel::start_if_eligible(cwd, path_guard.clone(), ci_cfg, false)
             .await
             .ok()
+            .flatten()
     } else {
         None
     };
@@ -1155,14 +1156,15 @@ impl ChainState {
 
         #[cfg(feature = "codeintel")]
         if env.app_config.codeintel.enabled {
-            match capy_codeintel::CodeIntel::start(
+            match capy_codeintel::CodeIntel::start_if_eligible(
                 project_root,
                 path_guard.clone(),
                 env.app_config.codeintel.clone(),
+                true,
             )
             .await
             {
-                Ok(ci) => {
+                Ok(Some(ci)) => {
                     crate::attach_codeintel_to_registry(
                         &ci,
                         &mut registry,
@@ -1173,6 +1175,7 @@ impl ChainState {
                     );
                     self.codeintel = Some(ci);
                 }
+                Ok(None) => {}
                 Err(err) => {
                     if !env.quiet_warnings {
                         eprintln!("{DIM}warning: code intelligence unavailable: {err}{RESET}");

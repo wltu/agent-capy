@@ -33,12 +33,14 @@ impl CliCodeIntelMode {
                 enabled: Some(true),
                 repo_map: Some(true),
                 lsp: Some(false),
+                min_files: Some(0),
                 ..config::PartialCodeIntelConfig::default()
             },
             Self::Full => config::PartialCodeIntelConfig {
                 enabled: Some(true),
                 repo_map: Some(true),
                 lsp: Some(true),
+                min_files: Some(0),
                 ..config::PartialCodeIntelConfig::default()
             },
         }

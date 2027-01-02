@@ -80,6 +80,9 @@ impl McpManager {
                 command: cfg.command.clone(),
                 args: cfg.args.clone(),
                 env: cfg.env.clone(),
+                url: cfg.url.clone(),
+                transport: cfg.transport.clone(),
+                headers: cfg.headers.clone(),
             };
             join_set.spawn(async move {
                 let session =

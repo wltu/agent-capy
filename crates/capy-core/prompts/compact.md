@@ -6,5 +6,6 @@ Write a concise, factual summary covering:
 3. Key technical decisions and findings from reading code or running commands/tests.
 4. Errors encountered and whether they were resolved or remain open.
 5. Exact next steps still remaining.
+6. Active `todo_write` checklist items and their statuses (`pending`, `in_progress`, `completed`, `cancelled`), if any.
 
 Do not invent details. Keep file paths, command names, test names, and error messages exact. Output plain text only.

@@ -344,6 +344,29 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
         }
     }
 
+    struct SystemdScopeGuard(Option<String>);
+
+    impl SystemdScopeGuard {
+        fn disarm(&mut self) -> Option<String> {
+            self.0.take()
+        }
+    }
+
+    impl Drop for SystemdScopeGuard {
+        fn drop(&mut self) {
+            if let Some(unit) = self.0.take() {
+                // Best-effort non-blocking teardown so cancelled futures or orphaned grandchildren
+                // never linger in a systemd user scope.
+                let _ = std::process::Command::new("systemctl")
+                    .args(["--user", "stop", &format!("{unit}.scope")])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+    }
+
     impl Drop for CgroupScope {
         fn drop(&mut self) {
             self.kill_and_cleanup();
@@ -525,6 +548,7 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
             _ => None,
         };
 
+        let mut systemd_guard = SystemdScopeGuard(systemd_unit);
         let mut child = cmd
             .spawn()
             .map_err(|e| SandboxError::Unavailable(format!("failed to spawn command: {e}")))?;
@@ -541,10 +565,27 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
             Ok::<_, std::io::Error>((r_out, r_err, status))
         };
 
+        let cleanup_scope_async = |sc: Option<CgroupScope>| async move {
+            if let Some(sc) = sc {
+                let _ = tokio::task::spawn_blocking(move || {
+                    sc.kill_and_cleanup();
+                    std::mem::forget(sc);
+                })
+                .await;
+            }
+        };
+
         match tokio::time::timeout(req.timeout, fut).await {
             Ok(Ok((stdout, stderr, status))) => {
-                if let Some(sc) = scope {
-                    sc.kill_and_cleanup();
+                cleanup_scope_async(scope).await;
+                if let Some(unit) = systemd_guard.disarm() {
+                    let _ = tokio::process::Command::new("systemctl")
+                        .args(["--user", "stop", &format!("{unit}.scope")])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .await;
                 }
                 Ok(SandboxExecOutput {
                     exit_code: status.code(),
@@ -555,16 +596,15 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
                 })
             }
             Ok(Err(e)) => {
-                if let Some(sc) = scope {
-                    sc.kill_and_cleanup();
-                }
+                cleanup_scope_async(scope).await;
+                drop(systemd_guard);
                 Err(SandboxError::Unavailable(format!("command I/O error: {e}")))
             }
             Err(_) => {
                 if let Some(ref sc) = scope {
                     sc.signal_kill();
                 }
-                if let Some(ref unit) = systemd_unit {
+                if let Some(unit) = systemd_guard.disarm() {
                     let _ = tokio::process::Command::new("systemctl")
                         .args(["--user", "stop", &format!("{unit}.scope")])
                         .stdin(std::process::Stdio::null())
@@ -575,9 +615,7 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
                 }
                 let _ = child.start_kill();
                 let _ = child.wait().await;
-                if let Some(sc) = scope {
-                    sc.kill_and_cleanup();
-                }
+                cleanup_scope_async(scope).await;
                 Ok(SandboxExecOutput {
                     exit_code: None,
                     signal: Some(libc::SIGKILL),

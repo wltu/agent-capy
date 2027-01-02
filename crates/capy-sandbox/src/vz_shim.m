@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -46,7 +47,17 @@ static ssize_t write_retry(int fd, const uint8_t *buf, size_t len) {
     return n;
 }
 
+static void set_fd_io_timeout(int fd, int secs) {
+    struct timeval tv;
+    tv.tv_sec = secs;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 static void pump_fd_bidirectional(int fd_a, int fd_b) {
+    set_fd_io_timeout(fd_a, 120);
+    set_fd_io_timeout(fd_b, 120);
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
     dispatch_group_t grp = dispatch_group_create();
 
@@ -77,7 +88,7 @@ static void pump_fd_bidirectional(int fd_a, int fd_b) {
             }
         }
     done_ba:
-        shutdown(fd_a, SHUT_WR);
+        shutdown(fd_a, SHUT_RDWR);
     });
 
     dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
@@ -290,7 +301,7 @@ void *capy_vz_boot(
                 [dev setSocketListener:handle.proxyListener forPort:proxy_vsock_port];
             }
             [vm startWithCompletionHandler:^(NSError * _Nullable err) {
-                if (atomic_load(&flag->timedOut)) {
+                if (atomic_exchange(&flag->timedOut, true)) {
                     // Caller already timed out: stop the VM immediately so it never leaks as a zombie.
                     if (!err && vm.canStop) {
                         [vm stopWithCompletionHandler:^(NSError * _Nullable stopErr) {
@@ -306,7 +317,18 @@ void *capy_vz_boot(
 
         long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
         if (waited != 0) {
-            atomic_store(&flag->timedOut, true);
+            if (atomic_exchange(&flag->timedOut, true)) {
+                // Completion handler claimed ownership right as our wait expired; wait for its
+                // signal and tear down the started VM so nothing leaks.
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                if (!startErr && vm.canStop) {
+                    dispatch_async(queue, ^{
+                        [vm stopWithCompletionHandler:^(NSError * _Nullable stopErr) {
+                            (void)stopErr;
+                        }];
+                    });
+                }
+            }
             write_err(err_buf, err_len, @"timed out starting Apple Virtualization.framework VM");
             return NULL;
         }
@@ -345,7 +367,7 @@ void *capy_vz_connect_vsock(void *raw_handle, uint32_t port, char *err_buf, size
             }
             VZVirtioSocketDevice *dev = (VZVirtioSocketDevice *)handle.vm.socketDevices[0];
             [dev connectToPort:port completionHandler:^(VZVirtioSocketConnection * _Nullable conn, NSError * _Nullable err) {
-                if (atomic_load(&flag->timedOut)) {
+                if (atomic_exchange(&flag->timedOut, true)) {
                     if (conn) {
                         [conn close];
                     }
@@ -362,9 +384,15 @@ void *capy_vz_connect_vsock(void *raw_handle, uint32_t port, char *err_buf, size
             }];
         });
 
-        long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
         if (waited != 0) {
-            atomic_store(&flag->timedOut, true);
+            if (atomic_exchange(&flag->timedOut, true)) {
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                if (outConn && outConn.conn) {
+                    [outConn.conn close];
+                    outConn.conn = nil;
+                }
+            }
             write_err(err_buf, err_len, @"timed out connecting to guest vsock port");
             return NULL;
         }

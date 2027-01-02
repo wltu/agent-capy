@@ -8,10 +8,10 @@ A terminal AI coding agent in Rust for macOS and Linux. Run `capy` with no subco
 
 ## Highlights
 
-- **Four providers behind one trait**: Local **Ollama** plus **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini** with shared SSE streaming, live model discovery, daily `models.dev` pricing & context-window sync, and optional Cargo features (`--no-default-features` builds strictly local Ollama).
+- **Five providers behind one trait**: Local **Ollama** and **`capy-infer`** (Apple Silicon MLX daemon over UDS/HTTP) plus **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini** with shared SSE streaming, live model discovery, daily `models.dev` pricing & context-window sync, and optional Cargo features (`--no-default-features` builds strictly local Ollama).
 - **Interactive capybara TUI (`capy-tui`)**: Streaming Markdown rendering, copy-friendly single-column layout with stacked `Tools` strip (`F2`/`Alt+T`), mouse-wheel chat scrolling, drag-to-copy, `/copy` (`Alt+Y`), built-in & custom color themes (`/theme`), searchable `/` slash-command palette, scrollable diff approvals, `--ascii` mode, and `--no-tui` `reedline` fallback.
 - **IDE code-selection bridge (`/ide`)**: Send highlighted code from VS Code, Cursor, or Zed (`Cmd+Shift+L`) directly into the active `capy` terminal as context chips over a local mode-`0600` Unix socket.
-- **Safety & OS sandboxing**: Seven built-in tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run`, `bash`) plus stdio MCP servers (`mcp__<server>__<tool>`) behind a single `Policy` choke point, unified `PathGuard`, mode-`0600` credential storage, and OS-level kernel sandboxing (macOS Seatbelt / Linux Landlock). See [SECURITY.md](SECURITY.md).
+- **Safety & OS sandboxing**: Eight built-in tools (`read_file` with UTF-8 paging and multimodal PNG/JPEG/GIF/WebP support, `write_file`, `edit_file`, `glob`, `grep`, `run`, `bash`, `todo_write`) plus tree-sitter/LSP code-intelligence tools, WebAssembly plugins (`wasm__*`), and stdio/SSE/Streamable-HTTP MCP servers (`mcp__<server>__<tool>`) behind a single `Policy` choke point, unified `PathGuard`, mode-`0600` credential storage, and OS-level kernel/microVM sandboxing (macOS Seatbelt / Linux Landlock / Firecracker / Apple VZ). See [SECURITY.md](SECURITY.md).
 - **Durable project memory & autonomous runs**: In-session `/plan`, `/features`, `/feature`, and crash-resumable `/run` workflows backed by `.capy/features.json`, `verify.toml`, `handoff.json` context resets, Planner/Generator/Evaluator roles, sprint contracts, stub detection, and a live `/run` dashboard.
 - **Headless CI pipelines & evals**: Deny-by-default one-shot execution (`capy -p` with `text`, `json`, and `stream-json` output and typed exit codes) plus the standalone `capy-eval` benchmark runner. See [CHANGELOG.md](CHANGELOG.md).
 
@@ -145,6 +145,10 @@ capy-eval compare evals/results/<baseline>.jsonl evals/results/<current>.jsonl
 
 Recorded gate evaluation reports live under [`evals/`](evals/): [`gate1`](evals/gate1.md) · [`gate2`](evals/gate2.md) · [`gate3`](evals/gate3.md) · [`gate4`](evals/gate4.md) · [`gate5`](evals/gate5.md) · [`gate6`](evals/gate6.md) · [`gate7`](evals/gate7.md) · [`gate8`](evals/gate8.md) · [`gate9`](evals/gate9.md) · [`gate10`](evals/gate10.md) · [`gate11`](evals/gate11.md) · [`gate12`](evals/gate12.md).
 
+### External benchmarks (Terminal-Bench & SWE-bench)
+
+External Harbor-based harness comparisons (`capy` vs. `pi` and `opencode-v2` across 163 unique tasks / 489 trials on `deepseek/deepseek-v4.1-flash-1214`) live under [`benchmarks/`](benchmarks/README.md). In the latest run ([`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)), `capy` completed all 163 tasks with **0 exceptions**, scoring **47/50 (94.0%)** on SWE-bench Verified, **47/50 (94.0%)** on SWE-bench Multilingual, and **20/63 (31.7%)** on Terminal-Bench CPU-only (**114/163 = 69.9%** overall).
+
 ## CLI reference (`capy`)
 
 | Flag | Default | Purpose |
@@ -152,11 +156,18 @@ Recorded gate evaluation reports live under [`evals/`](evals/): [`gate1`](evals/
 | `-p, --print` | `false` | Headless mode: no prompts, no TUI/REPL, deny-by-default permissions, quiet stderr (required for one-shot prompts and `-p "/..."` workflows) |
 | `--output-format` | `text` | Headless output format: `text`, `json`, or `stream-json` (requires `-p`) |
 | `--allow-writes` | `false` | Allow `write_file` and `edit_file` without prompting (`deny_*` rules and `PathGuard` still win) |
+| `--dangerously-allow-all` | `false` | Auto-allow file writes, `run`, and `bash` in headless `-p` mode (for disposable containers; explicit deny rules and `PathGuard` still win) |
+| `--allow-outside-root` | `false` | Allow file tools to read/write paths outside the canonicalized project root (for disposable benchmark containers; requires `-p`, explicit deny rules still win) |
+| `--codeintel` | *(config)* | Override code intelligence mode: `off`, `treesitter`, or `full` (`treesitter`/`full` force activation regardless of `min_files`) |
+| `--attempts` | `1` | Run `N` parallel worktree attempts in `-p` mode (with `--check`, `--model-judge`, `--apply`, `--concurrency`, `--model-concurrency`) |
+| `--isolation` | *(config)* | Isolation mode override for `/run`: `auto`, `cow`, or `microvm` |
+| `--overlay <PATH>` | | Load a `capy-eval` tuning overlay TOML |
+| `--trust-wasm <NAME=SHA256>` | | Pre-approve a WASM tool digest non-interactively |
 | `--trust` | `false` | Trust `.capy/verify.toml` and `.capy/features.json` non-interactively (requires `-p`) |
 | `--dry-run` | `false` | Print the provider request JSON (including discovered MCP tool schemas) without calling the model (requires `-p`) |
 | `-c, --continue` | | Resume the most recent saved session for this project |
 | `--resume <NAME_OR_ID>` | | Resume a specific saved session by name, full ID, or unique prefix |
-| `--provider` | `ollama` | Provider override: `ollama`, `anthropic`, `openai`, or `gemini` |
+| `--provider` | `ollama` | Provider override: `ollama`, `anthropic`, `openai`, `gemini`, or `capy-infer` |
 | `-m, --model` | *(config)* | Model name override (takes priority over saved config without mutating files) |
 | `-e, --endpoint` | *(per provider)* | Provider API base URL override |
 | `--temperature` | *(provider default)* | Sampling temperature forwarded to the provider (`0.0..=2.0`) |
@@ -234,23 +245,32 @@ deny_paths = []                       # extra globs added to built-in secret-pat
 
 - **Root (`agent-capy` / `capy` & `capy-eval` binaries):** CLI argument parsing (`src/main.rs`), exit-code classification (`src/exit.rs`), terminal rendering (`src/cli.rs`), interactive REPL (`src/repl.rs`), TUI driver (`src/tui.rs`), setup & diagnostics (`src/setup.rs`, `src/diagnostics.rs`), IDE socket bridge (`src/ide.rs`, `editors/vscode/`), project-memory & long-run drivers (`src/project.rs`, `src/run.rs`), headless text/JSON/NDJSON runner (`src/headless.rs`), and the standalone `capy-eval` binary (`src/bin/capy_eval.rs`, `src/eval/`).
 - **`crates/capy-core`:** `Message`, `Provider`, `Tool`, and `Sandbox` traits, `Registry`, `agent` loop (`AgentEvent`, `MalformedKind`, parallel read-only dispatch), `ContextManager`, `Policy`, `SessionWriter`, `AppConfig`, `Prompts`, and terminal text sanitization (zero `reqwest`, `rmcp`, `clap`, `ratatui`, or `landlock`).
-- **`crates/capy-tools`:** 7 built-in tools, sandboxed command executor (`exec.rs`), `PathGuard`, and `AGENTS.md` loader.
-- **`crates/capy-providers`:** Shared `sse` parser, Ollama OpenAI-compatible client (with feature-gated `openai` support), feature-gated native `anthropic`, and feature-gated native `gemini`.
+- **`crates/capy-tools`:** 8 built-in tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run`, `bash`, `todo_write`), sandboxed command executor (`exec.rs`), `PathGuard`, and `AGENTS.md` loader.
+- **`crates/capy-providers`:** Shared `sse` parser, Ollama OpenAI-compatible client (with feature-gated `openai` and `capy-infer` UDS/HTTP support), feature-gated native `anthropic`, and feature-gated native `gemini`.
+- **`crates/capy-codeintel`:** Tree-sitter symbol indexing, PageRank repo map, live watcher, and LSP integration (`outline`, `find_definition`, `find_references`, post-edit diagnostics).
+- **`crates/capy-replay`:** Offline session replay and git/CoW checkpoint `/undo`, `/redo`, and `/fork`.
+- **`crates/capy-wasm` & `crates/capy-wasm-sdk`:** Capability-sandboxed WASI Preview 2 WebAssembly tool host and guest SDK.
+- **`crates/capy-eval`:** Statistical evaluation, dataset split, and tuning overlay engine behind `capy-eval`.
 - **`crates/capy-mcp`:** `rmcp` stdio client, `McpTool` adapter, and `McpManager` lifecycle handler.
-- **`crates/capy-harness`:** Durable project memory (`features.json`, `verify.toml`, `progress.md`, tamper guard), `handoff.json` resets, Planner/Generator/Evaluator roles, sprint contracts, stub scanner, and crash-resumable `RunController` (`RunEvent`).
-- **`crates/capy-sandbox`:** OS-level command isolation via macOS `/usr/bin/sandbox-exec` (Seatbelt) and Linux Landlock.
+- **`crates/capy-harness`:** Durable project memory (`features.json`, `verify.toml`, `progress.md`, tamper guard), `handoff.json` resets, Planner/Generator/Evaluator roles, sprint contracts, parallel worktree runner, stub scanner, and crash-resumable `RunController` (`RunEvent`).
+- **`crates/capy-sandbox` & `crates/capy-vm-agent`:** OS-level command isolation via macOS `/usr/bin/sandbox-exec` (Seatbelt), Linux Landlock/NetNS/cgroups v2, egress proxy, CoW workspaces, and Firecracker / Apple VZ microVMs (with excluded guest agent `crates/capy-vm-agent`).
+- **`crates/capy-infer`:** Excluded standalone Apple Silicon MLX inference daemon with RadixAttention, disk KV cache, `llguidance` grammar, and speculative decoding.
 - **`crates/capy-tui`:** Pure-consumer `ratatui` interface (panic-safe terminal guard, streaming Markdown conversation, drag-to-copy & `/copy`, scrollable diff approval modal, stacked tool activity strip, live `/run` dashboard, original capybara mascot & bath-level context meter).
 
-Optional Cargo features (`default = ["openai", "anthropic", "gemini", "mcp", "sandbox", "tui"]`):
+Optional Cargo features (`default = ["openai", "anthropic", "gemini", "capy-infer", "mcp", "sandbox", "tui", "codeintel", "wasm"]`):
 
 ```sh
-cargo build                                              # full stack (all providers, MCP, OS sandbox, TUI)
-cargo build --no-default-features                        # strictly local-only build (Ollama + plain REPL; omits cloud, MCP, sandbox, TUI)
+cargo build                                              # full stack (all providers, codeintel, WASM, MCP, OS sandbox, TUI)
+cargo build --no-default-features                        # strictly local-only build (Ollama + plain REPL; omits cloud, MCP, sandbox, TUI, codeintel, wasm)
 cargo build --no-default-features --features openai      # Ollama + OpenAI
 cargo build --no-default-features --features anthropic   # Ollama + Anthropic
 cargo build --no-default-features --features gemini      # Ollama + Gemini
+cargo build --no-default-features --features capy-infer  # Ollama + capy-infer client
 cargo build --no-default-features --features mcp         # Ollama + MCP
 cargo build --no-default-features --features sandbox     # Ollama + OS sandbox
+cargo build --no-default-features --features microvm     # Ollama + OS sandbox + Firecracker/VZ microVMs
+cargo build --no-default-features --features codeintel   # Ollama + tree-sitter/LSP code intelligence
+cargo build --no-default-features --features wasm        # Ollama + WebAssembly tools
 cargo build --no-default-features --features tui         # Ollama + capybara TUI
 ```
 
@@ -259,24 +279,24 @@ cargo build --no-default-features --features tui         # Ollama + capybara TUI
 - **Prompt overrides:** Built-in prompts live in `crates/capy-core/prompts/` (`system.md`, `compact.md`, `tools/<name>.md`). Place overrides under `$XDG_CONFIG_HOME/capy/prompts/` (or `~/.config/capy/prompts/`). Project `.capy/prompts/` directories are ignored.
 - **`AGENTS.md`:** If `<project_root>/AGENTS.md` is a regular UTF-8 file inside the canonicalized project root, `capy` appends it after core safety rules inside a fenced `<project_instructions path="AGENTS.md">` block (capped at 16 KB).
 - **Sessions:** Non-dry-run sessions (interactive and headless) are logged as append-only, per-line-flushed JSONL under `$XDG_DATA_HOME/capy/sessions/<project-key>/<uuidv7>.jsonl`. Truncated lines from `kill -9` are skipped with a warning and cleaned before appending; interrupted tool calls are repaired on `--continue` / `--resume`.
-- **Two-stage compaction:** When anchored token estimates cross `compact_threshold_pct` of usable input (`context_window - reserve_output_tokens`), Stage 1 elides bulky old tool outputs (keeping raw JSONL intact), and Stage 2 summarizes older turns with `prompts/compact.md` at safe turn boundaries while persisting a `compaction` checkpoint.
+- **Two-stage compaction:** When provider-anchored token estimates cross `compact_threshold_pct` of usable input (`context_window - min(reserve_output_tokens, 16384)`), Stage 1 runs in two phases — eliding old reasoning/prose first, then bulky old tool outputs — with anchor preservation and an 85% hysteresis target (keeping raw JSONL intact). If still above target, Stage 2 summarizes older turns with `prompts/compact.md` at safe turn boundaries while persisting a `compaction` checkpoint.
 
 ## Tools & approval
 
 Every tool call passes through a single `Policy` choke point before execution; unknown or external tools fail closed to `Ask` (or `Deny` in `-p` headless mode).
 
-- **Read-only (default `Allow`):** `read_file` (with `offset`/`limit` paging), `glob`, and `grep` (gitignore-aware, capped, confined by `PathGuard`).
-- **Path protection:** `PathGuard` confines all five file tools to the canonicalized project root (blocking `..`, outside symlinks, and symlink loops) and denies sensitive paths by default (`.git`, `.git/**`, `.env`, `.env.*`, `**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, plus `permissions.deny_paths`).
+- **Read-only (default `Allow`):** `read_file` (line-numbered UTF-8 paging plus multimodal PNG/JPEG/GIF/WebP images), `glob`, and `grep` (gitignore-aware, capped, confined by `PathGuard`).
+- **Path protection:** `PathGuard` confines all five file tools to the canonicalized project root (blocking `..`, outside symlinks, and symlink loops; relaxable in disposable containers via `--allow-outside-root`) and denies sensitive paths by default (`.git`, `.git/**`, `.env`, `.env.*`, `**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, plus `permissions.deny_paths`).
 - **Commands (`run` and `bash`, default `Ask`):** Prefer shell-free `run` (`program` + `args`) so exact `allow_run` rules stay safe against metacharacter injection; `bash` is never auto-allowed when a command contains shell control syntax (`;`, `&&`, `||`, `|`, `` ` ``, `$(`, `>`, `<`, `\n`, `\r`). Prompts show `Approve? [y/N/a]` (`a` / `always` allows that exact command for the current session only).
 - **Edits (`write_file` and `edit_file`, default `Ask`):** Show a context-limited unified diff and refuse outside-project, denied, binary, and ambiguous/missing `edit_file` matches *before* prompting. Prompts show `Approve? [y/N]` (or auto-allow when `--allow-writes` is passed).
-- **MCP tools (`mcp__<server>__<tool>`, default `Ask`):** Sanitized to `^[a-zA-Z0-9_-]{1,64}$`, descriptions capped and labeled `[MCP server: <name>]`, server stderr redirected to `$XDG_DATA_HOME/capy/logs/mcp-<name>.log`, calls bounded by `timeout_secs`, and server crashes return a `ToolError` without terminating `capy`.
+- **MCP tools (`mcp__<server>__<tool>`, default `Ask`):** Supports `stdio`, `sse`, and `streamable-http` transports; names sanitized to `^[a-zA-Z0-9_-]{1,64}$`, descriptions capped and labeled `[MCP server: <name>]`, server stderr redirected to `$XDG_DATA_HOME/capy/logs/mcp-<name>.log`, calls bounded by `timeout_secs`, and server crashes return a `ToolError` without terminating `capy`.
 
 ## Known limits
 
 - **Platforms:** Supports macOS and Linux (Windows is not yet supported).
 - `/run` defaults to 1 hour attended (up to 4h with `--allow-long-run`); unattended multi-hour runs (`--yolo`, up to 24h) require verified isolation (`--isolation microvm` or full Linux CoW + NetNS + `cgroups v2`) plus an explicit budget flag, and changes return via `capy apply` after human review. See [docs/threat-model.md](docs/threat-model.md).
-- Commands and MCP tool calls time out after 30 seconds by default (commands are killed along with their Unix process group via `libc::kill`, configurable via `timeout_secs` or `--timeout`), and commands have no stdin.
-- Command output keeps a 4 KB head + 6 KB tail per stream (`read_file` uses line-numbered paging; MCP tool results are capped at `READ_LIMIT`).
+- Commands and MCP tool calls time out after 30 seconds by default (commands are killed along with their Unix process group via `libc::kill` and return any captured partial stdout/stderr, configurable via `timeout_secs` or `--timeout`), and commands have no stdin.
+- Command output keeps a 12 KB head + 20 KB tail per stream (`read_file` uses 32 KB line-numbered paging or up to 5 MiB raster images; MCP tool results are capped at `READ_LIMIT`).
 - Session `a` (always) approvals apply only to the current process (they are not persisted across `--continue` / `--resume`).
 
 ## Security & Changelog

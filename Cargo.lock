@@ -372,6 +372,7 @@ name = "capy-mcp"
 version = "1.0.0"
 dependencies = [
  "capy-core",
+ "reqwest",
  "rmcp",
  "serde_json",
  "thiserror 2.0.24",
@@ -389,6 +390,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "webpki-root-certs",
  "wiremock",
 ]
 
@@ -423,7 +425,6 @@ dependencies = [
  "insta",
  "landlock",
  "libc",
- "nix 0.32.0",
  "serde",
  "serde_json",
  "similar 3.3.0",

@@ -29,6 +29,10 @@ rustc-ice-*.txt
 /plan
 /evals/results/
 /evals/tune/
+/benchmarks/.venv/
+/benchmarks/results/
+/benchmarks/bin/
+/benchmarks/jobs/
 examples/wasm-tools/**/target/
 examples/wasm-tools/**/dist/
 __pycache__/

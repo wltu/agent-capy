@@ -1,70 +1,29 @@
 use crate::client::{McpSession, McpToolInfo};
-use capy_core::tool::{Tool, ToolError, ToolFuture, ToolSpec, sanitize_object_schema};
+use capy_core::tool::{
+    MAX_EXTERNAL_DESCRIPTION_BYTES, MAX_EXTERNAL_TOOL_NAME_LEN, Tool, ToolError, ToolFuture,
+    ToolSpec, format_json_tool_preview, sanitize_external_description, sanitize_external_ident,
+    sanitize_object_schema, truncate_hashed_tool_name,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Max tool name length portable across Claude (128), ChatGPT (64), and Gemini (64).
-pub const MAX_TOOL_NAME_LEN: usize = 64;
+pub const MAX_TOOL_NAME_LEN: usize = MAX_EXTERNAL_TOOL_NAME_LEN;
 /// Cap external MCP tool descriptions so untrusted servers cannot bloat prompts.
-pub const MAX_DESCRIPTION_BYTES: usize = 1_000;
-const MAX_PREVIEW_BYTES: usize = 1_500;
+pub const MAX_DESCRIPTION_BYTES: usize = MAX_EXTERNAL_DESCRIPTION_BYTES;
 
 /// Namespaces and sanitizes an MCP tool name as `mcp__<server>__<tool>` matching
 /// `^[a-zA-Z0-9_-]{1,64}$` so it cannot collide with built-ins and is valid across
 /// Ollama, Anthropic (Claude), OpenAI (ChatGPT), and Google Gemini.
 pub fn sanitize_tool_name(server: &str, remote_tool: &str) -> String {
-    let clean_ident = |raw: &str, fallback: &str| -> String {
-        let cleaned: String = raw
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        if cleaned.is_empty() {
-            fallback.to_string()
-        } else {
-            cleaned
-        }
-    };
-    let clean_server = clean_ident(server, "server");
-    let suffix = clean_ident(remote_tool, "tool");
-    let full = format!("mcp__{clean_server}__{suffix}");
-    if full.len() <= MAX_TOOL_NAME_LEN {
-        return full;
-    }
-    // Append a deterministic 8-hex-char FNV-1a hash so distinct long tool names
-    // sharing a prefix never collide after truncation.
-    let hash = fnv1a_32(full.as_bytes());
-    let keep = MAX_TOOL_NAME_LEN.saturating_sub(9);
-    format!("{}_{hash:08x}", &full[..keep])
-}
-
-fn fnv1a_32(bytes: &[u8]) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for &b in bytes {
-        hash ^= u32::from(b);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
+    let clean_server = sanitize_external_ident(server, "server");
+    let suffix = sanitize_external_ident(remote_tool, "tool");
+    truncate_hashed_tool_name(format!("mcp__{clean_server}__{suffix}"))
 }
 
 pub fn sanitize_description(server: &str, raw: &str) -> String {
-    let trimmed = raw.trim();
-    let prefixed = if trimmed.is_empty() {
-        format!("[MCP server: {server}]")
-    } else {
-        format!("[MCP server: {server}] {trimmed}")
-    };
-    if prefixed.len() <= MAX_DESCRIPTION_BYTES {
-        return prefixed;
-    }
-    let cut = prefixed.floor_char_boundary(MAX_DESCRIPTION_BYTES.saturating_sub(3));
-    format!("{}...", &prefixed[..cut])
+    sanitize_external_description(&format!("[MCP server: {server}]"), raw)
 }
 
 pub struct McpTool {
@@ -122,28 +81,11 @@ impl Tool for McpTool {
     }
 
     fn preview(&self, input: &Value) -> Result<String, ToolError> {
-        if !input.is_object() {
-            return Err(ToolError::InvalidInput(format!(
-                "{} expects a JSON object of arguments, got {input}",
-                self.full_name
-            )));
-        }
-        let pretty = serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string());
-        let args = if pretty.len() > MAX_PREVIEW_BYTES {
-            let cut = pretty.floor_char_boundary(MAX_PREVIEW_BYTES);
-            format!(
-                "{}\n[... truncated {} of {} bytes]",
-                &pretty[..cut],
-                cut,
-                pretty.len()
-            )
-        } else {
-            pretty
-        };
-        Ok(format!(
-            "MCP {}/{}\n{args}",
-            self.server_name, self.remote_name
-        ))
+        format_json_tool_preview(
+            &self.full_name,
+            &format!("MCP {}/{}", self.server_name, self.remote_name),
+            input,
+        )
     }
 
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {

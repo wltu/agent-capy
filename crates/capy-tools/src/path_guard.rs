@@ -26,6 +26,8 @@ pub struct PathGuard {
     root: PathBuf,
     deny_set: GlobSet,
     write_deny_set: GlobSet,
+    allow_outside_root: bool,
+    external_denied_paths: Vec<PathBuf>,
 }
 
 fn compile_glob_set(patterns: &[String]) -> Result<GlobSet, ToolError> {
@@ -62,6 +64,8 @@ impl PathGuard {
             root,
             deny_set,
             write_deny_set: GlobSet::empty(),
+            allow_outside_root: false,
+            external_denied_paths: Vec::new(),
         })
     }
 
@@ -70,6 +74,30 @@ impl PathGuard {
     pub fn with_write_denies(mut self, patterns: &[String]) -> Result<Self, ToolError> {
         self.write_deny_set = compile_glob_set(patterns)?;
         Ok(self)
+    }
+
+    /// Allows file tools to read and write paths outside the project root
+    /// (intended for disposable benchmark containers running without a sandbox).
+    /// Deny patterns and sensitive credential paths (`credentials.toml`, `~/.ssh`, etc.)
+    /// continue to apply both inside and outside the project root.
+    pub fn with_allow_outside_root(mut self, allow: bool) -> Self {
+        self.allow_outside_root = allow;
+        self.external_denied_paths = if allow {
+            let mut denied = capy_core::sandbox::user_home_dir()
+                .map(|h| capy_core::sandbox::default_denied_read_paths(&h))
+                .unwrap_or_default();
+            if let Some(creds) = capy_core::credentials::credentials_path() {
+                let resolved =
+                    capy_core::sandbox::canonicalize_or_normalize(&creds).unwrap_or(creds);
+                if !denied.contains(&resolved) {
+                    denied.push(resolved);
+                }
+            }
+            denied
+        } else {
+            Vec::new()
+        };
+        self
     }
 
     pub fn default_for(root: impl AsRef<Path>) -> Result<Self, ToolError> {
@@ -102,12 +130,33 @@ impl PathGuard {
             .unwrap_or_else(|| fallback.to_string())
     }
 
-    /// Returns true if `path` (or any of its ancestors under `self.root`) matches a deny glob.
+    /// Returns true if `path` (or any of its ancestors) matches a deny glob or
+    /// sensitive external credential path.
     pub fn is_denied(&self, path: &Path) -> bool {
-        let Ok(rel) = path.strip_prefix(&self.root) else {
+        if let Ok(rel) = path.strip_prefix(&self.root) {
+            return rel
+                .ancestors()
+                .take_while(|a| !a.as_os_str().is_empty())
+                .any(|a| self.deny_set.is_match(a));
+        }
+        if !self.allow_outside_root {
             return false;
-        };
-        rel.ancestors()
+        }
+        let resolved = capy_core::sandbox::canonicalize_or_normalize(path)
+            .unwrap_or_else(|_| path.to_path_buf());
+        if self
+            .external_denied_paths
+            .iter()
+            .any(|d| resolved == *d || resolved.starts_with(d))
+        {
+            return true;
+        }
+        let stripped: PathBuf = resolved
+            .components()
+            .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_)))
+            .collect();
+        stripped
+            .ancestors()
             .take_while(|a| !a.as_os_str().is_empty())
             .any(|a| self.deny_set.is_match(a))
     }
@@ -132,7 +181,7 @@ impl PathGuard {
         // evaluate the real target path.
         let full = fs::canonicalize(&candidate)
             .map_err(|e| ToolError::io(format!("can't open {path}"), e))?;
-        if !full.starts_with(&self.root) {
+        if !self.allow_outside_root && !full.starts_with(&self.root) {
             return Err(ToolError::outside_project(path, &self.root));
         }
         if self.is_denied(&full) {
@@ -229,7 +278,7 @@ impl PathGuard {
         display_path: &str,
         canon: PathBuf,
     ) -> Result<PathBuf, ToolError> {
-        if !canon.starts_with(&self.root) {
+        if !self.allow_outside_root && !canon.starts_with(&self.root) {
             return Err(ToolError::outside_project(display_path, &self.root));
         }
         if canon == self.root {
@@ -263,7 +312,7 @@ impl PathGuard {
 
         let canon_ancestor = fs::canonicalize(ancestor)
             .map_err(|e| ToolError::io(format!("can't resolve {display_path}"), e))?;
-        if !canon_ancestor.starts_with(&self.root) {
+        if !self.allow_outside_root && !canon_ancestor.starts_with(&self.root) {
             return Err(ToolError::outside_project(display_path, &self.root));
         }
         if !canon_ancestor.is_dir() {
@@ -282,6 +331,11 @@ impl PathGuard {
                 Component::Normal(seg) => resolved.push(seg),
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    if self.allow_outside_root {
+                        return Err(ToolError::InvalidInput(format!(
+                            "can't resolve {display_path}"
+                        )));
+                    }
                     return Err(ToolError::outside_project(display_path, &self.root));
                 }
             }
@@ -695,5 +749,102 @@ mod tests {
             guard.resolve_existing(".env.prod"),
             Err(ToolError::Denied(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn allow_outside_root_permits_external_file_tools_while_keeping_denies() {
+        let parent = TempTree::new("outside_parent");
+        let proj_dir = parent.root.join("proj");
+        let ext_dir = parent.root.join("ext");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::create_dir_all(proj_dir.join(".git/hooks")).unwrap();
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(proj_dir.join(".env"), "SECRET=1\n").unwrap();
+        fs::create_dir_all(ext_dir.join("packet")).unwrap();
+        fs::write(ext_dir.join("packet/doc.md"), "hello from /app/packet\n").unwrap();
+        fs::write(ext_dir.join(".env"), "EXT_SECRET=1\n").unwrap();
+
+        let guard = PathGuard::default_for(&proj_dir)
+            .unwrap()
+            .with_write_denies(&["locked/**".into()])
+            .unwrap()
+            .with_allow_outside_root(true);
+
+        // Reading, globbing, grepping, writing, and editing outside project root work.
+        let ext_doc = ext_dir.join("packet/doc.md");
+        let read_out = ReadFileTool::boxed(guard.clone())
+            .run(json!({ "path": ext_doc.to_str().unwrap() }))
+            .await
+            .unwrap();
+        assert!(read_out.contains("hello from /app/packet"), "{read_out}");
+
+        // Relative outside-root creation (`../ext/rel.txt`) resolves cleanly.
+        let rel_created = guard.resolve_write("../ext/rel.txt").unwrap();
+        assert_eq!(
+            rel_created,
+            fs::canonicalize(&ext_dir).unwrap().join("rel.txt")
+        );
+
+        let ext_new = ext_dir.join("out/result.txt");
+        WriteFileTool::boxed(guard.clone())
+            .run(json!({ "path": ext_new.to_str().unwrap(), "content": "alpha\n" }))
+            .await
+            .unwrap();
+        EditFileTool::boxed(guard.clone())
+            .run(json!({
+                "path": ext_new.to_str().unwrap(),
+                "old_string": "alpha",
+                "new_string": "beta"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&ext_new).unwrap(), "beta\n");
+
+        let glob_out = GlobTool::boxed(guard.clone())
+            .run(json!({ "path": ext_dir.to_str().unwrap(), "pattern": "**/*.md" }))
+            .await
+            .unwrap();
+        assert!(glob_out.contains("doc.md"), "{glob_out}");
+
+        let grep_out = GrepTool::boxed(guard.clone())
+            .run(json!({ "path": ext_dir.to_str().unwrap(), "pattern": "beta" }))
+            .await
+            .unwrap();
+        assert!(grep_out.contains("result.txt"), "{grep_out}");
+
+        // Sensitive project-root and external deny rules still apply.
+        assert!(matches!(
+            guard.resolve_existing(".env"),
+            Err(ToolError::Denied(_))
+        ));
+        assert!(matches!(
+            guard.resolve_write(".env.local"),
+            Err(ToolError::Denied(_))
+        ));
+        assert!(matches!(
+            guard.resolve_write("locked/file.txt"),
+            Err(ToolError::Denied(_))
+        ));
+        assert!(matches!(
+            guard.resolve_existing(ext_dir.join(".env").to_str().unwrap()),
+            Err(ToolError::Denied(_))
+        ));
+        if let Some(creds) = capy_core::credentials::credentials_path() {
+            assert!(
+                guard.is_denied(&creds),
+                "credentials.toml must remain denied"
+            );
+        }
+
+        // `..` after a missing segment must never bypass `.git` via symlinks.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(proj_dir.join(".git"), proj_dir.join("link")).unwrap();
+            assert!(
+                guard
+                    .resolve_write("missing/../link/hooks/post-checkout")
+                    .is_err()
+            );
+        }
     }
 }

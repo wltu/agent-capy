@@ -4,11 +4,26 @@ use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-const HEAD_BYTES: usize = 4_000;
-const TAIL_BYTES: usize = 6_000;
+const HEAD_BYTES: usize = 12_000;
+const TAIL_BYTES: usize = 20_000;
+/// Grace window to finish draining stdout/stderr after the direct child exits.
+/// If a detached background daemon still holds the pipe open past this window,
+/// we stop waiting and disarm the process-group guard so the daemon stays alive.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+/// Brief drain after SIGKILL on timeout to pick up bytes already buffered in the pipe.
+const TIMEOUT_KILL_DRAIN_GRACE: Duration = Duration::from_millis(100);
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub(crate) struct ProcessGroupGuard {
     #[cfg(unix)]
@@ -310,11 +325,11 @@ async fn exec_with_sandbox(
     if let Some(fut) = sandbox.execute_direct(direct_req) {
         let raw = fut.await.map_err(|e| ToolError::Execution(e.to_string()))?;
         drop(private_tmp);
-        if raw.timed_out {
-            return Err(ToolError::Timeout(timeout));
-        }
         let stdout = cap_bytes_head_tail(&raw.stdout);
         let stderr = cap_bytes_head_tail(&raw.stderr);
+        if raw.timed_out {
+            return Err(ToolError::timeout_with_output(timeout, stdout, stderr));
+        }
         let status_display = match (raw.exit_code, raw.signal) {
             (Some(code), _) => format!("exit status: {code}"),
             (None, Some(sig)) => format!("terminated by signal {sig}"),
@@ -382,36 +397,76 @@ async fn spawn_and_collect(
     // Both streams are set to piped() above, so take() can't return None.
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
-    let outcome = tokio::time::timeout(timeout, async {
-        tokio::try_join!(read_capped(stdout), read_capped(stderr), child.wait())
-    })
-    .await;
+    let stdout_buf = Arc::new(Mutex::new(CapturedOutput::default()));
+    let stderr_buf = Arc::new(Mutex::new(CapturedOutput::default()));
+    let mut stdout_task = AbortOnDrop(tokio::spawn(read_capped_into(
+        stdout,
+        Arc::clone(&stdout_buf),
+    )));
+    let mut stderr_task = AbortOnDrop(tokio::spawn(read_capped_into(
+        stderr,
+        Arc::clone(&stderr_buf),
+    )));
 
-    let (out, err, status) = match outcome {
-        Ok(Ok(res)) => {
-            group.disarm();
-            res
-        }
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
         Ok(Err(e)) => {
             group.kill_now();
             let _ = child.start_kill();
             let _ = child.wait().await;
-            return Err(ToolError::io("failed to read command output", e));
+            return Err(ToolError::io("failed to wait for command", e));
         }
         Err(_) => {
             group.kill_now();
             let _ = child.start_kill();
             let _ = child.wait().await;
-            return Err(ToolError::Timeout(timeout));
+            let _ = tokio::time::timeout(TIMEOUT_KILL_DRAIN_GRACE, async {
+                let _ = (&mut stdout_task.0).await;
+                let _ = (&mut stderr_task.0).await;
+            })
+            .await;
+            stdout_task.0.abort();
+            stderr_task.0.abort();
+            let partial_out = take_captured(&stdout_buf);
+            let partial_err = take_captured(&stderr_buf);
+            return Err(ToolError::timeout_with_output(
+                timeout,
+                partial_out,
+                partial_err,
+            ));
         }
     };
+
+    // Direct child exited cleanly before the command timeout. Disarm the group guard
+    // so any intentionally detached background daemon (e.g. `nohup srv &`, `setsid ...`)
+    // is NOT killed when we finish draining pipes.
+    group.disarm();
+    let drain_window = PIPE_DRAIN_GRACE.min(timeout.max(Duration::from_millis(50)));
+    if let Ok((r_out, r_err)) = tokio::time::timeout(drain_window, async {
+        tokio::join!(&mut stdout_task.0, &mut stderr_task.0)
+    })
+    .await
+    {
+        if let Ok(Err(e)) = r_out {
+            return Err(ToolError::io("failed to read command output", e));
+        }
+        if let Ok(Err(e)) = r_err {
+            return Err(ToolError::io("failed to read command output", e));
+        }
+    } else {
+        // A background descendant still holds stdout/stderr open; close our read ends
+        // and return the shell's exit status + captured output immediately.
+        stdout_task.0.abort();
+        stderr_task.0.abort();
+    }
 
     #[cfg(unix)]
     let signal = status.signal();
     #[cfg(not(unix))]
     let signal = None;
 
-    let stderr_str = err.into_string();
+    let stdout_str = take_captured(&stdout_buf);
+    let stderr_str = take_captured(&stderr_buf);
     let success = status.code() == Some(0) && signal.is_none();
     let sandbox_note = enforcing_policy.and_then(|policy| {
         if !success && looks_like_sandbox_denial(&stderr_str, policy.allow_network) {
@@ -425,7 +480,7 @@ async fn spawn_and_collect(
         exit_code: status.code(),
         signal,
         status_display: status.to_string(),
-        stdout: out.into_string(),
+        stdout: stdout_str,
         stderr: stderr_str,
         sandbox_note,
     })
@@ -601,17 +656,27 @@ fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) -> usize {
     0
 }
 
-// Keeps draining past the cap so the child never blocks on a full pipe.
-async fn read_capped(mut r: impl AsyncRead + Unpin) -> std::io::Result<CapturedOutput> {
-    let mut captured = CapturedOutput::default();
+// Keeps draining past the cap so the child never blocks on a full pipe,
+// recording chunks incrementally so partial output survives a timeout kill.
+async fn read_capped_into(
+    mut r: impl AsyncRead + Unpin,
+    buf: Arc<Mutex<CapturedOutput>>,
+) -> std::io::Result<()> {
     let mut chunk = [0u8; 8192];
     loop {
         let n = r.read(&mut chunk).await?;
         if n == 0 {
-            return Ok(captured);
+            return Ok(());
         }
-        captured.push(&chunk[..n]);
+        if let Ok(mut guard) = buf.lock() {
+            guard.push(&chunk[..n]);
+        }
     }
+}
+
+fn take_captured(buf: &Arc<Mutex<CapturedOutput>>) -> String {
+    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard).into_string()
 }
 
 #[cfg(test)]
@@ -630,9 +695,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn grandchild_killed_on_timeout() {
-        let marker = format!("target/capy_pg_timeout_{}", std::process::id());
-        let _ = std::fs::remove_file(&marker);
-        let cmd = format!("(sleep 0.5; touch {marker}) & sleep 5");
+        let tree = crate::tests::TempTree::new("pg_timeout");
+        let marker = tree.root.join("marker");
+        let cmd = format!("(sleep 0.5; touch '{}') & sleep 5", marker.display());
         let start = std::time::Instant::now();
         let err = exec_command("bash", &["-c".into(), cmd], Duration::from_millis(150))
             .await
@@ -641,35 +706,62 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
 
         tokio::time::sleep(Duration::from_millis(700)).await;
-        let survived = std::path::Path::new(&marker).exists();
-        let _ = std::fs::remove_file(&marker);
-        assert!(!survived, "background grandchild survived timeout");
+        assert!(!marker.exists(), "background grandchild survived timeout");
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn grandchild_holding_stdout_does_not_hang_timeout() {
+    async fn grandchild_holding_stdout_returns_promptly_without_killing_daemon() {
+        let tree = crate::tests::TempTree::new("pg_daemon");
+        let marker = tree.root.join("marker");
         let start = std::time::Instant::now();
-        let err = exec_command(
-            "bash",
-            &["-c".into(), "sleep 30 & echo started".into()],
-            Duration::from_millis(200),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ToolError::Timeout(_)), "{err:?}");
+        let cmd = format!("(sleep 0.8; touch '{}') & echo started", marker.display());
+        let out = exec_command("bash", &["-c".into(), cmd], Duration::from_secs(5))
+            .await
+            .expect("detached background process should not hang until timeout");
+        assert!(out.contains("exit status: 0"), "{out}");
+        assert!(out.contains("started"), "{out}");
         assert!(
             start.elapsed() < Duration::from_secs(2),
-            "hung waiting for grandchild stdout pipe"
+            "hung waiting for background grandchild stdout pipe"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            marker.exists(),
+            "background daemon should survive normal shell exit"
         );
     }
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn timeout_preserves_partial_stdout_and_stderr() {
+        let err = exec_command(
+            "bash",
+            &[
+                "-c".into(),
+                "echo partial-out; echo partial-err >&2; sleep 5".into(),
+            ],
+            Duration::from_millis(250),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is_timeout(), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("timed out"), "{msg}");
+        assert!(msg.contains("partial-out"), "{msg}");
+        assert!(msg.contains("partial-err"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn grandchild_killed_on_future_drop() {
-        let marker = format!("target/capy_pg_drop_{}", std::process::id());
-        let _ = std::fs::remove_file(&marker);
-        let cmd = format!("(sleep 0.5; touch {marker}) & sleep 5");
+        let tree = crate::tests::TempTree::new("pg_drop");
+        let marker = tree.root.join("marker");
+        let cmd = format!("(sleep 0.5; touch '{}') & sleep 5", marker.display());
         let args = ["-c".into(), cmd];
         let fut = exec_command("bash", &args, Duration::from_secs(10));
         tokio::select! {
@@ -678,9 +770,10 @@ mod tests {
         }
 
         tokio::time::sleep(Duration::from_millis(700)).await;
-        let survived = std::path::Path::new(&marker).exists();
-        let _ = std::fs::remove_file(&marker);
-        assert!(!survived, "background grandchild survived future drop");
+        assert!(
+            !marker.exists(),
+            "background grandchild survived future drop"
+        );
     }
 
     #[test]
@@ -959,12 +1052,59 @@ mod tests {
         .unwrap();
 
         assert_eq!(out.status_display, "exit status: 0");
-        let env = captured.lock().unwrap();
-        assert!(
-            env.iter()
-                .any(|(k, v)| k == "CARGO_TARGET_DIR" && v == "/tmp/target")
-        );
-        assert!(!env.iter().any(|(k, _)| k == "OPENAI_API_KEY"));
-        assert!(!env.iter().any(|(k, _)| k == "SSH_AUTH_SOCK"));
+        {
+            let env = captured.lock().unwrap();
+            assert!(
+                env.iter()
+                    .any(|(k, v)| k == "CARGO_TARGET_DIR" && v == "/tmp/target")
+            );
+            assert!(!env.iter().any(|(k, _)| k == "OPENAI_API_KEY"));
+            assert!(!env.iter().any(|(k, _)| k == "SSH_AUTH_SOCK"));
+        }
+
+        // Direct sandbox timeouts preserve partial stdout/stderr via `TimeoutWithOutput`.
+        struct TimeoutDirectSandbox;
+        impl Sandbox for TimeoutDirectSandbox {
+            fn name(&self) -> &'static str {
+                "direct-timeout"
+            }
+            fn wrap_command(
+                &self,
+                _program: &str,
+                _args: &[String],
+                _policy: &SandboxPolicy,
+            ) -> Result<tokio::process::Command, capy_core::sandbox::SandboxError> {
+                unreachable!()
+            }
+            fn execute_direct<'a>(
+                &'a self,
+                _req: SandboxExecRequest,
+            ) -> Option<SandboxExecFuture<'a>> {
+                Some(Box::pin(async {
+                    Ok(SandboxExecOutput {
+                        exit_code: None,
+                        signal: Some(9),
+                        stdout: b"running tests...\n".to_vec(),
+                        stderr: b"still waiting\n".to_vec(),
+                        timed_out: true,
+                    })
+                }))
+            }
+        }
+        let err = exec_in_dir_sandboxed_with_env(
+            &tree.root,
+            "pytest",
+            &[],
+            &[],
+            Duration::from_secs(5),
+            &TimeoutDirectSandbox,
+            &policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is_timeout(), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("running tests..."), "{msg}");
+        assert!(msg.contains("still waiting"), "{msg}");
     }
 }

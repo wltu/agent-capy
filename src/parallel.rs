@@ -69,6 +69,7 @@ pub struct HeadlessParallelOptions {
     pub output_patch: Option<PathBuf>,
     pub shared_target: bool,
     pub allow_writes: bool,
+    pub dangerously_allow_all: bool,
     pub trust: bool,
     pub no_sandbox: bool,
     pub temperature: Option<f32>,
@@ -379,34 +380,6 @@ pub fn resolve_judge_provider(
     Ok((fallback_provider, fallback_price))
 }
 
-/// Resolves concrete (non-glob) `[permissions].deny_paths` against both `worktree_path`
-/// and `main_project_root` so OS sandboxes block `run`/`bash` reads of denied files too.
-fn resolve_denied_read_paths(
-    worktree_path: &Path,
-    main_project_root: &Path,
-    deny_paths: &[String],
-) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for raw in deny_paths {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.contains('*')
-            || trimmed.contains('?')
-            || trimmed.contains('[')
-        {
-            continue;
-        }
-        let p = Path::new(trimmed);
-        if p.is_absolute() {
-            out.push(p.to_path_buf());
-        } else {
-            out.push(worktree_path.join(p));
-            out.push(main_project_root.join(p));
-        }
-    }
-    out
-}
-
 /// Takes a best-effort safety checkpoint (for `/undo`) before applying a winning parallel patch.
 pub async fn apply_patch_with_safety_checkpoint(
     cwd: &Path,
@@ -452,6 +425,7 @@ pub struct PrepareParallelParams<'a> {
     pub judge_model: Option<&'a str>,
     pub shared_target: bool,
     pub allow_writes: bool,
+    pub dangerously_allow_all: bool,
     pub no_sandbox: bool,
     pub fail_closed_sandbox: bool,
     pub quiet_warnings: bool,
@@ -513,6 +487,7 @@ pub fn prepare_parallel_run(
         loaded_prompts: params.loaded_prompts.clone(),
         provider: params.provider,
         allow_writes: params.allow_writes,
+        dangerously_allow_all: params.dangerously_allow_all,
         no_sandbox: params.no_sandbox,
         fail_closed_sandbox: params.fail_closed_sandbox,
         quiet_warnings: params.quiet_warnings,
@@ -554,6 +529,7 @@ pub struct CliAttemptFactory {
     pub loaded_prompts: Prompts,
     pub provider: Arc<dyn Provider>,
     pub allow_writes: bool,
+    pub dangerously_allow_all: bool,
     pub no_sandbox: bool,
     pub fail_closed_sandbox: bool,
     pub quiet_warnings: bool,
@@ -585,6 +561,7 @@ impl AttemptEnvFactory for CliAttemptFactory {
         let loaded_prompts = self.loaded_prompts.clone();
         let provider = Arc::clone(&self.provider);
         let allow_writes = self.allow_writes;
+        let dangerously_allow_all = self.dangerously_allow_all;
         let no_sandbox = self.no_sandbox;
         let fail_closed_sandbox = self.fail_closed_sandbox;
         let quiet_warnings = self.quiet_warnings;
@@ -602,9 +579,9 @@ impl AttemptEnvFactory for CliAttemptFactory {
             )
             .map_err(|e| HarnessError::Validation(format!("sandbox init failed: {e:#}")))?;
 
-            let extra_denied = resolve_denied_read_paths(
+            let extra_denied = crate::resolve_denied_read_paths(
                 &worktree_path,
-                &main_project_root,
+                Some(&main_project_root),
                 &app_config.permissions.deny_paths,
             );
             let sandbox = if extra_denied.is_empty() {
@@ -624,7 +601,7 @@ impl AttemptEnvFactory for CliAttemptFactory {
                 // Per-worktree attempts stay lightweight (tree-sitter index + synchronous
                 // post-edit refresh) without spawning N parallel language servers or watchers.
                 ci_cfg.lsp = false;
-                capy_codeintel::CodeIntel::start_with_options(
+                capy_codeintel::CodeIntel::start_if_eligible(
                     &worktree_path,
                     guard.clone(),
                     ci_cfg,
@@ -632,6 +609,7 @@ impl AttemptEnvFactory for CliAttemptFactory {
                 )
                 .await
                 .ok()
+                .flatten()
             } else {
                 None
             };
@@ -673,8 +651,8 @@ impl AttemptEnvFactory for CliAttemptFactory {
 
             let policy = Policy::from_config(&app_config.permissions)
                 .with_headless(true)
-                .with_allow_writes(allow_writes)
-                .with_sandboxed_worktree(sandbox_enforcing);
+                .with_allow_writes(allow_writes || dangerously_allow_all)
+                .with_sandboxed_worktree(sandbox_enforcing || dangerously_allow_all);
 
             let context = build_context_manager(&app_config, &loaded_prompts);
 
@@ -734,6 +712,7 @@ pub async fn run_headless_parallel(
         judge_model: opts.judge_model.as_deref(),
         shared_target: opts.shared_target,
         allow_writes: opts.allow_writes,
+        dangerously_allow_all: opts.dangerously_allow_all,
         no_sandbox: opts.no_sandbox,
         fail_closed_sandbox: true,
         quiet_warnings: opts.output_format.is_json(),
@@ -1000,6 +979,7 @@ pub async fn run_repl_parallel(
         judge_model: parsed.judge_model.as_deref(),
         shared_target: parsed.shared_target,
         allow_writes,
+        dangerously_allow_all: false,
         no_sandbox,
         fail_closed_sandbox: false,
         quiet_warnings: false,
@@ -1102,6 +1082,7 @@ pub fn append_parallel_summary_to_session(
     history.push(Message::User(user_msg.clone()));
     history.push(Message::Assistant {
         text: Some(assistant_msg.clone()),
+        reasoning: None,
         tool_calls: Vec::new(),
     });
     if let Some(writer) = session {
@@ -1111,6 +1092,7 @@ pub fn append_parallel_summary_to_session(
         });
         writer.append_or_warn(&SessionEvent::AssistantMessage {
             text: Some(assistant_msg),
+            reasoning: None,
             tool_calls: Vec::new(),
             ts: session::utc_now_rfc3339(),
         });
@@ -1281,6 +1263,7 @@ fn build_parallel_json_result(params: ParallelJsonParams<'_>) -> headless::JsonR
         usage: headless::UsageRecord {
             prompt_tokens: total_prompt,
             completion_tokens: total_completion,
+            cached_tokens: None,
             model_calls: outcome.telemetry.model_calls.saturating_add(judge_calls),
             cost_usd: total_cost,
             decode_tok_s: None,
