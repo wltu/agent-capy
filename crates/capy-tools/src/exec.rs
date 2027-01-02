@@ -695,9 +695,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn grandchild_killed_on_timeout() {
-        let marker = format!("target/capy_pg_timeout_{}", std::process::id());
-        let _ = std::fs::remove_file(&marker);
-        let cmd = format!("(sleep 0.5; touch {marker}) & sleep 5");
+        let tree = crate::tests::TempTree::new("pg_timeout");
+        let marker = tree.root.join("marker");
+        let cmd = format!("(sleep 0.5; touch '{}') & sleep 5", marker.display());
         let start = std::time::Instant::now();
         let err = exec_command("bash", &["-c".into(), cmd], Duration::from_millis(150))
             .await
@@ -706,18 +706,16 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
 
         tokio::time::sleep(Duration::from_millis(700)).await;
-        let survived = std::path::Path::new(&marker).exists();
-        let _ = std::fs::remove_file(&marker);
-        assert!(!survived, "background grandchild survived timeout");
+        assert!(!marker.exists(), "background grandchild survived timeout");
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn grandchild_holding_stdout_returns_promptly_without_killing_daemon() {
-        let marker = format!("target/capy_pg_daemon_{}", std::process::id());
-        let _ = std::fs::remove_file(&marker);
+        let tree = crate::tests::TempTree::new("pg_daemon");
+        let marker = tree.root.join("marker");
         let start = std::time::Instant::now();
-        let cmd = format!("(sleep 0.8; touch {marker}) & echo started");
+        let cmd = format!("(sleep 0.8; touch '{}') & echo started", marker.display());
         let out = exec_command("bash", &["-c".into(), cmd], Duration::from_secs(5))
             .await
             .expect("detached background process should not hang until timeout");
@@ -728,11 +726,12 @@ mod tests {
             "hung waiting for background grandchild stdout pipe"
         );
 
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let survived = std::path::Path::new(&marker).exists();
-        let _ = std::fs::remove_file(&marker);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(
-            survived,
+            marker.exists(),
             "background daemon should survive normal shell exit"
         );
     }
@@ -760,9 +759,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn grandchild_killed_on_future_drop() {
-        let marker = format!("target/capy_pg_drop_{}", std::process::id());
-        let _ = std::fs::remove_file(&marker);
-        let cmd = format!("(sleep 0.5; touch {marker}) & sleep 5");
+        let tree = crate::tests::TempTree::new("pg_drop");
+        let marker = tree.root.join("marker");
+        let cmd = format!("(sleep 0.5; touch '{}') & sleep 5", marker.display());
         let args = ["-c".into(), cmd];
         let fut = exec_command("bash", &args, Duration::from_secs(10));
         tokio::select! {
@@ -771,9 +770,10 @@ mod tests {
         }
 
         tokio::time::sleep(Duration::from_millis(700)).await;
-        let survived = std::path::Path::new(&marker).exists();
-        let _ = std::fs::remove_file(&marker);
-        assert!(!survived, "background grandchild survived future drop");
+        assert!(
+            !marker.exists(),
+            "background grandchild survived future drop"
+        );
     }
 
     #[test]
