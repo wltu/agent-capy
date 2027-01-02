@@ -95,6 +95,8 @@ pub enum SessionEvent {
     SessionSnapshot {
         system_prompt: String,
         tool_specs: Vec<ToolSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_budget: Option<crate::context::ContextBudget>,
         ts: String,
     },
     RequestSent {
@@ -190,6 +192,38 @@ pub enum SessionEvent {
     Unknown,
 }
 
+/// Streams `value` as compact canonical JSON (object keys sorted) directly into `w`
+/// without deep-cloning the JSON tree.
+fn write_canonical_json(w: &mut impl Write, value: &Value) -> io::Result<()> {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            w.write_all(b"{")?;
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    w.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *w, k).map_err(io::Error::other)?;
+                w.write_all(b":")?;
+                write_canonical_json(w, v)?;
+            }
+            w.write_all(b"}")
+        }
+        Value::Array(items) => {
+            w.write_all(b"[")?;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    w.write_all(b",")?;
+                }
+                write_canonical_json(w, item)?;
+            }
+            w.write_all(b"]")
+        }
+        other => serde_json::to_writer(w, other).map_err(io::Error::other),
+    }
+}
+
 /// Recursively canonicalizes JSON values with sorted object keys.
 pub fn canonicalize_json(value: &Value) -> Value {
     match value {
@@ -210,7 +244,21 @@ pub fn canonicalize_json(value: &Value) -> Value {
 }
 
 pub fn canonical_json_string(value: &Value) -> String {
-    serde_json::to_string(&canonicalize_json(value)).expect("canonical JSON always serializes")
+    let mut buf = Vec::new();
+    write_canonical_json(&mut buf, value).expect("canonical JSON always serializes");
+    String::from_utf8(buf).expect("JSON is valid UTF-8")
+}
+
+fn sha256_hex_canonical(value: &Value) -> String {
+    let mut hasher = Sha256::new();
+    write_canonical_json(&mut hasher, value).expect("canonical JSON hashes without I/O failure");
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
@@ -225,12 +273,12 @@ pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
 
 pub fn hash_messages(messages: &[Message]) -> String {
     let val = serde_json::to_value(messages).expect("messages serialize to JSON");
-    sha256_hex_bytes(canonical_json_string(&val).as_bytes())
+    sha256_hex_canonical(&val)
 }
 
 pub fn hash_tool_specs(specs: &[ToolSpec]) -> String {
     let val = serde_json::to_value(specs).expect("tool specs serialize to JSON");
-    sha256_hex_bytes(canonical_json_string(&val).as_bytes())
+    sha256_hex_canonical(&val)
 }
 
 /// Chain lineage metadata attached when spawning a linked project-memory or role session.
@@ -980,7 +1028,9 @@ pub fn prompt_rewind_target(active_events: &[SessionEvent], n_prompts: usize) ->
     let mut step_before_prompt = Vec::new();
     for ev in active_events {
         match ev {
-            SessionEvent::UserMessage { .. } => step_before_prompt.push(step),
+            SessionEvent::UserMessage { text, .. } if !text.starts_with("[HARNESS NOTICE]") => {
+                step_before_prompt.push(step);
+            }
             SessionEvent::AssistantMessage { .. } => step += 1,
             _ => {}
         }
@@ -1308,12 +1358,9 @@ pub fn rename_session(
     rename_session_file(&path, new_name)
 }
 
-pub fn rename_session_file(path: &Path, new_name: &str) -> Result<String, SessionError> {
-    let cleaned = sanitize_session_name(new_name);
-    // Trim any half-written trailing crash line before appending so rename never turns
-    // a recoverable crash tail into mid-file corruption.
-    let meta = stream_raw_events::<SummaryEvent, _>(path, |_| {})?;
-    if let Some(valid_end) = meta.truncate_to {
+/// Trims any recoverable crash tail, ensures the file ends with `\n`, and opens it for append.
+fn open_for_clean_append(path: &Path, truncate_to: Option<u64>) -> Result<File, SessionError> {
+    if let Some(valid_end) = truncate_to {
         let trunc_file = OpenOptions::new()
             .write(true)
             .open(path)
@@ -1356,12 +1403,65 @@ pub fn rename_session_file(path: &Path, new_name: &str) -> Result<String, Sessio
                 source,
             })?;
         if last[0] != b'\n' {
-            file.write_all(b"\n").map_err(|source| SessionError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            file.write_all(b"\n")
+                .and_then(|()| file.flush())
+                .map_err(|source| SessionError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
         }
     }
+    Ok(file)
+}
+
+/// Creates the project session directory (`0700`) and a fresh `0600` UUIDv7 JSONL file.
+fn create_writer_file(
+    base_dir: &Path,
+    project_root: &Path,
+) -> Result<(String, PathBuf, PathBuf, File), SessionError> {
+    let dir = sessions_dir_for(base_dir, project_root);
+    fs::create_dir_all(&dir).map_err(|source| SessionError::Io {
+        path: dir.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(sessions_root) = dir.parent() {
+            let _ = fs::set_permissions(sessions_root, fs::Permissions::from_mode(0o700));
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
+            SessionError::Io {
+                path: dir.clone(),
+                source,
+            }
+        })?;
+    }
+
+    let id = Uuid::now_v7().to_string();
+    let path = dir.join(format!("{id}.jsonl"));
+    let mut open_opts = OpenOptions::new();
+    open_opts.create_new(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let file = open_opts.open(&path).map_err(|source| SessionError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let canonical_root =
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    Ok((id, path, canonical_root, file))
+}
+
+pub fn rename_session_file(path: &Path, new_name: &str) -> Result<String, SessionError> {
+    let cleaned = sanitize_session_name(new_name);
+    // Trim any half-written trailing crash line before appending so rename never turns
+    // a recoverable crash tail into mid-file corruption.
+    let meta = stream_raw_events::<SummaryEvent, _>(path, |_| {})?;
+    let mut file = open_for_clean_append(path, meta.truncate_to)?;
     let event = SessionEvent::SessionRenamed {
         name: cleaned.clone(),
         ts: utc_now_rfc3339(),
@@ -1399,63 +1499,7 @@ impl SessionWriter {
 
     pub fn open_append(loaded: &LoadedSession, model: &str) -> Result<Self, SessionError> {
         let path = &loaded.path;
-        // Trim any half-written corrupt trailing line from a prior crash so newly
-        // appended events never turn a crash tail into mid-file corruption.
-        if let Some(valid_end) = loaded.truncate_to {
-            let trunc_file = OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err(|source| SessionError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-            trunc_file
-                .set_len(valid_end)
-                .map_err(|source| SessionError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-        }
-
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(path)
-            .map_err(|source| SessionError::Io {
-                path: path.clone(),
-                source,
-            })?;
-
-        let len = file
-            .metadata()
-            .map_err(|source| SessionError::Io {
-                path: path.clone(),
-                source,
-            })?
-            .len();
-        if len > 0 {
-            file.seek(SeekFrom::End(-1))
-                .map_err(|source| SessionError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-            let mut last = [0u8; 1];
-            file.read_exact(&mut last)
-                .map_err(|source| SessionError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-            if last[0] != b'\n' {
-                file.write_all(b"\n").map_err(|source| SessionError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-                file.flush().map_err(|source| SessionError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-            }
-        }
+        let file = open_for_clean_append(path, loaded.truncate_to)?;
 
         let last_snapshot_hash = loaded
             .system_prompt
@@ -1499,41 +1543,7 @@ impl SessionWriter {
         model: &str,
         chain: Option<SessionChainMeta>,
     ) -> Result<Self, SessionError> {
-        let dir = sessions_dir_for(base_dir, project_root);
-        fs::create_dir_all(&dir).map_err(|source| SessionError::Io {
-            path: dir.clone(),
-            source,
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Some(sessions_root) = dir.parent() {
-                let _ = fs::set_permissions(sessions_root, fs::Permissions::from_mode(0o700));
-            }
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                SessionError::Io {
-                    path: dir.clone(),
-                    source,
-                }
-            })?;
-        }
-
-        let id = Uuid::now_v7().to_string();
-        let path = dir.join(format!("{id}.jsonl"));
-        let mut open_opts = OpenOptions::new();
-        open_opts.create_new(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open_opts.mode(0o600);
-        }
-        let file = open_opts.open(&path).map_err(|source| SessionError::Io {
-            path: path.clone(),
-            source,
-        })?;
-
-        let canonical_root =
-            fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let (id, path, canonical_root, file) = create_writer_file(base_dir, project_root)?;
         let mut session = Self {
             id: id.clone(),
             name: None,
@@ -1574,41 +1584,7 @@ impl SessionWriter {
         origin: ForkOrigin,
         prefix_events: &[SessionEvent],
     ) -> Result<Self, SessionError> {
-        let dir = sessions_dir_for(base_dir, project_root);
-        fs::create_dir_all(&dir).map_err(|source| SessionError::Io {
-            path: dir.clone(),
-            source,
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Some(sessions_root) = dir.parent() {
-                let _ = fs::set_permissions(sessions_root, fs::Permissions::from_mode(0o700));
-            }
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                SessionError::Io {
-                    path: dir.clone(),
-                    source,
-                }
-            })?;
-        }
-
-        let id = Uuid::now_v7().to_string();
-        let path = dir.join(format!("{id}.jsonl"));
-        let mut open_opts = OpenOptions::new();
-        open_opts.create_new(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open_opts.mode(0o600);
-        }
-        let file = open_opts.open(&path).map_err(|source| SessionError::Io {
-            path: path.clone(),
-            source,
-        })?;
-
-        let canonical_root =
-            fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let (id, path, canonical_root, file) = create_writer_file(base_dir, project_root)?;
         let mut session = Self {
             id: id.clone(),
             name: None,
@@ -1688,6 +1664,15 @@ impl SessionWriter {
     /// Emits `SessionEvent::SessionSnapshot` only if `(system_prompt, tool_specs)` has not
     /// been recorded yet or changed since the last snapshot.
     pub fn ensure_snapshot(&mut self, system_prompt: &str, tool_specs: &[ToolSpec]) {
+        self.ensure_snapshot_with_budget(system_prompt, tool_specs, None);
+    }
+
+    pub fn ensure_snapshot_with_budget(
+        &mut self,
+        system_prompt: &str,
+        tool_specs: &[ToolSpec],
+        context_budget: Option<crate::context::ContextBudget>,
+    ) {
         let digest = snapshot_hash(system_prompt, tool_specs);
         if self.last_snapshot_hash.as_deref() == Some(digest.as_str()) {
             return;
@@ -1696,6 +1681,7 @@ impl SessionWriter {
         self.append_or_warn(&SessionEvent::SessionSnapshot {
             system_prompt: system_prompt.to_string(),
             tool_specs: tool_specs.to_vec(),
+            context_budget,
             ts: utc_now_rfc3339(),
         });
     }
@@ -3129,5 +3115,33 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn prompt_rewind_target_ignores_synthetic_harness_notices() {
+        let events = vec![
+            SessionEvent::UserMessage {
+                text: "refactor auth".into(),
+                ts: utc_now_rfc3339(),
+            },
+            SessionEvent::AssistantMessage {
+                text: Some("step 1".into()),
+                reasoning: None,
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            },
+            SessionEvent::UserMessage {
+                text: "[HARNESS NOTICE] Turn budget low.".into(),
+                ts: utc_now_rfc3339(),
+            },
+            SessionEvent::AssistantMessage {
+                text: Some("step 2".into()),
+                reasoning: None,
+                tool_calls: vec![],
+                ts: utc_now_rfc3339(),
+            },
+        ];
+        // Undoing 1 prompt must rewind to step 0 (before "refactor auth"), not step 1.
+        assert_eq!(prompt_rewind_target(&events, 1), Some(0));
     }
 }
