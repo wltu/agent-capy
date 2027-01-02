@@ -218,8 +218,8 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(secs).min(MAX_RETRY_DELAY))
 }
 
-fn has_no_stream_progress(progress: StreamProgress) -> bool {
-    progress.text_bytes == 0 && progress.reasoning_bytes == 0 && progress.tool_calls == 0
+fn has_no_committed_output(progress: StreamProgress) -> bool {
+    progress.text_bytes == 0 && progress.tool_calls == 0
 }
 
 fn is_loopback_endpoint(url: &str) -> bool {
@@ -266,13 +266,13 @@ fn is_transient_error(err: &ProviderError, url: &str) -> bool {
             true
         }
         ProviderError::StreamRead { progress, .. } | ProviderError::StreamDropped { progress } => {
-            has_no_stream_progress(*progress)
+            has_no_committed_output(*progress)
         }
         ProviderError::HttpStatus { status, .. } => {
             *status == 408 || *status == 429 || (500..=599).contains(status)
         }
         ProviderError::StreamApiError { kind, progress, .. } => {
-            if !has_no_stream_progress(*progress) {
+            if !has_no_committed_output(*progress) {
                 return false;
             }
             let low = kind.to_ascii_lowercase();
@@ -2218,6 +2218,33 @@ mod tests {
         assert!(matches!(err, ProviderError::StreamDropped { .. }));
         assert_eq!(emitted2, vec![StreamEvent::Text("partial".into())]);
         assert_eq!(seen2.lock().unwrap().len(), 1);
+
+        // Mid-stream 502 after reasoning-only deltas (zero text/tool calls) MUST retry.
+        let reasoning_then_502 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking hard\"}}]}\n\n",
+            "data: {\"error\":{\"code\":502,\"message\":\"Network connection lost.\"}}\n\n",
+        );
+        let (url3, seen3) = crate::testutil::fake_ollama_stream(vec![
+            (
+                200,
+                "text/event-stream",
+                vec![reasoning_then_502.as_bytes().to_vec()],
+            ),
+            (200, "text/event-stream", vec![ok_sse.as_bytes().to_vec()]),
+        ])
+        .await;
+        let reply3 = chat_stream(
+            &reqwest::Client::new(),
+            &url3,
+            "fake",
+            &[Message::User("hi".into())],
+            &[],
+            async |_| true,
+        )
+        .await
+        .expect("mid-reasoning 502 with zero text/tool calls should retry and recover");
+        assert_eq!(reply3.text.as_deref(), Some("recovered"));
+        assert_eq!(seen3.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
