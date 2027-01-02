@@ -25,7 +25,9 @@ Code executed implicitly during package installation or test runs that behaves a
 
 ## 2. Defense-in-Depth Layer Matrix
 
-| Threat | Layer 1: Policy & Guard (v1/v2) | Layer 2: OS Filesystem Sandbox (Seatbelt / Landlock) | Layer 3: Egress Proxy + Kernel Net Isolation | Layer 4: Throwaway CoW Workspace | Layer 5: Resource Caps (`cgroups v2` / `rlimit`) | Layer 6: MicroVM (Firecracker / Apple VZ) |
+*(Note: Layer 6 MicroVM support — Firecracker on Linux KVM and Apple `Virtualization.framework` on macOS — is an optional Cargo feature enabled with `--features microvm` and requires provisioning a guest kernel + rootfs via `scripts/build-vm-image.sh`.)*
+
+| Threat | Layer 1: Policy & Guard (v1/v2) | Layer 2: OS Filesystem Sandbox (Seatbelt / Landlock) | Layer 3: Egress Proxy + Kernel Net Isolation | Layer 4: Throwaway CoW Workspace | Layer 5: Resource Caps (`cgroups v2` / `rlimit`) | Layer 6: MicroVM (`--features microvm`: Firecracker / Apple VZ) |
 | --- | --- | --- | --- | --- | --- | --- |
 | Destructive edits to real repo | Prompts (interactive) | Confines writes to workspace | — | **Stops**: real checkout untouched until human `capy apply` | — | **Stops**: isolated guest workspace |
 | Tampering with `.git` / `.capy` | Protected-file deny rules | **Stops**: kernel read-only `.git` / `.capy` | — | Host diff ignores `.git/`; validates `.capy/` | — | **Stops**: guest ro bind-mount + host filter |
