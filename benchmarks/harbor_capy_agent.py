@@ -407,15 +407,23 @@ class CapyAgent(BaseAgent):
         if isinstance(conn_env, dict):
             env.update(conn_env)
         env.update(self._extra_env)
-        for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
-            if key not in env and os.environ.get(key):
-                env[key] = os.environ[key]
-        if (
-            provider == "openai"
-            and "OPENAI_API_KEY" not in env
-            and os.environ.get("OPENROUTER_API_KEY")
-        ):
-            env["OPENAI_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
+        # Only forward the single API key required by the active provider so unrelated
+        # host credentials are never exposed inside untrusted benchmark containers.
+        is_openrouter = bool(endpoint and "openrouter.ai" in endpoint.lower())
+        if provider == "openai":
+            if "OPENAI_API_KEY" not in env:
+                if is_openrouter and os.environ.get("OPENROUTER_API_KEY"):
+                    env["OPENAI_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
+                elif os.environ.get("OPENAI_API_KEY"):
+                    env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
+                elif os.environ.get("OPENROUTER_API_KEY"):
+                    env["OPENAI_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
+        elif provider == "anthropic":
+            if "ANTHROPIC_API_KEY" not in env and os.environ.get("ANTHROPIC_API_KEY"):
+                env["ANTHROPIC_API_KEY"] = os.environ["ANTHROPIC_API_KEY"]
+        elif provider == "gemini":
+            if "GEMINI_API_KEY" not in env and os.environ.get("GEMINI_API_KEY"):
+                env["GEMINI_API_KEY"] = os.environ["GEMINI_API_KEY"]
 
         # If Harbor configured MCP servers for this task, merge `[mcp_servers.*]` into
         # a short-lived temp file (never `self.logs_dir`, so plaintext header secrets

@@ -38,7 +38,7 @@ if [ "$BACKEND" = "openrouter" ]; then
     echo "ERROR: OPENROUTER_API_KEY is not set (or pass BACKEND=local for capy-infer)." >&2
     exit 1
   fi
-  export OPENAI_API_KEY="${OPENAI_API_KEY:-$OPENROUTER_API_KEY}"
+  export OPENAI_API_KEY="$OPENROUTER_API_KEY"
   ENDPOINT="${ENDPOINT:-https://openrouter.ai/api/v1}"
   MODEL_ID="${MODEL_ID:-deepseek/deepseek-v4.1-flash-1214}"
   CONCURRENCY="${CONCURRENCY:-8}"
@@ -126,7 +126,7 @@ run_capy() {
     --model "$CAPY_MODEL" \
     --base-url "$ENDPOINT" \
     --skip-credential-checks \
-    "${ci_args[@]}" \
+    ${ci_args[@]+"${ci_args[@]}"} \
     --ak "max_turns=$MAX_TURNS" \
     --ak "context_window=$CONTEXT_WINDOW" \
     --ak "reserve_output=$RESERVE_OUTPUT" \
@@ -219,13 +219,13 @@ fi
 # Stage 2: SWE-bench Verified (50 stratified tasks, seed 42) — capy -> pi -> opencode (150 trials)
 # ------------------------------------------------------------------------------
 if want_stage 2a; then
-  run_capy "swebench-v50-${RUN_TAG}-capy" "swebench-verified@1.0" "${VERIFIED_ARGS[@]}"
+  run_capy "swebench-v50-${RUN_TAG}-capy" "swebench-verified@1.0" ${VERIFIED_ARGS[@]+"${VERIFIED_ARGS[@]}"}
 fi
 if want_stage 2b; then
-  run_pi "swebench-v50-${RUN_TAG}-pi" "swebench-verified@1.0" "${VERIFIED_ARGS[@]}"
+  run_pi "swebench-v50-${RUN_TAG}-pi" "swebench-verified@1.0" ${VERIFIED_ARGS[@]+"${VERIFIED_ARGS[@]}"}
 fi
 if want_stage 2c; then
-  run_opencode "swebench-v50-${RUN_TAG}-opencode" "swebench-verified@1.0" "${VERIFIED_ARGS[@]}"
+  run_opencode "swebench-v50-${RUN_TAG}-opencode" "swebench-verified@1.0" ${VERIFIED_ARGS[@]+"${VERIFIED_ARGS[@]}"}
 fi
 if want_group 2 && want_group 3; then
   prune_docker_images
@@ -235,13 +235,13 @@ fi
 # Stage 3: SWE-bench Multilingual (50 stratified tasks, seed 42) — capy -> pi -> opencode (150 trials)
 # ------------------------------------------------------------------------------
 if want_stage 3a; then
-  run_capy "swebench-m50-${RUN_TAG}-capy" "swebench_multilingual@1.0" "${MULTILINGUAL_ARGS[@]}"
+  run_capy "swebench-m50-${RUN_TAG}-capy" "swebench_multilingual@1.0" ${MULTILINGUAL_ARGS[@]+"${MULTILINGUAL_ARGS[@]}"}
 fi
 if want_stage 3b; then
-  run_pi "swebench-m50-${RUN_TAG}-pi" "swebench_multilingual@1.0" "${MULTILINGUAL_ARGS[@]}"
+  run_pi "swebench-m50-${RUN_TAG}-pi" "swebench_multilingual@1.0" ${MULTILINGUAL_ARGS[@]+"${MULTILINGUAL_ARGS[@]}"}
 fi
 if want_stage 3c; then
-  run_opencode "swebench-m50-${RUN_TAG}-opencode" "swebench_multilingual@1.0" "${MULTILINGUAL_ARGS[@]}"
+  run_opencode "swebench-m50-${RUN_TAG}-opencode" "swebench_multilingual@1.0" ${MULTILINGUAL_ARGS[@]+"${MULTILINGUAL_ARGS[@]}"}
 fi
 if want_group 1 || want_group 2 || want_group 3; then
   prune_docker_images

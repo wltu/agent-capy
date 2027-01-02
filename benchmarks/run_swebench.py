@@ -262,23 +262,26 @@ def _run_instance_in_docker(
         if args.attempts > 1:
             capy_argv.extend(["--attempts", str(args.attempts), "--apply", "--model-judge"])
 
-        exec_env = {
-            k: os.environ[k]
-            for k in (
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "GEMINI_API_KEY",
-                "OPENAI_BASE_URL",
-                "OLLAMA_HOST",
-            )
-            if os.environ.get(k)
-        }
-        if (
-            args.provider == "openai"
-            and "OPENAI_API_KEY" not in exec_env
-            and os.environ.get("OPENROUTER_API_KEY")
-        ):
-            exec_env["OPENAI_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
+        exec_env: dict[str, str] = {}
+        is_openrouter = bool(endpoint and "openrouter.ai" in endpoint.lower())
+        if args.provider == "openai":
+            if is_openrouter and os.environ.get("OPENROUTER_API_KEY"):
+                exec_env["OPENAI_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
+            elif os.environ.get("OPENAI_API_KEY"):
+                exec_env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
+            elif os.environ.get("OPENROUTER_API_KEY"):
+                exec_env["OPENAI_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
+            if os.environ.get("OPENAI_BASE_URL"):
+                exec_env["OPENAI_BASE_URL"] = os.environ["OPENAI_BASE_URL"]
+        elif args.provider == "anthropic":
+            if os.environ.get("ANTHROPIC_API_KEY"):
+                exec_env["ANTHROPIC_API_KEY"] = os.environ["ANTHROPIC_API_KEY"]
+        elif args.provider == "gemini":
+            if os.environ.get("GEMINI_API_KEY"):
+                exec_env["GEMINI_API_KEY"] = os.environ["GEMINI_API_KEY"]
+        elif args.provider == "ollama":
+            if os.environ.get("OLLAMA_HOST"):
+                exec_env["OLLAMA_HOST"] = os.environ["OLLAMA_HOST"]
 
         shell_cmd = (
             "[ -f /opt/miniconda3/bin/activate ] && "
