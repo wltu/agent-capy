@@ -459,12 +459,29 @@ pub async fn compact_now(
     history: &mut Vec<Message>,
     session: Option<&mut SessionWriter>,
     specs: &[ToolSpec],
+    usage_tx: Option<&tokio::sync::mpsc::Sender<capy_core::agent::AgentEvent>>,
 ) -> anyhow::Result<String> {
     let mut session = session;
     let before = context.status(history, specs);
-    let stage1 = context.compact_stage1(history);
 
     let mut notes = Vec::new();
+    let reasoning_report = context.compact_stage1_reasoning(history, 1);
+    if reasoning_report.elided_count > 0 {
+        if let Some(writer) = session.as_deref_mut() {
+            writer.append_or_warn(&SessionEvent::CompactionStage1 {
+                elided_count: reasoning_report.elided_count,
+                kept_recent: 1,
+                reasoning_only: true,
+                ts: session::utc_now_rfc3339(),
+            });
+        }
+        notes.push(format!(
+            "stage 1a elided {} old reasoning/prose block(s) (~{} bytes)",
+            reasoning_report.elided_count, reasoning_report.bytes_freed
+        ));
+    }
+
+    let stage1 = context.compact_stage1(history);
     if stage1.elided_count > 0 {
         if let Some(writer) = session.as_deref_mut() {
             writer.append_or_warn(&SessionEvent::CompactionStage1 {
@@ -483,6 +500,8 @@ pub async fn compact_now(
     if let Some(plan) =
         capy_core::context::plan_stage2(history, context.stage2_target_tail_tokens())
     {
+        let middle_tokens =
+            capy_core::context::estimate_messages_tokens(&history[plan.middle_range.clone()]);
         let transcript = capy_core::context::format_for_summary(
             &history[plan.middle_range.clone()],
             context.stage2_max_summary_input_bytes(),
@@ -494,20 +513,53 @@ pub async fn compact_now(
         let reply = provider
             .chat_stream(&summary_msgs, &[], ChatOptions::default(), None)
             .await?;
-        let summary = reply.text.unwrap_or_default().trim().to_string();
-        if !summary.is_empty() {
-            let kept_tail = capy_core::context::apply_stage2(history, &plan, &summary);
-            context.invalidate_anchor();
-            if let Some(writer) = session {
-                writer.append_or_warn(&SessionEvent::Compaction {
-                    summary,
-                    kept_tail,
+        if let Some((prompt_tokens, completion_tokens)) = reply.usage {
+            if let Some(writer) = session.as_deref_mut() {
+                writer.append_or_warn(&SessionEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
                     ts: session::utc_now_rfc3339(),
                 });
             }
-            notes.push(format!(
-                "stage 2 summarized older turns (kept {kept_tail} recent message(s))"
-            ));
+            if let Some(tx) = usage_tx {
+                let decode_ms = reply
+                    .timing
+                    .map(|t| t.effective_decode_ms())
+                    .filter(|&ms| ms > 0);
+                let _ = tx
+                    .send(capy_core::agent::AgentEvent::Usage {
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens: reply.cached_tokens,
+                        cost_usd: reply.cost_usd,
+                        decode_ms,
+                    })
+                    .await;
+            }
+        }
+        let summary = reply.text.unwrap_or_default().trim().to_string();
+        if !summary.is_empty() {
+            let summary_tokens = capy_core::context::estimate_message_tokens(&Message::Assistant {
+                text: Some(summary.clone()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            });
+            if summary_tokens >= middle_tokens {
+                notes.push("stage 2 skipped (summary was not smaller than original)".to_string());
+            } else {
+                let kept_tail = capy_core::context::apply_stage2(history, &plan, &summary);
+                context.invalidate_anchor();
+                if let Some(writer) = session {
+                    writer.append_or_warn(&SessionEvent::Compaction {
+                        summary,
+                        kept_tail,
+                        ts: session::utc_now_rfc3339(),
+                    });
+                }
+                notes.push(format!(
+                    "stage 2 summarized older turns (kept {kept_tail} recent message(s))"
+                ));
+            }
         }
     }
 
