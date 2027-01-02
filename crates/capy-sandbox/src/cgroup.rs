@@ -401,6 +401,12 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
             args: &[String],
             policy: &SandboxPolicy,
         ) -> Result<tokio::process::Command, SandboxError> {
+            if self.enforcement.enforces_kernel_cgroups() {
+                return Err(SandboxError::Unavailable(
+                    "CgroupWrappedSandbox executes directly under kernel cgroups (use execute_direct)"
+                        .into(),
+                ));
+            }
             let mut cmd = self.inner.wrap_command(program, args, policy)?;
             attach_posix_rlimits(&mut cmd, &policy.resource_limits);
             Ok(cmd)
@@ -418,37 +424,55 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
         }
     }
 
-    async fn read_capped_bytes<R: AsyncRead + Unpin>(mut reader: R) -> std::io::Result<Vec<u8>> {
-        let mut head = Vec::new();
-        let mut tail: VecDeque<u8> = VecDeque::new();
-        let mut omitted: usize = 0;
-        let mut buf = [0u8; 8192];
+    #[derive(Default)]
+    struct CappedBuffer {
+        head: Vec<u8>,
+        tail: VecDeque<u8>,
+        omitted: usize,
+    }
 
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            for &b in &buf[..n] {
-                if head.len() < MAX_CAPTURE_HEAD {
-                    head.push(b);
+    impl CappedBuffer {
+        fn push_slice(&mut self, data: &[u8]) {
+            for &b in data {
+                if self.head.len() < MAX_CAPTURE_HEAD {
+                    self.head.push(b);
                 } else {
-                    if tail.len() == MAX_CAPTURE_TAIL {
-                        tail.pop_front();
-                        omitted += 1;
+                    if self.tail.len() == MAX_CAPTURE_TAIL {
+                        self.tail.pop_front();
+                        self.omitted += 1;
                     }
-                    tail.push_back(b);
+                    self.tail.push_back(b);
                 }
             }
         }
 
-        if omitted == 0 {
-            head.extend(tail);
-            return Ok(head);
+        fn snapshot(&self) -> Vec<u8> {
+            let mut out = self.head.clone();
+            if self.omitted > 0 {
+                out.extend_from_slice(
+                    format!("\n[... {} bytes omitted ...]\n", self.omitted).as_bytes(),
+                );
+            }
+            out.extend(self.tail.iter().copied());
+            out
         }
-        head.extend_from_slice(format!("\n[... {omitted} bytes omitted ...]\n").as_bytes());
-        head.extend(tail);
-        Ok(head)
+    }
+
+    fn spawn_capped_reader<R: AsyncRead + Unpin + Send + 'static>(
+        mut reader: R,
+        dest: Arc<std::sync::Mutex<CappedBuffer>>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = dest.lock() {
+                    guard.push_slice(&buf[..n]);
+                }
+            }
+        })
     }
 
     async fn run_with_cgroup(
@@ -510,13 +534,14 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
         for var in STRIPPED_VARS {
             cmd.env_remove(var);
         }
-        if let Some(tmp) = &req.policy.temp_dir {
-            cmd.env("TMPDIR", tmp).env("TMP", tmp).env("TEMP", tmp);
-        }
         for (k, v) in &req.env_overrides {
             if !STRIPPED_VARS.iter().any(|s| s.eq_ignore_ascii_case(k)) {
                 cmd.env(k, v);
             }
+        }
+        // Apply private TMPDIR after env_overrides so extra_env cannot bypass sandbox isolation.
+        if let Some(tmp) = &req.policy.temp_dir {
+            cmd.env("TMPDIR", tmp).env("TMP", tmp).env("TEMP", tmp);
         }
         if let Some(cwd) = &req.cwd {
             cmd.current_dir(cwd);
@@ -556,14 +581,10 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
         let out_pipe = child.stdout.take().expect("piped");
         let err_pipe = child.stderr.take().expect("piped");
 
-        let fut = async {
-            let (r_out, r_err, status) = tokio::try_join!(
-                read_capped_bytes(out_pipe),
-                read_capped_bytes(err_pipe),
-                child.wait()
-            )?;
-            Ok::<_, std::io::Error>((r_out, r_err, status))
-        };
+        let out_buf = Arc::new(std::sync::Mutex::new(CappedBuffer::default()));
+        let err_buf = Arc::new(std::sync::Mutex::new(CappedBuffer::default()));
+        let out_task = spawn_capped_reader(out_pipe, Arc::clone(&out_buf));
+        let err_task = spawn_capped_reader(err_pipe, Arc::clone(&err_buf));
 
         let cleanup_scope_async = |sc: Option<CgroupScope>| async move {
             if let Some(sc) = sc {
@@ -575,8 +596,21 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
             }
         };
 
-        match tokio::time::timeout(req.timeout, fut).await {
-            Ok(Ok((stdout, stderr, status))) => {
+        let drain_pipes = |out_task: tokio::task::JoinHandle<()>,
+                           err_task: tokio::task::JoinHandle<()>| async move {
+            let mut out_task = out_task;
+            let mut err_task = err_task;
+            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                let _ = (&mut out_task).await;
+                let _ = (&mut err_task).await;
+            })
+            .await;
+            out_task.abort();
+            err_task.abort();
+        };
+
+        match tokio::time::timeout(req.timeout, child.wait()).await {
+            Ok(Ok(status)) => {
                 cleanup_scope_async(scope).await;
                 if let Some(unit) = systemd_guard.disarm() {
                     let _ = tokio::process::Command::new("systemctl")
@@ -587,6 +621,9 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
                         .status()
                         .await;
                 }
+                drain_pipes(out_task, err_task).await;
+                let stdout = out_buf.lock().map(|g| g.snapshot()).unwrap_or_default();
+                let stderr = err_buf.lock().map(|g| g.snapshot()).unwrap_or_default();
                 Ok(SandboxExecOutput {
                     exit_code: status.code(),
                     signal: status.signal(),
@@ -598,6 +635,8 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
             Ok(Err(e)) => {
                 cleanup_scope_async(scope).await;
                 drop(systemd_guard);
+                out_task.abort();
+                err_task.abort();
                 Err(SandboxError::Unavailable(format!("command I/O error: {e}")))
             }
             Err(_) => {
@@ -616,11 +655,14 @@ pids=$(cat "/sys/fs/cgroup${cg}/pids.max" 2>/dev/null || echo max)
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 cleanup_scope_async(scope).await;
+                drain_pipes(out_task, err_task).await;
+                let stdout = out_buf.lock().map(|g| g.snapshot()).unwrap_or_default();
+                let stderr = err_buf.lock().map(|g| g.snapshot()).unwrap_or_default();
                 Ok(SandboxExecOutput {
                     exit_code: None,
                     signal: Some(libc::SIGKILL),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
+                    stdout,
+                    stderr,
                     timed_out: true,
                 })
             }

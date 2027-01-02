@@ -929,20 +929,28 @@ pub fn apply_workspace_changes(
         let patch_str = String::from_utf8_lossy(&patch_out.stdout);
         validate_patch_content(&patch_str, opts.allow_capy_edits)?;
 
-        let mut am = safe_git_command(original_root)
-            .args(["am", "--3way"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| SandboxError::Unavailable(format!("failed to start git am: {e}")))?;
-        if let Some(mut stdin) = am.stdin.take() {
+        // Pass the patch via temp file instead of piping stdin to avoid pipe deadlock on large patch sets.
+        let mut patch_file = tempfile::Builder::new()
+            .prefix("capy-am-")
+            .suffix(".patch")
+            .tempfile()
+            .map_err(|e| {
+                SandboxError::Unavailable(format!("failed to create temp patch file: {e}"))
+            })?;
+        {
             use std::io::Write;
-            let _ = stdin.write_all(&patch_out.stdout);
+            patch_file
+                .write_all(&patch_out.stdout)
+                .and_then(|()| patch_file.flush())
+                .map_err(|e| {
+                    SandboxError::Unavailable(format!("failed to write temp patch: {e}"))
+                })?;
         }
-        let out = am
-            .wait_with_output()
-            .map_err(|e| SandboxError::Unavailable(format!("git am wait failed: {e}")))?;
+        let out = safe_git_command(original_root)
+            .args(["am", "--3way"])
+            .arg(patch_file.path())
+            .output()
+            .map_err(|e| SandboxError::Unavailable(format!("git am failed to run: {e}")))?;
         if !out.status.success() {
             let _ = safe_git_command(original_root)
                 .args(["am", "--abort"])
