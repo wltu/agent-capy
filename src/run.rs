@@ -455,6 +455,14 @@ async fn prepare_run_context(
         .into());
     }
 
+    #[cfg(not(feature = "microvm"))]
+    if requested_mode == config::IsolationMode::MicroVm && sandbox_enabled {
+        return Err(exit::UsageError::new(
+            "`--isolation microvm` requires building capy with `--features microvm`",
+        )
+        .into());
+    }
+
     #[cfg(not(feature = "sandbox"))]
     if matches!(
         requested_mode,
@@ -463,14 +471,6 @@ async fn prepare_run_context(
     {
         return Err(exit::UsageError::new(
             "`--isolation cow|microvm` requires building capy with `--features sandbox`",
-        )
-        .into());
-    }
-
-    #[cfg(not(feature = "microvm"))]
-    if requested_mode == config::IsolationMode::MicroVm && sandbox_enabled {
-        return Err(exit::UsageError::new(
-            "`--isolation microvm` requires building capy with `--features microvm`",
         )
         .into());
     }
