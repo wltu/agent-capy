@@ -398,6 +398,16 @@ impl Tool for GuardedTool {
                 guard: &self.guard,
                 armed: true,
             };
+            if self.inner.name() == "bash"
+                && input.get("background").and_then(Value::as_bool) == Some(true)
+            {
+                on_drop.armed = false;
+                return Err(ToolError::Denied(
+                    "background bash jobs are disabled while protected-file guards are active; \
+                     use `timeout_secs` instead"
+                        .into(),
+                ));
+            }
             let result = self.inner.run(input).await;
             on_drop.armed = false;
             verify_or_denied(&self.guard)?;

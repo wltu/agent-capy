@@ -136,7 +136,10 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
                 bash_tool,
                 Arc::clone(&spec.protected_guard),
             ));
-            registry.register(bash_job_tool);
+            registry.register(GuardedTool::wrap(
+                bash_job_tool,
+                Arc::clone(&spec.protected_guard),
+            ));
         }
         Role::Evaluator => {
             // Tests and inspects, never edits code directly (zero write_file / edit_file).
@@ -164,7 +167,10 @@ pub fn registry_for_role(spec: RoleRegistrySpec<'_>) -> Registry {
                 bash_tool,
                 Arc::clone(&spec.protected_guard),
             ));
-            registry.register(bash_job_tool);
+            registry.register(GuardedTool::wrap(
+                bash_job_tool,
+                Arc::clone(&spec.protected_guard),
+            ));
         }
     }
 
