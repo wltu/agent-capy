@@ -11,7 +11,7 @@ A terminal AI coding agent in Rust for macOS and Linux. Run `capy` with no subco
 - **Five providers behind one trait**: Local **Ollama** and **`capy-infer`** (Apple Silicon MLX daemon over UDS/HTTP) plus **OpenAI / ChatGPT**, **Anthropic / Claude**, and native **Google Gemini** with shared SSE streaming, live model discovery, daily `models.dev` pricing & context-window sync, and optional Cargo features (`--no-default-features` builds strictly local Ollama).
 - **Interactive capybara TUI (`capy-tui`)**: Streaming Markdown rendering, copy-friendly single-column layout with stacked `Tools` strip (`F2`/`Alt+T`), mouse-wheel chat scrolling, drag-to-copy, `/copy` (`Alt+Y`), built-in & custom color themes (`/theme`), searchable `/` slash-command palette, scrollable diff approvals, `--ascii` mode, and `--no-tui` `reedline` fallback.
 - **IDE code-selection bridge (`/ide`)**: Send highlighted code from VS Code, Cursor, or Zed (`Cmd+Shift+L`) directly into the active `capy` terminal as context chips over a local mode-`0600` Unix socket.
-- **Safety & OS sandboxing**: Eight built-in tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run`, `bash`, `todo_write`) plus tree-sitter/LSP code-intelligence tools, WebAssembly plugins (`wasm__*`), and stdio MCP servers (`mcp__<server>__<tool>`) behind a single `Policy` choke point, unified `PathGuard`, mode-`0600` credential storage, and OS-level kernel/microVM sandboxing (macOS Seatbelt / Linux Landlock / Firecracker / Apple VZ). See [SECURITY.md](SECURITY.md).
+- **Safety & OS sandboxing**: Eight built-in tools (`read_file` with UTF-8 paging and multimodal PNG/JPEG/GIF/WebP support, `write_file`, `edit_file`, `glob`, `grep`, `run`, `bash`, `todo_write`) plus tree-sitter/LSP code-intelligence tools, WebAssembly plugins (`wasm__*`), and stdio/SSE/Streamable-HTTP MCP servers (`mcp__<server>__<tool>`) behind a single `Policy` choke point, unified `PathGuard`, mode-`0600` credential storage, and OS-level kernel/microVM sandboxing (macOS Seatbelt / Linux Landlock / Firecracker / Apple VZ). See [SECURITY.md](SECURITY.md).
 - **Durable project memory & autonomous runs**: In-session `/plan`, `/features`, `/feature`, and crash-resumable `/run` workflows backed by `.capy/features.json`, `verify.toml`, `handoff.json` context resets, Planner/Generator/Evaluator roles, sprint contracts, stub detection, and a live `/run` dashboard.
 - **Headless CI pipelines & evals**: Deny-by-default one-shot execution (`capy -p` with `text`, `json`, and `stream-json` output and typed exit codes) plus the standalone `capy-eval` benchmark runner. See [CHANGELOG.md](CHANGELOG.md).
 
@@ -145,6 +145,10 @@ capy-eval compare evals/results/<baseline>.jsonl evals/results/<current>.jsonl
 
 Recorded gate evaluation reports live under [`evals/`](evals/): [`gate1`](evals/gate1.md) · [`gate2`](evals/gate2.md) · [`gate3`](evals/gate3.md) · [`gate4`](evals/gate4.md) · [`gate5`](evals/gate5.md) · [`gate6`](evals/gate6.md) · [`gate7`](evals/gate7.md) · [`gate8`](evals/gate8.md) · [`gate9`](evals/gate9.md) · [`gate10`](evals/gate10.md) · [`gate11`](evals/gate11.md) · [`gate12`](evals/gate12.md).
 
+### External benchmarks (Terminal-Bench & SWE-bench)
+
+External Harbor-based harness comparisons (`capy` vs. `pi` and `opencode-v2` across 163 unique tasks / 489 trials on `deepseek/deepseek-v4.1-flash-1214`) live under [`benchmarks/`](benchmarks/README.md). In the latest run ([`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)), `capy` completed all 163 tasks with **0 exceptions**, scoring **47/50 (94.0%)** on SWE-bench Verified, **47/50 (94.0%)** on SWE-bench Multilingual, and **20/63 (31.7%)** on Terminal-Bench CPU-only (**114/163 = 69.9%** overall).
+
 ## CLI reference (`capy`)
 
 | Flag | Default | Purpose |
@@ -153,6 +157,7 @@ Recorded gate evaluation reports live under [`evals/`](evals/): [`gate1`](evals/
 | `--output-format` | `text` | Headless output format: `text`, `json`, or `stream-json` (requires `-p`) |
 | `--allow-writes` | `false` | Allow `write_file` and `edit_file` without prompting (`deny_*` rules and `PathGuard` still win) |
 | `--dangerously-allow-all` | `false` | Auto-allow file writes, `run`, and `bash` in headless `-p` mode (for disposable containers; explicit deny rules and `PathGuard` still win) |
+| `--allow-outside-root` | `false` | Allow file tools to read/write paths outside the canonicalized project root (for disposable benchmark containers; requires `-p`, explicit deny rules still win) |
 | `--codeintel` | *(config)* | Override code intelligence mode: `off`, `treesitter`, or `full` (`treesitter`/`full` force activation regardless of `min_files`) |
 | `--attempts` | `1` | Run `N` parallel worktree attempts in `-p` mode (with `--check`, `--model-judge`, `--apply`, `--concurrency`, `--model-concurrency`) |
 | `--isolation` | *(config)* | Isolation mode override for `/run`: `auto`, `cow`, or `microvm` |
@@ -274,24 +279,24 @@ cargo build --no-default-features --features tui         # Ollama + capybara TUI
 - **Prompt overrides:** Built-in prompts live in `crates/capy-core/prompts/` (`system.md`, `compact.md`, `tools/<name>.md`). Place overrides under `$XDG_CONFIG_HOME/capy/prompts/` (or `~/.config/capy/prompts/`). Project `.capy/prompts/` directories are ignored.
 - **`AGENTS.md`:** If `<project_root>/AGENTS.md` is a regular UTF-8 file inside the canonicalized project root, `capy` appends it after core safety rules inside a fenced `<project_instructions path="AGENTS.md">` block (capped at 16 KB).
 - **Sessions:** Non-dry-run sessions (interactive and headless) are logged as append-only, per-line-flushed JSONL under `$XDG_DATA_HOME/capy/sessions/<project-key>/<uuidv7>.jsonl`. Truncated lines from `kill -9` are skipped with a warning and cleaned before appending; interrupted tool calls are repaired on `--continue` / `--resume`.
-- **Two-stage compaction:** When anchored token estimates cross `compact_threshold_pct` of usable input (`context_window - reserve_output_tokens`), Stage 1 elides bulky old tool outputs (keeping raw JSONL intact), and Stage 2 summarizes older turns with `prompts/compact.md` at safe turn boundaries while persisting a `compaction` checkpoint.
+- **Two-stage compaction:** When provider-anchored token estimates cross `compact_threshold_pct` of usable input (`context_window - min(reserve_output_tokens, 16384)`), Stage 1 runs in two phases — eliding old reasoning/prose first, then bulky old tool outputs — with anchor preservation and an 85% hysteresis target (keeping raw JSONL intact). If still above target, Stage 2 summarizes older turns with `prompts/compact.md` at safe turn boundaries while persisting a `compaction` checkpoint.
 
 ## Tools & approval
 
 Every tool call passes through a single `Policy` choke point before execution; unknown or external tools fail closed to `Ask` (or `Deny` in `-p` headless mode).
 
-- **Read-only (default `Allow`):** `read_file` (with `offset`/`limit` paging), `glob`, and `grep` (gitignore-aware, capped, confined by `PathGuard`).
-- **Path protection:** `PathGuard` confines all five file tools to the canonicalized project root (blocking `..`, outside symlinks, and symlink loops) and denies sensitive paths by default (`.git`, `.git/**`, `.env`, `.env.*`, `**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, plus `permissions.deny_paths`).
+- **Read-only (default `Allow`):** `read_file` (line-numbered UTF-8 paging plus multimodal PNG/JPEG/GIF/WebP images), `glob`, and `grep` (gitignore-aware, capped, confined by `PathGuard`).
+- **Path protection:** `PathGuard` confines all five file tools to the canonicalized project root (blocking `..`, outside symlinks, and symlink loops; relaxable in disposable containers via `--allow-outside-root`) and denies sensitive paths by default (`.git`, `.git/**`, `.env`, `.env.*`, `**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, plus `permissions.deny_paths`).
 - **Commands (`run` and `bash`, default `Ask`):** Prefer shell-free `run` (`program` + `args`) so exact `allow_run` rules stay safe against metacharacter injection; `bash` is never auto-allowed when a command contains shell control syntax (`;`, `&&`, `||`, `|`, `` ` ``, `$(`, `>`, `<`, `\n`, `\r`). Prompts show `Approve? [y/N/a]` (`a` / `always` allows that exact command for the current session only).
 - **Edits (`write_file` and `edit_file`, default `Ask`):** Show a context-limited unified diff and refuse outside-project, denied, binary, and ambiguous/missing `edit_file` matches *before* prompting. Prompts show `Approve? [y/N]` (or auto-allow when `--allow-writes` is passed).
-- **MCP tools (`mcp__<server>__<tool>`, default `Ask`):** Sanitized to `^[a-zA-Z0-9_-]{1,64}$`, descriptions capped and labeled `[MCP server: <name>]`, server stderr redirected to `$XDG_DATA_HOME/capy/logs/mcp-<name>.log`, calls bounded by `timeout_secs`, and server crashes return a `ToolError` without terminating `capy`.
+- **MCP tools (`mcp__<server>__<tool>`, default `Ask`):** Supports `stdio`, `sse`, and `streamable-http` transports; names sanitized to `^[a-zA-Z0-9_-]{1,64}$`, descriptions capped and labeled `[MCP server: <name>]`, server stderr redirected to `$XDG_DATA_HOME/capy/logs/mcp-<name>.log`, calls bounded by `timeout_secs`, and server crashes return a `ToolError` without terminating `capy`.
 
 ## Known limits
 
 - **Platforms:** Supports macOS and Linux (Windows is not yet supported).
 - `/run` defaults to 1 hour attended (up to 4h with `--allow-long-run`); unattended multi-hour runs (`--yolo`, up to 24h) require verified isolation (`--isolation microvm` or full Linux CoW + NetNS + `cgroups v2`) plus an explicit budget flag, and changes return via `capy apply` after human review. See [docs/threat-model.md](docs/threat-model.md).
-- Commands and MCP tool calls time out after 30 seconds by default (commands are killed along with their Unix process group via `libc::kill`, configurable via `timeout_secs` or `--timeout`), and commands have no stdin.
-- Command output keeps a 4 KB head + 6 KB tail per stream (`read_file` uses line-numbered paging; MCP tool results are capped at `READ_LIMIT`).
+- Commands and MCP tool calls time out after 30 seconds by default (commands are killed along with their Unix process group via `libc::kill` and return any captured partial stdout/stderr, configurable via `timeout_secs` or `--timeout`), and commands have no stdin.
+- Command output keeps a 12 KB head + 20 KB tail per stream (`read_file` uses 32 KB line-numbered paging or up to 5 MiB raster images; MCP tool results are capped at `READ_LIMIT`).
 - Session `a` (always) approvals apply only to the current process (they are not persisted across `--continue` / `--resume`).
 
 ## Security & Changelog

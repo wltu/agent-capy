@@ -7,6 +7,19 @@ External benchmark adapters and runners comparing **`capy`**, **`opencode`**, an
 
 **Total:** 489 trials across 163 unique tasks, all run through Harbor with identical prompts, containers, and verifiers.
 
+## Latest Results (`deepseek/deepseek-v4.1-flash-1214`, OpenRouter)
+
+| Benchmark | `capy` (v4) | `pi` (v2/v3) | `opencode-v2` (v3) |
+| --- | ---: | ---: | ---: |
+| **Terminal-Bench CPU (63)** | **20/63 (31.7%)** · $8.62 · 0 exc | 22/63 (34.9%) · $6.16 · 0 exc | 30/63 (47.6%)* · $8.14 · 1 exc |
+| **SWE-bench Verified (50)** | **47/50 (94.0%)** · $0.41 · 0 exc | 48/50 (96.0%) · $0.29 · 0 exc | 46/50 (92.0%) · $0.31 · 0 exc |
+| **SWE-bench Multilingual (50)** | **47/50 (94.0%)** · $0.54 · 0 exc | 48/50 (96.0%) · $0.50 · 0 exc | 48/50 (96.0%) · $0.44 · 0 exc |
+| **Combined (163 tasks)** | **114/163 (69.9%)** · **$9.56** · **0 exc** | **118/163 (72.4%)** · **$6.95** · **0 exc** | **124/163 (76.1%)** · **$8.89** · **1 exc** |
+
+*\*`opencode-v2` exceeded the 200-step cap on 7 Terminal-Bench trials (3 passes at 367–586 steps); capped at <=200 steps it is 27/63 (42.9%) on Stage 1 and 121/163 (74.2%) combined.*
+
+See [`RESULTS.md`](RESULTS.md) for the full 489-trial analysis, token/compaction breakdown, iteration progression (`v1` → `v4`), and per-task failure analysis.
+
 ## Option A: Single `x86_64` GCP VM + OpenRouter (Recommended)
 
 ### 1. Create the VM (`e2-standard-16`, 16 vCPU / 64 GB RAM / 300 GB SSD)
@@ -54,21 +67,27 @@ CONCURRENCY=8 bash benchmarks/run_all.sh
 ```
 
 Useful env overrides for `benchmarks/run_all.sh`:
-- `STAGE=all|1|2|3|1a|1b|1c|2a|2b|2c|3a|3b|3c` — run a single stage or agent
+- `STAGE=all|1|2|3|1a|1b|1c|...` — run a single stage, sub-stage, or comma-separated list (e.g. `STAGE=1a,2a,3a` or `STAGE=1c,2b,2c,3b,3c`)
+- `RUN_TAG=or-ds41f1214` — job-name tag suffix (e.g. `RUN_TAG=or-ds41f1214-v4`)
 - `MODEL_ID=deepseek/deepseek-v4.1-flash-1214` — OpenRouter model slug
 - `CONCURRENCY=8` — parallel Docker trials per Harbor job
-- `PRUNE_BETWEEN_STAGES=1` — runs `docker image prune -af` between Stage 1 → 2 → 3 while sharing image layers across `capy`, `pi`, and `opencode` inside each stage
+- `OPENCODE_V2_VERSION=2.7.0` — pinned `@opencode/cli` version for `opencode-v2`
+- `PRUNE_BETWEEN_STAGES=1` — prunes stopped containers, unused images, and Docker build cache (`docker builder prune -af`) between stages and on completion while sharing image layers across agents inside each stage
 - `BACKEND=local` — switches back to local `capy-infer` (`http://host.docker.internal:8080/v1`, `CONCURRENCY=1`, `$0` API spend)
 
-### 4. Inspect & copy results back, then delete the VM
+### 4. Resume failed trials, inspect & copy results back, then stop/delete the VM
 ```sh
+# Resume an interrupted job or retry specific exception types in place
+benchmarks/.venv/bin/harbor jobs resume -p benchmarks/jobs/<job-name> -f CancelledError
+
 # Summarize all finished jobs
 benchmarks/.venv/bin/harbor view benchmarks/jobs
 
 # From your MacBook: pull results & logs
 gcloud compute scp --recurse capy-bench-vm:~/agent-capy/benchmarks/jobs ./benchmarks/jobs-gcp --zone=us-central1-a
 
-# Delete VM when finished so disk/compute billing stops
+# Stop or delete VM when finished so disk/compute billing stops
+gcloud compute instances stop capy-bench-vm --zone=us-central1-a
 gcloud compute instances delete capy-bench-vm --zone=us-central1-a
 ```
 
