@@ -32,6 +32,7 @@ pub struct ReplTuiOptions {
     pub explicit_config_path: Option<PathBuf>,
     pub loaded_prompts: Prompts,
     pub registry: Registry,
+    pub bg_jobs: capy_tools::BackgroundJobManager,
     pub allow_writes: bool,
     pub temperature: Option<f32>,
     pub price: Option<ModelPrice>,
@@ -182,6 +183,7 @@ async fn load_and_open_session(
     opts: ResumeSessionOpts<'_>,
     provider: Option<&dyn Provider>,
     state: &mut repl::ReplState,
+    last_parallel: &mut Option<crate::parallel::LastParallelRun>,
     specs: &[ToolSpec],
     driver_tx: &mpsc::Sender<DriverEvent>,
 ) {
@@ -201,6 +203,8 @@ async fn load_and_open_session(
                     );
                     let seeds = history_seeds(&msgs);
                     state.history = msgs;
+                    state.policy.clear_session_approvals();
+                    *last_parallel = None;
                     state.context.invalidate_anchor();
                     state.session = Some(
                         writer
@@ -354,6 +358,7 @@ pub async fn run_repl_tui(
     let mut codeintel = opts.codeintel;
     let loaded_prompts = opts.loaded_prompts;
     let mut registry = opts.registry;
+    let bg_jobs = opts.bg_jobs;
     #[cfg(feature = "wasm")]
     let mut wasm_manager = opts.wasm_manager;
     let cwd_buf = cwd.to_path_buf();
@@ -692,6 +697,7 @@ pub async fn run_repl_tui(
                         },
                         provider.as_deref(),
                         &mut state,
+                        &mut last_parallel,
                         &specs,
                         &driver_tx,
                     )
@@ -708,6 +714,7 @@ pub async fn run_repl_tui(
                             },
                             provider.as_deref(),
                             &mut state,
+                            &mut last_parallel,
                             &specs,
                             &driver_tx,
                         )
@@ -1237,6 +1244,7 @@ pub async fn run_repl_tui(
                                 &mut state.history,
                                 state.session.as_mut(),
                                 &specs,
+                                Some(&agent_tx),
                             ) => Some(res),
                             () = cancel_notify.notified() => None,
                         }
@@ -1922,6 +1930,7 @@ pub async fn run_repl_tui(
                                             sandbox: new_sandbox,
                                             extra_env: &[],
                                             post_edit,
+                                            bg_jobs: Some(bg_jobs.clone()),
                                         },
                                         |t| t,
                                     );
@@ -1988,6 +1997,8 @@ pub async fn run_repl_tui(
                 }
                 UiCommand::Clear => {
                     state.history = vec![Message::System(state.system_prompt.clone())];
+                    state.policy.clear_session_approvals();
+                    last_parallel = None;
                     state.context.invalidate_anchor();
                     state.session = None;
                     let _ = driver_tx.send(DriverEvent::Cleared).await;

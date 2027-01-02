@@ -13,6 +13,7 @@ const PROFILE: CompatProfile = CompatProfile {
     status_hint,
     send_session_id: false,
     retry_transient: true,
+    supports_images: true,
 };
 
 fn status_hint(status: reqwest::StatusCode) -> &'static str {

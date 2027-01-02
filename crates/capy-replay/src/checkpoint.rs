@@ -418,7 +418,7 @@ impl GitCheckpointStore {
         ];
         let commit = run_git_with_env(
             &self.repo_root,
-            &["commit-tree", &tree_oid, "-m", &msg],
+            &["commit-tree", "--no-gpg-sign", &tree_oid, "-m", &msg],
             &commit_envs,
             DEFAULT_GIT_TIMEOUT,
         )

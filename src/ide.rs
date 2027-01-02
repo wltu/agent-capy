@@ -337,6 +337,15 @@ pub fn build_selection(
     let canonical_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let canonical_or_abs = abs_path.canonicalize().unwrap_or_else(|_| abs_path.clone());
 
+    // Enforce configured `deny_paths` on both the raw path (pre-symlink) and resolved path
+    // even when a symlink escapes `cwd` or the file lives outside the workspace.
+    if guard.matches_deny_pattern(&abs_path) || guard.matches_deny_pattern(&canonical_or_abs) {
+        return Err(format!(
+            "blocked denied path `{}`",
+            canonical_or_abs.display()
+        ));
+    }
+
     let inside_project = canonical_or_abs.starts_with(&canonical_cwd);
     if inside_project {
         let rel = canonical_or_abs

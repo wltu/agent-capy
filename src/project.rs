@@ -577,6 +577,7 @@ async fn run_init_impl(
                     sandbox: Arc::clone(&sandbox),
                     extra_env: &[],
                     post_edit,
+                    bg_jobs: None,
                 },
                 |t| GuardedTool::wrap(t, Arc::clone(&protected_guard)),
             );

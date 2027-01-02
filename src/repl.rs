@@ -281,6 +281,7 @@ pub struct ReplRuntime {
     pub provider: Box<dyn Provider>,
     pub agent_config: agent::Config,
     pub registry: Registry,
+    pub bg_jobs: capy_tools::BackgroundJobManager,
     pub app_config: AppConfig,
     pub loaded_prompts: Prompts,
     pub explicit_config_path: Option<PathBuf>,
@@ -364,6 +365,8 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                 ReplInput::Exit => break,
                 ReplInput::Clear => {
                     state.history = vec![Message::System(state.system_prompt.clone())];
+                    state.policy.clear_session_approvals();
+                    last_parallel = None;
                     state.context.invalidate_anchor();
                     state.session = None;
                     eprintln!("{DIM}started a fresh session{RESET}");
@@ -488,6 +491,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                                             sandbox,
                                             extra_env: &[],
                                             post_edit,
+                                            bg_jobs: Some(env.bg_jobs.clone()),
                                         },
                                         |t| t,
                                     );
@@ -642,6 +646,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                         res,
                         Vec::new(),
                         &mut state,
+                        &mut last_parallel,
                         env.provider.model(),
                         "session",
                         env.app_config.checkpoints.record_full_requests,
@@ -654,6 +659,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                             res,
                             find_warns,
                             &mut state,
+                            &mut last_parallel,
                             env.provider.model(),
                             "latest session",
                             env.app_config.checkpoints.record_full_requests,
@@ -973,6 +979,7 @@ pub async fn run(mut env: ReplRuntime, cwd: &Path, mut state: ReplState) -> anyh
                         &mut state.history,
                         state.session.as_mut(),
                         &specs,
+                        None,
                     )
                     .await
                     {
@@ -1325,6 +1332,7 @@ fn apply_repl_resume(
     loaded: Result<session::LoadedSession, session::SessionError>,
     extra_warnings: Vec<String>,
     state: &mut ReplState,
+    last_parallel: &mut Option<crate::parallel::LastParallelRun>,
     active_model: &str,
     label: &str,
     record_full_requests: bool,
@@ -1335,6 +1343,8 @@ fn apply_repl_resume(
                 let short = writer.short_id().to_string();
                 state.history =
                     time_travel::rebuild_history_from_loaded(&state.system_prompt, &loaded);
+                state.policy.clear_session_approvals();
+                *last_parallel = None;
                 state.context.invalidate_anchor();
                 state.session = Some(writer.with_record_full_requests(record_full_requests));
                 eprintln!(

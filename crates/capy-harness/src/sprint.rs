@@ -446,6 +446,8 @@ impl Tool for CommandLogTool {
 
     fn run<'a>(&'a self, input: Value) -> ToolFuture<'a> {
         let denied_git = evaluator_unsafe_git_flag(self.inner.name(), &input);
+        let denied_bg = self.inner.name() == "bash"
+            && input.get("background").and_then(Value::as_bool) == Some(true);
         let recorded = extract_command_string(self.inner.name(), &input);
         let executed = Arc::clone(&self.executed);
         Box::pin(async move {
@@ -453,6 +455,12 @@ impl Tool for CommandLogTool {
                 return Err(ToolError::Denied(format!(
                     "evaluator `git` commands may not use `{flag}`"
                 )));
+            }
+            if denied_bg {
+                return Err(ToolError::Denied(
+                    "evaluator may not launch background bash jobs; run commands synchronously"
+                        .into(),
+                ));
             }
             let res = self.inner.run(input).await;
             if res.is_ok()

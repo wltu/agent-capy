@@ -1974,10 +1974,6 @@ impl AppState {
         }
         let cost = self
             .total_cost_usd
-            .or_else(|| {
-                self.price
-                    .map(|p| p.cost_usd(self.total_prompt_tokens, self.total_completion_tokens))
-            })
             .map(|usd| format!(" ({})", format_usd(usd)))
             .unwrap_or_default();
         format!(

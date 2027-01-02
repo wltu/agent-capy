@@ -805,7 +805,7 @@ async fn run_inner(
             Some(Message::System(s)) => s.as_str(),
             _ => "",
         };
-        writer.ensure_snapshot(system_prompt, &specs);
+        writer.ensure_snapshot_with_budget(system_prompt, &specs, Some(context.budget()));
     }
     let mut tools_run = 0;
     let mut stage2_disabled = false;
@@ -865,18 +865,22 @@ async fn run_inner(
                     session.as_deref_mut(),
                 )
                 .await;
-                let nudge = format!(
-                    "[HARNESS NOTICE] Context reset pending ({reason}). You have {} turn(s) remaining before a forced reset — finish your micro-step and call `handoff` now.",
-                    *remaining
-                );
-                if let Some(writer) = session.as_deref_mut() {
-                    writer.append_or_warn(&SessionEvent::UserMessage {
-                        text: nudge.clone(),
-                        ts: session::utc_now_rfc3339(),
-                    });
+                if !matches!(history.last(), Some(Message::User(_))) {
+                    let nudge = format!(
+                        "[HARNESS NOTICE] Context reset pending ({reason}). You have {} turn(s) remaining before a forced reset — finish your micro-step and call `handoff` now.",
+                        *remaining
+                    );
+                    if let Some(writer) = session.as_deref_mut() {
+                        writer.append_or_warn(&SessionEvent::UserMessage {
+                            text: nudge.clone(),
+                            ts: session::utc_now_rfc3339(),
+                        });
+                    }
+                    history.push(Message::User(nudge));
                 }
-                history.push(Message::User(nudge));
-            } else if let Some(reason) = context.check_reset(history, &specs, turn) {
+            } else if !matches!(history.last(), Some(Message::User(_)))
+                && let Some(reason) = context.check_reset(history, &specs, turn)
+            {
                 let reason_str = reason.to_string();
                 if let Some(flag) = &hooks.reset_requested {
                     flag.store(true, Ordering::SeqCst);
@@ -1524,7 +1528,12 @@ async fn run_inner(
                             }
                         };
                     let is_error = result.is_err();
-                    let content = result.unwrap_or_else(|e| format!("error: {e}"));
+                    let raw_content = result.unwrap_or_else(|e| format!("error: {e}"));
+                    let content = if tc.name == "read_file" {
+                        raw_content
+                    } else {
+                        crate::media::sanitize_untrusted_tool_output(raw_content)
+                    };
                     last_content = content.clone();
                     if let Some(writer) = session.as_deref_mut() {
                         writer.append_or_warn(&SessionEvent::ToolResult {
@@ -1765,7 +1774,12 @@ async fn run_inner(
                 };
 
             let is_error = result.is_err();
-            let content = result.unwrap_or_else(|e| format!("error: {e}"));
+            let raw_content = result.unwrap_or_else(|e| format!("error: {e}"));
+            let content = if tool_call.name == "read_file" {
+                raw_content
+            } else {
+                crate::media::sanitize_untrusted_tool_output(raw_content)
+            };
             // Record in history before emitting so a cancellation right after the tool finishes
             // cannot drop a completed result.
             if let Some(writer) = session.as_deref_mut() {

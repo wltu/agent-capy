@@ -53,6 +53,7 @@ struct GitignoreStamp {
 pub struct CodeIndex {
     root: PathBuf,
     files: BTreeMap<PathBuf, ParsedFile>,
+    file_stamps: HashMap<PathBuf, GitignoreStamp>,
     options: IndexOptions,
     stats: IndexStats,
     cached_gitignore: Option<(GitignoreStamp, ignore::gitignore::Gitignore)>,
@@ -160,10 +161,17 @@ impl CodeIndex {
         stats.build_duration_ms = started.elapsed().as_millis() as u64;
 
         let cached_gitignore = load_root_gitignore(&root);
+        let mut file_stamps = HashMap::with_capacity(files.len());
+        for rel in files.keys() {
+            if let Ok(meta) = std::fs::symlink_metadata(root.join(rel)) {
+                file_stamps.insert(rel.clone(), stamp_from_meta(&meta));
+            }
+        }
 
         Ok(Self {
             root,
             files,
+            file_stamps,
             options,
             stats,
             cached_gitignore,
@@ -207,12 +215,26 @@ impl CodeIndex {
     }
 
     fn remove_indexed(&mut self, rel: &Path) -> bool {
+        self.file_stamps.remove(rel);
         let removed = self.files.remove(rel).is_some();
         if removed {
             self.invalidate_rank_cache();
             self.stats.files_indexed = self.files.len();
         }
         removed
+    }
+
+    pub(crate) fn has_indexed_dir(&self, dir_path: &Path) -> bool {
+        let Ok(abs) = dir_path.canonicalize() else {
+            return false;
+        };
+        if abs == self.root {
+            return true;
+        }
+        let Ok(rel) = abs.strip_prefix(&self.root) else {
+            return false;
+        };
+        self.files.keys().any(|k| k.starts_with(rel))
     }
 
     /// Re-parses a single file (using incremental `old_tree.edit(...)` when previously indexed),
@@ -271,6 +293,16 @@ impl CodeIndex {
             return Ok(self.remove_indexed(&rel));
         }
 
+        let cur_stamp = stamp_from_meta(&lmeta);
+        if self.file_stamps.get(&rel) == Some(&cur_stamp)
+            && self
+                .files
+                .get(&rel)
+                .is_some_and(|existing| existing.language == language)
+        {
+            return Ok(false);
+        }
+
         let bytes = std::fs::read(&abs).map_err(|source| CodeIntelError::Io {
             path: abs.clone(),
             source,
@@ -287,6 +319,7 @@ impl CodeIndex {
             && existing.language == language
             && existing.source == source
         {
+            self.file_stamps.insert(rel, cur_stamp);
             return Ok(false);
         }
 
@@ -323,6 +356,7 @@ impl CodeIndex {
             edited_old_tree.as_ref(),
         )?;
         self.stats.parse_count += 1;
+        self.file_stamps.insert(rel.clone(), cur_stamp);
         self.files.insert(rel, parsed);
         self.invalidate_rank_cache();
         self.stats.files_indexed = self.files.len();
@@ -344,6 +378,7 @@ impl CodeIndex {
         }
         let before = self.files.len();
         self.files.retain(|k, _| !k.starts_with(&rel_dir));
+        self.file_stamps.retain(|k, _| !k.starts_with(&rel_dir));
         let changed = self.files.len() != before;
         if changed {
             self.invalidate_rank_cache();
@@ -596,6 +631,7 @@ fn byte_offset_to_point(source: &str, byte_offset: usize) -> Point {
 
 pub(crate) fn is_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case(".git")
+        || name == ".capy"
         || name == "target"
         || name == "node_modules"
         || name == ".venv"
@@ -678,22 +714,26 @@ fn has_ignored_dir_component(rel: &Path) -> bool {
         .is_some_and(|p| p.components().any(|c| is_ignored_dir_name(c.as_os_str())))
 }
 
-fn stat_gitignore(path: &Path) -> Option<GitignoreStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
+fn stamp_from_meta(meta: &std::fs::Metadata) -> GitignoreStamp {
     #[cfg(unix)]
     let dev_ino = {
         use std::os::unix::fs::MetadataExt;
         (meta.dev(), meta.ino())
     };
-    Some(GitignoreStamp {
+    GitignoreStamp {
         mtime: meta.modified().ok(),
         len: meta.len(),
         #[cfg(unix)]
         dev_ino,
-    })
+    }
+}
+
+fn stat_gitignore(path: &Path) -> Option<GitignoreStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(stamp_from_meta(&meta))
 }
 
 fn load_root_gitignore(root: &Path) -> Option<(GitignoreStamp, ignore::gitignore::Gitignore)> {

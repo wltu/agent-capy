@@ -628,6 +628,7 @@ impl AttemptEnvFactory for CliAttemptFactory {
                     sandbox: Arc::clone(&sandbox),
                     extra_env: &extra_env,
                     post_edit,
+                    bg_jobs: None,
                 },
                 |t| t,
             );

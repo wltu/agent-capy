@@ -158,13 +158,20 @@ pub async fn plan_fork(
         );
     }
 
+    let any_mutation_after = timeline.checkpoints.iter().any(|cp| cp.step > at_step);
     let restore_target = if restore_files {
-        timeline
+        let target = timeline
             .checkpoints
             .iter()
             .filter(|cp| cp.step <= at_step)
             .max_by_key(|cp| cp.step)
-            .and_then(CheckpointTarget::from_recorded)
+            .and_then(CheckpointTarget::from_recorded);
+        if target.is_none() && any_mutation_after {
+            return Err(ReplayError::Fork(format!(
+                "cannot restore files for step {at_step}: no restorable checkpoint exists (checkpoint was skipped or disabled)"
+            )));
+        }
+        target
     } else {
         None
     };

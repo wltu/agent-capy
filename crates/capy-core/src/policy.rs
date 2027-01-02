@@ -102,6 +102,11 @@ impl Policy {
         self.allow_writes
     }
 
+    pub fn clear_session_approvals(&mut self) {
+        self.session_run.clear();
+        self.session_bash.clear();
+    }
+
     pub fn session_approvals(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .session_run

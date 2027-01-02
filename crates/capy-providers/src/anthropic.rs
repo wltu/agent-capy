@@ -24,6 +24,8 @@ pub struct AnthropicProvider {
     pub(crate) model: String,
     pub(crate) api_key: String,
     pub(crate) max_tokens: u32,
+    max_transient_retries: u32,
+    retry_base_delay: std::time::Duration,
 }
 
 impl fmt::Debug for AnthropicProvider {
@@ -60,7 +62,16 @@ impl AnthropicProvider {
             model: model.into(),
             api_key: api_key.into(),
             max_tokens,
+            max_transient_retries: crate::MAX_TRANSIENT_RETRIES,
+            retry_base_delay: crate::DEFAULT_RETRY_BASE_DELAY,
         }
+    }
+
+    #[cfg(test)]
+    fn with_retry_policy(mut self, max_retries: u32, base_delay: std::time::Duration) -> Self {
+        self.max_transient_retries = max_retries;
+        self.retry_base_delay = base_delay;
+        self
     }
 }
 
@@ -103,11 +114,12 @@ struct PartialToolCall {
 #[derive(Default)]
 struct AnthropicStreamAcc {
     text: String,
-    reasoning_bytes: usize,
+    reasoning: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
     cached_tokens: Option<u32>,
+    cache_creation_tokens: Option<u32>,
     stop_reason: Option<String>,
     saw_done: bool,
     stopped_early: bool,
@@ -117,7 +129,7 @@ impl AnthropicStreamAcc {
     fn progress(&self) -> StreamProgress {
         StreamProgress {
             text_bytes: self.text.len(),
-            reasoning_bytes: self.reasoning_bytes,
+            reasoning_bytes: self.reasoning.len(),
             tool_calls: self.tool_calls.len(),
         }
     }
@@ -148,6 +160,10 @@ async fn process_anthropic_sse_data(
                 }
                 if let Some(cached) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
                     acc.cached_tokens = Some(cached as u32);
+                }
+                if let Some(created) = u.get("cache_creation_input_tokens").and_then(Value::as_u64)
+                {
+                    acc.cache_creation_tokens = Some(created as u32);
                 }
             }
         }
@@ -203,7 +219,7 @@ async fn process_anthropic_sse_data(
                         if let Some(chunk) = delta.get("thinking").and_then(Value::as_str)
                             && !chunk.is_empty()
                         {
-                            acc.reasoning_bytes += chunk.len();
+                            acc.reasoning.push_str(chunk);
                             if !crate::emit_sink(sink, StreamEvent::Reasoning(chunk.to_string()))
                                 .await
                             {
@@ -248,6 +264,12 @@ async fn process_anthropic_sse_data(
             {
                 acc.cached_tokens = Some(cached as u32);
             }
+            if let Some(created) = raw
+                .pointer("/usage/cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+            {
+                acc.cache_creation_tokens = Some(created as u32);
+            }
         }
         "message_stop" => {
             acc.saw_done = true;
@@ -277,25 +299,12 @@ async fn process_anthropic_sse_data(
 }
 
 impl AnthropicProvider {
-    async fn chat_stream_inner(
-        &self,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        temperature: Option<f32>,
-        sink: Option<mpsc::Sender<StreamEvent>>,
+    async fn read_sse_stream(
+        mut response: reqwest::Response,
+        started: std::time::Instant,
+        sink: &Option<mpsc::Sender<StreamEvent>>,
     ) -> Result<Reply, ProviderError> {
-        let payload = build_request(
-            &self.model,
-            self.max_tokens,
-            messages,
-            tools,
-            true,
-            temperature,
-        );
-        let started = std::time::Instant::now();
         let mut first_token_ms: Option<u64> = None;
-        let mut response = send_request(&self.client, &self.url, &self.api_key, &payload).await?;
-
         let mut parser = SseParser::new();
         let mut acc = AnthropicStreamAcc::default();
 
@@ -311,10 +320,10 @@ impl AnthropicProvider {
         {
             parser.push_bytes(&bytes, acc.progress())?;
             while let Some(ev) = parser.next_event(acc.progress())? {
-                process_anthropic_sse_data(&ev.data, &mut acc, &sink).await?;
+                process_anthropic_sse_data(&ev.data, &mut acc, sink).await?;
                 if first_token_ms.is_none()
                     && (!acc.text.is_empty()
-                        || acc.reasoning_bytes > 0
+                        || !acc.reasoning.is_empty()
                         || !acc.tool_calls.is_empty())
                 {
                     first_token_ms = Some(started.elapsed().as_millis() as u64);
@@ -330,9 +339,9 @@ impl AnthropicProvider {
             && !acc.saw_done
             && let Some(ev) = parser.finish(acc.progress())?
         {
-            process_anthropic_sse_data(&ev.data, &mut acc, &sink).await?;
+            process_anthropic_sse_data(&ev.data, &mut acc, sink).await?;
             if first_token_ms.is_none()
-                && (!acc.text.is_empty() || acc.reasoning_bytes > 0 || !acc.tool_calls.is_empty())
+                && (!acc.text.is_empty() || !acc.reasoning.is_empty() || !acc.tool_calls.is_empty())
             {
                 first_token_ms = Some(started.elapsed().as_millis() as u64);
             }
@@ -359,8 +368,15 @@ impl AnthropicProvider {
             })
             .collect();
 
+        // Anthropic reports `input_tokens` excluding cache read/creation tokens; sum them so
+        // total prompt tokens match OpenAI/Gemini semantics for compaction and cost accounting.
         let usage = match (acc.input_tokens, acc.output_tokens) {
-            (Some(inp), Some(out)) => Some((inp, out)),
+            (Some(inp), Some(out)) => {
+                let total_in = inp
+                    .saturating_add(acc.cache_creation_tokens.unwrap_or(0))
+                    .saturating_add(acc.cached_tokens.unwrap_or(0));
+                Some((total_in, out))
+            }
             _ => None,
         };
         let total_ms = started.elapsed().as_millis() as u64;
@@ -368,7 +384,7 @@ impl AnthropicProvider {
 
         Ok(Reply {
             text: (!acc.text.is_empty()).then_some(acc.text),
-            reasoning: None,
+            reasoning: (!acc.reasoning.is_empty()).then_some(acc.reasoning),
             tool_calls,
             usage,
             cached_tokens: acc.cached_tokens,
@@ -381,6 +397,47 @@ impl AnthropicProvider {
             }),
             truncated: acc.stop_reason.as_deref() == Some("max_tokens"),
         })
+    }
+
+    async fn chat_stream_inner(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        temperature: Option<f32>,
+        sink: Option<mpsc::Sender<StreamEvent>>,
+    ) -> Result<Reply, ProviderError> {
+        let payload = build_request(
+            &self.model,
+            self.max_tokens,
+            messages,
+            tools,
+            true,
+            temperature,
+        );
+        let mut transient_attempt: u32 = 0;
+
+        loop {
+            let started = std::time::Instant::now();
+            let (err, retry_after) =
+                match send_request(&self.client, &self.url, &self.api_key, &payload).await {
+                    Ok(response) => match Self::read_sse_stream(response, started, &sink).await {
+                        Ok(reply) => return Ok(reply),
+                        Err(err) => (err, None),
+                    },
+                    Err(pair) => pair,
+                };
+
+            if crate::is_transient_error(&err, &self.url)
+                && transient_attempt < self.max_transient_retries
+            {
+                let delay =
+                    crate::backoff_delay(self.retry_base_delay, transient_attempt, retry_after);
+                transient_attempt += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(err);
+        }
     }
 }
 
@@ -396,7 +453,7 @@ pub(crate) async fn send_request(
     url: &str,
     api_key: &str,
     payload: &AnthropicRequest<'_>,
-) -> Result<reqwest::Response, ProviderError> {
+) -> Result<reqwest::Response, (ProviderError, Option<std::time::Duration>)> {
     let response = client
         .post(url)
         .header("x-api-key", api_key)
@@ -404,20 +461,29 @@ pub(crate) async fn send_request(
         .json(payload)
         .send()
         .await
-        .map_err(|source| ProviderError::Unreachable {
-            provider: PROVIDER_DISPLAY_NAME,
-            url: url.to_string(),
-            hint: UNREACHABLE_HINT,
-            source: Box::new(source),
+        .map_err(|source| {
+            (
+                ProviderError::Unreachable {
+                    provider: PROVIDER_DISPLAY_NAME,
+                    url: url.to_string(),
+                    hint: UNREACHABLE_HINT,
+                    source: Box::new(source),
+                },
+                None,
+            )
         })?;
     let status = response.status();
     if !status.is_success() {
+        let retry_after = crate::parse_retry_after(response.headers());
         let snippet = crate::read_error_snippet(response).await;
-        return Err(ProviderError::HttpStatus {
-            status: status.as_u16(),
-            snippet,
-            hint: status_hint(status.as_u16()),
-        });
+        return Err((
+            ProviderError::HttpStatus {
+                status: status.as_u16(),
+                snippet,
+                hint: status_hint(status.as_u16()),
+            },
+            retry_after,
+        ));
     }
     Ok(response)
 }
@@ -944,7 +1010,8 @@ mod tests {
         )])
         .await;
 
-        let provider = AnthropicProvider::new(&base_url, "claude-sonnet-4-6", "sk-test", 1024);
+        let provider = AnthropicProvider::new(&base_url, "claude-sonnet-4-6", "sk-test", 1024)
+            .with_retry_policy(0, std::time::Duration::ZERO);
         let reply = provider
             .chat_stream(
                 &[Message::User("go".into())],
@@ -975,7 +1042,8 @@ mod tests {
             vec![err_sse.as_bytes().to_vec()],
         )])
         .await;
-        let provider = AnthropicProvider::new(&base_url, "claude-sonnet-4-6", "sk-test", 1024);
+        let provider = AnthropicProvider::new(&base_url, "claude-sonnet-4-6", "sk-test", 1024)
+            .with_retry_policy(0, std::time::Duration::ZERO);
         let err = provider
             .chat_stream(
                 &[Message::User("hi".into())],
@@ -1184,5 +1252,47 @@ mod tests {
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["source"]["type"], "base64");
         assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+    }
+
+    #[tokio::test]
+    async fn anthropic_retries_transient_529_preserves_reasoning_and_sums_cached_input_tokens() {
+        let ok_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":50,\"cache_read_input_tokens\":2000,\"output_tokens\":0}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan first\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (base_url, seen) = crate::testutil::fake_http_stream(vec![
+            (
+                529,
+                "application/json",
+                vec![b"{\"error\":{\"type\":\"overloaded_error\"}}".to_vec()],
+            ),
+            (200, "text/event-stream", vec![ok_sse.as_bytes().to_vec()]),
+        ])
+        .await;
+
+        let provider = AnthropicProvider::new(&base_url, "claude-sonnet-4-6", "sk-test", 1024)
+            .with_retry_policy(2, std::time::Duration::from_millis(1));
+        let reply = provider
+            .chat_stream(
+                &[Message::User("hi".into())],
+                &[],
+                ChatOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(reply.reasoning.as_deref(), Some("plan first"));
+        assert_eq!(reply.text.as_deref(), Some("done"));
+        assert_eq!(reply.usage, Some((2150, 12)));
+        assert_eq!(reply.cached_tokens, Some(2000));
     }
 }

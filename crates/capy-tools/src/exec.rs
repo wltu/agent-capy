@@ -269,7 +269,22 @@ async fn exec_with_cwd(
     spawn_and_collect(command, cwd, program, timeout, None).await
 }
 
-async fn exec_with_sandbox(
+pub(crate) enum SandboxedLaunch {
+    Direct {
+        req: SandboxExecRequest,
+        private_tmp: tempfile::TempDir,
+    },
+    Command {
+        command: tokio::process::Command,
+        policy: Option<SandboxPolicy>,
+        private_tmp: Option<tempfile::TempDir>,
+    },
+}
+
+/// Shared sandbox/env preparation for both foreground (`exec.rs`) and background (`bg_jobs.rs`)
+/// commands so `STRIPPED_ENV_VARS`, private `TMPDIR`, egress proxy vars, and `execute_direct`
+/// stay in sync.
+pub(crate) fn prepare_sandboxed_launch(
     cwd: Option<&Path>,
     program: &str,
     args: &[String],
@@ -277,14 +292,18 @@ async fn exec_with_sandbox(
     timeout: Duration,
     sandbox: &dyn Sandbox,
     policy: &SandboxPolicy,
-) -> Result<ExecOutput, ToolError> {
+) -> Result<SandboxedLaunch, ToolError> {
     if !sandbox.is_enforcing() {
         let mut command = sandbox
             .wrap_command(program, args, policy)
             .map_err(|e| ToolError::Execution(e.to_string()))?;
         configure_command(&mut command);
         apply_extra_env(&mut command, extra_env);
-        return spawn_and_collect(command, cwd, program, timeout, None).await;
+        return Ok(SandboxedLaunch::Command {
+            command,
+            policy: None,
+            private_tmp: None,
+        });
     }
 
     // Per-command private TMPDIR: gives compilers scratch space while keeping /tmp blocked.
@@ -296,7 +315,8 @@ async fn exec_with_sandbox(
     let resolved_tmp = effective_policy
         .temp_dir
         .as_deref()
-        .unwrap_or(private_tmp.path());
+        .unwrap_or(private_tmp.path())
+        .to_path_buf();
 
     let proxy_envs: Vec<(String, String)> = if effective_policy.uses_egress_proxy()
         && let Some(port) = effective_policy.proxy_localhost_port
@@ -313,7 +333,6 @@ async fn exec_with_sandbox(
         .collect();
     direct_envs.extend(proxy_envs.iter().cloned());
 
-    // Direct execution path for MicroVMs (`vsock`) and cgroup-managed backends.
     let direct_req = SandboxExecRequest {
         program: program.to_string(),
         args: args.to_vec(),
@@ -322,33 +341,12 @@ async fn exec_with_sandbox(
         policy: effective_policy.clone(),
         env_overrides: direct_envs,
     };
-    if let Some(fut) = sandbox.execute_direct(direct_req) {
-        let raw = fut.await.map_err(|e| ToolError::Execution(e.to_string()))?;
-        drop(private_tmp);
-        let stdout = cap_bytes_head_tail(&raw.stdout);
-        let stderr = cap_bytes_head_tail(&raw.stderr);
-        if raw.timed_out {
-            return Err(ToolError::timeout_with_output(timeout, stdout, stderr));
-        }
-        let status_display = match (raw.exit_code, raw.signal) {
-            (Some(code), _) => format!("exit status: {code}"),
-            (None, Some(sig)) => format!("terminated by signal {sig}"),
-            (None, None) => "terminated".into(),
-        };
-        let sandbox_note = if raw.exit_code != Some(0)
-            && looks_like_sandbox_denial(&stderr, effective_policy.allow_network)
-        {
-            Some(format_sandbox_note(&effective_policy))
-        } else {
-            None
-        };
-        return Ok(ExecOutput {
-            exit_code: raw.exit_code,
-            signal: raw.signal,
-            status_display,
-            stdout,
-            stderr,
-            sandbox_note,
+
+    // Probe whether this backend uses `execute_direct` (MicroVMs or kernel cgroups v2).
+    if sandbox.execute_direct(direct_req.clone()).is_some() {
+        return Ok(SandboxedLaunch::Direct {
+            req: direct_req,
+            private_tmp,
         });
     }
 
@@ -358,17 +356,74 @@ async fn exec_with_sandbox(
     configure_command(&mut command);
     apply_extra_env(&mut command, extra_env);
     command
-        .env("TMPDIR", resolved_tmp)
-        .env("TMP", resolved_tmp)
-        .env("TEMP", resolved_tmp);
+        .env("TMPDIR", &resolved_tmp)
+        .env("TMP", &resolved_tmp)
+        .env("TEMP", &resolved_tmp);
     for (k, v) in &proxy_envs {
         command.env(k, v);
     }
 
-    // Keep `private_tmp` alive until after the child process exits.
-    let result = spawn_and_collect(command, cwd, program, timeout, Some(&effective_policy)).await;
-    drop(private_tmp);
-    result
+    Ok(SandboxedLaunch::Command {
+        command,
+        policy: Some(effective_policy),
+        private_tmp: Some(private_tmp),
+    })
+}
+
+async fn exec_with_sandbox(
+    cwd: Option<&Path>,
+    program: &str,
+    args: &[String],
+    extra_env: &[(String, String)],
+    timeout: Duration,
+    sandbox: &dyn Sandbox,
+    policy: &SandboxPolicy,
+) -> Result<ExecOutput, ToolError> {
+    match prepare_sandboxed_launch(cwd, program, args, extra_env, timeout, sandbox, policy)? {
+        SandboxedLaunch::Direct { req, private_tmp } => {
+            let effective_policy = req.policy.clone();
+            let fut = sandbox
+                .execute_direct(req)
+                .ok_or_else(|| ToolError::Execution("direct sandbox backend unavailable".into()))?;
+            let raw = fut.await.map_err(|e| ToolError::Execution(e.to_string()))?;
+            drop(private_tmp);
+            let stdout = cap_bytes_head_tail(&raw.stdout);
+            let stderr = cap_bytes_head_tail(&raw.stderr);
+            if raw.timed_out {
+                return Err(ToolError::timeout_with_output(timeout, stdout, stderr));
+            }
+            let status_display = match (raw.exit_code, raw.signal) {
+                (Some(code), _) => format!("exit status: {code}"),
+                (None, Some(sig)) => format!("terminated by signal {sig}"),
+                (None, None) => "terminated".into(),
+            };
+            let sandbox_note = if raw.exit_code != Some(0)
+                && looks_like_sandbox_denial(&stderr, effective_policy.allow_network)
+            {
+                Some(format_sandbox_note(&effective_policy))
+            } else {
+                None
+            };
+            Ok(ExecOutput {
+                exit_code: raw.exit_code,
+                signal: raw.signal,
+                status_display,
+                stdout,
+                stderr,
+                sandbox_note,
+            })
+        }
+        SandboxedLaunch::Command {
+            command,
+            policy,
+            private_tmp,
+        } => {
+            // Keep `private_tmp` alive until after the child process exits.
+            let result = spawn_and_collect(command, cwd, program, timeout, policy.as_ref()).await;
+            drop(private_tmp);
+            result
+        }
+    }
 }
 
 async fn spawn_and_collect(

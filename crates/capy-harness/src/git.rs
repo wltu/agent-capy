@@ -57,12 +57,8 @@ async fn hash_git_stdout(
     hasher: &mut Sha256,
 ) -> Result<(), HarnessError> {
     let mut cmd = Command::new("git");
-    cmd.current_dir(root)
-        .args(args)
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    capy_tools::git::configure_git_command(&mut cmd, root, Stdio::null());
+    cmd.args(args);
     let mut child = cmd
         .spawn()
         .map_err(|e| HarnessError::io(format!("failed to start git {}", args.join(" ")), e))?;
@@ -352,8 +348,15 @@ async fn working_tree_fingerprint_inner(
     let exclude_capy = ":(exclude).capy";
 
     let mut status_args: Vec<&str> = vec!["status", "--porcelain=v1", "-uall", "-z", "--", "."];
-    let mut diff_args: Vec<&str> = vec!["diff", "--", "."];
-    let mut cached_args: Vec<&str> = vec!["diff", "--cached", "--", "."];
+    let mut diff_args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-textconv", "--", "."];
+    let mut cached_args: Vec<&str> = vec![
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--",
+        ".",
+    ];
     if exclude_all_capy {
         status_args.push(exclude_capy);
         diff_args.push(exclude_capy);
@@ -432,7 +435,16 @@ pub async fn unified_diff_since(
     }
     let mut combined = String::new();
     if let Some(base) = base_commit {
-        let args = ["diff", "--no-color", base, "--", ".", ":(exclude).capy"];
+        let args = [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            "--",
+            ".",
+            ":(exclude).capy",
+        ];
         let (status, stdout, stderr) = run_git_untruncated(root, &args).await?;
         if !status.success() {
             return Err(HarnessError::Git(format!(
@@ -449,11 +461,21 @@ pub async fn unified_diff_since(
         }
     } else {
         for args in [
-            &["diff", "--no-color", "--", ".", ":(exclude).capy"][..],
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                ".",
+                ":(exclude).capy",
+            ][..],
             &[
                 "diff",
                 "--cached",
                 "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--",
                 ".",
                 ":(exclude).capy",
@@ -584,6 +606,8 @@ pub async fn save_failed_patch(
         &[
             "diff",
             "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
             base_commit,
             "--",
             ".",

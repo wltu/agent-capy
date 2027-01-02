@@ -128,7 +128,7 @@ impl TypedTool for BashTool {
                         self.cwd.as_deref(),
                         &input.command,
                         &self.extra_env,
-                        self.sandbox.as_deref(),
+                        self.sandbox.clone(),
                     )
                     .await;
             }

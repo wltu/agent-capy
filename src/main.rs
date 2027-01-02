@@ -634,6 +634,7 @@ pub(crate) struct BuiltinToolsConfig<'a> {
     pub sandbox: std::sync::Arc<capy_core::sandbox::SandboxRuntime>,
     pub extra_env: &'a [(String, String)],
     pub post_edit: Option<Arc<dyn tool::PostEditHook>>,
+    pub bg_jobs: Option<tools::BackgroundJobManager>,
 }
 
 pub(crate) fn register_builtin_tools(
@@ -644,7 +645,7 @@ pub(crate) fn register_builtin_tools(
     let timeout = Duration::from_secs(cfg.timeout_secs);
     let root = cfg.guard.root().to_path_buf();
     let todo_state = tools::TodoState::new();
-    let bg_jobs = tools::BackgroundJobManager::new();
+    let bg_jobs = cfg.bg_jobs.unwrap_or_default();
     registry.replace(tools::ReadFileTool::boxed_with_description(
         cfg.guard.clone(),
         cfg.prompts.tool("read_file", cfg.timeout_secs),
@@ -666,10 +667,10 @@ pub(crate) fn register_builtin_tools(
             bg_jobs.clone(),
         ),
     ));
-    registry.replace(tools::BashJobTool::boxed_with_description(
+    registry.replace(wrap_cmd(tools::BashJobTool::boxed_with_description(
         bg_jobs,
         cfg.prompts.tool("bash_job", cfg.timeout_secs),
-    ));
+    )));
     registry.replace(tools::GlobTool::boxed_with_description(
         cfg.guard.clone(),
         cfg.prompts.tool("glob", cfg.timeout_secs),
@@ -1100,6 +1101,7 @@ struct AppRuntime {
     app_config: config::AppConfig,
     loaded_prompts: prompts::Prompts,
     registry: tool::Registry,
+    bg_jobs: tools::BackgroundJobManager,
     todo_state: tools::TodoState,
     provider: Option<Box<dyn provider::Provider>>,
     agent_config: agent::Config,
@@ -1325,6 +1327,7 @@ async fn build_runtime(
     let post_edit_hook: Option<Arc<dyn tool::PostEditHook>> = None;
 
     let mut registry = tool::Registry::new();
+    let bg_jobs = tools::BackgroundJobManager::new();
     let todo_state = register_builtin_tools(
         &mut registry,
         BuiltinToolsConfig {
@@ -1334,6 +1337,7 @@ async fn build_runtime(
             sandbox,
             extra_env: &[],
             post_edit: post_edit_hook,
+            bg_jobs: Some(bg_jobs.clone()),
         },
         |t| t,
     );
@@ -1541,6 +1545,7 @@ async fn build_runtime(
         app_config,
         loaded_prompts,
         registry,
+        bg_jobs,
         todo_state,
         provider,
         agent_config,
@@ -2177,6 +2182,7 @@ async fn run_cli(
                             explicit_config_path: args.config.clone(),
                             loaded_prompts: app.loaded_prompts,
                             registry: app.registry,
+                            bg_jobs: app.bg_jobs.clone(),
                             allow_writes: args.allow_writes,
                             temperature: args.temperature,
                             price: app.price,
@@ -2204,6 +2210,7 @@ async fn run_cli(
                         provider: active_provider,
                         agent_config: app.agent_config,
                         registry: app.registry,
+                        bg_jobs: app.bg_jobs.clone(),
                         app_config: app.app_config,
                         loaded_prompts: app.loaded_prompts,
                         explicit_config_path: args.config.clone(),

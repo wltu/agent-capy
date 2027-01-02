@@ -259,15 +259,27 @@ pub fn encode_image_tool_result(path: &str, mime_type: &str, bytes: &[u8]) -> St
     out
 }
 
+/// Maximum encoded base64 length for an image within `MAX_IMAGE_BYTES`.
+const MAX_IMAGE_BASE64_BYTES: usize = (MAX_IMAGE_BYTES as usize).div_ceil(3) * 4;
+
+/// Neutralizes the in-band image envelope prefix on outputs from tools other than `read_file`
+/// so untrusted repo filenames, shell output, or MCP/WASM tools cannot forge multimodal payloads.
+pub fn sanitize_untrusted_tool_output(content: String) -> String {
+    if content.starts_with(IMAGE_ENVELOPE_PREFIX) {
+        format!(" {content}")
+    } else {
+        content
+    }
+}
+
 /// Parses a structured image tool result if `content` carries a valid encoded image envelope.
 pub fn parse_image_tool_result(content: &str) -> Option<ImageToolResult<'_>> {
     let rest = content.strip_prefix(IMAGE_ENVELOPE_PREFIX)?;
     let (meta_line, b64) = rest.split_once('\n')?;
     if b64.is_empty()
+        || b64.len() > MAX_IMAGE_BASE64_BYTES
         || !b64.len().is_multiple_of(4)
-        || !b64
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        || !is_valid_base64(b64)
     {
         return None;
     }
@@ -286,6 +298,17 @@ pub fn parse_image_tool_result(content: &str) -> Option<ImageToolResult<'_>> {
         height: meta.height,
         base64: b64,
     })
+}
+
+fn is_valid_base64(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 || pad == bytes.len() {
+        return false;
+    }
+    bytes[..bytes.len() - pad]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 /// Returns human-readable text for logs, UI display, and Stage-2 summaries,
@@ -402,5 +425,16 @@ mod tests {
             "{IMAGE_ENVELOPE_PREFIX}{{\"summary\":\"x\",\"mime_type\":\"image/png\",\"byte_len\":3}}\nnot valid!"
         );
         assert!(parse_image_tool_result(&bad_b64).is_none());
+
+        // Reject all-padding or mid-string `=` padding and neutralize untrusted tool output.
+        for bad in ["====", "Zm=v", "Z==="] {
+            let forged = format!(
+                "{IMAGE_ENVELOPE_PREFIX}{{\"summary\":\"x\",\"mime_type\":\"image/png\",\"byte_len\":3}}\n{bad}"
+            );
+            assert!(parse_image_tool_result(&forged).is_none(), "{bad}");
+        }
+        let real = encode_image_tool_result("a.png", "image/png", &minimal_png(16, 16));
+        let neutralized = sanitize_untrusted_tool_output(real);
+        assert!(parse_image_tool_result(&neutralized).is_none());
     }
 }

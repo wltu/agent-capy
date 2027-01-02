@@ -24,6 +24,8 @@ pub struct GeminiProvider {
     model: String,
     api_key: String,
     max_output_tokens: u32,
+    max_transient_retries: u32,
+    retry_base_delay: std::time::Duration,
 }
 
 impl fmt::Debug for GeminiProvider {
@@ -61,7 +63,16 @@ impl GeminiProvider {
             model,
             api_key: api_key.into(),
             max_output_tokens,
+            max_transient_retries: crate::MAX_TRANSIENT_RETRIES,
+            retry_base_delay: crate::DEFAULT_RETRY_BASE_DELAY,
         }
+    }
+
+    #[cfg(test)]
+    fn with_retry_policy(mut self, max_retries: u32, base_delay: std::time::Duration) -> Self {
+        self.max_transient_retries = max_retries;
+        self.retry_base_delay = base_delay;
+        self
     }
 }
 
@@ -292,27 +303,36 @@ async fn send_request(
     url: &str,
     api_key: &str,
     payload: &GeminiRequest<'_>,
-) -> Result<reqwest::Response, ProviderError> {
+) -> Result<reqwest::Response, (ProviderError, Option<std::time::Duration>)> {
     let response = client
         .post(url)
         .header("x-goog-api-key", api_key)
         .json(payload)
         .send()
         .await
-        .map_err(|source| ProviderError::Unreachable {
-            provider: PROVIDER_DISPLAY_NAME,
-            url: url.to_string(),
-            hint: UNREACHABLE_HINT,
-            source: Box::new(source),
+        .map_err(|source| {
+            (
+                ProviderError::Unreachable {
+                    provider: PROVIDER_DISPLAY_NAME,
+                    url: url.to_string(),
+                    hint: UNREACHABLE_HINT,
+                    source: Box::new(source),
+                },
+                None,
+            )
         })?;
     let status = response.status();
     if !status.is_success() {
+        let retry_after = crate::parse_retry_after(response.headers());
         let snippet = crate::read_error_snippet(response).await;
-        return Err(ProviderError::HttpStatus {
-            status: status.as_u16(),
-            snippet,
-            hint: status_hint(status.as_u16()),
-        });
+        return Err((
+            ProviderError::HttpStatus {
+                status: status.as_u16(),
+                snippet,
+                hint: status_hint(status.as_u16()),
+            },
+            retry_after,
+        ));
     }
     Ok(response)
 }
@@ -335,7 +355,7 @@ fn encode_gemini_model_segment(model: &str) -> String {
 #[derive(Default)]
 struct GeminiStreamAcc {
     text: String,
-    reasoning_bytes: usize,
+    reasoning: String,
     tool_calls: Vec<ToolCall>,
     usage: Option<(u32, u32)>,
     cached_tokens: Option<u32>,
@@ -347,13 +367,13 @@ impl GeminiStreamAcc {
     fn progress(&self) -> StreamProgress {
         StreamProgress {
             text_bytes: self.text.len(),
-            reasoning_bytes: self.reasoning_bytes,
+            reasoning_bytes: self.reasoning.len(),
             tool_calls: self.tool_calls.len(),
         }
     }
 
     fn has_first_output(&self) -> bool {
-        !self.text.is_empty() || self.reasoning_bytes > 0 || !self.tool_calls.is_empty()
+        !self.text.is_empty() || !self.reasoning.is_empty() || !self.tool_calls.is_empty()
     }
 }
 
@@ -436,7 +456,7 @@ async fn process_sse_data(
                     && !chunk.is_empty()
                 {
                     if is_thought {
-                        acc.reasoning_bytes += chunk.len();
+                        acc.reasoning.push_str(chunk);
                         if !crate::emit_sink(sink, StreamEvent::Reasoning(chunk.to_string())).await
                         {
                             return Ok(true);
@@ -502,19 +522,12 @@ async fn process_sse_data(
 }
 
 impl GeminiProvider {
-    async fn chat_stream_inner(
-        &self,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        temperature: Option<f32>,
-        seed: Option<i32>,
-        sink: Option<mpsc::Sender<StreamEvent>>,
+    async fn read_sse_stream(
+        mut response: reqwest::Response,
+        started: std::time::Instant,
+        sink: &Option<mpsc::Sender<StreamEvent>>,
     ) -> Result<Reply, ProviderError> {
-        let payload = build_request(self.max_output_tokens, temperature, seed, messages, tools);
-        let started = std::time::Instant::now();
         let mut first_token_ms: Option<u64> = None;
-        let mut response = send_request(&self.client, &self.url, &self.api_key, &payload).await?;
-
         let mut parser = SseParser::new();
         let mut acc = GeminiStreamAcc::default();
         let mut stopped_early = false;
@@ -531,7 +544,7 @@ impl GeminiProvider {
         {
             parser.push_bytes(&bytes, acc.progress())?;
             while let Some(ev) = parser.next_event(acc.progress())? {
-                let stop = process_sse_data(&ev.data, &mut acc, &sink).await?;
+                let stop = process_sse_data(&ev.data, &mut acc, sink).await?;
                 if first_token_ms.is_none() && acc.has_first_output() {
                     first_token_ms = Some(started.elapsed().as_millis() as u64);
                 }
@@ -543,7 +556,7 @@ impl GeminiProvider {
         }
 
         if !stopped_early && let Some(ev) = parser.finish(acc.progress())? {
-            stopped_early = process_sse_data(&ev.data, &mut acc, &sink).await?;
+            stopped_early = process_sse_data(&ev.data, &mut acc, sink).await?;
             if first_token_ms.is_none() && acc.has_first_output() {
                 first_token_ms = Some(started.elapsed().as_millis() as u64);
             }
@@ -560,7 +573,7 @@ impl GeminiProvider {
 
         Ok(Reply {
             text: (!acc.text.is_empty()).then_some(acc.text),
-            reasoning: None,
+            reasoning: (!acc.reasoning.is_empty()).then_some(acc.reasoning),
             tool_calls: acc.tool_calls,
             usage: acc.usage,
             cached_tokens: acc.cached_tokens,
@@ -573,6 +586,41 @@ impl GeminiProvider {
             }),
             truncated: acc.truncated,
         })
+    }
+
+    async fn chat_stream_inner(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        temperature: Option<f32>,
+        seed: Option<i32>,
+        sink: Option<mpsc::Sender<StreamEvent>>,
+    ) -> Result<Reply, ProviderError> {
+        let payload = build_request(self.max_output_tokens, temperature, seed, messages, tools);
+        let mut transient_attempt: u32 = 0;
+
+        loop {
+            let started = std::time::Instant::now();
+            let (err, retry_after) =
+                match send_request(&self.client, &self.url, &self.api_key, &payload).await {
+                    Ok(response) => match Self::read_sse_stream(response, started, &sink).await {
+                        Ok(reply) => return Ok(reply),
+                        Err(err) => (err, None),
+                    },
+                    Err(pair) => pair,
+                };
+
+            if crate::is_transient_error(&err, &self.url)
+                && transient_attempt < self.max_transient_retries
+            {
+                let delay =
+                    crate::backoff_delay(self.retry_base_delay, transient_attempt, retry_after);
+                transient_attempt += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(err);
+        }
     }
 }
 
@@ -908,7 +956,8 @@ mod tests {
             vec![err_sse.as_bytes().to_vec()],
         )])
         .await;
-        let provider = GeminiProvider::new(&base_url, "gemini-2.5-pro", "AIza-err", 1024);
+        let provider = GeminiProvider::new(&base_url, "gemini-2.5-pro", "AIza-err", 1024)
+            .with_retry_policy(0, std::time::Duration::ZERO);
         let err = provider
             .chat_stream(
                 &[Message::User("hi".into())],
@@ -1029,5 +1078,34 @@ mod tests {
         let parts = req["contents"][1]["parts"].as_array().unwrap();
         assert!(parts[0].get("functionResponse").is_some());
         assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+    }
+
+    #[tokio::test]
+    async fn gemini_retries_transient_503_and_preserves_reasoning() {
+        let ok_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"think\",\"thought\":true},{\"text\":\"answer\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5}}\n\n";
+        let (base_url, seen) = crate::testutil::fake_http_stream(vec![
+            (
+                503,
+                "application/json",
+                vec![b"{\"error\":{\"status\":\"UNAVAILABLE\"}}".to_vec()],
+            ),
+            (200, "text/event-stream", vec![ok_sse.as_bytes().to_vec()]),
+        ])
+        .await;
+
+        let provider = GeminiProvider::new(&base_url, "gemini-2.5-pro", "AIza-retry", 1024)
+            .with_retry_policy(2, std::time::Duration::from_millis(1));
+        let reply = provider
+            .chat_stream(
+                &[Message::User("hi".into())],
+                &[],
+                ChatOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(reply.reasoning.as_deref(), Some("think"));
+        assert_eq!(reply.text.as_deref(), Some("answer"));
     }
 }

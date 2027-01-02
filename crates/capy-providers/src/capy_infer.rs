@@ -25,6 +25,7 @@ const HTTP_PROFILE: CompatProfile = CompatProfile {
     status_hint: http_status_hint,
     send_session_id: true,
     retry_transient: false,
+    supports_images: false,
 };
 
 fn http_status_hint(status: reqwest::StatusCode) -> &'static str {

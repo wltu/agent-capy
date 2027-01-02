@@ -128,12 +128,14 @@ pub async fn render_events(
     price: Option<ModelPrice>,
     approve: impl FnMut(&str, bool) -> ApprovalDecision,
 ) -> io::Result<()> {
-    match render_events_to(
+    let sanitize_stdout = io::stdout().is_terminal();
+    match render_events_to_impl(
         rx,
         io::stdout(),
         io::stderr(),
         show_reasoning,
         price,
+        sanitize_stdout,
         approve,
     )
     .await
@@ -143,12 +145,25 @@ pub async fn render_events(
     }
 }
 
+#[cfg(test)]
 pub async fn render_events_to(
+    rx: mpsc::Receiver<AgentEvent>,
+    out: impl Write,
+    err: impl Write,
+    show_reasoning: bool,
+    price: Option<ModelPrice>,
+    approve: impl FnMut(&str, bool) -> ApprovalDecision,
+) -> io::Result<()> {
+    render_events_to_impl(rx, out, err, show_reasoning, price, false, approve).await
+}
+
+async fn render_events_to_impl(
     mut rx: mpsc::Receiver<AgentEvent>,
     mut out: impl Write,
     mut err: impl Write,
     show_reasoning: bool,
     price: Option<ModelPrice>,
+    sanitize_stdout: bool,
     mut approve: impl FnMut(&str, bool) -> ApprovalDecision,
 ) -> io::Result<()> {
     let mut text_needs_nl = false;
@@ -220,7 +235,11 @@ pub async fn render_events_to(
                     continue;
                 }
                 close_reasoning(&mut err, &mut reasoning_open)?;
-                write!(out, "{chunk}")?;
+                if sanitize_stdout {
+                    write!(out, "{}", shown(&chunk))?;
+                } else {
+                    write!(out, "{chunk}")?;
+                }
                 out.flush()?;
                 text_needs_nl = !chunk.ends_with('\n');
                 text_since_diag = true;

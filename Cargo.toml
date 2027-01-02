@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["evals", "crates/capy-infer", "crates/capy-vm-agent", "examples/wasm-tools/*"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -77,7 +77,7 @@ wiremock = "0.6.5"
 
 [package]
 name = "agent-capy"
-description = "Terminal AI coding agent with TUI, multi-provider streaming, MCP, OS sandboxing, and durable project memory"
+description = "Rust terminal AI coding agent with local MLX inference, offline replay/time-travel, tree-sitter/LSP code intelligence, WASI p2 WASM tools, layered OS/microVM sandboxing, and self-tuning evals"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "agent-capy"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "capy-codeintel",
@@ -288,7 +288,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "capy-codeintel"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "capy-core",
  "capy-tools",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "capy-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "directories",
  "schemars",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "capy-eval"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rand 0.10.5",
  "serde",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "capy-harness"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "capy-core",
  "capy-tools",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "capy-mcp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "capy-core",
  "reqwest",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "capy-providers"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "capy-core",
  "capy-tools",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "capy-replay"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "capy-core",
  "capy-tools",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "capy-sandbox"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bytes",
  "capy-core",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "capy-tools"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "capy-core",
  "globset",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "capy-tui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "capy-core",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "capy-wasm"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "capy-core",
  "capy-tools",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "capy-wasm-sdk"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "schemars",
  "serde",

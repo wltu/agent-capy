@@ -142,6 +142,22 @@ impl PathGuard {
         if !self.allow_outside_root {
             return false;
         }
+        self.matches_external_deny(path)
+    }
+
+    /// Returns true if `path` matches any configured deny glob or external credential
+    /// path, regardless of whether `allow_outside_root` is enabled.
+    pub fn matches_deny_pattern(&self, path: &Path) -> bool {
+        if let Ok(rel) = path.strip_prefix(&self.root) {
+            return rel
+                .ancestors()
+                .take_while(|a| !a.as_os_str().is_empty())
+                .any(|a| self.deny_set.is_match(a));
+        }
+        self.matches_external_deny(path)
+    }
+
+    fn matches_external_deny(&self, path: &Path) -> bool {
         let resolved = capy_core::sandbox::canonicalize_or_normalize(path)
             .unwrap_or_else(|_| path.to_path_buf());
         if self

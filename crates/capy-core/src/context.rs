@@ -73,7 +73,7 @@ impl std::fmt::Display for ResetReason {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContextBudget {
     pub context_window: u32,
     pub reserve_output_tokens: u32,
@@ -145,6 +145,8 @@ pub struct ContextManager {
     /// Observed difference between the provider's true `prompt_tokens` and our
     /// raw char-based estimate on the first turn (chat template + tool-schema framing).
     calibrated_overhead: Option<u32>,
+    /// Last observed estimated tool-schema token footprint (used as part of the Stage-1 floor).
+    last_tools_tokens: u32,
     compact_prompt: String,
 }
 
@@ -163,8 +165,13 @@ impl ContextManager {
             reset_max_turns: None,
             anchor: None,
             calibrated_overhead: None,
+            last_tools_tokens: 0,
             compact_prompt: prompts::default_compact_prompt().to_string(),
         }
+    }
+
+    pub fn budget(&self) -> ContextBudget {
+        self.budget
     }
 
     pub fn with_compact_prompt(mut self, prompt: String) -> Self {
@@ -246,16 +253,17 @@ impl ContextManager {
     }
 
     /// Anchors future estimates on the provider's reported `prompt_tokens` and
-    /// calibrates fixed template/tool-schema overhead for post-compaction estimates.
+    /// calibrates fixed template/tool-schema overhead on turn 1 (`sent_history.len() <= 2`).
     pub fn record_usage_for(
         &mut self,
         sent_history: &[Message],
         tools: &[ToolSpec],
         prompt_tokens: u32,
     ) {
-        if self.calibrated_overhead.is_none() {
-            let raw =
-                estimate_messages_tokens(sent_history).saturating_add(estimate_tools_tokens(tools));
+        let tools_tokens = estimate_tools_tokens(tools);
+        self.last_tools_tokens = tools_tokens;
+        if self.calibrated_overhead.is_none() && sent_history.len() <= 2 {
+            let raw = estimate_messages_tokens(sent_history).saturating_add(tools_tokens);
             self.calibrated_overhead = Some(prompt_tokens.saturating_sub(raw));
         }
         self.record_usage(sent_history.len(), prompt_tokens);
@@ -318,6 +326,7 @@ impl ContextManager {
         if let Some(pre) = pre_tokens {
             let freed_tokens = u32::try_from(bytes_freed / 4).unwrap_or(u32::MAX);
             let floor = estimate_messages_tokens(history)
+                .saturating_add(self.last_tools_tokens)
                 .saturating_add(self.calibrated_overhead.unwrap_or(0));
             let adjusted = pre.saturating_sub(freed_tokens).max(floor);
             self.anchor = Some(TokenAnchor {
@@ -1713,6 +1722,29 @@ mod tests {
         assert_eq!(r.elided_count, 1);
         let expected_floor = estimate_messages_tokens(&history) + 2_000;
         assert_eq!(ctx.estimate_tokens(&history, &[]), expected_floor);
+
+        // Stage-1 floor also preserves cached tool-schema tokens, and resumed sessions
+        // (> 2 messages) must not permanently store tokenizer-density gaps as fixed overhead.
+        let big_tool = ToolSpec {
+            name: "big_tool".into(),
+            description: "d".repeat(4_000),
+            parameters: serde_json::json!({ "type": "object" }),
+        };
+        let tool_toks = estimate_tools_tokens(std::slice::from_ref(&big_tool));
+        let mut resumed = ContextManager::new(ContextBudget::default());
+        let resumed_history = vec![
+            Message::System("sys".into()),
+            Message::User("t1".into()),
+            Message::Assistant {
+                text: Some("a1".into()),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+            Message::User("t2".into()),
+        ];
+        resumed.record_usage_for(&resumed_history, std::slice::from_ref(&big_tool), 50_000);
+        assert_eq!(resumed.calibrated_overhead, None);
+        assert_eq!(resumed.last_tools_tokens, tool_toks);
     }
 
     #[test]
