@@ -248,6 +248,11 @@ fn reconcile_dir_event(index: &Arc<RwLock<CodeIndex>>, dir: &Path) -> bool {
             false
         }
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+            // Skip recursive walks on directories already known to the index (atomic file saves
+            // update the parent directory's mtime, while individual file changes arrive separately).
+            if index.read().is_ok_and(|idx| idx.has_indexed_dir(dir)) {
+                return false;
+            }
             let walker = ignore::WalkBuilder::new(dir)
                 .hidden(false)
                 .require_git(false)
