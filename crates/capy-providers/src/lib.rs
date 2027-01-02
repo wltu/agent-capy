@@ -19,6 +19,124 @@ const ERROR_BODY_READ_LIMIT: usize = 4_096;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+pub(crate) const MAX_TRANSIENT_RETRIES: u32 = 4;
+pub(crate) const DEFAULT_RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(crate) fn parse_retry_after(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<std::time::Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(std::time::Duration::from_secs(secs).min(MAX_RETRY_DELAY))
+}
+
+fn has_no_committed_output(progress: capy_core::provider::StreamProgress) -> bool {
+    progress.text_bytes == 0 && progress.tool_calls == 0
+}
+
+fn is_loopback_endpoint(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn has_connection_refused(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+pub(crate) fn is_transient_error(err: &capy_core::provider::ProviderError, url: &str) -> bool {
+    use capy_core::provider::ProviderError;
+    match err {
+        ProviderError::Unreachable { source, .. } => {
+            if let Some(req_err) = source.downcast_ref::<reqwest::Error>() {
+                if req_err.is_builder() {
+                    return false;
+                }
+                if is_loopback_endpoint(url) && has_connection_refused(req_err) {
+                    return false;
+                }
+            }
+            true
+        }
+        ProviderError::StreamRead { progress, .. } | ProviderError::StreamDropped { progress } => {
+            has_no_committed_output(*progress)
+        }
+        ProviderError::HttpStatus { status, .. } => {
+            *status == 408 || *status == 429 || (500..=599).contains(status)
+        }
+        ProviderError::StreamApiError { kind, progress, .. } => {
+            if !has_no_committed_output(*progress) {
+                return false;
+            }
+            let low = kind.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "408"
+                    | "429"
+                    | "500"
+                    | "502"
+                    | "503"
+                    | "504"
+                    | "529"
+                    | "rate_limit"
+                    | "rate_limit_exceeded"
+                    | "resource_exhausted"
+                    | "server_error"
+                    | "unavailable"
+                    | "overloaded"
+                    | "overloaded_error"
+                    | "timeout"
+            )
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn backoff_delay(
+    base: std::time::Duration,
+    attempt: u32,
+    retry_after: Option<std::time::Duration>,
+) -> std::time::Duration {
+    let exp = base.saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX));
+    let capped = exp.min(MAX_RETRY_DELAY);
+    let jitter_max_ms = (capped.as_millis() / 4) as u64;
+    let jitter_ms = if jitter_max_ms > 0 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos() as u64);
+        nanos % (jitter_max_ms + 1)
+    } else {
+        0
+    };
+    let with_jitter = (capped + std::time::Duration::from_millis(jitter_ms)).min(MAX_RETRY_DELAY);
+    retry_after.map_or(with_jitter, |ra| ra.max(with_jitter).min(MAX_RETRY_DELAY))
+}
+
 /// Builds a `reqwest::Client` with bounded timeouts, redirects disabled, and a
 /// bundled WebPKI root CA fallback for minimal containers lacking `/etc/ssl/certs`.
 pub(crate) fn build_http_client(

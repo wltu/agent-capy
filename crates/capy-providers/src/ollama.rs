@@ -11,6 +11,7 @@ pub(crate) const PROFILE: CompatProfile = CompatProfile {
     status_hint,
     send_session_id: false,
     retry_transient: false,
+    supports_images: true,
 };
 
 fn status_hint(status: reqwest::StatusCode) -> &'static str {

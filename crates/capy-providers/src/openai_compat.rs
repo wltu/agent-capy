@@ -1,4 +1,10 @@
+#[cfg(test)]
+use crate::MAX_RETRY_DELAY;
 use crate::sse::SseParser;
+use crate::{
+    DEFAULT_RETRY_BASE_DELAY, MAX_TRANSIENT_RETRIES, backoff_delay, is_transient_error,
+    parse_retry_after,
+};
 use capy_core::message::{Message, ToolCall};
 use capy_core::provider::{
     ChatFuture, ChatOptions, Provider, ProviderError, Reply, RequestTiming, StreamEvent,
@@ -10,10 +16,6 @@ use std::fmt;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-const MAX_TRANSIENT_RETRIES: u32 = 4;
-const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
-
 #[derive(Clone, Copy)]
 pub(crate) struct CompatProfile {
     pub(crate) id: &'static str,
@@ -22,6 +24,7 @@ pub(crate) struct CompatProfile {
     pub(crate) status_hint: fn(reqwest::StatusCode) -> &'static str,
     pub(crate) send_session_id: bool,
     pub(crate) retry_transient: bool,
+    pub(crate) supports_images: bool,
 }
 
 #[derive(Clone)]
@@ -110,7 +113,7 @@ impl Provider for OpenAiCompatClient {
                 max_completion_tokens: self.max_completion_tokens,
                 send_session_id: self.profile.send_session_id,
                 send_reasoning_content: !crate::is_official_openai_host(&self.url),
-                send_images: true,
+                send_images: self.profile.supports_images,
             },
         );
         serde_json::to_value(payload).expect("PostData serialization should not fail")
@@ -208,95 +211,6 @@ fn build_request_full<'a>(
     }
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let raw = headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim();
-    let secs: u64 = raw.parse().ok()?;
-    Some(Duration::from_secs(secs).min(MAX_RETRY_DELAY))
-}
-
-fn has_no_committed_output(progress: StreamProgress) -> bool {
-    progress.text_bytes == 0 && progress.tool_calls == 0
-}
-
-fn is_loopback_endpoint(url: &str) -> bool {
-    let Some(rest) = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-    else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
-fn has_connection_refused(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(e) = cur {
-        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
-            && io_err.kind() == std::io::ErrorKind::ConnectionRefused
-        {
-            return true;
-        }
-        cur = e.source();
-    }
-    false
-}
-
-fn is_transient_error(err: &ProviderError, url: &str) -> bool {
-    match err {
-        ProviderError::Unreachable { source, .. } => {
-            if let Some(req_err) = source.downcast_ref::<reqwest::Error>() {
-                if req_err.is_builder() {
-                    return false;
-                }
-                if is_loopback_endpoint(url) && has_connection_refused(req_err) {
-                    return false;
-                }
-            }
-            true
-        }
-        ProviderError::StreamRead { progress, .. } | ProviderError::StreamDropped { progress } => {
-            has_no_committed_output(*progress)
-        }
-        ProviderError::HttpStatus { status, .. } => {
-            *status == 408 || *status == 429 || (500..=599).contains(status)
-        }
-        ProviderError::StreamApiError { kind, progress, .. } => {
-            if !has_no_committed_output(*progress) {
-                return false;
-            }
-            let low = kind.to_ascii_lowercase();
-            matches!(
-                low.as_str(),
-                "408"
-                    | "429"
-                    | "500"
-                    | "502"
-                    | "503"
-                    | "504"
-                    | "529"
-                    | "rate_limit"
-                    | "rate_limit_exceeded"
-                    | "server_error"
-                    | "overloaded"
-                    | "overloaded_error"
-                    | "timeout"
-            )
-        }
-        _ => false,
-    }
-}
-
 fn extract_error_kind_field(val: Option<&serde_json::Value>) -> Option<String> {
     let v = val?;
     v.as_str()
@@ -305,22 +219,6 @@ fn extract_error_kind_field(val: Option<&serde_json::Value>) -> Option<String> {
         .map(str::to_string)
         .or_else(|| v.as_i64().map(|n| n.to_string()))
         .or_else(|| v.as_u64().map(|n| n.to_string()))
-}
-
-fn backoff_delay(base: Duration, attempt: u32, retry_after: Option<Duration>) -> Duration {
-    let exp = base.saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX));
-    let capped = exp.min(MAX_RETRY_DELAY);
-    let jitter_max_ms = (capped.as_millis() / 4) as u64;
-    let jitter_ms = if jitter_max_ms > 0 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos() as u64);
-        nanos % (jitter_max_ms + 1)
-    } else {
-        0
-    };
-    let with_jitter = (capped + Duration::from_millis(jitter_ms)).min(MAX_RETRY_DELAY);
-    retry_after.map_or(with_jitter, |ra| ra.max(with_jitter).min(MAX_RETRY_DELAY))
 }
 
 async fn send_request(
@@ -602,7 +500,7 @@ impl OpenAiCompatClient {
         mut sink: impl EventSink,
     ) -> Result<Reply, ProviderError> {
         let mut send_reasoning_content = !crate::is_official_openai_host(&self.url);
-        let mut send_images = true;
+        let mut send_images = self.profile.supports_images;
         let mut drop_sampling = false;
         let mut transient_attempt: u32 = 0;
 
